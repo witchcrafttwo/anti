@@ -3,5 +3,6 @@ target/
 .env
 .env.*
 !.env.example
-data/
+data/*.json
+data/*.tmp
 *.log

@@ -9,7 +9,9 @@
 
 # Runtime data & logs
 /data/*.json
+/data/*.tmp
 /data/*.db
+!/data/.gitkeep
 *.log
 
 # OS & Editor files

@@ -1,5 +1,6 @@
 mod config;
 mod contracts;
+mod dashboard;
 mod monitor;
 mod notifier;
 mod provider;
@@ -16,7 +17,7 @@ use alloy::providers::{DynProvider, Provider};
 use anyhow::{Context, Result};
 use futures_util::StreamExt;
 use tokio::{
-    sync::Mutex,
+    sync::{watch, Mutex},
     time::{interval, MissedTickBehavior},
 };
 use tracing::{error, info, warn};
@@ -25,15 +26,16 @@ use tracing_subscriber::{fmt, EnvFilter};
 use crate::{
     config::{BotConfig, LogFormat},
     contracts::ResolvedContracts,
+    dashboard::spawn_dashboard_server,
     monitor::{
         backfill_borrowers, build_pool_event_filter, handle_pool_log, load_reserves_and_prices,
-        refresh_oracle_prices, resolve_protocol_contracts,
+        refresh_oracle_prices, resolve_protocol_contracts, seed_borrowers_from_subgraph,
     },
     notifier::{log_heartbeat, report_simulation},
     provider::{connect_http_provider, connect_ws_provider},
     scanner::{scan_borrowers_by_scope, LiquidationCandidate, ScanScope},
     simulator::{simulate_candidate, SimulationSnapshot},
-    state::BotState,
+    state::{BotState, DashboardSnapshot},
 };
 
 #[tokio::main]
@@ -49,43 +51,53 @@ async fn main() -> Result<()> {
         chain_id = config.chain.chain_id(),
         wss = %config.redacted_wss_url(),
         http = ?config.redacted_http_url(),
+        subgraph = ?config.redacted_subgraph_url(),
+        dashboard_bind = %config.dashboard_bind,
         simulate_hf_threshold = config.simulate_hf_threshold,
         min_profit_usd = config.min_profit_usd,
         "Starting Aave V3 Liquidation Detector Bot (PHASE 1: DRY-RUN ONLY, NO TX SENDING)"
     );
 
+    let started_at = Instant::now();
+    let initial_dash = Arc::new(DashboardSnapshot::initializing(
+        &config,
+        "RPC接続および初期バックフィルを実行中...",
+    ));
+    let (dash_tx, dash_rx) = watch::channel(initial_dash);
+    let _dashboard_handle = spawn_dashboard_server(config.dashboard_bind.clone(), dash_rx).await?;
+
     let mut backoff_secs = 1u64;
-    let mut shutdown = std::pin::pin!(shutdown_signal());
 
     loop {
-        let session = run_session(&config);
-        tokio::select! {
-            _ = &mut shutdown => {
-                info!("Shutdown signal received. Exiting gracefully.");
+        match run_session(&config, started_at, &dash_tx).await {
+            Ok(true) => {
+                info!("Shutdown signal handled cleanly. Exiting.");
                 break;
             }
-            res = session => {
-                match res {
-                    Ok(()) => {
-                        info!("Session ended cleanly.");
+            Ok(false) => {
+                info!("Session ended cleanly.");
+                break;
+            }
+            Err(err) => {
+                error!(
+                    error = %err,
+                    reconnect_in_secs = backoff_secs,
+                    "Session disconnected or errored; scheduling reconnect"
+                );
+                let mut snap = (*dash_tx.borrow()).as_ref().clone();
+                snap.status = "RECONNECTING".to_string();
+                snap.status_detail = format!("再接続待機中 ({backoff_secs}秒): {err}");
+                snap.uptime_secs = started_at.elapsed().as_secs();
+                let _ = dash_tx.send(Arc::new(snap));
+
+                tokio::select! {
+                    _ = shutdown_signal() => {
+                        info!("Shutdown signal received during reconnect wait.");
                         break;
                     }
-                    Err(err) => {
-                        error!(
-                            error = %err,
-                            reconnect_in_secs = backoff_secs,
-                            "Session disconnected or errored; scheduling reconnect"
-                        );
-                        tokio::select! {
-                            _ = &mut shutdown => {
-                                info!("Shutdown signal received during reconnect wait.");
-                                break;
-                            }
-                            _ = tokio::time::sleep(Duration::from_secs(backoff_secs)) => {}
-                        }
-                        backoff_secs = (backoff_secs * 2).min(60);
-                    }
+                    _ = tokio::time::sleep(Duration::from_secs(backoff_secs)) => {}
                 }
+                backoff_secs = (backoff_secs * 2).min(60);
             }
         }
     }
@@ -93,7 +105,11 @@ async fn main() -> Result<()> {
     Ok(())
 }
 
-async fn run_session(config: &BotConfig) -> Result<()> {
+async fn run_session(
+    config: &BotConfig,
+    started_at: Instant,
+    dash_tx: &watch::Sender<Arc<DashboardSnapshot>>,
+) -> Result<bool> {
     let ws_provider = connect_ws_provider(&config.rpc_wss_url).await?;
     let chain_id = ws_provider
         .get_chain_id()
@@ -128,12 +144,55 @@ async fn run_session(config: &BotConfig) -> Result<()> {
     if cached_count > 0 {
         info!(cached_count, "Loaded borrowers from local cache / WATCH_ADDRESSES");
     }
+    if let Err(err) = initial_state.load_dry_run_history(&config.dry_run_history_path) {
+        warn!(error = %err, "Failed to load dry-run history cache; starting with empty history");
+    }
 
     load_reserves_and_prices(&read_provider, &contracts, &mut initial_state).await?;
-    backfill_borrowers(&read_provider, &contracts, config, &mut initial_state).await?;
-    if let Err(err) = initial_state.save_borrowers_cache(&config.borrowers_cache_path) {
-        warn!(error = %err, "Failed to save initial borrowers cache");
+    publish_dashboard(&initial_state, config, started_at, dash_tx, Some(("INITIALIZING", "過去イベントのバックフィルを実行中...")));
+
+    if let Err(err) = seed_borrowers_from_subgraph(config, &mut initial_state).await {
+        warn!(error = %err, "Subgraph borrower seeding failed; continuing with eth_getLogs backfill");
     }
+
+    backfill_borrowers(&read_provider, &contracts, config, &mut initial_state).await?;
+
+    match scan_borrowers_by_scope(
+        &read_provider,
+        &contracts,
+        config,
+        &mut initial_state,
+        ScanScope::HotAndUnknown,
+    )
+    .await
+    {
+        Ok(initial_candidates) => {
+            info!(
+                active_borrowers = initial_state.borrowers.len(),
+                immediate_candidates = initial_candidates.len(),
+                "Initial Multicall3 verification scan completed"
+            );
+        }
+        Err(err) => {
+            warn!(error = %err, "Initial Multicall3 verification scan failed");
+        }
+    }
+
+    match initial_state.save_borrowers_cache(&config.borrowers_cache_path) {
+        Ok(()) => info!(
+            saved_active_borrowers = initial_state.borrowers.len(),
+            path = %config.borrowers_cache_path.display(),
+            "Saved initial borrowers cache"
+        ),
+        Err(err) => warn!(
+            path = %config.borrowers_cache_path.display(),
+            error = %err,
+            "Failed to save initial borrowers cache"
+        ),
+    }
+
+    log_heartbeat(&initial_state);
+    publish_dashboard(&initial_state, config, started_at, dash_tx, None);
 
     let state = Arc::new(Mutex::new(initial_state));
 
@@ -171,14 +230,29 @@ async fn run_session(config: &BotConfig) -> Result<()> {
     let mut stale_check_tick = interval(Duration::from_secs(5));
     stale_check_tick.set_missed_tick_behavior(MissedTickBehavior::Skip);
 
+    let mut last_block_dash_publish = Instant::now();
     let mut shutdown = std::pin::pin!(shutdown_signal());
 
     loop {
         tokio::select! {
             _ = &mut shutdown => {
                 let mut guard = state.lock().await;
-                let _ = guard.save_borrowers_cache(&config.borrowers_cache_path);
-                return Ok(());
+                match guard.save_borrowers_cache(&config.borrowers_cache_path) {
+                    Ok(()) => info!(
+                        saved_borrowers = guard.borrowers.len(),
+                        path = %config.borrowers_cache_path.display(),
+                        "Saved borrowers cache before shutdown"
+                    ),
+                    Err(err) => warn!(
+                        path = %config.borrowers_cache_path.display(),
+                        error = %err,
+                        "Failed to save borrowers cache on shutdown"
+                    ),
+                }
+                if let Err(err) = guard.save_dry_run_history(&config.dry_run_history_path) {
+                    warn!(error = %err, "Failed to save dry-run history on shutdown");
+                }
+                return Ok(true);
             }
 
             maybe_header = block_stream.next() => {
@@ -191,6 +265,10 @@ async fn run_session(config: &BotConfig) -> Result<()> {
                     guard.latest_base_fee_wei = base_fee as u128;
                 }
                 guard.last_block_received_at = Instant::now();
+                if last_block_dash_publish.elapsed() >= Duration::from_millis(500) {
+                    publish_dashboard(&guard, config, started_at, dash_tx, None);
+                    last_block_dash_publish = Instant::now();
+                }
             }
 
             maybe_log = log_stream.next() => {
@@ -199,6 +277,12 @@ async fn run_session(config: &BotConfig) -> Result<()> {
                 };
                 let mut guard = state.lock().await;
                 handle_pool_log(&log, &mut guard);
+                if guard.cache_dirty {
+                    if let Err(err) = guard.save_borrowers_cache(&config.borrowers_cache_path) {
+                        warn!(error = %err, "Failed to immediately persist newly discovered borrower");
+                    }
+                    publish_dashboard(&guard, config, started_at, dash_tx, None);
+                }
             }
 
             _ = oracle_tick.tick() => {
@@ -209,15 +293,15 @@ async fn run_session(config: &BotConfig) -> Result<()> {
             }
 
             _ = hot_tick.tick() => {
-                run_scan_and_simulate(&read_provider, &contracts, config, &state, ScanScope::HotAndUnknown).await?;
+                run_scan_and_simulate(&read_provider, &contracts, config, &state, ScanScope::HotAndUnknown, started_at, dash_tx).await?;
             }
 
             _ = warm_tick.tick() => {
-                run_scan_and_simulate(&read_provider, &contracts, config, &state, ScanScope::Warm).await?;
+                run_scan_and_simulate(&read_provider, &contracts, config, &state, ScanScope::Warm, started_at, dash_tx).await?;
             }
 
             _ = cold_tick.tick() => {
-                run_scan_and_simulate(&read_provider, &contracts, config, &state, ScanScope::Cold).await?;
+                run_scan_and_simulate(&read_provider, &contracts, config, &state, ScanScope::Cold, started_at, dash_tx).await?;
                 let mut guard = state.lock().await;
                 if guard.cache_dirty {
                     if let Err(err) = guard.save_borrowers_cache(&config.borrowers_cache_path) {
@@ -234,10 +318,12 @@ async fn run_session(config: &BotConfig) -> Result<()> {
                         warn!(error = %err, "Failed to persist borrowers cache");
                     }
                 }
+                publish_dashboard(&guard, config, started_at, dash_tx, None);
             }
 
             _ = stale_check_tick.tick() => {
                 let guard = state.lock().await;
+                publish_dashboard(&guard, config, started_at, dash_tx, None);
                 let elapsed = guard.last_block_received_at.elapsed();
                 if elapsed > Duration::from_secs(config.stale_block_timeout_secs) {
                     anyhow::bail!(
@@ -251,16 +337,31 @@ async fn run_session(config: &BotConfig) -> Result<()> {
     }
 }
 
+fn publish_dashboard(
+    state: &BotState,
+    config: &BotConfig,
+    started_at: Instant,
+    dash_tx: &watch::Sender<Arc<DashboardSnapshot>>,
+    status_override: Option<(&str, &str)>,
+) {
+    let snap = state.build_dashboard_snapshot(config, started_at, status_override);
+    let _ = dash_tx.send(Arc::new(snap));
+}
+
 async fn run_scan_and_simulate(
     provider: &DynProvider,
     contracts: &ResolvedContracts,
     config: &BotConfig,
     state: &Arc<Mutex<BotState>>,
     scope: ScanScope,
+    started_at: Instant,
+    dash_tx: &watch::Sender<Arc<DashboardSnapshot>>,
 ) -> Result<()> {
     let candidates: Vec<LiquidationCandidate> = {
         let mut guard = state.lock().await;
-        scan_borrowers_by_scope(provider, contracts, config, &mut guard, scope).await?
+        let found = scan_borrowers_by_scope(provider, contracts, config, &mut guard, scope).await?;
+        publish_dashboard(&guard, config, started_at, dash_tx, None);
+        found
     };
 
     if candidates.is_empty() {
@@ -305,6 +406,11 @@ async fn run_scan_and_simulate(
                     rec.last_simulated_at = Some(Instant::now());
                     rec.last_simulated_block = Some(snapshot.block_number);
                 }
+                guard.record_simulation(&report);
+                if let Err(err) = guard.save_dry_run_history(&config.dry_run_history_path) {
+                    warn!(error = %err, "Failed to persist dry-run history");
+                }
+                publish_dashboard(&guard, config, started_at, dash_tx, None);
             }
             Ok(None) => {}
             Err(err) => {

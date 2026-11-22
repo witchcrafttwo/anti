@@ -1,0 +1,662 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Aave V3 Liquidation Bot - 管理ダッシュボード (Phase 1 Dry-Run)</title>
+  <style>
+    :root {
+      --bg: #0b101b;
+      --surface: #131b2e;
+      --surface-alt: #19233b;
+      --border: #253352;
+      --text: #e6edf7;
+      --muted: #8ea0c0;
+      --green: #10b981;
+      --green-bg: rgba(16, 185, 129, 0.14);
+      --blue: #3b82f6;
+      --blue-bg: rgba(59, 130, 246, 0.14);
+      --yellow: #f59e0b;
+      --yellow-bg: rgba(245, 158, 11, 0.14);
+      --orange: #f97316;
+      --orange-bg: rgba(249, 115, 22, 0.14);
+      --red: #ef4444;
+      --red-bg: rgba(239, 68, 68, 0.16);
+      --purple: #8b5cf6;
+      --purple-bg: rgba(139, 92, 246, 0.14);
+    }
+
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      padding: 20px;
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Hiragino Kaku Gothic ProN", "Yu Gothic", sans-serif;
+      background: var(--bg);
+      color: var(--text);
+      line-height: 1.5;
+    }
+
+    .container {
+      max-width: 1360px;
+      margin: 0 auto;
+    }
+
+    header {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 14px;
+      padding: 16px 20px;
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 12px;
+      margin-bottom: 18px;
+    }
+
+    .title-group {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 10px;
+    }
+
+    h1 {
+      margin: 0;
+      font-size: 1.2rem;
+      font-weight: 700;
+      letter-spacing: 0.01em;
+    }
+
+    .badge {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      padding: 4px 10px;
+      border-radius: 999px;
+      font-size: 0.78rem;
+      font-weight: 600;
+      border: 1px solid transparent;
+    }
+
+    .badge-chain { background: var(--blue-bg); color: #93c5fd; border-color: rgba(59, 130, 246, 0.35); }
+    .badge-dryrun { background: var(--purple-bg); color: #c4b5fd; border-color: rgba(139, 92, 246, 0.35); }
+    .badge-healthy { background: var(--green-bg); color: #6ee7b7; border-color: rgba(16, 185, 129, 0.35); }
+    .badge-stale { background: var(--red-bg); color: #fca5a5; border-color: rgba(239, 68, 68, 0.45); }
+    .badge-init { background: var(--blue-bg); color: #93c5fd; border-color: rgba(59, 130, 246, 0.35); }
+    .badge-reconnecting { background: var(--orange-bg); color: #fdba74; border-color: rgba(249, 115, 22, 0.4); }
+
+    .dot {
+      width: 8px;
+      height: 8px;
+      border-radius: 50%;
+      background: currentColor;
+    }
+
+    .controls {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 12px;
+      font-size: 0.84rem;
+      color: var(--muted);
+    }
+
+    label.toggle {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      cursor: pointer;
+      user-select: none;
+    }
+
+    button.btn {
+      background: var(--blue);
+      color: #fff;
+      border: none;
+      border-radius: 8px;
+      padding: 7px 14px;
+      font-size: 0.84rem;
+      font-weight: 600;
+      cursor: pointer;
+      transition: opacity 0.15s ease;
+    }
+    button.btn:hover { opacity: 0.9; }
+    button.btn:disabled { opacity: 0.55; cursor: wait; }
+
+    .status-banner {
+      padding: 10px 16px;
+      border-radius: 10px;
+      margin-bottom: 18px;
+      font-size: 0.88rem;
+      border: 1px solid var(--border);
+      background: var(--surface);
+      display: flex;
+      flex-wrap: wrap;
+      justify-content: space-between;
+      gap: 10px;
+    }
+    .status-banner.alert-stale {
+      background: var(--red-bg);
+      border-color: rgba(239, 68, 68, 0.5);
+      color: #fecaca;
+    }
+
+    .grid-4 {
+      display: grid;
+      grid-template-columns: repeat(4, minmax(0, 1fr));
+      gap: 14px;
+      margin-bottom: 18px;
+    }
+
+    @media (max-width: 960px) {
+      .grid-4 { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+    }
+    @media (max-width: 560px) {
+      .grid-4 { grid-template-columns: 1fr; }
+    }
+
+    .card {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 12px;
+      padding: 15px 18px;
+    }
+
+    .card-label {
+      font-size: 0.78rem;
+      color: var(--muted);
+      margin-bottom: 6px;
+    }
+
+    .card-value {
+      font-size: 1.45rem;
+      font-weight: 700;
+      font-variant-numeric: tabular-nums;
+    }
+
+    .card-sub {
+      margin-top: 5px;
+      font-size: 0.78rem;
+      color: var(--muted);
+      font-variant-numeric: tabular-nums;
+    }
+
+    .section {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 12px;
+      padding: 18px;
+      margin-bottom: 18px;
+    }
+
+    .section-header {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      margin-bottom: 14px;
+    }
+
+    .section-title {
+      margin: 0;
+      font-size: 1rem;
+      font-weight: 700;
+    }
+
+    .tier-grid {
+      display: grid;
+      grid-template-columns: repeat(5, minmax(0, 1fr));
+      gap: 12px;
+    }
+
+    @media (max-width: 900px) {
+      .tier-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+    }
+
+    .tier-box {
+      background: var(--surface-alt);
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      padding: 12px 14px;
+    }
+
+    .tier-name { font-size: 0.78rem; color: var(--muted); margin-bottom: 4px; }
+    .tier-count { font-size: 1.35rem; font-weight: 700; font-variant-numeric: tabular-nums; }
+
+    .table-wrap {
+      overflow-x: auto;
+    }
+
+    table {
+      width: 100%;
+      border-collapse: collapse;
+      font-size: 0.84rem;
+      font-variant-numeric: tabular-nums;
+    }
+
+    th {
+      text-align: left;
+      padding: 10px 10px;
+      color: var(--muted);
+      font-weight: 600;
+      border-bottom: 1px solid var(--border);
+      white-space: nowrap;
+    }
+
+    td {
+      padding: 9px 10px;
+      border-bottom: 1px solid rgba(37, 51, 82, 0.55);
+      white-space: nowrap;
+    }
+
+    tr:hover td {
+      background: rgba(255, 255, 255, 0.02);
+    }
+
+    .mono {
+      font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+      font-size: 0.82rem;
+    }
+
+    a {
+      color: #7dd3fc;
+      text-decoration: none;
+    }
+    a:hover { text-decoration: underline; }
+
+    .pill {
+      display: inline-block;
+      padding: 2px 8px;
+      border-radius: 6px;
+      font-size: 0.75rem;
+      font-weight: 700;
+    }
+    .pill-hot { background: var(--red-bg); color: #fca5a5; }
+    .pill-warm { background: var(--orange-bg); color: #fdba74; }
+    .pill-cold { background: var(--green-bg); color: #6ee7b7; }
+    .pill-unknown { background: rgba(142, 160, 192, 0.16); color: #cbd5e1; }
+    .pill-profit { background: var(--green-bg); color: #6ee7b7; }
+    .pill-loss { background: var(--yellow-bg); color: #fcd34d; }
+    .pill-rejected { background: rgba(142, 160, 192, 0.14); color: #94a3b8; }
+
+    .text-green { color: #34d399; }
+    .text-red { color: #f87171; }
+    .text-orange { color: #fb923c; }
+    .text-muted { color: var(--muted); }
+
+    .empty-msg {
+      padding: 20px;
+      text-align: center;
+      color: var(--muted);
+      font-size: 0.86rem;
+    }
+  </style>
+</head>
+<body>
+  <div class="container">
+    <header>
+      <div class="title-group">
+        <h1>Aave V3 清算チャンス検知 Bot</h1>
+        <span id="chainBadge" class="badge badge-chain">LOADING</span>
+        <span class="badge badge-dryrun">PHASE 1: DRY-RUN専用</span>
+        <span id="healthBadge" class="badge badge-init"><span class="dot"></span><span id="healthText">確認中</span></span>
+      </div>
+      <div class="controls">
+        <span>稼働時間: <strong id="uptimeText">-</strong></span>
+        <span>最終更新: <strong id="lastUpdatedText">-</strong></span>
+        <label class="toggle">
+          <input type="checkbox" id="autoRefresh" checked />
+          <span>5秒自動更新 (<span id="countdownText">5</span>s)</span>
+        </label>
+        <button class="btn" id="reloadBtn" onclick="fetchStatus(true)">今すぐ更新</button>
+      </div>
+    </header>
+
+    <div id="statusBanner" class="status-banner">
+      <div><strong>状態詳細:</strong> <span id="statusDetailText">データを取得しています...</span></div>
+      <div class="text-muted">シミュレーション閾値: HF ≤ <span id="thresholdText">-</span> / 最小利益: $<span id="minProfitText">-</span> / リザーブ数: <span id="reservesText">-</span></div>
+    </div>
+
+    <!-- 1. ステータス概要 -->
+    <div class="grid-4">
+      <div class="card">
+        <div class="card-label">稼働状態 / ブロック遅延</div>
+        <div class="card-value" id="cardStatus">-</div>
+        <div class="card-sub" id="cardBlockAge">最終ブロック: -</div>
+      </div>
+      <div class="card">
+        <div class="card-label">現在ブロック</div>
+        <div class="card-value mono" id="cardBlockNumber">-</div>
+        <div class="card-sub" id="cardBlockLink">Explorer: -</div>
+      </div>
+      <div class="card">
+        <div class="card-label">ガス代 (Base Fee)</div>
+        <div class="card-value" id="cardGasGwei">-</div>
+        <div class="card-sub">L2 ネットワーク基本手数料</div>
+      </div>
+      <div class="card">
+        <div class="card-label">ETH 価格 (Aave Oracle)</div>
+        <div class="card-value" id="cardEthPrice">-</div>
+        <div class="card-sub">ガスコスト USD 換算基準</div>
+      </div>
+    </div>
+
+    <!-- 2. 監視サマリー -->
+    <div class="section">
+      <div class="section-header">
+        <h2 class="section-title">監視サマリー</h2>
+        <div class="text-muted">最小観測 HF: <strong id="lowestHfText" class="text-orange">-</strong></div>
+      </div>
+      <div class="tier-grid">
+        <div class="tier-box">
+          <div class="tier-name">監視中総数 (tracked)</div>
+          <div class="tier-count" id="tierTotal">0</div>
+        </div>
+        <div class="tier-box">
+          <div class="tier-name" style="color:#fca5a5;">Hot (HF &lt; 1.05)</div>
+          <div class="tier-count text-red" id="tierHot">0</div>
+        </div>
+        <div class="tier-box">
+          <div class="tier-name" style="color:#fdba74;">Warm (1.05 ～ 1.25)</div>
+          <div class="tier-count text-orange" id="tierWarm">0</div>
+        </div>
+        <div class="tier-box">
+          <div class="tier-name" style="color:#6ee7b7;">Cold (HF ≥ 1.25)</div>
+          <div class="tier-count text-green" id="tierCold">0</div>
+        </div>
+        <div class="tier-box">
+          <div class="tier-name">Unknown (未スキャン)</div>
+          <div class="tier-count text-muted" id="tierUnknown">0</div>
+        </div>
+      </div>
+    </div>
+
+    <!-- 3. 危険ポジション一覧（HFが低い上位20件） -->
+    <div class="section">
+      <div class="section-header">
+        <h2 class="section-title">危険ポジション一覧（Health Factor が低い上位20件）</h2>
+        <span class="text-muted">HF &lt; 1.00 で清算対象</span>
+      </div>
+      <div class="table-wrap">
+        <table>
+          <thead>
+            <tr>
+              <th>#</th>
+              <th>借り手アドレス</th>
+              <th>ティア</th>
+              <th>Health Factor</th>
+              <th>担保額 (目安)</th>
+              <th>借入額 (目安)</th>
+              <th>最終チェック</th>
+            </tr>
+          </thead>
+          <tbody id="riskyTbody">
+            <tr><td colspan="7" class="empty-msg">データを読み込み中...</td></tr>
+          </tbody>
+        </table>
+      </div>
+    </div>
+
+    <!-- 4. ドライラン履歴 & 累計予想利益 -->
+    <div class="section">
+      <div class="section-header">
+        <h2 class="section-title">ドライラン履歴 &amp; 予想利益（ガス代差し引き後）</h2>
+        <span class="text-muted">※ 実取引は行わないシミュレーション結果</span>
+      </div>
+
+      <div class="grid-4" style="margin-bottom: 14px;">
+        <div class="tier-box">
+          <div class="tier-name">累計予想純利益（黒字合計）</div>
+          <div class="tier-count text-green" id="cumNetProfit">$0.00</div>
+        </div>
+        <div class="tier-box">
+          <div class="tier-name">黒字チャンス検知数 (PROFITABLE)</div>
+          <div class="tier-count text-green" id="profitableCount">0</div>
+        </div>
+        <div class="tier-box">
+          <div class="tier-name">清算可能検知数 (HF &lt; 1.0 / eth_call通過)</div>
+          <div class="tier-count" id="liquidatableCount">0</div>
+        </div>
+        <div class="tier-box">
+          <div class="tier-name">ドライラン実行総数</div>
+          <div class="tier-count text-muted" id="totalSimulations">0</div>
+        </div>
+      </div>
+
+      <div class="table-wrap">
+        <table>
+          <thead>
+            <tr>
+              <th>検知時刻</th>
+              <th>Block</th>
+              <th>借り手</th>
+              <th>HF</th>
+              <th>ペア (返済→担保)</th>
+              <th>清算額</th>
+              <th>粗利</th>
+              <th>ガス代</th>
+              <th>予想純利益</th>
+              <th>判定 / eth_call 検証</th>
+            </tr>
+          </thead>
+          <tbody id="historyTbody">
+            <tr><td colspan="10" class="empty-msg">まだドライラン履歴はありません。</td></tr>
+          </tbody>
+        </table>
+      </div>
+    </div>
+  </div>
+
+  <script>
+    let countdown = 5;
+    let loading = false;
+
+    function escapeHtml(str) {
+      return String(str)
+        .replace(/&/g, "&amp;")
+        .replace(/</g, "&lt;")
+        .replace(/>/g, "&gt;")
+        .replace(/"/g, "&quot;")
+        .replace(/'/g, "&#39;");
+    }
+
+    function shortAddr(addr) {
+      if (!addr || addr.length < 12) return addr || "-";
+      return addr.slice(0, 8) + "..." + addr.slice(-6);
+    }
+
+    function fmtUsd(v) {
+      if (v === null || v === undefined || !isFinite(v)) return "-";
+      return "$" + Number(v).toLocaleString("en-US", { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+    }
+
+    function fmtUsd4(v) {
+      if (v === null || v === undefined || !isFinite(v)) return "-";
+      return "$" + Number(v).toLocaleString("en-US", { minimumFractionDigits: 2, maximumFractionDigits: 4 });
+    }
+
+    function fmtDuration(secs) {
+      if (secs === null || secs === undefined) return "-";
+      const s = Number(secs);
+      const d = Math.floor(s / 86400);
+      const h = Math.floor((s % 86400) / 3600);
+      const m = Math.floor((s % 3600) / 60);
+      const r = s % 60;
+      if (d > 0) return `${d}d ${h}h ${m}m`;
+      if (h > 0) return `${h}h ${m}m ${r}s`;
+      if (m > 0) return `${m}m ${r}s`;
+      return `${r}s`;
+    }
+
+    function fmtUnix(ts) {
+      if (!ts) return "-";
+      const d = new Date(ts * 1000);
+      return d.toLocaleString("ja-JP", { hour12: false });
+    }
+
+    function renderStatusBadge(status) {
+      const badge = document.getElementById("healthBadge");
+      const text = document.getElementById("healthText");
+      const banner = document.getElementById("statusBanner");
+      badge.className = "badge";
+      banner.className = "status-banner";
+
+      if (status === "HEALTHY") {
+        badge.classList.add("badge-healthy");
+        text.textContent = "正常稼働 (HEALTHY)";
+      } else if (status === "STALE") {
+        badge.classList.add("badge-stale");
+        banner.classList.add("alert-stale");
+        text.textContent = "異常: ブロック遅延 (STALE)";
+      } else if (status === "RECONNECTING") {
+        badge.classList.add("badge-reconnecting");
+        text.textContent = "再接続中 (RECONNECTING)";
+      } else {
+        badge.classList.add("badge-init");
+        text.textContent = "初期化中 (INITIALIZING)";
+      }
+    }
+
+    function renderDashboard(data) {
+      document.getElementById("chainBadge").textContent = `${data.chain.toUpperCase()} (${data.chain_id})`;
+      renderStatusBadge(data.status);
+
+      document.getElementById("uptimeText").textContent = fmtDuration(data.uptime_secs);
+      document.getElementById("lastUpdatedText").textContent = new Date().toLocaleTimeString("ja-JP", { hour12: false });
+      document.getElementById("statusDetailText").textContent = data.status_detail || "-";
+      document.getElementById("thresholdText").textContent = Number(data.simulate_hf_threshold).toFixed(2);
+      document.getElementById("minProfitText").textContent = Number(data.min_profit_usd).toFixed(2);
+      document.getElementById("reservesText").textContent = data.reserve_count;
+
+      const statusEl = document.getElementById("cardStatus");
+      statusEl.textContent = data.status;
+      statusEl.className = "card-value " + (data.status === "HEALTHY" ? "text-green" : data.status === "STALE" ? "text-red" : "text-orange");
+      document.getElementById("cardBlockAge").textContent =
+        `最終ブロック更新: ${data.last_block_age_secs}秒前 (異常閾値: ${data.stale_block_timeout_secs}秒)`;
+
+      document.getElementById("cardBlockNumber").textContent =
+        data.latest_block_number > 0 ? data.latest_block_number.toLocaleString("en-US") : "-";
+      document.getElementById("cardBlockLink").innerHTML = data.latest_block_number > 0
+        ? `<a href="${escapeHtml(data.explorer_url)}/block/${data.latest_block_number}" target="_blank" rel="noopener">Explorer で確認 ↗</a>`
+        : "ブロック待機中";
+
+      document.getElementById("cardGasGwei").textContent = `${Number(data.base_fee_gwei).toFixed(4)} gwei`;
+      document.getElementById("cardEthPrice").textContent =
+        data.eth_price_usd > 0 ? fmtUsd(data.eth_price_usd) : "-";
+
+      // Summary
+      const s = data.summary || {};
+      document.getElementById("tierTotal").textContent = (s.total_tracked ?? 0).toLocaleString("en-US");
+      document.getElementById("tierHot").textContent = (s.hot ?? 0).toLocaleString("en-US");
+      document.getElementById("tierWarm").textContent = (s.warm ?? 0).toLocaleString("en-US");
+      document.getElementById("tierCold").textContent = (s.cold ?? 0).toLocaleString("en-US");
+      document.getElementById("tierUnknown").textContent = (s.unknown ?? 0).toLocaleString("en-US");
+      document.getElementById("lowestHfText").textContent =
+        s.lowest_hf !== null && s.lowest_hf !== undefined ? Number(s.lowest_hf).toFixed(4) : "N/A";
+
+      // Top 20 risky positions
+      const riskyTbody = document.getElementById("riskyTbody");
+      const positions = data.top_risky_positions || [];
+      if (positions.length === 0) {
+        riskyTbody.innerHTML = '<tr><td colspan="7" class="empty-msg">現在、監視中のアクティブ借り手ポジションはありません。</td></tr>';
+      } else {
+        riskyTbody.innerHTML = positions.map(p => {
+          const tierClass = p.tier === "HOT" ? "pill-hot" : p.tier === "WARM" ? "pill-warm" : p.tier === "COLD" ? "pill-cold" : "pill-unknown";
+          const hfClass = p.health_factor < 1.0 ? "text-red" : p.health_factor < 1.05 ? "text-orange" : "";
+          const age = p.last_checked_age_secs !== null && p.last_checked_age_secs !== undefined ? `${p.last_checked_age_secs}秒前` : "-";
+          return `
+            <tr>
+              <td>${p.rank}</td>
+              <td class="mono"><a href="${escapeHtml(data.explorer_url)}/address/${escapeHtml(p.address)}" target="_blank" rel="noopener" title="${escapeHtml(p.address)}">${escapeHtml(shortAddr(p.address))}</a></td>
+              <td><span class="pill ${tierClass}">${escapeHtml(p.tier)}</span></td>
+              <td class="mono ${hfClass}"><strong>${Number(p.health_factor).toFixed(4)}</strong></td>
+              <td>${fmtUsd(p.collateral_usd)}</td>
+              <td>${fmtUsd(p.debt_usd)}</td>
+              <td class="text-muted">${age}</td>
+            </tr>
+          `;
+        }).join("");
+      }
+
+      // Dry-run stats & history
+      const stats = data.dry_run_stats || {};
+      const cumProfit = Number(stats.cumulative_net_profit_usd || 0);
+      const cumEl = document.getElementById("cumNetProfit");
+      cumEl.textContent = fmtUsd4(cumProfit);
+      cumEl.className = "tier-count " + (cumProfit >= 0 ? "text-green" : "text-red");
+      document.getElementById("profitableCount").textContent = (stats.profitable_count ?? 0).toLocaleString("en-US");
+      document.getElementById("liquidatableCount").textContent = (stats.liquidatable_count ?? 0).toLocaleString("en-US");
+      document.getElementById("totalSimulations").textContent = (stats.total_simulations ?? 0).toLocaleString("en-US");
+
+      const histTbody = document.getElementById("historyTbody");
+      const history = data.recent_simulations || [];
+      if (history.length === 0) {
+        histTbody.innerHTML = '<tr><td colspan="10" class="empty-msg">まだ清算候補（HF ≤ 閾値）のドライラン履歴はありません。</td></tr>';
+      } else {
+        histTbody.innerHTML = history.map(h => {
+          let resultBadge = '<span class="pill pill-rejected">AAVE 対象外</span>';
+          if (h.aave_checks_passed) {
+            resultBadge = h.is_profitable
+              ? '<span class="pill pill-profit">黒字チャンス</span>'
+              : '<span class="pill pill-loss">赤字見送り</span>';
+          }
+          const profitClass = h.net_profit_usd >= 0 ? "text-green" : "text-red";
+          return `
+            <tr>
+              <td class="text-muted">${escapeHtml(fmtUnix(h.timestamp_unix))}</td>
+              <td class="mono">${h.block_number}</td>
+              <td class="mono"><a href="${escapeHtml(data.explorer_url)}/address/${escapeHtml(h.borrower)}" target="_blank" rel="noopener" title="${escapeHtml(h.borrower)}">${escapeHtml(shortAddr(h.borrower))}</a></td>
+              <td class="mono">${Number(h.health_factor).toFixed(4)}</td>
+              <td>${escapeHtml(h.debt_symbol)} → ${escapeHtml(h.collateral_symbol)}</td>
+              <td>${fmtUsd(h.debt_to_cover_usd)}</td>
+              <td>${fmtUsd4(h.gross_bonus_usd)}</td>
+              <td>${fmtUsd4(h.gas_cost_usd)}</td>
+              <td class="mono ${profitClass}"><strong>${fmtUsd4(h.net_profit_usd)}</strong></td>
+              <td>${resultBadge} <span class="text-muted" style="font-size:0.75rem;">${escapeHtml(h.verification_status)}</span></td>
+            </tr>
+          `;
+        }).join("");
+      }
+    }
+
+    async function fetchStatus(manual = false) {
+      if (loading) return;
+      loading = true;
+      const btn = document.getElementById("reloadBtn");
+      if (manual) btn.disabled = true;
+
+      try {
+        const res = await fetch("/api/status", { cache: "no-store" });
+        if (!res.ok) throw new Error(`HTTP ${res.status}`);
+        const data = await res.json();
+        renderDashboard(data);
+        countdown = 5;
+      } catch (err) {
+        renderStatusBadge("RECONNECTING");
+        document.getElementById("statusDetailText").textContent = `ダッシュボード API 接続エラー: ${err.message}`;
+      } finally {
+        loading = false;
+        btn.disabled = false;
+      }
+    }
+
+    setInterval(() => {
+      const enabled = document.getElementById("autoRefresh").checked;
+      if (!enabled) {
+        document.getElementById("countdownText").textContent = "-";
+        return;
+      }
+      countdown -= 1;
+      if (countdown <= 0) {
+        countdown = 5;
+        fetchStatus(false);
+      }
+      document.getElementById("countdownText").textContent = countdown;
+    }, 1000);
+
+    fetchStatus(false);
+  </script>
+</body>
+</html>

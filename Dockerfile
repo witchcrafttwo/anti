@@ -36,12 +36,11 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     ca-certificates \
     libssl3 \
     && rm -rf /var/lib/apt/lists/* \
-    && useradd --create-home --shell /bin/bash botuser \
     && mkdir -p /app/data \
-    && chown -R botuser:botuser /app
+    && chmod 0777 /app/data
 
 COPY --from=builder /app/target/release/aave-liq-bot /usr/local/bin/aave-liq-bot
 
-USER botuser
+EXPOSE 18080
 
 ENTRYPOINT ["aave-liq-bot"]

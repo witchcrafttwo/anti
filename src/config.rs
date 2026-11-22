@@ -33,6 +33,13 @@ impl ChainPreset {
         }
     }
 
+    pub fn explorer_url(self) -> &'static str {
+        match self {
+            Self::Arbitrum => "https://arbiscan.io",
+            Self::Base => "https://basescan.org",
+        }
+    }
+
     pub fn default_addresses(self) -> ChainAddresses {
         match self {
             Self::Arbitrum => ChainAddresses {
@@ -86,8 +93,11 @@ pub struct BotConfig {
     pub addresses: ChainAddresses,
     pub rpc_wss_url: String,
     pub rpc_http_url: Option<String>,
+    pub subgraph_url: Option<String>,
+    pub subgraph_max_users: usize,
     pub backfill_blocks: u64,
     pub log_chunk_size: u64,
+    pub backfill_delay_ms: u64,
     pub multicall_batch_size: usize,
     pub hot_scan_interval_ms: u64,
     pub warm_scan_interval_secs: u64,
@@ -103,6 +113,8 @@ pub struct BotConfig {
     pub slippage_buffer_bps: u64,
     pub stale_block_timeout_secs: u64,
     pub borrowers_cache_path: PathBuf,
+    pub dry_run_history_path: PathBuf,
+    pub dashboard_bind: String,
     pub watch_addresses: Vec<Address>,
     pub log_format: LogFormat,
 }
@@ -146,8 +158,21 @@ impl BotConfig {
             }
         }
 
+        let subgraph_url = env::var("SUBGRAPH_URL")
+            .ok()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+
+        if let Some(ref sg_url) = subgraph_url {
+            if !(sg_url.starts_with("https://") || sg_url.starts_with("http://")) {
+                bail!("SUBGRAPH_URL must start with https:// or http://");
+            }
+        }
+
+        let subgraph_max_users = parse_env("SUBGRAPH_MAX_USERS", 1_000usize)?;
         let backfill_blocks = parse_env("BACKFILL_BLOCKS", 50_000u64)?;
-        let log_chunk_size = parse_env("LOG_CHUNK_SIZE", 2_000u64)?;
+        let log_chunk_size = parse_env("LOG_CHUNK_SIZE", 500u64)?;
+        let backfill_delay_ms = parse_env("BACKFILL_DELAY_MS", 50u64)?;
         let multicall_batch_size = parse_env("MULTICALL_BATCH_SIZE", 150usize)?;
         let hot_scan_interval_ms = parse_env("HOT_SCAN_INTERVAL_MS", 1_000u64)?;
         let warm_scan_interval_secs = parse_env("WARM_SCAN_INTERVAL_SECS", 30u64)?;
@@ -164,6 +189,11 @@ impl BotConfig {
         let stale_block_timeout_secs = parse_env("STALE_BLOCK_TIMEOUT_SECS", 45u64)?;
         let borrowers_cache_path =
             PathBuf::from(env_or_default("BORROWERS_CACHE_PATH", "data/borrowers.json"));
+        let dry_run_history_path = PathBuf::from(env_or_default(
+            "DRY_RUN_HISTORY_PATH",
+            "data/dry_run_history.json",
+        ));
+        let dashboard_bind = env_or_default("DASHBOARD_BIND", "0.0.0.0:18080");
 
         let watch_addresses = parse_address_list("WATCH_ADDRESSES")?;
         let log_format = LogFormat::from_env_str(&env_or_default("LOG_FORMAT", "pretty"))?;
@@ -183,8 +213,11 @@ impl BotConfig {
             addresses,
             rpc_wss_url,
             rpc_http_url,
+            subgraph_url,
+            subgraph_max_users,
             backfill_blocks,
             log_chunk_size,
+            backfill_delay_ms,
             multicall_batch_size,
             hot_scan_interval_ms,
             warm_scan_interval_secs,
@@ -200,6 +233,8 @@ impl BotConfig {
             slippage_buffer_bps,
             stale_block_timeout_secs,
             borrowers_cache_path,
+            dry_run_history_path,
+            dashboard_bind,
             watch_addresses,
             log_format,
         })
@@ -212,6 +247,10 @@ impl BotConfig {
 
     pub fn redacted_http_url(&self) -> Option<String> {
         self.rpc_http_url.as_deref().map(redact_url)
+    }
+
+    pub fn redacted_subgraph_url(&self) -> Option<String> {
+        self.subgraph_url.as_deref().map(redact_url)
     }
 }
 

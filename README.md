@@ -27,6 +27,8 @@ Arbitrum One / Base 上の **Aave V3** における清算チャンスを外部 R
     ├── monitor.rs          # 起動時バックフィル、WSS新規ブロック/Poolイベント監視
     ├── scanner.rs          # Tier別 Multicall3 バッチスキャン（Hot / Warm / Cold）
     ├── simulator.rs        # 最適ペア選定、利益計算、eth_call ドライラン検証＋単体テスト
+    ├── dashboard.rs        # 軽量Web管理画面サーバー（axum、ポート18080、読み取り専用）
+    ├── dashboard.html      # 単一ファイルHTMLダッシュボード（5秒自動更新対応）
     └── notifier.rs         # 構造化ログ出力・定期ハートビート出力
 ```
 
@@ -96,6 +98,12 @@ docker compose down
 - `Borrower backfill completed`
 - `WebSocket subscriptions active ...`
 - 30 秒ごとの `Heartbeat`（監視人数、Tier 内訳、最小 HF、最新ブロック番号など）
+
+### 2.4 Web 管理画面（ダッシュボード）の確認
+起動後、同じ PC のブラウザから **`http://localhost:18080`** にアクセスすると、稼働状況・Tier 別監視件数・危険ポジション上位 20 件・ドライラン履歴と累計予想利益をリアルタイム（5 秒自動更新）で確認できます（ホスト側ポートを変えたい場合は `.env` の `DASHBOARD_PORT` を変更してください）。
+
+- JSON API: `http://localhost:18080/api/status`
+- ヘルスチェック: `http://localhost:18080/healthz`
 
 ---
 

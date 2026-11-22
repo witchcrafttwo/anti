@@ -45,6 +45,14 @@ sol! {
             uint16 indexed referralCode
         );
 
+        event Supply(
+            address indexed reserve,
+            address user,
+            address indexed onBehalfOf,
+            uint256 amount,
+            uint16 indexed referralCode
+        );
+
         event Repay(
             address indexed reserve,
             address indexed user,
