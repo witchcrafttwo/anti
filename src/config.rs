@@ -1,0 +1,319 @@
+use std::{env, path::PathBuf, str::FromStr};
+
+use alloy::primitives::{address, Address};
+use anyhow::{bail, Context, Result};
+
+/// Supported L2 chain presets for Phase 1.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ChainPreset {
+    Arbitrum,
+    Base,
+}
+
+impl ChainPreset {
+    pub fn from_env_str(value: &str) -> Result<Self> {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "arbitrum" | "arb" | "arbitrum-one" => Ok(Self::Arbitrum),
+            "base" => Ok(Self::Base),
+            other => bail!("Unsupported CHAIN '{other}'. Supported values: arbitrum, base"),
+        }
+    }
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Arbitrum => "arbitrum-one",
+            Self::Base => "base",
+        }
+    }
+
+    pub fn chain_id(self) -> u64 {
+        match self {
+            Self::Arbitrum => 42161,
+            Self::Base => 8453,
+        }
+    }
+
+    pub fn default_addresses(self) -> ChainAddresses {
+        match self {
+            Self::Arbitrum => ChainAddresses {
+                // Aave V3 Arbitrum One PoolAddressesProvider
+                pool_addresses_provider: address!("a97684ead0e402dC232d5A977953DF7ECBaB3CDb"),
+                // Canonical Multicall3 across EVM chains
+                multicall3: address!("cA11bde05977b3631167028862bE2a173976CA11"),
+                // Arbitrum One WETH
+                weth: address!("82aF49447D8a07e3bd95BD0d56f35241523fBab1"),
+            },
+            Self::Base => ChainAddresses {
+                // Aave V3 Base PoolAddressesProvider
+                pool_addresses_provider: address!("e20fCBdBfFC4Dd138cE8b2E6FBb6CB49777ad64D"),
+                // Canonical Multicall3 across EVM chains
+                multicall3: address!("cA11bde05977b3631167028862bE2a173976CA11"),
+                // Base WETH
+                weth: address!("4200000000000000000000000000000000000006"),
+            },
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct ChainAddresses {
+    pub pool_addresses_provider: Address,
+    pub multicall3: Address,
+    pub weth: Address,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LogFormat {
+    Pretty,
+    Json,
+}
+
+impl LogFormat {
+    fn from_env_str(value: &str) -> Result<Self> {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "pretty" | "text" | "" => Ok(Self::Pretty),
+            "json" => Ok(Self::Json),
+            other => bail!("Unsupported LOG_FORMAT '{other}'. Expected 'pretty' or 'json'"),
+        }
+    }
+}
+
+/// Bot runtime configuration loaded strictly from environment variables / `.env`.
+/// Note: Phase 1 deliberately contains NO private key or signer configuration.
+#[derive(Debug, Clone)]
+pub struct BotConfig {
+    pub chain: ChainPreset,
+    pub addresses: ChainAddresses,
+    pub rpc_wss_url: String,
+    pub rpc_http_url: Option<String>,
+    pub backfill_blocks: u64,
+    pub log_chunk_size: u64,
+    pub multicall_batch_size: usize,
+    pub hot_scan_interval_ms: u64,
+    pub warm_scan_interval_secs: u64,
+    pub cold_scan_interval_secs: u64,
+    pub oracle_refresh_interval_secs: u64,
+    pub simulate_hf_threshold: f64,
+    pub min_debt_usd: f64,
+    pub min_profit_usd: f64,
+    pub estimated_liquidation_gas: u64,
+    pub priority_fee_gwei: f64,
+    pub gas_buffer_bps: u64,
+    pub flashloan_fee_bps: u64,
+    pub slippage_buffer_bps: u64,
+    pub stale_block_timeout_secs: u64,
+    pub borrowers_cache_path: PathBuf,
+    pub watch_addresses: Vec<Address>,
+    pub log_format: LogFormat,
+}
+
+impl BotConfig {
+    pub fn from_env() -> Result<Self> {
+        let chain_raw = env_or_default("CHAIN", "arbitrum");
+        let chain = ChainPreset::from_env_str(&chain_raw)?;
+        let mut addresses = chain.default_addresses();
+
+        if let Some(addr) = parse_optional_address("POOL_ADDRESSES_PROVIDER")? {
+            addresses.pool_addresses_provider = addr;
+        }
+        if let Some(addr) = parse_optional_address("MULTICALL3_ADDRESS")? {
+            addresses.multicall3 = addr;
+        }
+        if let Some(addr) = parse_optional_address("WETH_ADDRESS")? {
+            addresses.weth = addr;
+        }
+
+        let rpc_wss_url = env::var("RPC_WSS_URL")
+            .context("RPC_WSS_URL is required (copy .env.example to .env and configure it)")?
+            .trim()
+            .to_string();
+
+        if !(rpc_wss_url.starts_with("wss://") || rpc_wss_url.starts_with("ws://")) {
+            bail!("RPC_WSS_URL must start with wss:// or ws://");
+        }
+        if rpc_wss_url.contains("YOUR_API_KEY") {
+            bail!("RPC_WSS_URL still contains the placeholder YOUR_API_KEY");
+        }
+
+        let rpc_http_url = env::var("RPC_HTTP_URL")
+            .ok()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+
+        if let Some(ref http_url) = rpc_http_url {
+            if !(http_url.starts_with("https://") || http_url.starts_with("http://")) {
+                bail!("RPC_HTTP_URL must start with https:// or http://");
+            }
+        }
+
+        let backfill_blocks = parse_env("BACKFILL_BLOCKS", 50_000u64)?;
+        let log_chunk_size = parse_env("LOG_CHUNK_SIZE", 2_000u64)?;
+        let multicall_batch_size = parse_env("MULTICALL_BATCH_SIZE", 150usize)?;
+        let hot_scan_interval_ms = parse_env("HOT_SCAN_INTERVAL_MS", 1_000u64)?;
+        let warm_scan_interval_secs = parse_env("WARM_SCAN_INTERVAL_SECS", 30u64)?;
+        let cold_scan_interval_secs = parse_env("COLD_SCAN_INTERVAL_SECS", 180u64)?;
+        let oracle_refresh_interval_secs = parse_env("ORACLE_REFRESH_INTERVAL_SECS", 15u64)?;
+        let simulate_hf_threshold = parse_env("SIMULATE_HF_THRESHOLD", 1.0f64)?;
+        let min_debt_usd = parse_env("MIN_DEBT_USD", 10.0f64)?;
+        let min_profit_usd = parse_env("MIN_PROFIT_USD", 0.50f64)?;
+        let estimated_liquidation_gas = parse_env("ESTIMATED_LIQUIDATION_GAS", 550_000u64)?;
+        let priority_fee_gwei = parse_env("PRIORITY_FEE_GWEI", 0.05f64)?;
+        let gas_buffer_bps = parse_env("GAS_BUFFER_BPS", 1500u64)?;
+        let flashloan_fee_bps = parse_env("FLASHLOAN_FEE_BPS", 5u64)?;
+        let slippage_buffer_bps = parse_env("SLIPPAGE_BUFFER_BPS", 30u64)?;
+        let stale_block_timeout_secs = parse_env("STALE_BLOCK_TIMEOUT_SECS", 45u64)?;
+        let borrowers_cache_path =
+            PathBuf::from(env_or_default("BORROWERS_CACHE_PATH", "data/borrowers.json"));
+
+        let watch_addresses = parse_address_list("WATCH_ADDRESSES")?;
+        let log_format = LogFormat::from_env_str(&env_or_default("LOG_FORMAT", "pretty"))?;
+
+        if log_chunk_size == 0 {
+            bail!("LOG_CHUNK_SIZE must be >= 1");
+        }
+        if multicall_batch_size == 0 {
+            bail!("MULTICALL_BATCH_SIZE must be >= 1");
+        }
+        if simulate_hf_threshold <= 0.0 || !simulate_hf_threshold.is_finite() {
+            bail!("SIMULATE_HF_THRESHOLD must be a finite positive number");
+        }
+
+        Ok(Self {
+            chain,
+            addresses,
+            rpc_wss_url,
+            rpc_http_url,
+            backfill_blocks,
+            log_chunk_size,
+            multicall_batch_size,
+            hot_scan_interval_ms,
+            warm_scan_interval_secs,
+            cold_scan_interval_secs,
+            oracle_refresh_interval_secs,
+            simulate_hf_threshold,
+            min_debt_usd,
+            min_profit_usd,
+            estimated_liquidation_gas,
+            priority_fee_gwei,
+            gas_buffer_bps,
+            flashloan_fee_bps,
+            slippage_buffer_bps,
+            stale_block_timeout_secs,
+            borrowers_cache_path,
+            watch_addresses,
+            log_format,
+        })
+    }
+
+    /// Returns a log-safe RPC URL with API key path segments / query strings redacted.
+    pub fn redacted_wss_url(&self) -> String {
+        redact_url(&self.rpc_wss_url)
+    }
+
+    pub fn redacted_http_url(&self) -> Option<String> {
+        self.rpc_http_url.as_deref().map(redact_url)
+    }
+}
+
+fn env_or_default(key: &str, default: &str) -> String {
+    env::var(key)
+        .ok()
+        .map(|v| v.trim().to_string())
+        .filter(|v| !v.is_empty())
+        .unwrap_or_else(|| default.to_string())
+}
+
+fn parse_env<T: FromStr>(key: &str, default: T) -> Result<T>
+where
+    <T as FromStr>::Err: std::fmt::Display,
+{
+    match env::var(key) {
+        Ok(raw) => {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                return Ok(default);
+            }
+            trimmed
+                .parse::<T>()
+                .map_err(|e| anyhow::anyhow!("Invalid value for {key} ('{trimmed}'): {e}"))
+        }
+        Err(_) => Ok(default),
+    }
+}
+
+fn parse_optional_address(key: &str) -> Result<Option<Address>> {
+    match env::var(key) {
+        Ok(raw) => {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                return Ok(None);
+            }
+            let addr = Address::from_str(trimmed)
+                .with_context(|| format!("Invalid EVM address in {key}: '{trimmed}'"))?;
+            Ok(Some(addr))
+        }
+        Err(_) => Ok(None),
+    }
+}
+
+fn parse_address_list(key: &str) -> Result<Vec<Address>> {
+    let raw = match env::var(key) {
+        Ok(val) => val,
+        Err(_) => return Ok(Vec::new()),
+    };
+
+    let mut addrs = Vec::new();
+    for item in raw.split(',') {
+        let trimmed = item.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let addr = Address::from_str(trimmed)
+            .with_context(|| format!("Invalid address '{trimmed}' in {key}"))?;
+        if !addrs.contains(&addr) {
+            addrs.push(addr);
+        }
+    }
+    Ok(addrs)
+}
+
+fn redact_url(url: &str) -> String {
+    let without_query = url.split('?').next().unwrap_or(url);
+    if let Some((scheme, rest)) = without_query.split_once("://") {
+        let mut parts = rest.splitn(2, '/');
+        let host = parts.next().unwrap_or("");
+        match parts.next() {
+            Some(path) if !path.is_empty() => format!("{scheme}://{host}/***"),
+            _ => format!("{scheme}://{host}"),
+        }
+    } else {
+        "***".to_string()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn redacts_rpc_api_key_paths() {
+        assert_eq!(
+            redact_url("wss://arb-mainnet.g.alchemy.com/v2/secret_key_123"),
+            "wss://arb-mainnet.g.alchemy.com/***"
+        );
+        assert_eq!(
+            redact_url("https://rpc.example.com?apikey=abc"),
+            "https://rpc.example.com"
+        );
+    }
+
+    #[test]
+    fn parses_chain_presets() {
+        assert_eq!(
+            ChainPreset::from_env_str("arbitrum").unwrap(),
+            ChainPreset::Arbitrum
+        );
+        assert_eq!(ChainPreset::from_env_str("Base").unwrap(), ChainPreset::Base);
+        assert!(ChainPreset::from_env_str("unknown").is_err());
+    }
+}

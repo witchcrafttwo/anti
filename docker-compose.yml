@@ -1,0 +1,18 @@
+services:
+  aave-liq-bot:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: aave-liq-bot
+    # Keep default bridge network for Windows Docker Desktop (WSL2) compatibility
+    # (Do NOT use network_mode: host)
+    restart: unless-stopped
+    env_file:
+      - .env
+    volumes:
+      - ./data:/app/data
+    logging:
+      driver: "json-file"
+      options:
+        max-size: "20m"
+        max-file: "5"

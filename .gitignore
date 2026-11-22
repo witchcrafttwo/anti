@@ -1,0 +1,21 @@
+# Secrets & local environment overrides (NEVER commit .env)
+.env
+.env.*
+!.env.example
+
+# Rust build artifacts
+/target/
+**/*.rs.bk
+
+# Runtime data & logs
+/data/*.json
+/data/*.db
+*.log
+
+# OS & Editor files
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
+*.swp
+*.swo

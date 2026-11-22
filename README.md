@@ -1,0 +1,165 @@
+# Aave V3 Liquidation Detector Bot (Phase 1: Dry-Run Prototype)
+
+Arbitrum One / Base 上の **Aave V3** における清算チャンスを外部 RPC（WebSocket）経由でリアルタイム検知し、ガス代・プロトコル手数料・スリッページバッファを差し引いた期待純利益の計算と `eth_call` によるオンチェーン検証を行う **Rust（`alloy` + `tokio`）製高速非同期 Bot プロトタイプ** です。
+
+> **重要（Phase 1 の安全性について）**
+> 本プロトタイプは **完全ドライラン専用** です。秘密鍵の読み込み・ウォレット署名・トランザクション送信（`send_transaction` 等）のコードは一切含まれておらず、読み取り専用 RPC と `eth_call` シミュレーションのみを実行します。
+
+---
+
+## 1. ディレクトリ構成とアーキテクチャ
+
+```text
+.
+├── .gitattributes          # 改行コードを LF に統一（Windows開発機 ↔ Linuxコンテナ互換）
+├── .gitignore              # .env, target/, data/*.json などの除外設定
+├── .env.example            # 環境変数テンプレート（APIキー等の機密情報は空欄）
+├── Cargo.toml              # Rust プロジェクト定義（alloy, tokio, tracing 等）
+├── Dockerfile              # マルチステージビルド（軽量な debian:bookworm-slim 実行イメージ）
+├── docker-compose.yml      # Windows Docker Desktop 対応（bridge network, restart: unless-stopped）
+├── README.md               # 本ドキュメント（テスト・運用・デプロイ手順）
+└── src/
+    ├── main.rs             # エントリーポイント、自動再接続ループ、シグナル処理
+    ├── config.rs           # .env 読込、Arbitrum/Base プリセット、設定バリデーション
+    ├── contracts.rs        # alloy::sol! による Aave V3 / Multicall3 ABI 定義
+    ├── provider.rs         # WSS / HTTP プロバイダ構築
+    ├── state.rs            # リザーブ情報・Oracle価格・Tier別借り手管理・JSONキャッシュ
+    ├── monitor.rs          # 起動時バックフィル、WSS新規ブロック/Poolイベント監視
+    ├── scanner.rs          # Tier別 Multicall3 バッチスキャン（Hot / Warm / Cold）
+    ├── simulator.rs        # 最適ペア選定、利益計算、eth_call ドライラン検証＋単体テスト
+    └── notifier.rs         # 構造化ログ出力・定期ハートビート出力
+```
+
+### 動作フローと工夫点
+1. **オンチェーン契約解決**: 起動時に `PoolAddressesProvider` から最新の `Pool`・`AaveOracle`・`PoolDataProvider` を自動取得。
+2. **借り手の3層追跡**:
+   - 起動時に過去 `BACKFILL_BLOCKS` 分の `Borrow` イベントをバックフィル（RPC の範囲制限エラー時はチャンク幅を自動縮小してリトライ）。
+   - 稼働中は WSS で `Pool` イベント（`Borrow` / `Repay` / `Withdraw` / `LiquidationCall`）をリアルタイム購読。
+   - 発見済みアドレスを `./data/borrowers.json` に永続化し、再起動時も即座に復元。
+3. **Tier 別 Multicall3 スキャン**:
+   - `Hot`（`HF < 1.05`）・`Warm`（`1.05 <= HF < 1.25`）・`Cold`（`HF >= 1.25`）に分類し、`Multicall3` で 1 リクエストあたり最大 `MULTICALL_BATCH_SIZE` 人を一括照会することで外部 RPC クォータを節約しつつ高速検知。
+4. **ドライラン利益計算 + `eth_call` 検証**:
+   - Aave V3 の動的 Close Factor（`HF < 0.95` または小口は 100%、それ以外は 50%）、担保上限クランプ、清算プロトコル手数料（ボナスの一定割合）、フラッシュローン手数料、スリッページバッファ、最新ブロックの `baseFee` ベースのガス代を控除。
+   - 最後に `Pool.liquidationCall` を `eth_call` で実行し、Aave 側の清算可能チェックを通過して ERC20 送金段階まで到達するかを検証。
+
+---
+
+## 2. 開発機（ノート PC）でのテスト手順
+
+### 2.1 `.env` の作成
+リポジトリルートで `.env.example` をコピーして `.env` を作成し、外部 RPC の WebSocket URL（`RPC_WSS_URL`）を設定します。
+
+```powershell
+Copy-Item .env.example .env
+```
+
+`.env` の最低限の編集箇所（Arbitrum One の例）:
+```dotenv
+CHAIN=arbitrum
+RPC_WSS_URL=wss://arb-mainnet.g.alchemy.com/v2/あなたのAPIキー
+```
+
+> **テストTips（動作確認用）**
+> 通常の相場では `HF < 1.0` のポジションは即座に他Botに清算されるため、ログ出力までの全パイプラインを手元で確認したい場合は、テスト時のみ一時的に `.env` で `SIMULATE_HF_THRESHOLD=1.08` のように少し緩めた閾値を設定して起動してみてください。`HF <= 1.08` のアカウントに対して利益計算と `eth_call` 検証が実行され、`[DRY-RUN SIMULATION - AAVE REJECTED (NOT LIQUIDATABLE)]`（コード `45: HEALTH_FACTOR_NOT_BELOW_THRESHOLD`）が正しく出力されることを確認できます。確認後は必ず `SIMULATE_HF_THRESHOLD=1.0` に戻してください。
+
+### 2.2 Rust（`cargo`）での単体テスト・ローカル実行
+
+```powershell
+# 1. 単体テストの実行（Close Factor・担保クランプ・利益計算・エラーコード分類）
+cargo test
+
+# 2. リリースビルド確認
+cargo check --release
+
+# 3. ローカル直接起動（Ctrl+C で停止）
+cargo run --release
+```
+
+> **Windows でのビルドトラブルシュート**
+> `cargo test` 等で `LINK : fatal error LNK1104: ファイル 'msvcrt.lib' を開くことができません。` が出た場合は、Visual Studio Installer で「C++ によるデスクトップ開発」ワークロードが未導入（または OneCore 用ライブラリのみ導入）の状態です。ワークロードを追加導入するか、2.3 の Docker Compose（`docker compose up --build`）から動作確認してください。
+
+### 2.3 Docker Compose でのローカル動作確認
+
+本番（Windows サーバー PC）と同じ Linux コンテナ環境でビルド・動作確認を行います。
+
+```powershell
+# ビルドしてフォアグラウンド起動（ログを直接確認）
+docker compose up --build
+
+# 停止する場合: Ctrl+C の後、必要に応じて
+docker compose down
+```
+
+起動すると、以下のようなログが順次出力されます。
+- `Resolved Aave V3 contracts on-chain`
+- `Loaded Aave V3 reserve configurations and oracle prices`
+- `Borrower backfill completed`
+- `WebSocket subscriptions active ...`
+- 30 秒ごとの `Heartbeat`（監視人数、Tier 内訳、最小 HF、最新ブロック番号など）
+
+---
+
+## 3. Git 管理と Private リポジトリへの Push 手順（開発機）
+
+`.gitignore` で `.env` や `data/*.json` が除外されていること、および `.gitattributes` で改行コードが LF に統一されることを確認します。
+
+```powershell
+git init
+git add .
+git status   # .env が含まれていないことを必ず確認！
+git commit -m "Initial Aave V3 liquidation detector bot (Phase 1 dry-run)"
+git branch -M main
+git remote add origin https://github.com/あなたのユーザー名/リポジトリ名.git
+git push -u origin main
+```
+
+---
+
+## 4. 本番機（Windows サーバー PC）でのデプロイ・運用手順
+
+本番機には **Docker Desktop（WSL2 バックエンド有効）** と **Git** のみ必要です（Rust / `cargo` のインストールは不要です）。
+
+### 4.1 初回セットアップ
+
+```powershell
+# 1. 作業フォルダへクローン
+git clone https://github.com/あなたのユーザー名/リポジトリ名.git
+cd リポジトリ名
+
+# 2. 本番機用の .env を手動作成（.env は Git に含まれないため）
+Copy-Item .env.example .env
+notepad .env   # 本番用の RPC_WSS_URL や CHAIN 等を入力して保存
+
+# 3. バックグラウンドでビルド＆起動
+docker compose up -d --build
+```
+
+### 4.2 稼働確認・ログ確認コマンド
+
+```powershell
+# コンテナの稼働ステータス確認（Status が Up であること）
+docker compose ps
+
+# リアルタイムログ追跡（直近100行＋追従）
+docker compose logs -f --tail=100
+
+# 黒字チャンス検知ログだけを抽出して確認
+docker compose logs | Select-String "PROFITABLE"
+```
+
+### 4.3 更新デプロイ手順（開発機で修正 → サーバー PC へ反映）
+
+1. **開発機**: 修正・`cargo test` 後に `git add` / `git commit` / `git push`。
+2. **本番機**:
+   ```powershell
+   git pull
+   docker compose up -d --build
+   docker compose logs -f --tail=50
+   ```
+   ※ `docker-compose.yml` のボリュームマウント `./data:/app/data` により、再ビルド後も発見済み借り手キャッシュ（`data/borrowers.json`）は引き継がれます。
+
+### 4.4 Windows 再起動後の自動復帰について
+- `docker-compose.yml` に `restart: unless-stopped` を設定済みです。
+- Windows サーバー PC 再起動後に自動で Bot を復帰させるため、Docker Desktop の設定で以下を有効にしておいてください:
+  - **Settings → General → "Start Docker Desktop when you sign in to your computer"** を ON
+  - サーバー PC を無人再起動（Windows Update 等）後もサインインなしで動かしたい場合は、Windows の自動サインイン設定または Docker Desktop のサービス常駐構成を確認してください。
