@@ -321,13 +321,17 @@ async fn run_one_scan(
     )
     .await
     {
-        Ok(summary) => {
+        Ok(mut summary) => {
             state.hot_count = summary.hot_count;
             state.liquidatable_now = summary.liquidatable_now;
             state.lowest_hf = summary.lowest_hf;
+            let closed_any = state.reconcile_opportunities(
+                state.latest_block_number,
+                config.max_zombie_blocks,
+                summary.live_opportunities,
+            );
+            state.mark_ignored_zombies(&mut summary.top_risky_positions);
             state.top_risky_positions = summary.top_risky_positions;
-            let closed_any =
-                state.reconcile_opportunities(state.latest_block_number, summary.live_opportunities);
             if closed_any {
                 if let Err(err) = state.save_history(&config.history_path) {
                     warn!(error = %err, "Failed to persist Morpho dry-run history");

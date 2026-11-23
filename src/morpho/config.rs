@@ -173,6 +173,7 @@ pub struct MorphoBotConfig {
     pub estimated_gas: u64,
     pub priority_fee_gwei: f64,
     pub gas_buffer_bps: u64,
+    pub max_zombie_blocks: u64,
     pub stale_block_timeout_secs: u64,
     pub history_path: PathBuf,
     pub dashboard_bind: String,
@@ -223,6 +224,7 @@ impl MorphoBotConfig {
         let estimated_gas = parse_env("MORPHO_ESTIMATED_GAS", 420_000u64)?;
         let priority_fee_gwei = parse_env("MORPHO_PRIORITY_FEE_GWEI", 0.01f64)?;
         let gas_buffer_bps = parse_env("MORPHO_GAS_BUFFER_BPS", 1_500u64)?;
+        let max_zombie_blocks = parse_env("MORPHO_MAX_ZOMBIE_BLOCKS", 30u64)?;
         let stale_block_timeout_secs = parse_env("STALE_BLOCK_TIMEOUT_SECS", 60u64)?;
 
         let default_history = format!("data/morpho/{}_history.json", chain.name());
@@ -251,6 +253,7 @@ impl MorphoBotConfig {
             estimated_gas,
             priority_fee_gwei,
             gas_buffer_bps,
+            max_zombie_blocks,
             stale_block_timeout_secs,
             history_path,
             dashboard_bind,

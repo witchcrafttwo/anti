@@ -116,6 +116,13 @@ struct GqlPositionState {
 }
 
 #[derive(Debug, Deserialize)]
+struct GqlMarketWarning {
+    #[serde(rename = "type")]
+    warning_type: Option<String>,
+    level: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
 struct GqlMarket {
     #[serde(rename = "marketId")]
     market_id: Option<String>,
@@ -127,6 +134,8 @@ struct GqlMarket {
     loan_asset: Option<GqlAsset>,
     #[serde(rename = "collateralAsset")]
     collateral_asset: Option<GqlAsset>,
+    #[serde(default)]
+    warnings: Vec<GqlMarketWarning>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -248,6 +257,7 @@ query($cid: Int!, $hfMin: Float!, $hfMax: Float!, $skip: Int!) {
         morphoBlue { address }
         loanAsset { symbol decimals price { usd } }
         collateralAsset { symbol decimals price { usd } }
+        warnings { type level }
       }
     }
   }
@@ -258,6 +268,7 @@ query($cid: Int!, $hfMin: Float!, $hfMax: Float!, $skip: Int!) {
     let mut positions: Vec<MorphoSeededPosition> = Vec::new();
     let mut seen: HashSet<(FixedBytes<32>, Address)> = HashSet::new();
     let mut native_price_usd: Option<f64> = None;
+    let mut skipped_zombies = 0usize;
 
     let mut skip = 0usize;
     let chain_id = config.chain.chain_id();
@@ -340,6 +351,10 @@ query($cid: Int!, $hfMin: Float!, $hfMax: Float!, $skip: Int!) {
             if borrow_usd < config.min_debt_usd || coll_usd < config.min_debt_usd {
                 continue;
             }
+            if is_zombie_market(&mkt.warnings) {
+                skipped_zombies += 1;
+                continue;
+            }
 
             let Some(mkt_id_str) = mkt.market_id else {
                 continue;
@@ -420,11 +435,33 @@ query($cid: Int!, $hfMin: Float!, $hfMax: Float!, $skip: Int!) {
         chain = config.chain.name(),
         markets = markets.len(),
         positions = positions.len(),
+        skipped_zombies,
         native_price_usd = ?native_price_usd,
         "Refreshed Morpho positions via GraphQL"
     );
 
     Ok((markets, positions, native_price_usd))
+}
+
+fn is_zombie_market(warnings: &[GqlMarketWarning]) -> bool {
+    warnings.iter().any(|w| {
+        let is_red = w
+            .level
+            .as_deref()
+            .is_some_and(|lvl| lvl.eq_ignore_ascii_case("RED"));
+        if !is_red {
+            return false;
+        }
+        matches!(
+            w.warning_type.as_deref(),
+            Some(
+                "bad_debt_unrealized"
+                    | "hardcoded_oracle"
+                    | "incorrect_collateral_exchange_rate"
+                    | "incorrect_loan_exchange_rate"
+            )
+        )
+    })
 }
 
 async fn fetch_recent_liquidations(
@@ -573,4 +610,36 @@ pub fn u256_to_f64(value: U256) -> f64 {
         factor *= 18446744073709551616.0; // 2^64
     }
     acc
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn filters_red_bad_debt_zombie_but_keeps_yellow_warnings() {
+        let zombie_warnings = vec![
+            GqlMarketWarning {
+                warning_type: Some("not_whitelisted".to_string()),
+                level: Some("YELLOW".to_string()),
+            },
+            GqlMarketWarning {
+                warning_type: Some("bad_debt_unrealized".to_string()),
+                level: Some("RED".to_string()),
+            },
+        ];
+        assert!(is_zombie_market(&zombie_warnings));
+
+        let healthy_non_whitelisted = vec![
+            GqlMarketWarning {
+                warning_type: Some("not_whitelisted".to_string()),
+                level: Some("YELLOW".to_string()),
+            },
+            GqlMarketWarning {
+                warning_type: Some("bad_debt_realized".to_string()),
+                level: Some("YELLOW".to_string()),
+            },
+        ];
+        assert!(!is_zombie_market(&healthy_non_whitelisted));
+    }
 }

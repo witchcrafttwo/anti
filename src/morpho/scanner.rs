@@ -12,7 +12,7 @@ use alloy::{
 };
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
-use tracing::info;
+use tracing::{info, warn};
 
 use crate::{
     config::MorphoBotConfig,
@@ -161,6 +161,7 @@ pub struct MorphoState {
     pub recent_chain_liquidations: Vec<RecentChainLiquidation>,
     pub top_risky_positions: Vec<MorphoRiskyPositionView>,
     active_opps: HashMap<String, ActiveOpportunity>,
+    ignored_zombies: HashSet<String>,
     pub stats: MorphoStats,
     pub recent_history: Vec<MorphoOpportunityRecord>,
 }
@@ -181,6 +182,7 @@ impl MorphoState {
             recent_chain_liquidations: Vec::new(),
             top_risky_positions: Vec::new(),
             active_opps: HashMap::new(),
+            ignored_zombies: HashSet::new(),
             stats: MorphoStats::default(),
             recent_history: Vec::new(),
         }
@@ -245,18 +247,31 @@ impl MorphoState {
         Ok(())
     }
 
-    /// Updates active opportunity tracking and finalizes any opportunities that closed on this block.
+    /// Updates active opportunity tracking, evicts stuck unliquidatable zombies, and
+    /// finalizes any opportunities that closed on this block.
     /// Returns `true` if any opportunity closed (so caller can persist history).
     pub fn reconcile_opportunities(
         &mut self,
         block_number: u64,
+        max_zombie_blocks: u64,
         detected: Vec<SimulatedMorphoLiquidation>,
     ) -> bool {
         let now = Instant::now();
+        let raw_detected_keys: HashSet<String> = detected
+            .iter()
+            .map(|opp| format!("{}|{}", opp.market_id, opp.borrower))
+            .collect();
+        self.ignored_zombies
+            .retain(|k| raw_detected_keys.contains(k));
+
         let mut seen_keys = HashSet::new();
+        let mut zombie_keys = Vec::new();
 
         for opp in detected {
             let key = format!("{}|{}", opp.market_id, opp.borrower);
+            if self.ignored_zombies.contains(&key) {
+                continue;
+            }
             seen_keys.insert(key.clone());
 
             if let Some(active) = self.active_opps.get_mut(&key) {
@@ -276,6 +291,9 @@ impl MorphoState {
                     active.record.gross_profit_usd = opp.gross_profit_usd;
                     active.record.slippage_cost_usd = opp.slippage_cost_usd;
                     active.record.gas_cost_usd = opp.gas_cost_usd;
+                }
+                if max_zombie_blocks > 0 && active.record.blocks_persisted > max_zombie_blocks {
+                    zombie_keys.push(key);
                 }
             } else {
                 info!(
@@ -317,6 +335,20 @@ impl MorphoState {
                         record: rec,
                     },
                 );
+            }
+        }
+
+        for zkey in zombie_keys {
+            seen_keys.remove(&zkey);
+            if let Some(zombie) = self.active_opps.remove(&zkey) {
+                warn!(
+                    pair = %zombie.record.pair_symbol,
+                    borrower = %zombie.record.borrower,
+                    blocks = zombie.record.blocks_persisted,
+                    max_zombie_blocks,
+                    "Evicting stuck unliquidatable zombie position from live opportunities"
+                );
+                self.ignored_zombies.insert(zkey);
             }
         }
 
@@ -368,6 +400,16 @@ impl MorphoState {
         }
 
         any_closed
+    }
+
+    pub fn mark_ignored_zombies(&self, views: &mut [MorphoRiskyPositionView]) {
+        for view in views {
+            let key = format!("{}|{}", view.market_id, view.borrower);
+            if self.ignored_zombies.contains(&key) {
+                view.is_live_opportunity = false;
+                view.oracle_status = "ZOMBIE".to_string();
+            }
+        }
     }
 
     pub fn build_dashboard_snapshot(
@@ -919,6 +961,7 @@ mod tests {
             recent_chain_liquidations: Vec::new(),
             top_risky_positions: Vec::new(),
             active_opps: HashMap::new(),
+            ignored_zombies: HashSet::new(),
             stats: MorphoStats::default(),
             recent_history: Vec::new(),
         };
@@ -940,14 +983,70 @@ mod tests {
         let mut opp2 = opp1.clone();
         opp2.net_profit_usd = 6.20;
 
-        assert!(!config_env_safe.reconcile_opportunities(200, vec![opp1]));
-        assert!(!config_env_safe.reconcile_opportunities(202, vec![opp2]));
-        assert!(config_env_safe.reconcile_opportunities(203, Vec::new()));
+        assert!(!config_env_safe.reconcile_opportunities(200, 30, vec![opp1]));
+        assert!(!config_env_safe.reconcile_opportunities(202, 30, vec![opp2]));
+        assert!(config_env_safe.reconcile_opportunities(203, 30, Vec::new()));
 
         assert_eq!(config_env_safe.stats.total_opportunities, 1);
         assert_eq!(config_env_safe.stats.multi_block_opportunities, 1);
         assert!((config_env_safe.stats.cumulative_peak_profit_usd - 6.20).abs() < 1e-9);
         assert_eq!(config_env_safe.recent_history.len(), 1);
         assert_eq!(config_env_safe.recent_history[0].blocks_persisted, 3);
+    }
+
+    #[test]
+    fn ignores_stuck_zombie_opportunities_beyond_max_blocks() {
+        let mut state = MorphoState {
+            markets: HashMap::new(),
+            positions: Vec::new(),
+            latest_block_number: 0,
+            latest_base_fee_wei: 10_000_000,
+            native_price_usd: 2500.0,
+            last_block_received_at: Instant::now(),
+            hot_count: 0,
+            liquidatable_now: 0,
+            lowest_hf: None,
+            chain_24h_liquidations: 0,
+            recent_chain_liquidations: Vec::new(),
+            top_risky_positions: Vec::new(),
+            active_opps: HashMap::new(),
+            ignored_zombies: HashSet::new(),
+            stats: MorphoStats::default(),
+            recent_history: Vec::new(),
+        };
+
+        let zombie_opp = SimulatedMorphoLiquidation {
+            market_id: FixedBytes::from([0x99; 32]),
+            pair_symbol: "wbCOIN/USDC".to_string(),
+            borrower: address!("5555555555555555555555555555555555555555"),
+            health_factor: 0.9521,
+            lltv_pct: 86.0,
+            lif_bonus_pct: 4.384,
+            repaid_usd: 475.0,
+            seized_spot_usd: 495.0,
+            gross_profit_usd: 20.0,
+            slippage_cost_usd: 2.0,
+            gas_cost_usd: 0.02,
+            net_profit_usd: 17.98,
+        };
+        let key = format!("{}|{}", zombie_opp.market_id, zombie_opp.borrower);
+
+        // Seen blocks 100..=106 with max_zombie_blocks = 5 -> evicted once > 5 blocks
+        for blk in 100..=106 {
+            assert!(!state.reconcile_opportunities(blk, 5, vec![zombie_opp.clone()]));
+        }
+        assert!(state.active_opps.is_empty());
+        assert!(state.ignored_zombies.contains(&key));
+        assert_eq!(state.stats.total_opportunities, 0);
+        assert!(state.recent_history.is_empty());
+
+        // Still ignored on block 107 while continuously present
+        assert!(!state.reconcile_opportunities(107, 5, vec![zombie_opp]));
+        assert!(state.active_opps.is_empty());
+        assert!(state.ignored_zombies.contains(&key));
+
+        // Cleared once absent on block 108
+        assert!(!state.reconcile_opportunities(108, 5, Vec::new()));
+        assert!(!state.ignored_zombies.contains(&key));
     }
 }
