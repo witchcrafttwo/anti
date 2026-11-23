@@ -119,10 +119,13 @@ impl ArbChainPreset {
                     TokenPairSpec::new(cbbtc, usdc.clone(), false),
                     TokenPairSpec::new(wsteth, weth.clone(), true),
                     TokenPairSpec::new(aero.clone(), weth.clone(), false),
-                    TokenPairSpec::new(aero, usdc, false),
-                    TokenPairSpec::new(virtual_tok, weth.clone(), false),
-                    TokenPairSpec::new(degen, weth.clone(), false),
-                    TokenPairSpec::new(brett, weth, false),
+                    TokenPairSpec::new(aero, usdc.clone(), false),
+                    TokenPairSpec::new(virtual_tok.clone(), weth.clone(), false),
+                    TokenPairSpec::new(virtual_tok, usdc.clone(), false),
+                    TokenPairSpec::new(degen.clone(), weth.clone(), false),
+                    TokenPairSpec::new(degen, usdc.clone(), false),
+                    TokenPairSpec::new(brett.clone(), weth, false),
+                    TokenPairSpec::new(brett, usdc, false),
                 ]
             }
             Self::Arbitrum => {
@@ -307,14 +310,15 @@ impl ArbBotConfig {
         }
 
         let scan_interval_ms = parse_env("ARB_SCAN_INTERVAL_MS", 2_000u64)?;
-        let min_net_spread_bps = parse_env("ARB_MIN_NET_SPREAD_BPS", 5.0f64)?;
-        let trade_sizes_usd = parse_f64_list(&env_or_default("ARB_TRADE_SIZES_USD", "250,1000,3000"))?;
-        let min_profit_usd = parse_env("ARB_MIN_PROFIT_USD", 0.30f64)?;
+        let min_net_spread_bps = parse_env("ARB_MIN_NET_SPREAD_BPS", 3.0f64)?;
+        let trade_sizes_usd =
+            parse_f64_list(&env_or_default("ARB_TRADE_SIZES_USD", "100,300,1000,3000,10000"))?;
+        let min_profit_usd = parse_env("ARB_MIN_PROFIT_USD", 0.20f64)?;
         let min_pool_depth_usd = parse_env("ARB_MIN_POOL_DEPTH_USD", 2_000.0f64)?;
-        let estimated_gas = parse_env("ARB_ESTIMATED_GAS", 350_000u64)?;
+        let estimated_gas = parse_env("ARB_ESTIMATED_GAS", 320_000u64)?;
         let priority_fee_gwei = parse_env("ARB_PRIORITY_FEE_GWEI", 0.01f64)?;
         let gas_buffer_bps = parse_env("ARB_GAS_BUFFER_BPS", 1500u64)?;
-        let flashloan_fee_bps = parse_env("ARB_FLASHLOAN_FEE_BPS", 5u64)?;
+        let flashloan_fee_bps = parse_env("ARB_FLASHLOAN_FEE_BPS", 0u64)?;
         let stale_block_timeout_secs = parse_env("STALE_BLOCK_TIMEOUT_SECS", 45u64)?;
         let history_path = PathBuf::from(env_or_default(
             "ARB_HISTORY_PATH",

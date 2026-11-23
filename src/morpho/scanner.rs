@@ -577,14 +577,20 @@ pub async fn scan_morpho_positions_onchain(
         }
     }
 
-    let multicall = IMulticall3::new(config.chain.multicall3_address(), provider);
+    let chunk_futs = calls.chunks(180).map(|chunk| {
+        let multicall = IMulticall3::new(config.chain.multicall3_address(), provider);
+        let batch = chunk.to_vec();
+        async move {
+            multicall
+                .aggregate3(batch)
+                .call()
+                .await
+                .context("Multicall3 failed while scanning Morpho positions")
+        }
+    });
+    let chunk_results = futures_util::future::try_join_all(chunk_futs).await?;
     let mut all_results = Vec::with_capacity(calls.len());
-    for chunk in calls.chunks(180) {
-        let res = multicall
-            .aggregate3(chunk.to_vec())
-            .call()
-            .await
-            .context("Multicall3 failed while scanning Morpho positions")?;
+    for res in chunk_results {
         all_results.extend(res);
     }
 

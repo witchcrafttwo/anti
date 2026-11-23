@@ -40,6 +40,8 @@ pub struct MorphoSeededPosition {
     pub market_id: FixedBytes<32>,
     pub user: Address,
     pub initial_hf: f64,
+    pub est_bonus_usd: f64,
+    pub is_spot_underwater: bool,
 }
 
 #[derive(Debug, Clone, serde::Serialize)]
@@ -409,11 +411,18 @@ query($cid: Int!, $hfMin: Float!, $hfMax: Float!, $skip: Int!) {
                 coll_price_usd,
             });
 
+            let lltv_f64 = u256_to_f64(lltv_wad) / 1e18;
+            let lif = crate::scanner::compute_lif(lltv_f64);
+            let est_bonus_usd = (borrow_usd * (lif - 1.0)).max(0.0);
+            let is_spot_underwater = coll_usd > 0.0 && coll_usd < borrow_usd * 0.98;
+
             if seen.insert((market_id, user)) {
                 positions.push(MorphoSeededPosition {
                     market_id,
                     user,
                     initial_hf: hf,
+                    est_bonus_usd,
+                    is_spot_underwater,
                 });
             }
         }
@@ -424,7 +433,7 @@ query($cid: Int!, $hfMin: Float!, $hfMax: Float!, $skip: Int!) {
         skip += batch_len;
     }
 
-    positions.sort_by(|a, b| a.initial_hf.total_cmp(&b.initial_hf));
+    prioritize_seeded_positions(&mut positions, config.min_profit_usd);
     positions.truncate(config.max_scan_positions);
 
     // Prune unused market metadata to keep Multicall3 market lookup compact
@@ -441,6 +450,40 @@ query($cid: Int!, $hfMin: Float!, $hfMax: Float!, $skip: Int!) {
     );
 
     Ok((markets, positions, native_price_usd))
+}
+
+fn prioritize_seeded_positions(positions: &mut [MorphoSeededPosition], min_profit_usd: f64) {
+    // 4-tier profit-aware priority:
+    // 0: Non-underwater & hot (HF < 1.03) & est_bonus >= min_profit -> largest profit first
+    // 1: Non-underwater & imminent (HF < 1.08) -> lowest HF first, then largest profit
+    // 2: Non-underwater watchlist (HF >= 1.08) -> lowest HF first, then largest profit
+    // 3: Spot-underwater (likely bad debt / oracle mismatch) -> last so they never crowd out real profit
+    let tier = |p: &MorphoSeededPosition| -> u8 {
+        if p.is_spot_underwater {
+            3
+        } else if p.initial_hf < 1.03 && p.est_bonus_usd >= min_profit_usd {
+            0
+        } else if p.initial_hf < 1.08 {
+            1
+        } else {
+            2
+        }
+    };
+
+    positions.sort_by(|a, b| {
+        let ta = tier(a);
+        let tb = tier(b);
+        ta.cmp(&tb).then_with(|| match ta {
+            0 => b
+                .est_bonus_usd
+                .total_cmp(&a.est_bonus_usd)
+                .then_with(|| a.initial_hf.total_cmp(&b.initial_hf)),
+            _ => a
+                .initial_hf
+                .total_cmp(&b.initial_hf)
+                .then_with(|| b.est_bonus_usd.total_cmp(&a.est_bonus_usd)),
+        })
+    });
 }
 
 fn is_zombie_market(warnings: &[GqlMarketWarning]) -> bool {
@@ -641,5 +684,32 @@ mod tests {
             },
         ];
         assert!(!is_zombie_market(&healthy_non_whitelisted));
+    }
+
+    #[test]
+    fn prioritizes_high_profit_hot_positions_over_dust_and_underwater() {
+        let mk = |hf: f64, bonus: f64, underwater: bool, id: u8| {
+            MorphoSeededPosition {
+                market_id: FixedBytes::from([id; 32]),
+                user: Address::from([id; 20]),
+                initial_hf: hf,
+                est_bonus_usd: bonus,
+                is_spot_underwater: underwater,
+            }
+        };
+
+        let mut list = vec![
+            mk(0.95, 20.0, true, 1),     // underwater bad debt -> tier 3
+            mk(0.99, 0.10, false, 2),    // tiny dust below min_profit -> tier 1
+            mk(1.01, 2000.0, false, 3),  // huge whale hot -> tier 0 (#1)
+            mk(0.995, 80.0, false, 4),   // mid hot -> tier 0 (#2)
+        ];
+
+        prioritize_seeded_positions(&mut list, 0.30);
+
+        assert_eq!(list[0].market_id, FixedBytes::from([3; 32]));
+        assert_eq!(list[1].market_id, FixedBytes::from([4; 32]));
+        assert_eq!(list[2].market_id, FixedBytes::from([2; 32]));
+        assert_eq!(list[3].market_id, FixedBytes::from([1; 32]));
     }
 }

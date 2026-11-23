@@ -263,16 +263,16 @@ impl MorphoBotConfig {
         }
 
         let graphql_url = env_or_default("MORPHO_GRAPHQL_URL", "https://blue-api.morpho.org/graphql");
-        let graphql_refresh_secs = parse_env("MORPHO_GRAPHQL_REFRESH_SECS", 60u64)?.max(15);
-        let seed_hf_min = parse_env("MORPHO_SEED_HF_MIN", 0.95f64)?;
+        let graphql_refresh_secs = parse_env("MORPHO_GRAPHQL_REFRESH_SECS", 30u64)?.max(15);
+        let seed_hf_min = parse_env("MORPHO_SEED_HF_MIN", 0.80f64)?;
         let seed_hf_max = parse_env("MORPHO_SEED_HF_MAX", 1.12f64)?;
         let max_seed_fetch = parse_env("MORPHO_MAX_SEED_FETCH", 2_000usize)?.max(100);
-        let max_scan_positions = parse_env("MORPHO_MAX_SCAN_POSITIONS", 250usize)?.max(10);
+        let max_scan_positions = parse_env("MORPHO_MAX_SCAN_POSITIONS", 350usize)?.max(10);
         let scan_interval_ms = parse_env("MORPHO_SCAN_INTERVAL_MS", 2_000u64)?.max(250);
         let min_debt_usd = parse_env("MORPHO_MIN_DEBT_USD", 10.0f64)?;
-        let min_profit_usd = parse_env("MORPHO_MIN_PROFIT_USD", 0.50f64)?;
+        let min_profit_usd = parse_env("MORPHO_MIN_PROFIT_USD", 0.30f64)?;
         let slippage_bps = parse_env("MORPHO_SLIPPAGE_BPS", 40u64)?;
-        let estimated_gas = parse_env("MORPHO_ESTIMATED_GAS", 420_000u64)?;
+        let estimated_gas = parse_env("MORPHO_ESTIMATED_GAS", 350_000u64)?;
         let priority_fee_gwei = parse_env("MORPHO_PRIORITY_FEE_GWEI", 0.01f64)?;
         let gas_buffer_bps = parse_env("MORPHO_GAS_BUFFER_BPS", 1_500u64)?;
         let max_zombie_blocks = parse_env("MORPHO_MAX_ZOMBIE_BLOCKS", 30u64)?;
