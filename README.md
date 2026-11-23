@@ -33,11 +33,12 @@ Arbitrum One / Base 上の **Aave V3** における清算チャンスを外部 R
 ```
 
 ### 動作フローと工夫点
-1. **オンチェーン契約解決**: 起動時に `PoolAddressesProvider` から最新の `Pool`・`AaveOracle`・`PoolDataProvider` を自動取得。
-2. **借り手の3層追跡**:
-   - 起動時に過去 `BACKFILL_BLOCKS` 分の `Borrow` イベントをバックフィル（RPC の範囲制限エラー時はチャンク幅を自動縮小してリトライ）。
-   - 稼働中は WSS で `Pool` イベント（`Borrow` / `Repay` / `Withdraw` / `LiquidationCall`）をリアルタイム購読。
-   - 発見済みアドレスを `./data/borrowers.json` に永続化し、再起動時も即座に復元。
+1. **オンチェーン契約解決**: 起動時に `PoolAddressesProvider` から最新の `Pool`・`AaveOracle`・`PoolDataProvider` を自動取得（Arbitrum / Base / Optimism / Polygon に対応）。
+2. **借り手の4層発見 & 永続化**:
+   - **Subgraph 初期一括ロード（任意）**: `.env` に `SUBGRAPH_URL` を指定すると、カーソルページネーション（1,000 件ずつ最大 `SUBGRAPH_MAX_USERS` 件）で既存アクティブ借り手を一括取得。
+   - **起動時バックフィル**: 直近 `BACKFILL_BLOCKS` 分の `Pool` イベント（`Borrow` / `Repay` / `Withdraw` / `Supply` / `LiquidationCall`）を取得。
+   - **バックグラウンド過去探索クローラー**: 起動後も通常監視を止めずに `CRAWLER_INTERVAL_MS` 間隔（デフォルト 1.5 秒）で過去最大 `CRAWLER_MAX_DEPTH_BLOCKS` 分まで遡り続け、監視母数を自動で数千〜数万人規模へ育てます。
+   - **リアルタイム購読 & 永続化**: WSS で `Pool` イベントをリアルタイム購読し、発見済みアドレスと進捗（`oldest_crawled_block`）を `./data/` へ保存して再起動時に復元。
 3. **Tier 別 Multicall3 スキャン**:
    - `Hot`（`HF < 1.05`）・`Warm`（`1.05 <= HF < 1.25`）・`Cold`（`HF >= 1.25`）に分類し、`Multicall3` で 1 リクエストあたり最大 `MULTICALL_BATCH_SIZE` 人を一括照会することで外部 RPC クォータを節約しつつ高速検知。
 4. **ドライラン利益計算 + `eth_call` 検証**:
@@ -100,9 +101,10 @@ docker compose down
 - 30 秒ごとの `Heartbeat`（監視人数、Tier 内訳、最小 HF、最新ブロック番号など）
 
 ### 2.4 Web 管理画面（ダッシュボード）の確認
-起動後、同じ PC のブラウザから **`http://localhost:18080`** にアクセスすると、稼働状況・Tier 別監視件数・危険ポジション上位 20 件・ドライラン履歴と累計予想利益をリアルタイム（5 秒自動更新）で確認できます（ホスト側ポートを変えたい場合は `.env` の `DASHBOARD_PORT` を変更してください）。
+起動後、同じ PC のブラウザから **`http://localhost:18080`** にアクセスすると、稼働状況・Tier 別監視件数・危険ポジション上位 20 件・ドライラン履歴と累計予想利益をリアルタイム（5 秒自動更新）で確認できます（複数チェーンを並列起動している場合も `http://localhost:18080` に自動集約されます）。
 
-- JSON API: `http://localhost:18080/api/status`
+- 統合 JSON API: `http://localhost:18080/api/overview`
+- 単体 JSON API: `http://localhost:18080/api/status`
 - ヘルスチェック: `http://localhost:18080/healthz`
 
 ---
@@ -171,3 +173,37 @@ docker compose logs | Select-String "PROFITABLE"
 - Windows サーバー PC 再起動後に自動で Bot を復帰させるため、Docker Desktop の設定で以下を有効にしておいてください:
   - **Settings → General → "Start Docker Desktop when you sign in to your computer"** を ON
   - サーバー PC を無人再起動（Windows Update 等）後もサインインなしで動かしたい場合は、Windows の自動サインイン設定または Docker Desktop のサービス常駐構成を確認してください。
+
+---
+
+## 5. 複数チェーン並列稼働（Base / Optimism / Polygon 追加）
+
+[docker-compose.yml](docker-compose.yml) は 1 つのビルド済みイメージを共有しつつ、プロファイル指定で他チェーンの Bot コンテナを並列稼働できます。
+複数チェーンを起動した場合でも、**`http://localhost:18080` の統合ダッシュボードに全チェーンの状況（`全チェーン統合` タブ＋チェーン別切替タブ）が自動でまとまって表示されます**（個別画面 `18081`〜`18083` もそのまま利用可能です）。
+
+| サービス名 | チェーン | 用意する設定ファイル | 管理画面 URL |
+| :--- | :--- | :--- | :--- |
+| `aave-liq-bot`（標準） | Arbitrum One | `.env`（`.env.example` からコピー） | `http://localhost:18080` |
+| `aave-liq-bot-base` | Base | `.env.base`（`.env.base.example` からコピー） | `http://localhost:18081` |
+| `aave-liq-bot-optimism` | Optimism | `.env.optimism`（`.env.optimism.example` からコピー） | `http://localhost:18082` |
+| `aave-liq-bot-polygon` | Polygon | `.env.polygon`（`.env.polygon.example` からコピー） | `http://localhost:18083` |
+
+### 起動例
+```powershell
+# 1. 追加したいチェーンの設定ファイルを作成し、RPC_WSS_URL を入力
+Copy-Item .env.base.example .env.base
+Copy-Item .env.optimism.example .env.optimism
+Copy-Item .env.polygon.example .env.polygon
+
+# 2. Arbitrum + Base の2体を並列起動する場合
+docker compose --profile base up -d --build
+
+# 3. Arbitrum + Base + Optimism + Polygon の全4体を並列起動する場合
+docker compose --profile multi up -d --build
+
+# 4. 特定コンテナのログだけを見る場合
+docker compose logs -f --tail=100 aave-liq-bot-base
+```
+
+> **Subgraph で一瞬で数千人ロードしたい場合**
+> The Graph（無料枠あり）の API キーを取得して各 `.env*` の `SUBGRAPH_URL` に設定すると、バックグラウンド探索を待たずに起動後数秒で数千〜1 万人のアクティブ借り手を一気に監視対象へ取り込めます。

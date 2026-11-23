@@ -2,7 +2,7 @@ target/
 .git/
 .env
 .env.*
-!.env.example
-data/*.json
-data/*.tmp
+!.env*.example
+data/**/*.json
+data/**/*.tmp
 *.log

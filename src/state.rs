@@ -114,6 +114,8 @@ impl BorrowerRecord {
 #[derive(Debug, Serialize, Deserialize)]
 struct BorrowersDiskCache {
     last_synced_block: u64,
+    #[serde(default)]
+    oldest_crawled_block: u64,
     addresses: Vec<Address>,
 }
 
@@ -154,7 +156,7 @@ struct DryRunHistoryDiskCache {
     recent_simulations: Vec<DryRunHistoryEntry>,
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TierSummary {
     pub total_tracked: usize,
     pub hot: usize,
@@ -164,7 +166,7 @@ pub struct TierSummary {
     pub lowest_hf: Option<f64>,
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RiskyPositionView {
     pub rank: usize,
     pub address: Address,
@@ -175,11 +177,12 @@ pub struct RiskyPositionView {
     pub last_checked_age_secs: Option<u64>,
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DashboardSnapshot {
     pub chain: String,
     pub chain_id: u64,
     pub explorer_url: String,
+    pub native_token_symbol: String,
     pub status: String,
     pub status_detail: String,
     pub uptime_secs: u64,
@@ -192,6 +195,10 @@ pub struct DashboardSnapshot {
     pub simulate_hf_threshold: f64,
     pub min_profit_usd: f64,
     pub reserve_count: usize,
+    pub crawler_enabled: bool,
+    pub oldest_crawled_block: u64,
+    pub crawler_target_block: u64,
+    pub crawler_progress_pct: f64,
     pub summary: TierSummary,
     pub top_risky_positions: Vec<RiskyPositionView>,
     pub dry_run_stats: DryRunStats,
@@ -204,6 +211,7 @@ impl DashboardSnapshot {
             chain: config.chain.name().to_string(),
             chain_id: config.chain.chain_id(),
             explorer_url: config.chain.explorer_url().to_string(),
+            native_token_symbol: config.chain.native_token_symbol().to_string(),
             status: "INITIALIZING".to_string(),
             status_detail: detail.into(),
             uptime_secs: 0,
@@ -216,6 +224,10 @@ impl DashboardSnapshot {
             simulate_hf_threshold: config.simulate_hf_threshold,
             min_profit_usd: config.min_profit_usd,
             reserve_count: 0,
+            crawler_enabled: config.crawler_enabled,
+            oldest_crawled_block: 0,
+            crawler_target_block: 0,
+            crawler_progress_pct: 0.0,
             summary: TierSummary {
                 total_tracked: 0,
                 hot: 0,
@@ -241,6 +253,11 @@ pub struct BotState {
     pub eth_price_usd: f64,
     pub last_block_received_at: Instant,
     pub last_synced_block: u64,
+    pub oldest_crawled_block: u64,
+    pub crawler_target_block: u64,
+    pub crawler_chunk_size: u64,
+    pub crawler_chunks_done: u64,
+    pub crawler_backoff_until: Option<Instant>,
     pub cache_dirty: bool,
     pub dry_run_stats: DryRunStats,
     pub recent_simulations: Vec<DryRunHistoryEntry>,
@@ -259,6 +276,11 @@ impl BotState {
             eth_price_usd: 0.0,
             last_block_received_at: Instant::now(),
             last_synced_block: 0,
+            oldest_crawled_block: 0,
+            crawler_target_block: 0,
+            crawler_chunk_size: 500,
+            crawler_chunks_done: 0,
+            crawler_backoff_until: None,
             cache_dirty: false,
             dry_run_stats: DryRunStats::default(),
             recent_simulations: Vec::new(),
@@ -299,6 +321,7 @@ impl BotState {
                 let cache: BorrowersDiskCache = serde_json::from_str(&content)
                     .with_context(|| format!("Failed to parse borrowers cache {}", path.display()))?;
                 self.last_synced_block = cache.last_synced_block;
+                self.oldest_crawled_block = cache.oldest_crawled_block;
                 for addr in cache.addresses {
                     if self.register_borrower(addr, false) {
                         loaded_count += 1;
@@ -308,6 +331,7 @@ impl BotState {
                     path = %path.display(),
                     loaded_addresses = loaded_count,
                     last_synced_block = self.last_synced_block,
+                    oldest_crawled_block = self.oldest_crawled_block,
                     "Loaded existing borrowers cache from disk"
                 );
             } else {
@@ -345,6 +369,7 @@ impl BotState {
         let last_synced_block = self.last_synced_block.max(self.latest_block_number);
         let payload = BorrowersDiskCache {
             last_synced_block,
+            oldest_crawled_block: self.oldest_crawled_block,
             addresses,
         };
 
@@ -514,10 +539,23 @@ impl BotState {
             })
             .collect();
 
+        let crawler_progress_pct = if self.latest_block_number == 0 || self.oldest_crawled_block == 0 {
+            0.0
+        } else {
+            let total_span = self.latest_block_number.saturating_sub(self.crawler_target_block);
+            if total_span == 0 || self.oldest_crawled_block <= self.crawler_target_block {
+                100.0
+            } else {
+                let covered = self.latest_block_number.saturating_sub(self.oldest_crawled_block);
+                ((covered as f64 / total_span as f64) * 100.0).clamp(0.0, 100.0)
+            }
+        };
+
         DashboardSnapshot {
             chain: config.chain.name().to_string(),
             chain_id: config.chain.chain_id(),
             explorer_url: config.chain.explorer_url().to_string(),
+            native_token_symbol: config.chain.native_token_symbol().to_string(),
             status,
             status_detail,
             uptime_secs: started_at.elapsed().as_secs(),
@@ -530,6 +568,10 @@ impl BotState {
             simulate_hf_threshold: config.simulate_hf_threshold,
             min_profit_usd: config.min_profit_usd,
             reserve_count: self.reserves.len(),
+            crawler_enabled: config.crawler_enabled,
+            oldest_crawled_block: self.oldest_crawled_block,
+            crawler_target_block: self.crawler_target_block,
+            crawler_progress_pct,
             summary,
             top_risky_positions,
             dry_run_stats: self.dry_run_stats.clone(),
@@ -688,6 +730,7 @@ mod tests {
 
         let mut state1 = BotState::new(U256::from(100_000_000u64));
         state1.latest_block_number = 285_000_123;
+        state1.oldest_crawled_block = 284_950_000;
         state1.register_borrower(a1, false);
         state1.register_borrower(a2, false);
         state1.save_borrowers_cache(&path).unwrap();
@@ -697,6 +740,7 @@ mod tests {
         let loaded = state2.load_borrowers_cache(&path, &[]).unwrap();
         assert_eq!(loaded, 2);
         assert_eq!(state2.last_synced_block, 285_000_123);
+        assert_eq!(state2.oldest_crawled_block, 284_950_000);
         assert!(state2.borrowers.contains_key(&a1));
         assert!(state2.borrowers.contains_key(&a2));
 
@@ -721,6 +765,9 @@ mod tests {
             backfill_blocks: 5000,
             log_chunk_size: 500,
             backfill_delay_ms: 50,
+            crawler_enabled: true,
+            crawler_interval_ms: 1500,
+            crawler_max_depth_blocks: 2_500_000,
             multicall_batch_size: 150,
             hot_scan_interval_ms: 1000,
             warm_scan_interval_secs: 30,
@@ -738,6 +785,7 @@ mod tests {
             borrowers_cache_path: std::path::PathBuf::from("data/borrowers.json"),
             dry_run_history_path: std::path::PathBuf::from("data/dry_run_history.json"),
             dashboard_bind: "0.0.0.0:18080".to_string(),
+            dashboard_peers: Vec::new(),
             watch_addresses: Vec::new(),
             log_format: LogFormat::Pretty,
         };

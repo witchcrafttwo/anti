@@ -1,7 +1,11 @@
-use std::{collections::HashMap, str::FromStr, time::Duration};
+use std::{
+    collections::HashMap,
+    str::FromStr,
+    time::{Duration, Instant},
+};
 
 use alloy::{
-    primitives::{Address, Bytes, U256},
+    primitives::{Address, Bytes, B256, U256},
     providers::{DynProvider, Provider},
     rpc::types::{Filter, Log},
     sol_types::{SolCall, SolEvent},
@@ -243,6 +247,7 @@ struct BorrowsData {
 
 #[derive(Debug, Deserialize)]
 struct SubgraphBorrowNode {
+    timestamp: String,
     user: SubgraphIdNode,
 }
 
@@ -251,7 +256,10 @@ struct SubgraphIdNode {
     id: String,
 }
 
-/// Seeds active borrower addresses from an optional Aave V3 Subgraph GraphQL endpoint.
+const SUBGRAPH_PAGE_SIZE: usize = 1_000;
+
+/// Seeds active borrower addresses from an optional Aave V3 Subgraph GraphQL endpoint
+/// using cursor-based pagination (batches of 1,000 up to `SUBGRAPH_MAX_USERS`).
 pub async fn seed_borrowers_from_subgraph(
     config: &BotConfig,
     state: &mut BotState,
@@ -265,63 +273,144 @@ pub async fn seed_borrowers_from_subgraph(
         .build()
         .context("Failed to initialize HTTP client for Subgraph query")?;
 
-    let limit = config.subgraph_max_users.max(1);
-    let users_query = format!(
-        "{{ users(first: {limit}, orderBy: id, orderDirection: asc, where: {{ borrowedReservesCount_gt: 0 }}) {{ id }} }}"
-    );
+    let max_users = config.subgraph_max_users.max(1);
+    let mut total_fetched = 0usize;
+    let mut total_seeded = 0usize;
+    let mut page = 0usize;
+    let mut last_id: Option<String> = None;
+    let mut users_query_failed = false;
 
-    let mut seeded = 0usize;
-    match post_subgraph_query::<UsersData>(&client, subgraph_url, &users_query).await {
-        Ok(data) => {
-            for node in data.users {
-                if let Ok(addr) = Address::from_str(node.id.trim()) {
-                    if state.register_borrower(addr, false) {
-                        seeded += 1;
+    while total_fetched < max_users {
+        page += 1;
+        let page_limit = (max_users - total_fetched).min(SUBGRAPH_PAGE_SIZE);
+        let where_clause = match &last_id {
+            None => "{ borrowedReservesCount_gt: 0 }".to_string(),
+            Some(cursor_id) => {
+                let escaped = cursor_id.replace('"', "");
+                format!("{{ borrowedReservesCount_gt: 0, id_gt: \"{escaped}\" }}")
+            }
+        };
+        let users_query = format!(
+            "{{ users(first: {page_limit}, orderBy: id, orderDirection: asc, where: {where_clause}) {{ id }} }}"
+        );
+
+        match post_subgraph_query::<UsersData>(&client, subgraph_url, &users_query).await {
+            Ok(data) => {
+                let received = data.users.len();
+                if received == 0 {
+                    break;
+                }
+                last_id = data.users.last().map(|u| u.id.clone());
+                total_fetched += received;
+
+                let mut page_added = 0usize;
+                for node in data.users {
+                    if let Ok(addr) = Address::from_str(node.id.trim()) {
+                        if state.register_borrower(addr, false) {
+                            total_seeded += 1;
+                            page_added += 1;
+                        }
                     }
                 }
-            }
-            if seeded > 0 {
+
                 info!(
-                    seeded,
+                    page,
+                    page_users = received,
+                    page_added,
+                    total_seeded,
                     total_tracked = state.borrowers.len(),
-                    subgraph = ?config.redacted_subgraph_url(),
-                    "Seeded active borrowers from Aave V3 Subgraph (users query)"
+                    "Subgraph active borrowers page loaded"
                 );
-                return Ok(seeded);
-            }
-            warn!(
-                subgraph = ?config.redacted_subgraph_url(),
-                "Subgraph users query returned 0 active borrowers; trying borrows fallback query"
-            );
-        }
-        Err(err) => {
-            warn!(
-                subgraph = ?config.redacted_subgraph_url(),
-                error = %err,
-                "Subgraph users query failed; trying borrows fallback query"
-            );
-        }
-    }
 
-    let borrows_query = format!(
-        "{{ borrows(first: {limit}, orderBy: timestamp, orderDirection: desc) {{ user {{ id }} }} }}"
-    );
-    let data = post_subgraph_query::<BorrowsData>(&client, subgraph_url, &borrows_query).await?;
-    for node in data.borrows {
-        if let Ok(addr) = Address::from_str(node.user.id.trim()) {
-            if state.register_borrower(addr, false) {
-                seeded += 1;
+                if received < page_limit {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+            Err(err) => {
+                warn!(
+                    page,
+                    subgraph = ?config.redacted_subgraph_url(),
+                    error = %err,
+                    "Subgraph users pagination query failed"
+                );
+                if page == 1 {
+                    users_query_failed = true;
+                }
+                break;
             }
         }
     }
 
-    info!(
-        seeded,
-        total_tracked = state.borrowers.len(),
-        subgraph = ?config.redacted_subgraph_url(),
-        "Seeded candidate borrowers from Aave V3 Subgraph (borrows query)"
-    );
-    Ok(seeded)
+    if total_fetched > 0 {
+        info!(
+            total_fetched,
+            total_seeded,
+            total_tracked = state.borrowers.len(),
+            subgraph = ?config.redacted_subgraph_url(),
+            "Completed Subgraph borrower seeding (users query)"
+        );
+        return Ok(total_seeded);
+    }
+
+    if !users_query_failed {
+        warn!(
+            subgraph = ?config.redacted_subgraph_url(),
+            "Subgraph users query returned 0 active borrowers; trying borrows fallback pagination"
+        );
+    }
+
+    // Fallback: paginate recent `borrows` events descending by timestamp
+    let mut borrows_fetched = 0usize;
+    let mut borrows_page = 0usize;
+    let mut last_ts: Option<String> = None;
+
+    while borrows_fetched < max_users {
+        borrows_page += 1;
+        let page_limit = (max_users - borrows_fetched).min(SUBGRAPH_PAGE_SIZE);
+        let where_clause = match &last_ts {
+            None => String::new(),
+            Some(ts) => {
+                let sanitized: String = ts.chars().filter(|c| c.is_ascii_digit()).collect();
+                format!(", where: {{ timestamp_lt: \"{sanitized}\" }}")
+            }
+        };
+        let borrows_query = format!(
+            "{{ borrows(first: {page_limit}, orderBy: timestamp, orderDirection: desc{where_clause}) {{ timestamp user {{ id }} }} }}"
+        );
+
+        let data = post_subgraph_query::<BorrowsData>(&client, subgraph_url, &borrows_query).await?;
+        let received = data.borrows.len();
+        if received == 0 {
+            break;
+        }
+        let next_ts = data.borrows.last().map(|b| b.timestamp.clone());
+        borrows_fetched += received;
+
+        for node in data.borrows {
+            if let Ok(addr) = Address::from_str(node.user.id.trim()) {
+                if state.register_borrower(addr, false) {
+                    total_seeded += 1;
+                }
+            }
+        }
+
+        info!(
+            page = borrows_page,
+            page_borrows = received,
+            total_seeded,
+            total_tracked = state.borrowers.len(),
+            "Subgraph borrows fallback page loaded"
+        );
+
+        if received < page_limit || next_ts == last_ts {
+            break;
+        }
+        last_ts = next_ts;
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+
+    Ok(total_seeded)
 }
 
 async fn post_subgraph_query<T: serde::de::DeserializeOwned>(
@@ -379,8 +468,14 @@ pub async fn backfill_borrowers(
     }
     state.latest_block_number = head_block;
 
+    state.crawler_target_block = head_block.saturating_sub(config.crawler_max_depth_blocks);
+    state.crawler_chunk_size = config.log_chunk_size.max(1);
+
     if config.backfill_blocks == 0 {
         state.last_synced_block = head_block;
+        if state.oldest_crawled_block == 0 {
+            state.oldest_crawled_block = head_block;
+        }
         return Ok(0);
     }
 
@@ -400,6 +495,9 @@ pub async fn backfill_borrowers(
     };
 
     if start_block >= head_block {
+        if state.oldest_crawled_block == 0 {
+            state.oldest_crawled_block = start_block;
+        }
         return Ok(0);
     }
 
@@ -413,14 +511,6 @@ pub async fn backfill_borrowers(
         "Backfilling recent Aave V3 Pool events (Borrow/Repay/Withdraw/Supply/LiquidationCall)..."
     );
 
-    let event_sigs = vec![
-        IPool::Borrow::SIGNATURE_HASH,
-        IPool::Repay::SIGNATURE_HASH,
-        IPool::Withdraw::SIGNATURE_HASH,
-        IPool::Supply::SIGNATURE_HASH,
-        IPool::LiquidationCall::SIGNATURE_HASH,
-    ];
-
     let mut discovered = 0usize;
     let mut total_logs = 0usize;
     let mut succeeded_chunks = 0usize;
@@ -430,38 +520,13 @@ pub async fn backfill_borrowers(
 
     while end_cursor >= start_block {
         let from_block = end_cursor.saturating_sub(chunk_size - 1).max(start_block);
-        let filter = Filter::new()
-            .address(contracts.pool)
-            .event_signature(event_sigs.clone())
-            .from_block(from_block)
-            .to_block(end_cursor);
 
-        match provider.get_logs(&filter).await {
+        match fetch_pool_logs_range(provider, contracts.pool, from_block, end_cursor).await {
             Ok(logs) => {
                 rate_limit_retries = 0;
                 succeeded_chunks += 1;
                 total_logs += logs.len();
-
-                for log in &logs {
-                    match extract_pool_log_users(log) {
-                        Ok(addrs) => {
-                            for addr in addrs {
-                                if state.register_borrower(addr, false) {
-                                    discovered += 1;
-                                }
-                            }
-                        }
-                        Err(err) => {
-                            warn!(
-                                block = ?log.block_number,
-                                tx = ?log.transaction_hash,
-                                topic0 = ?log.topic0(),
-                                error = %err,
-                                "Failed to decode Aave Pool log during backfill"
-                            );
-                        }
-                    }
-                }
+                discovered += register_logs_into_state(&logs, state, "backfill");
 
                 if succeeded_chunks % 10 == 0 {
                     info!(
@@ -528,8 +593,12 @@ pub async fn backfill_borrowers(
         }
     }
 
+    state.crawler_chunk_size = chunk_size.max(1);
     if succeeded_chunks > 0 {
         state.last_synced_block = head_block;
+        if state.oldest_crawled_block == 0 || start_block < state.oldest_crawled_block {
+            state.oldest_crawled_block = start_block;
+        }
     } else {
         warn!(
             failed_chunks,
@@ -543,10 +612,193 @@ pub async fn backfill_borrowers(
         total_logs,
         succeeded_chunks,
         failed_chunks,
+        oldest_crawled_block = state.oldest_crawled_block,
+        crawler_target_block = state.crawler_target_block,
         "Borrower backfill completed"
     );
 
     Ok(discovered)
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct CrawlStepPlan {
+    pub from_block: u64,
+    pub to_block: u64,
+    pub chunk_size: u64,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct CrawlStepOutcome {
+    pub newly_discovered: usize,
+    pub completed: bool,
+    pub should_save_cache: bool,
+}
+
+/// Plans the next historical block chunk to crawl backwards without holding any I/O.
+pub fn plan_next_crawl_step(state: &BotState, config: &BotConfig) -> Option<CrawlStepPlan> {
+    if !config.crawler_enabled
+        || state.oldest_crawled_block == 0
+        || state.oldest_crawled_block <= state.crawler_target_block
+    {
+        return None;
+    }
+
+    if state
+        .crawler_backoff_until
+        .is_some_and(|until| Instant::now() < until)
+    {
+        return None;
+    }
+
+    let to_block = state.oldest_crawled_block.saturating_sub(1);
+    if to_block < state.crawler_target_block {
+        return None;
+    }
+
+    let chunk_size = state.crawler_chunk_size.max(1);
+    let from_block = to_block
+        .saturating_sub(chunk_size - 1)
+        .max(state.crawler_target_block);
+
+    Some(CrawlStepPlan {
+        from_block,
+        to_block,
+        chunk_size,
+    })
+}
+
+/// Fetches Pool logs for a bounded block range (safe to call outside `Mutex<BotState>`).
+pub async fn fetch_pool_logs_range(
+    provider: &DynProvider,
+    pool: Address,
+    from_block: u64,
+    to_block: u64,
+) -> Result<Vec<Log>> {
+    let filter = Filter::new()
+        .address(pool)
+        .event_signature(pool_event_signatures())
+        .from_block(from_block)
+        .to_block(to_block);
+    provider
+        .get_logs(&filter)
+        .await
+        .context("eth_getLogs call failed")
+}
+
+/// Applies the result of a single background historical crawl chunk to `BotState`.
+pub fn apply_crawl_step_result(
+    state: &mut BotState,
+    plan: CrawlStepPlan,
+    result: Result<Vec<Log>>,
+) -> CrawlStepOutcome {
+    match result {
+        Ok(logs) => {
+            state.crawler_backoff_until = None;
+            let logs_count = logs.len();
+            let newly_discovered = register_logs_into_state(&logs, state, "crawler");
+            state.oldest_crawled_block = plan.from_block;
+            state.crawler_chunks_done += 1;
+
+            let completed = state.oldest_crawled_block <= state.crawler_target_block;
+            let should_save_cache =
+                newly_discovered > 0 || state.crawler_chunks_done % 20 == 0 || completed;
+
+            if completed {
+                info!(
+                    oldest_crawled_block = state.oldest_crawled_block,
+                    target_block = state.crawler_target_block,
+                    total_tracked = state.borrowers.len(),
+                    "Background historical crawler reached target depth (100%)"
+                );
+            } else if state.crawler_chunks_done % 20 == 0 || newly_discovered > 0 {
+                info!(
+                    from_block = plan.from_block,
+                    to_block = plan.to_block,
+                    logs_count,
+                    newly_discovered,
+                    total_tracked = state.borrowers.len(),
+                    remaining_blocks = state
+                        .oldest_crawled_block
+                        .saturating_sub(state.crawler_target_block),
+                    "Background historical crawler progress"
+                );
+            }
+
+            CrawlStepOutcome {
+                newly_discovered,
+                completed,
+                should_save_cache,
+            }
+        }
+        Err(err) => {
+            let err_str = err.to_string();
+            warn!(
+                from_block = plan.from_block,
+                to_block = plan.to_block,
+                chunk_size = plan.chunk_size,
+                error = %err_str,
+                "Background historical crawler eth_getLogs failed"
+            );
+
+            if is_rate_limit_error(&err_str) {
+                state.crawler_backoff_until = Some(Instant::now() + Duration::from_secs(5));
+                warn!("Rate limit on background crawler; pausing crawler for 5s");
+            } else if plan.chunk_size > 1 {
+                let next_chunk = (plan.chunk_size / 2).max(1);
+                state.crawler_chunk_size = next_chunk;
+                warn!(
+                    old_chunk = plan.chunk_size,
+                    new_chunk = next_chunk,
+                    "Shrinking background crawler chunk size"
+                );
+            } else {
+                // Skip problematic single block after chunk_size reached 1
+                state.oldest_crawled_block = plan.from_block;
+            }
+
+            CrawlStepOutcome {
+                newly_discovered: 0,
+                completed: state.oldest_crawled_block <= state.crawler_target_block,
+                should_save_cache: false,
+            }
+        }
+    }
+}
+
+fn register_logs_into_state(logs: &[Log], state: &mut BotState, source: &str) -> usize {
+    let mut newly_discovered = 0usize;
+    for log in logs {
+        match extract_pool_log_users(log) {
+            Ok(addrs) => {
+                for addr in addrs {
+                    if state.register_borrower(addr, false) {
+                        newly_discovered += 1;
+                    }
+                }
+            }
+            Err(err) => {
+                warn!(
+                    source,
+                    block = ?log.block_number,
+                    tx = ?log.transaction_hash,
+                    topic0 = ?log.topic0(),
+                    error = %err,
+                    "Failed to decode Aave Pool log"
+                );
+            }
+        }
+    }
+    newly_discovered
+}
+
+fn pool_event_signatures() -> Vec<B256> {
+    vec![
+        IPool::Borrow::SIGNATURE_HASH,
+        IPool::Repay::SIGNATURE_HASH,
+        IPool::Withdraw::SIGNATURE_HASH,
+        IPool::Supply::SIGNATURE_HASH,
+        IPool::LiquidationCall::SIGNATURE_HASH,
+    ]
 }
 
 fn is_rate_limit_error(err_msg: &str) -> bool {
@@ -589,13 +841,9 @@ fn extract_pool_log_users(log: &Log) -> Result<Vec<Address>> {
 
 /// Builds the real-time WebSocket filter for Aave V3 Pool events affecting borrower HF.
 pub fn build_pool_event_filter(pool: Address) -> Filter {
-    Filter::new().address(pool).event_signature(vec![
-        IPool::Borrow::SIGNATURE_HASH,
-        IPool::Repay::SIGNATURE_HASH,
-        IPool::Withdraw::SIGNATURE_HASH,
-        IPool::Supply::SIGNATURE_HASH,
-        IPool::LiquidationCall::SIGNATURE_HASH,
-    ])
+    Filter::new()
+        .address(pool)
+        .event_signature(pool_event_signatures())
 }
 
 /// Processes a single incoming Aave V3 Pool log and updates borrower tracking state.

@@ -1,16 +1,16 @@
-# Secrets & local environment overrides (NEVER commit .env)
+# Secrets & local environment overrides (NEVER commit .env or .env.<chain>)
 .env
 .env.*
-!.env.example
+!.env*.example
 
 # Rust build artifacts
 /target/
 **/*.rs.bk
 
-# Runtime data & logs
-/data/*.json
-/data/*.tmp
-/data/*.db
+# Runtime data & logs (root and per-chain subdirectories)
+/data/**/*.json
+/data/**/*.tmp
+/data/**/*.db
 !/data/.gitkeep
 *.log
 

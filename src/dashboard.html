@@ -3,7 +3,7 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>Aave V3 Liquidation Bot - 管理ダッシュボード (Phase 1 Dry-Run)</title>
+  <title>Aave V3 Liquidation Bot - 統合管理ダッシュボード (Phase 1 Dry-Run)</title>
   <style>
     :root {
       --bg: #0b101b;
@@ -15,7 +15,7 @@
       --green: #10b981;
       --green-bg: rgba(16, 185, 129, 0.14);
       --blue: #3b82f6;
-      --blue-bg: rgba(59, 130, 246, 0.14);
+      --blue-bg: rgba(59, 130, 246, 0.16);
       --yellow: #f59e0b;
       --yellow-bg: rgba(245, 158, 11, 0.14);
       --orange: #f97316;
@@ -36,10 +36,7 @@
       line-height: 1.5;
     }
 
-    .container {
-      max-width: 1360px;
-      margin: 0 auto;
-    }
+    .container { max-width: 1380px; margin: 0 auto; }
 
     header {
       display: flex;
@@ -51,22 +48,11 @@
       background: var(--surface);
       border: 1px solid var(--border);
       border-radius: 12px;
-      margin-bottom: 18px;
+      margin-bottom: 14px;
     }
 
-    .title-group {
-      display: flex;
-      flex-wrap: wrap;
-      align-items: center;
-      gap: 10px;
-    }
-
-    h1 {
-      margin: 0;
-      font-size: 1.2rem;
-      font-weight: 700;
-      letter-spacing: 0.01em;
-    }
+    .title-group { display: flex; flex-wrap: wrap; align-items: center; gap: 10px; }
+    h1 { margin: 0; font-size: 1.2rem; font-weight: 700; }
 
     .badge {
       display: inline-flex;
@@ -78,7 +64,6 @@
       font-weight: 600;
       border: 1px solid transparent;
     }
-
     .badge-chain { background: var(--blue-bg); color: #93c5fd; border-color: rgba(59, 130, 246, 0.35); }
     .badge-dryrun { background: var(--purple-bg); color: #c4b5fd; border-color: rgba(139, 92, 246, 0.35); }
     .badge-healthy { background: var(--green-bg); color: #6ee7b7; border-color: rgba(16, 185, 129, 0.35); }
@@ -86,12 +71,7 @@
     .badge-init { background: var(--blue-bg); color: #93c5fd; border-color: rgba(59, 130, 246, 0.35); }
     .badge-reconnecting { background: var(--orange-bg); color: #fdba74; border-color: rgba(249, 115, 22, 0.4); }
 
-    .dot {
-      width: 8px;
-      height: 8px;
-      border-radius: 50%;
-      background: currentColor;
-    }
+    .dot { width: 8px; height: 8px; border-radius: 50%; background: currentColor; }
 
     .controls {
       display: flex;
@@ -102,13 +82,7 @@
       color: var(--muted);
     }
 
-    label.toggle {
-      display: inline-flex;
-      align-items: center;
-      gap: 6px;
-      cursor: pointer;
-      user-select: none;
-    }
+    label.toggle { display: inline-flex; align-items: center; gap: 6px; cursor: pointer; user-select: none; }
 
     button.btn {
       background: var(--blue);
@@ -119,10 +93,51 @@
       font-size: 0.84rem;
       font-weight: 600;
       cursor: pointer;
-      transition: opacity 0.15s ease;
     }
     button.btn:hover { opacity: 0.9; }
     button.btn:disabled { opacity: 0.55; cursor: wait; }
+
+    .tab-bar {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 8px;
+      margin-bottom: 16px;
+    }
+
+    .tab-btn {
+      display: inline-flex;
+      align-items: center;
+      gap: 8px;
+      background: var(--surface);
+      color: var(--muted);
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      padding: 8px 14px;
+      font-size: 0.85rem;
+      font-weight: 600;
+      cursor: pointer;
+      transition: all 0.15s ease;
+    }
+    .tab-btn:hover { color: var(--text); border-color: #3a4f7c; }
+    .tab-btn.active {
+      background: var(--blue-bg);
+      color: #dbeafe;
+      border-color: rgba(59, 130, 246, 0.6);
+    }
+    .tab-count {
+      background: rgba(255, 255, 255, 0.08);
+      padding: 1px 7px;
+      border-radius: 999px;
+      font-size: 0.74rem;
+      font-variant-numeric: tabular-nums;
+    }
+
+    .inactive-note {
+      margin-left: auto;
+      font-size: 0.78rem;
+      color: var(--muted);
+    }
 
     .status-banner {
       padding: 10px 16px;
@@ -148,12 +163,41 @@
       gap: 14px;
       margin-bottom: 18px;
     }
+    @media (max-width: 960px) { .grid-4 { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
+    @media (max-width: 560px) { .grid-4 { grid-template-columns: 1fr; } }
 
-    @media (max-width: 960px) {
-      .grid-4 { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+    .chain-cards {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(280px, 1fr));
+      gap: 14px;
+      margin-bottom: 18px;
     }
-    @media (max-width: 560px) {
-      .grid-4 { grid-template-columns: 1fr; }
+
+    .chain-card {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 12px;
+      padding: 15px 17px;
+      cursor: pointer;
+      transition: border-color 0.15s ease, transform 0.1s ease;
+    }
+    .chain-card:hover {
+      border-color: rgba(59, 130, 246, 0.6);
+      transform: translateY(-1px);
+    }
+
+    .chain-card-top {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      margin-bottom: 10px;
+    }
+
+    .chain-card-metrics {
+      display: grid;
+      grid-template-columns: repeat(2, minmax(0, 1fr));
+      gap: 8px 12px;
+      font-size: 0.82rem;
     }
 
     .card {
@@ -162,25 +206,9 @@
       border-radius: 12px;
       padding: 15px 18px;
     }
-
-    .card-label {
-      font-size: 0.78rem;
-      color: var(--muted);
-      margin-bottom: 6px;
-    }
-
-    .card-value {
-      font-size: 1.45rem;
-      font-weight: 700;
-      font-variant-numeric: tabular-nums;
-    }
-
-    .card-sub {
-      margin-top: 5px;
-      font-size: 0.78rem;
-      color: var(--muted);
-      font-variant-numeric: tabular-nums;
-    }
+    .card-label { font-size: 0.78rem; color: var(--muted); margin-bottom: 6px; }
+    .card-value { font-size: 1.45rem; font-weight: 700; font-variant-numeric: tabular-nums; }
+    .card-sub { margin-top: 5px; font-size: 0.78rem; color: var(--muted); font-variant-numeric: tabular-nums; }
 
     .section {
       background: var(--surface);
@@ -189,7 +217,6 @@
       padding: 18px;
       margin-bottom: 18px;
     }
-
     .section-header {
       display: flex;
       flex-wrap: wrap;
@@ -198,22 +225,14 @@
       gap: 10px;
       margin-bottom: 14px;
     }
-
-    .section-title {
-      margin: 0;
-      font-size: 1rem;
-      font-weight: 700;
-    }
+    .section-title { margin: 0; font-size: 1rem; font-weight: 700; }
 
     .tier-grid {
       display: grid;
       grid-template-columns: repeat(5, minmax(0, 1fr));
       gap: 12px;
     }
-
-    @media (max-width: 900px) {
-      .tier-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
-    }
+    @media (max-width: 900px) { .tier-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
 
     .tier-box {
       background: var(--surface-alt);
@@ -221,21 +240,16 @@
       border-radius: 10px;
       padding: 12px 14px;
     }
-
     .tier-name { font-size: 0.78rem; color: var(--muted); margin-bottom: 4px; }
     .tier-count { font-size: 1.35rem; font-weight: 700; font-variant-numeric: tabular-nums; }
 
-    .table-wrap {
-      overflow-x: auto;
-    }
-
+    .table-wrap { overflow-x: auto; }
     table {
       width: 100%;
       border-collapse: collapse;
       font-size: 0.84rem;
       font-variant-numeric: tabular-nums;
     }
-
     th {
       text-align: left;
       padding: 10px 10px;
@@ -244,26 +258,15 @@
       border-bottom: 1px solid var(--border);
       white-space: nowrap;
     }
-
     td {
       padding: 9px 10px;
       border-bottom: 1px solid rgba(37, 51, 82, 0.55);
       white-space: nowrap;
     }
+    tr:hover td { background: rgba(255, 255, 255, 0.02); }
 
-    tr:hover td {
-      background: rgba(255, 255, 255, 0.02);
-    }
-
-    .mono {
-      font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
-      font-size: 0.82rem;
-    }
-
-    a {
-      color: #7dd3fc;
-      text-decoration: none;
-    }
+    .mono { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 0.82rem; }
+    a { color: #7dd3fc; text-decoration: none; }
     a:hover { text-decoration: underline; }
 
     .pill {
@@ -280,18 +283,14 @@
     .pill-profit { background: var(--green-bg); color: #6ee7b7; }
     .pill-loss { background: var(--yellow-bg); color: #fcd34d; }
     .pill-rejected { background: rgba(142, 160, 192, 0.14); color: #94a3b8; }
+    .pill-chain { background: var(--blue-bg); color: #93c5fd; }
 
     .text-green { color: #34d399; }
     .text-red { color: #f87171; }
     .text-orange { color: #fb923c; }
     .text-muted { color: var(--muted); }
-
-    .empty-msg {
-      padding: 20px;
-      text-align: center;
-      color: var(--muted);
-      font-size: 0.86rem;
-    }
+    .empty-msg { padding: 20px; text-align: center; color: var(--muted); font-size: 0.86rem; }
+    .hidden { display: none; }
   </style>
 </head>
 <body>
@@ -310,17 +309,22 @@
           <input type="checkbox" id="autoRefresh" checked />
           <span>5秒自動更新 (<span id="countdownText">5</span>s)</span>
         </label>
-        <button class="btn" id="reloadBtn" onclick="fetchStatus(true)">今すぐ更新</button>
+        <button class="btn" id="reloadBtn" onclick="fetchOverview(true)">今すぐ更新</button>
       </div>
     </header>
 
+    <div id="tabBar" class="tab-bar"></div>
+
     <div id="statusBanner" class="status-banner">
       <div><strong>状態詳細:</strong> <span id="statusDetailText">データを取得しています...</span></div>
-      <div class="text-muted">シミュレーション閾値: HF ≤ <span id="thresholdText">-</span> / 最小利益: $<span id="minProfitText">-</span> / リザーブ数: <span id="reservesText">-</span></div>
+      <div id="bannerRightText" class="text-muted">-</div>
     </div>
 
-    <!-- 1. ステータス概要 -->
-    <div class="grid-4">
+    <!-- ALLモード用: 各チェーン稼働カード一覧 -->
+    <div id="allChainsSection" class="chain-cards hidden"></div>
+
+    <!-- 単一チェーンモード用: 1. ステータス概要 -->
+    <div id="singleStatusCards" class="grid-4">
       <div class="card">
         <div class="card-label">稼働状態 / ブロック遅延</div>
         <div class="card-value" id="cardStatus">-</div>
@@ -334,10 +338,10 @@
       <div class="card">
         <div class="card-label">ガス代 (Base Fee)</div>
         <div class="card-value" id="cardGasGwei">-</div>
-        <div class="card-sub">L2 ネットワーク基本手数料</div>
+        <div class="card-sub">ネットワーク基本手数料</div>
       </div>
       <div class="card">
-        <div class="card-label">ETH 価格 (Aave Oracle)</div>
+        <div class="card-label" id="cardNativePriceLabel">ETH 価格 (Aave Oracle)</div>
         <div class="card-value" id="cardEthPrice">-</div>
         <div class="card-sub">ガスコスト USD 換算基準</div>
       </div>
@@ -346,8 +350,11 @@
     <!-- 2. 監視サマリー -->
     <div class="section">
       <div class="section-header">
-        <h2 class="section-title">監視サマリー</h2>
-        <div class="text-muted">最小観測 HF: <strong id="lowestHfText" class="text-orange">-</strong></div>
+        <h2 class="section-title" id="summaryTitle">監視サマリー</h2>
+        <div class="text-muted">
+          <span id="crawlerStatusText" style="margin-right:16px;">過去探索: -</span>
+          最小観測 HF: <strong id="lowestHfText" class="text-orange">-</strong>
+        </div>
       </div>
       <div class="tier-grid">
         <div class="tier-box">
@@ -376,7 +383,7 @@
     <!-- 3. 危険ポジション一覧（HFが低い上位20件） -->
     <div class="section">
       <div class="section-header">
-        <h2 class="section-title">危険ポジション一覧（Health Factor が低い上位20件）</h2>
+        <h2 class="section-title" id="riskyTitle">危険ポジション一覧（Health Factor が低い上位20件）</h2>
         <span class="text-muted">HF &lt; 1.00 で清算対象</span>
       </div>
       <div class="table-wrap">
@@ -384,6 +391,7 @@
           <thead>
             <tr>
               <th>#</th>
+              <th class="col-chain hidden">チェーン</th>
               <th>借り手アドレス</th>
               <th>ティア</th>
               <th>Health Factor</th>
@@ -393,7 +401,7 @@
             </tr>
           </thead>
           <tbody id="riskyTbody">
-            <tr><td colspan="7" class="empty-msg">データを読み込み中...</td></tr>
+            <tr><td colspan="8" class="empty-msg">データを読み込み中...</td></tr>
           </tbody>
         </table>
       </div>
@@ -402,7 +410,7 @@
     <!-- 4. ドライラン履歴 & 累計予想利益 -->
     <div class="section">
       <div class="section-header">
-        <h2 class="section-title">ドライラン履歴 &amp; 予想利益（ガス代差し引き後）</h2>
+        <h2 class="section-title" id="historyTitle">ドライラン履歴 &amp; 予想利益（ガス代差し引き後）</h2>
         <span class="text-muted">※ 実取引は行わないシミュレーション結果</span>
       </div>
 
@@ -430,6 +438,7 @@
           <thead>
             <tr>
               <th>検知時刻</th>
+              <th class="col-chain hidden">チェーン</th>
               <th>Block</th>
               <th>借り手</th>
               <th>HF</th>
@@ -442,7 +451,7 @@
             </tr>
           </thead>
           <tbody id="historyTbody">
-            <tr><td colspan="10" class="empty-msg">まだドライラン履歴はありません。</td></tr>
+            <tr><td colspan="11" class="empty-msg">まだドライラン履歴はありません。</td></tr>
           </tbody>
         </table>
       </div>
@@ -452,6 +461,8 @@
   <script>
     let countdown = 5;
     let loading = false;
+    let selectedTab = null; // null until first response, then "ALL" or chain name
+    let latestOverview = null;
 
     function escapeHtml(str) {
       return String(str)
@@ -492,150 +503,305 @@
 
     function fmtUnix(ts) {
       if (!ts) return "-";
-      const d = new Date(ts * 1000);
-      return d.toLocaleString("ja-JP", { hour12: false });
+      return new Date(ts * 1000).toLocaleString("ja-JP", { hour12: false });
     }
 
-    function renderStatusBadge(status) {
+    function statusClass(status) {
+      if (status === "HEALTHY") return "badge-healthy";
+      if (status === "STALE") return "badge-stale";
+      if (status === "RECONNECTING") return "badge-reconnecting";
+      return "badge-init";
+    }
+
+    function statusLabel(status) {
+      if (status === "HEALTHY") return "正常稼働 (HEALTHY)";
+      if (status === "STALE") return "異常: ブロック遅延 (STALE)";
+      if (status === "RECONNECTING") return "再接続中 (RECONNECTING)";
+      return "初期化中 (INITIALIZING)";
+    }
+
+    function statusColorDot(status) {
+      if (status === "HEALTHY") return "#34d399";
+      if (status === "STALE") return "#f87171";
+      if (status === "RECONNECTING") return "#fb923c";
+      return "#60a5fa";
+    }
+
+    function selectTab(tab) {
+      selectedTab = tab;
+      if (latestOverview) renderOverview(latestOverview);
+    }
+
+    function setHealthHeader(status, detail) {
       const badge = document.getElementById("healthBadge");
       const text = document.getElementById("healthText");
       const banner = document.getElementById("statusBanner");
-      badge.className = "badge";
-      banner.className = "status-banner";
-
-      if (status === "HEALTHY") {
-        badge.classList.add("badge-healthy");
-        text.textContent = "正常稼働 (HEALTHY)";
-      } else if (status === "STALE") {
-        badge.classList.add("badge-stale");
-        banner.classList.add("alert-stale");
-        text.textContent = "異常: ブロック遅延 (STALE)";
-      } else if (status === "RECONNECTING") {
-        badge.classList.add("badge-reconnecting");
-        text.textContent = "再接続中 (RECONNECTING)";
-      } else {
-        badge.classList.add("badge-init");
-        text.textContent = "初期化中 (INITIALIZING)";
-      }
+      badge.className = "badge " + statusClass(status);
+      text.textContent = statusLabel(status);
+      banner.className = status === "STALE" ? "status-banner alert-stale" : "status-banner";
+      document.getElementById("statusDetailText").textContent = detail || "-";
     }
 
-    function renderDashboard(data) {
-      document.getElementById("chainBadge").textContent = `${data.chain.toUpperCase()} (${data.chain_id})`;
-      renderStatusBadge(data.status);
+    function renderTabBar(overview) {
+      const bar = document.getElementById("tabBar");
+      const chains = overview.chains || [];
+      const agg = overview.aggregate || {};
+      let html = `
+        <button class="tab-btn ${selectedTab === "ALL" ? "active" : ""}" onclick="selectTab('ALL')">
+          <span>全チェーン統合</span>
+          <span class="tab-count">${chains.length} chains / ${(agg.total_tracked ?? 0).toLocaleString("en-US")}</span>
+        </button>
+      `;
 
-      document.getElementById("uptimeText").textContent = fmtDuration(data.uptime_secs);
-      document.getElementById("lastUpdatedText").textContent = new Date().toLocaleTimeString("ja-JP", { hour12: false });
-      document.getElementById("statusDetailText").textContent = data.status_detail || "-";
-      document.getElementById("thresholdText").textContent = Number(data.simulate_hf_threshold).toFixed(2);
-      document.getElementById("minProfitText").textContent = Number(data.min_profit_usd).toFixed(2);
-      document.getElementById("reservesText").textContent = data.reserve_count;
-
-      const statusEl = document.getElementById("cardStatus");
-      statusEl.textContent = data.status;
-      statusEl.className = "card-value " + (data.status === "HEALTHY" ? "text-green" : data.status === "STALE" ? "text-red" : "text-orange");
-      document.getElementById("cardBlockAge").textContent =
-        `最終ブロック更新: ${data.last_block_age_secs}秒前 (異常閾値: ${data.stale_block_timeout_secs}秒)`;
-
-      document.getElementById("cardBlockNumber").textContent =
-        data.latest_block_number > 0 ? data.latest_block_number.toLocaleString("en-US") : "-";
-      document.getElementById("cardBlockLink").innerHTML = data.latest_block_number > 0
-        ? `<a href="${escapeHtml(data.explorer_url)}/block/${data.latest_block_number}" target="_blank" rel="noopener">Explorer で確認 ↗</a>`
-        : "ブロック待機中";
-
-      document.getElementById("cardGasGwei").textContent = `${Number(data.base_fee_gwei).toFixed(4)} gwei`;
-      document.getElementById("cardEthPrice").textContent =
-        data.eth_price_usd > 0 ? fmtUsd(data.eth_price_usd) : "-";
-
-      // Summary
-      const s = data.summary || {};
-      document.getElementById("tierTotal").textContent = (s.total_tracked ?? 0).toLocaleString("en-US");
-      document.getElementById("tierHot").textContent = (s.hot ?? 0).toLocaleString("en-US");
-      document.getElementById("tierWarm").textContent = (s.warm ?? 0).toLocaleString("en-US");
-      document.getElementById("tierCold").textContent = (s.cold ?? 0).toLocaleString("en-US");
-      document.getElementById("tierUnknown").textContent = (s.unknown ?? 0).toLocaleString("en-US");
-      document.getElementById("lowestHfText").textContent =
-        s.lowest_hf !== null && s.lowest_hf !== undefined ? Number(s.lowest_hf).toFixed(4) : "N/A";
-
-      // Top 20 risky positions
-      const riskyTbody = document.getElementById("riskyTbody");
-      const positions = data.top_risky_positions || [];
-      if (positions.length === 0) {
-        riskyTbody.innerHTML = '<tr><td colspan="7" class="empty-msg">現在、監視中のアクティブ借り手ポジションはありません。</td></tr>';
-      } else {
-        riskyTbody.innerHTML = positions.map(p => {
-          const tierClass = p.tier === "HOT" ? "pill-hot" : p.tier === "WARM" ? "pill-warm" : p.tier === "COLD" ? "pill-cold" : "pill-unknown";
-          const hfClass = p.health_factor < 1.0 ? "text-red" : p.health_factor < 1.05 ? "text-orange" : "";
-          const age = p.last_checked_age_secs !== null && p.last_checked_age_secs !== undefined ? `${p.last_checked_age_secs}秒前` : "-";
-          return `
-            <tr>
-              <td>${p.rank}</td>
-              <td class="mono"><a href="${escapeHtml(data.explorer_url)}/address/${escapeHtml(p.address)}" target="_blank" rel="noopener" title="${escapeHtml(p.address)}">${escapeHtml(shortAddr(p.address))}</a></td>
-              <td><span class="pill ${tierClass}">${escapeHtml(p.tier)}</span></td>
-              <td class="mono ${hfClass}"><strong>${Number(p.health_factor).toFixed(4)}</strong></td>
-              <td>${fmtUsd(p.collateral_usd)}</td>
-              <td>${fmtUsd(p.debt_usd)}</td>
-              <td class="text-muted">${age}</td>
-            </tr>
-          `;
-        }).join("");
+      for (const c of chains) {
+        const activeCls = selectedTab === c.chain ? "active" : "";
+        const dotColor = statusColorDot(c.status);
+        html += `
+          <button class="tab-btn ${activeCls}" onclick="selectTab('${escapeHtml(c.chain)}')">
+            <span class="dot" style="background:${dotColor};"></span>
+            <span>${escapeHtml(c.chain.toUpperCase())}</span>
+            <span class="tab-count">${(c.summary?.total_tracked ?? 0).toLocaleString("en-US")}</span>
+          </button>
+        `;
       }
 
-      // Dry-run stats & history
-      const stats = data.dry_run_stats || {};
-      const cumProfit = Number(stats.cumulative_net_profit_usd || 0);
+      if (overview.inactive_peers && overview.inactive_peers.length > 0) {
+        html += `<span class="inactive-note">未起動チェーン: ${escapeHtml(overview.inactive_peers.join(", "))}</span>`;
+      }
+
+      bar.innerHTML = html;
+    }
+
+    function renderSummary(summary, lowestHf, cumProfit, profitableCount, liquidatableCount, totalSims) {
+      document.getElementById("tierTotal").textContent = (summary.total_tracked ?? 0).toLocaleString("en-US");
+      document.getElementById("tierHot").textContent = (summary.hot ?? 0).toLocaleString("en-US");
+      document.getElementById("tierWarm").textContent = (summary.warm ?? 0).toLocaleString("en-US");
+      document.getElementById("tierCold").textContent = (summary.cold ?? 0).toLocaleString("en-US");
+      document.getElementById("tierUnknown").textContent = (summary.unknown ?? 0).toLocaleString("en-US");
+      document.getElementById("lowestHfText").textContent =
+        lowestHf !== null && lowestHf !== undefined ? Number(lowestHf).toFixed(4) : "N/A";
+
       const cumEl = document.getElementById("cumNetProfit");
       cumEl.textContent = fmtUsd4(cumProfit);
       cumEl.className = "tier-count " + (cumProfit >= 0 ? "text-green" : "text-red");
-      document.getElementById("profitableCount").textContent = (stats.profitable_count ?? 0).toLocaleString("en-US");
-      document.getElementById("liquidatableCount").textContent = (stats.liquidatable_count ?? 0).toLocaleString("en-US");
-      document.getElementById("totalSimulations").textContent = (stats.total_simulations ?? 0).toLocaleString("en-US");
+      document.getElementById("profitableCount").textContent = (profitableCount ?? 0).toLocaleString("en-US");
+      document.getElementById("liquidatableCount").textContent = (liquidatableCount ?? 0).toLocaleString("en-US");
+      document.getElementById("totalSimulations").textContent = (totalSims ?? 0).toLocaleString("en-US");
+    }
 
-      const histTbody = document.getElementById("historyTbody");
-      const history = data.recent_simulations || [];
-      if (history.length === 0) {
-        histTbody.innerHTML = '<tr><td colspan="10" class="empty-msg">まだ清算候補（HF ≤ 閾値）のドライラン履歴はありません。</td></tr>';
-      } else {
-        histTbody.innerHTML = history.map(h => {
-          let resultBadge = '<span class="pill pill-rejected">AAVE 対象外</span>';
-          if (h.aave_checks_passed) {
-            resultBadge = h.is_profitable
-              ? '<span class="pill pill-profit">黒字チャンス</span>'
-              : '<span class="pill pill-loss">赤字見送り</span>';
-          }
-          const profitClass = h.net_profit_usd >= 0 ? "text-green" : "text-red";
+    function renderRiskyTable(positions, showChainCol, defaultExplorer) {
+      document.querySelectorAll(".col-chain").forEach(el => {
+        el.classList.toggle("hidden", !showChainCol);
+      });
+      const tbody = document.getElementById("riskyTbody");
+      if (!positions || positions.length === 0) {
+        tbody.innerHTML = `<tr><td colspan="${showChainCol ? 8 : 7}" class="empty-msg">現在、監視中のアクティブ借り手ポジションはありません。</td></tr>`;
+        return;
+      }
+      tbody.innerHTML = positions.map(p => {
+        const tierClass = p.tier === "HOT" ? "pill-hot" : p.tier === "WARM" ? "pill-warm" : p.tier === "COLD" ? "pill-cold" : "pill-unknown";
+        const hfClass = p.health_factor < 1.0 ? "text-red" : p.health_factor < 1.05 ? "text-orange" : "";
+        const age = p.last_checked_age_secs !== null && p.last_checked_age_secs !== undefined ? `${p.last_checked_age_secs}秒前` : "-";
+        const explorer = p.explorer_url || defaultExplorer;
+        const chainCell = showChainCol ? `<td><span class="pill pill-chain">${escapeHtml((p.chain || "").toUpperCase())}</span></td>` : "";
+        return `
+          <tr>
+            <td>${p.rank}</td>
+            ${chainCell}
+            <td class="mono"><a href="${escapeHtml(explorer)}/address/${escapeHtml(p.address)}" target="_blank" rel="noopener" title="${escapeHtml(p.address)}">${escapeHtml(shortAddr(p.address))}</a></td>
+            <td><span class="pill ${tierClass}">${escapeHtml(p.tier)}</span></td>
+            <td class="mono ${hfClass}"><strong>${Number(p.health_factor).toFixed(4)}</strong></td>
+            <td>${fmtUsd(p.collateral_usd)}</td>
+            <td>${fmtUsd(p.debt_usd)}</td>
+            <td class="text-muted">${age}</td>
+          </tr>
+        `;
+      }).join("");
+    }
+
+    function renderHistoryTable(history, showChainCol, defaultExplorer) {
+      const tbody = document.getElementById("historyTbody");
+      if (!history || history.length === 0) {
+        tbody.innerHTML = `<tr><td colspan="${showChainCol ? 11 : 10}" class="empty-msg">まだ清算候補（HF ≤ 閾値）のドライラン履歴はありません。</td></tr>`;
+        return;
+      }
+      tbody.innerHTML = history.map(h => {
+        let resultBadge = '<span class="pill pill-rejected">AAVE 対象外</span>';
+        if (h.aave_checks_passed) {
+          resultBadge = h.is_profitable
+            ? '<span class="pill pill-profit">黒字チャンス</span>'
+            : '<span class="pill pill-loss">赤字見送り</span>';
+        }
+        const profitClass = h.net_profit_usd >= 0 ? "text-green" : "text-red";
+        const explorer = h.explorer_url || defaultExplorer;
+        const chainCell = showChainCol ? `<td><span class="pill pill-chain">${escapeHtml((h.chain || "").toUpperCase())}</span></td>` : "";
+        return `
+          <tr>
+            <td class="text-muted">${escapeHtml(fmtUnix(h.timestamp_unix))}</td>
+            ${chainCell}
+            <td class="mono">${h.block_number}</td>
+            <td class="mono"><a href="${escapeHtml(explorer)}/address/${escapeHtml(h.borrower)}" target="_blank" rel="noopener" title="${escapeHtml(h.borrower)}">${escapeHtml(shortAddr(h.borrower))}</a></td>
+            <td class="mono">${Number(h.health_factor).toFixed(4)}</td>
+            <td>${escapeHtml(h.debt_symbol)} → ${escapeHtml(h.collateral_symbol)}</td>
+            <td>${fmtUsd(h.debt_to_cover_usd)}</td>
+            <td>${fmtUsd4(h.gross_bonus_usd)}</td>
+            <td>${fmtUsd4(h.gas_cost_usd)}</td>
+            <td class="mono ${profitClass}"><strong>${fmtUsd4(h.net_profit_usd)}</strong></td>
+            <td>${resultBadge} <span class="text-muted" style="font-size:0.75rem;">${escapeHtml(h.verification_status)}</span></td>
+          </tr>
+        `;
+      }).join("");
+    }
+
+    function renderOverview(overview) {
+      latestOverview = overview;
+      const chains = overview.chains || [];
+      if (chains.length === 0) return;
+
+      if (selectedTab === null) {
+        selectedTab = chains.length > 1 ? "ALL" : chains[0].chain;
+      }
+      if (selectedTab !== "ALL" && !chains.some(c => c.chain === selectedTab)) {
+        selectedTab = chains[0].chain;
+      }
+
+      renderTabBar(overview);
+      document.getElementById("lastUpdatedText").textContent = new Date().toLocaleTimeString("ja-JP", { hour12: false });
+
+      if (selectedTab === "ALL") {
+        const agg = overview.aggregate || {};
+        const anyStale = chains.some(c => c.status === "STALE");
+        const anyReconn = chains.some(c => c.status === "RECONNECTING");
+        const allHealthy = chains.every(c => c.status === "HEALTHY");
+        const overallStatus = anyStale ? "STALE" : anyReconn ? "RECONNECTING" : allHealthy ? "HEALTHY" : "INITIALIZING";
+        const detailMsg = anyStale
+          ? "ブロック受信が遅延しているチェーンがあります（下の各チェーンカードを確認してください）"
+          : `稼働中 ${chains.length} チェーンのリアルタイム統合ビュー（カードクリックで個別詳細へ）`;
+
+        document.getElementById("chainBadge").textContent = `MULTI-CHAIN (${chains.length} 稼働)`;
+        document.getElementById("uptimeText").textContent = fmtDuration(chains[0].uptime_secs);
+        setHealthHeader(overallStatus, detailMsg);
+        document.getElementById("bannerRightText").textContent = `総監視アドレス: ${(agg.total_tracked ?? 0).toLocaleString("en-US")} / 累計純利益: ${fmtUsd4(agg.cumulative_net_profit_usd || 0)}`;
+
+        document.getElementById("singleStatusCards").classList.add("hidden");
+        const cardsEl = document.getElementById("allChainsSection");
+        cardsEl.classList.remove("hidden");
+        cardsEl.innerHTML = chains.map(c => {
+          const sym = c.native_token_symbol || "ETH";
+          const hfStr = c.summary?.lowest_hf != null ? Number(c.summary.lowest_hf).toFixed(4) : "N/A";
+          const crawlStr = !c.crawler_enabled
+            ? "無効"
+            : c.oldest_crawled_block > 0
+              ? `${Number(c.crawler_progress_pct || 0).toFixed(1)}%`
+              : "準備中";
           return `
-            <tr>
-              <td class="text-muted">${escapeHtml(fmtUnix(h.timestamp_unix))}</td>
-              <td class="mono">${h.block_number}</td>
-              <td class="mono"><a href="${escapeHtml(data.explorer_url)}/address/${escapeHtml(h.borrower)}" target="_blank" rel="noopener" title="${escapeHtml(h.borrower)}">${escapeHtml(shortAddr(h.borrower))}</a></td>
-              <td class="mono">${Number(h.health_factor).toFixed(4)}</td>
-              <td>${escapeHtml(h.debt_symbol)} → ${escapeHtml(h.collateral_symbol)}</td>
-              <td>${fmtUsd(h.debt_to_cover_usd)}</td>
-              <td>${fmtUsd4(h.gross_bonus_usd)}</td>
-              <td>${fmtUsd4(h.gas_cost_usd)}</td>
-              <td class="mono ${profitClass}"><strong>${fmtUsd4(h.net_profit_usd)}</strong></td>
-              <td>${resultBadge} <span class="text-muted" style="font-size:0.75rem;">${escapeHtml(h.verification_status)}</span></td>
-            </tr>
+            <div class="chain-card" onclick="selectTab('${escapeHtml(c.chain)}')">
+              <div class="chain-card-top">
+                <strong style="font-size:1rem;">${escapeHtml(c.chain.toUpperCase())} <span class="text-muted" style="font-size:0.78rem;">(${c.chain_id})</span></strong>
+                <span class="badge ${statusClass(c.status)}"><span class="dot"></span>${escapeHtml(c.status)}</span>
+              </div>
+              <div class="chain-card-metrics">
+                <div><span class="text-muted">Block:</span> <span class="mono">${c.latest_block_number > 0 ? c.latest_block_number.toLocaleString("en-US") : "-"}</span> <span class="text-muted">(${c.last_block_age_secs}s前)</span></div>
+                <div><span class="text-muted">Tracked:</span> <strong>${(c.summary?.total_tracked ?? 0).toLocaleString("en-US")}</strong> <span class="text-red">(Hot: ${c.summary?.hot ?? 0})</span></div>
+                <div><span class="text-muted">Gas:</span> ${Number(c.base_fee_gwei).toFixed(4)} gwei</div>
+                <div><span class="text-muted">${escapeHtml(sym)}:</span> ${c.eth_price_usd > 0 ? fmtUsd(c.eth_price_usd) : "-"}</div>
+                <div><span class="text-muted">最小HF:</span> <strong class="text-orange">${hfStr}</strong></div>
+                <div><span class="text-muted">過去探索:</span> ${crawlStr}</div>
+              </div>
+            </div>
           `;
         }).join("");
+
+        document.getElementById("summaryTitle").textContent = "統合監視サマリー（全稼働チェーン合算）";
+        document.getElementById("crawlerStatusText").textContent = `稼働チェーン数: ${chains.length}`;
+        renderSummary(
+          agg,
+          agg.lowest_hf,
+          agg.cumulative_net_profit_usd || 0,
+          agg.profitable_count || 0,
+          agg.liquidatable_count || 0,
+          agg.total_simulations || 0
+        );
+
+        document.getElementById("riskyTitle").textContent = "全チェーン横断 危険ポジション一覧（HF が低い上位20件）";
+        renderRiskyTable(overview.top_risky_positions || [], true, chains[0].explorer_url);
+
+        document.getElementById("historyTitle").textContent = "全チェーン統合 ドライラン履歴 & 累計予想利益";
+        renderHistoryTable(overview.recent_simulations || [], true, chains[0].explorer_url);
+      } else {
+        const data = chains.find(c => c.chain === selectedTab) || chains[0];
+        document.getElementById("allChainsSection").classList.add("hidden");
+        document.getElementById("singleStatusCards").classList.remove("hidden");
+
+        document.getElementById("chainBadge").textContent = `${data.chain.toUpperCase()} (${data.chain_id})`;
+        document.getElementById("uptimeText").textContent = fmtDuration(data.uptime_secs);
+        setHealthHeader(data.status, data.status_detail);
+        document.getElementById("bannerRightText").textContent =
+          `シミュレーション閾値: HF ≤ ${Number(data.simulate_hf_threshold).toFixed(2)} / 最小利益: $${Number(data.min_profit_usd).toFixed(2)} / リザーブ数: ${data.reserve_count}`;
+
+        const statusEl = document.getElementById("cardStatus");
+        statusEl.textContent = data.status;
+        statusEl.className = "card-value " + (data.status === "HEALTHY" ? "text-green" : data.status === "STALE" ? "text-red" : "text-orange");
+        document.getElementById("cardBlockAge").textContent =
+          `最終ブロック更新: ${data.last_block_age_secs}秒前 (異常閾値: ${data.stale_block_timeout_secs}秒)`;
+        document.getElementById("cardBlockNumber").textContent =
+          data.latest_block_number > 0 ? data.latest_block_number.toLocaleString("en-US") : "-";
+        document.getElementById("cardBlockLink").innerHTML = data.latest_block_number > 0
+          ? `<a href="${escapeHtml(data.explorer_url)}/block/${data.latest_block_number}" target="_blank" rel="noopener">Explorer で確認 ↗</a>`
+          : "ブロック待機中";
+
+        const nativeSym = data.native_token_symbol || "ETH";
+        document.getElementById("cardNativePriceLabel").textContent = `${nativeSym} 価格 (Aave Oracle)`;
+        document.getElementById("cardGasGwei").textContent = `${Number(data.base_fee_gwei).toFixed(4)} gwei`;
+        document.getElementById("cardEthPrice").textContent = data.eth_price_usd > 0 ? fmtUsd(data.eth_price_usd) : "-";
+
+        const crawlerEl = document.getElementById("crawlerStatusText");
+        if (!data.crawler_enabled) {
+          crawlerEl.textContent = "過去ブロック自動探索: 無効";
+        } else if (data.oldest_crawled_block > 0) {
+          const pct = Number(data.crawler_progress_pct || 0).toFixed(1);
+          const reached = Number(data.oldest_crawled_block).toLocaleString("en-US");
+          crawlerEl.textContent = data.crawler_progress_pct >= 99.9
+            ? `過去ブロック自動探索: 完了 (100% / Block ${reached})`
+            : `過去ブロック自動探索: ${pct}% (Block ${reached} まで到達)`;
+        } else {
+          crawlerEl.textContent = "過去ブロック自動探索: 準備中";
+        }
+
+        const s = data.summary || {};
+        const stats = data.dry_run_stats || {};
+        document.getElementById("summaryTitle").textContent = `監視サマリー (${data.chain.toUpperCase()})`;
+        renderSummary(
+          s,
+          s.lowest_hf,
+          Number(stats.cumulative_net_profit_usd || 0),
+          stats.profitable_count || 0,
+          stats.liquidatable_count || 0,
+          stats.total_simulations || 0
+        );
+
+        document.getElementById("riskyTitle").textContent = `危険ポジション一覧（${data.chain.toUpperCase()} 上位20件）`;
+        renderRiskyTable(data.top_risky_positions || [], false, data.explorer_url);
+
+        document.getElementById("historyTitle").textContent = `ドライラン履歴 & 予想利益（${data.chain.toUpperCase()}）`;
+        renderHistoryTable(data.recent_simulations || [], false, data.explorer_url);
       }
     }
 
-    async function fetchStatus(manual = false) {
+    async function fetchOverview(manual = false) {
       if (loading) return;
       loading = true;
       const btn = document.getElementById("reloadBtn");
       if (manual) btn.disabled = true;
 
       try {
-        const res = await fetch("/api/status", { cache: "no-store" });
+        const res = await fetch("/api/overview", { cache: "no-store" });
         if (!res.ok) throw new Error(`HTTP ${res.status}`);
-        const data = await res.json();
-        renderDashboard(data);
+        const overview = await res.json();
+        renderOverview(overview);
         countdown = 5;
       } catch (err) {
-        renderStatusBadge("RECONNECTING");
-        document.getElementById("statusDetailText").textContent = `ダッシュボード API 接続エラー: ${err.message}`;
+        setHealthHeader("RECONNECTING", `ダッシュボード API 接続エラー: ${err.message}`);
       } finally {
         loading = false;
         btn.disabled = false;
@@ -651,12 +817,12 @@
       countdown -= 1;
       if (countdown <= 0) {
         countdown = 5;
-        fetchStatus(false);
+        fetchOverview(false);
       }
       document.getElementById("countdownText").textContent = countdown;
     }, 1000);
 
-    fetchStatus(false);
+    fetchOverview(false);
   </script>
 </body>
 </html>

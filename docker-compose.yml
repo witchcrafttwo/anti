@@ -1,20 +1,58 @@
+x-common-bot: &common-bot
+  image: aave-liq-bot:latest
+  # Keep default bridge network for Windows Docker Desktop (WSL2) compatibility
+  # (Do NOT use network_mode: host)
+  restart: unless-stopped
+  volumes:
+    - ./data:/app/data
+  logging:
+    driver: "json-file"
+    options:
+      max-size: "20m"
+      max-file: "5"
+
 services:
+  # デフォルト稼働：Arbitrum One（ダッシュボード: http://localhost:18080）
   aave-liq-bot:
+    <<: *common-bot
     build:
       context: .
       dockerfile: Dockerfile
     container_name: aave-liq-bot
-    # Keep default bridge network for Windows Docker Desktop (WSL2) compatibility
-    # (Do NOT use network_mode: host)
-    restart: unless-stopped
     ports:
       - "${DASHBOARD_PORT:-18080}:18080"
     env_file:
       - .env
-    volumes:
-      - ./data:/app/data
-    logging:
-      driver: "json-file"
-      options:
-        max-size: "20m"
-        max-file: "5"
+    environment:
+      # 他チェーンコンテナの稼働状況を http://localhost:18080 へ自動集約するための接続先
+      DASHBOARD_PEERS: "base=http://aave-liq-bot-base:18080,optimism=http://aave-liq-bot-optimism:18080,polygon=http://aave-liq-bot-polygon:18080"
+
+  # Base 用並列コンテナ（.env.base を作成後、`docker compose --profile base up -d` 等で起動）
+  aave-liq-bot-base:
+    <<: *common-bot
+    profiles: ["base", "multi"]
+    container_name: aave-liq-bot-base
+    ports:
+      - "${BASE_DASHBOARD_PORT:-18081}:18080"
+    env_file:
+      - .env.base
+
+  # Optimism 用並列コンテナ（.env.optimism を作成後、`docker compose --profile optimism up -d` 等で起動）
+  aave-liq-bot-optimism:
+    <<: *common-bot
+    profiles: ["optimism", "multi"]
+    container_name: aave-liq-bot-optimism
+    ports:
+      - "${OPTIMISM_DASHBOARD_PORT:-18082}:18080"
+    env_file:
+      - .env.optimism
+
+  # Polygon 用並列コンテナ（.env.polygon を作成後、`docker compose --profile polygon up -d` 等で起動）
+  aave-liq-bot-polygon:
+    <<: *common-bot
+    profiles: ["polygon", "multi"]
+    container_name: aave-liq-bot-polygon
+    ports:
+      - "${POLYGON_DASHBOARD_PORT:-18083}:18080"
+    env_file:
+      - .env.polygon

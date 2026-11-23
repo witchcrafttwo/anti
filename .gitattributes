@@ -12,6 +12,7 @@
 *.sh text eol=lf
 Dockerfile text eol=lf
 .env.example text eol=lf
+*.example text eol=lf
 .gitignore text eol=lf
 .gitattributes text eol=lf
 .dockerignore text eol=lf

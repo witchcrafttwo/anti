@@ -28,7 +28,8 @@ use crate::{
     contracts::ResolvedContracts,
     dashboard::spawn_dashboard_server,
     monitor::{
-        backfill_borrowers, build_pool_event_filter, handle_pool_log, load_reserves_and_prices,
+        apply_crawl_step_result, backfill_borrowers, build_pool_event_filter,
+        fetch_pool_logs_range, handle_pool_log, load_reserves_and_prices, plan_next_crawl_step,
         refresh_oracle_prices, resolve_protocol_contracts, seed_borrowers_from_subgraph,
     },
     notifier::{log_heartbeat, report_simulation},
@@ -64,7 +65,12 @@ async fn main() -> Result<()> {
         "RPC接続および初期バックフィルを実行中...",
     ));
     let (dash_tx, dash_rx) = watch::channel(initial_dash);
-    let _dashboard_handle = spawn_dashboard_server(config.dashboard_bind.clone(), dash_rx).await?;
+    let _dashboard_handle = spawn_dashboard_server(
+        config.dashboard_bind.clone(),
+        config.dashboard_peers.clone(),
+        dash_rx,
+    )
+    .await?;
 
     let mut backoff_secs = 1u64;
 
@@ -230,6 +236,9 @@ async fn run_session(
     let mut stale_check_tick = interval(Duration::from_secs(5));
     stale_check_tick.set_missed_tick_behavior(MissedTickBehavior::Skip);
 
+    let mut crawler_tick = interval(Duration::from_millis(config.crawler_interval_ms.max(500)));
+    crawler_tick.set_missed_tick_behavior(MissedTickBehavior::Skip);
+
     let mut last_block_dash_publish = Instant::now();
     let mut shutdown = std::pin::pin!(shutdown_signal());
 
@@ -331,6 +340,32 @@ async fn run_session(
                         elapsed.as_secs(),
                         config.stale_block_timeout_secs
                     );
+                }
+            }
+
+            _ = crawler_tick.tick() => {
+                let plan_opt = {
+                    let guard = state.lock().await;
+                    plan_next_crawl_step(&guard, config)
+                };
+                if let Some(plan) = plan_opt {
+                    let res = fetch_pool_logs_range(
+                        &read_provider,
+                        contracts.pool,
+                        plan.from_block,
+                        plan.to_block,
+                    )
+                    .await;
+                    let mut guard = state.lock().await;
+                    let outcome = apply_crawl_step_result(&mut guard, plan, res);
+                    if outcome.should_save_cache {
+                        if let Err(err) = guard.save_borrowers_cache(&config.borrowers_cache_path) {
+                            warn!(error = %err, "Failed to save borrowers cache after background crawl");
+                        }
+                    }
+                    if outcome.newly_discovered > 0 || outcome.completed || guard.crawler_chunks_done % 5 == 0 {
+                        publish_dashboard(&guard, config, started_at, dash_tx, None);
+                    }
                 }
             }
         }
