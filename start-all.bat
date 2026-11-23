@@ -4,14 +4,28 @@ chcp 65001 >nul
 cd /d "%~dp0"
 
 echo ==================================================
-echo  DeFi Bot All-in-One Launcher (9 Morpho Public RPCs)
+echo  DeFi Bot All-in-One Launcher (All Public RPCs)
 echo ==================================================
 
+rem Auto-create Aave & DEX Arb env files from .example if missing (all use free public RPCs)
 if not exist ".env" (
-    echo [ERROR] .env not found.
-    echo Copy .env.example to .env and configure RPC_WSS_URL first.
-    pause
-    exit /b 1
+    if exist ".env.example" (
+        copy /Y ".env.example" ".env" >nul
+        echo [INIT] Created .env from .env.example
+    ) else (
+        echo [ERROR] .env and .env.example not found.
+        pause
+        exit /b 1
+    )
+)
+
+for %%F in (.env.base .env.optimism .env.polygon .env.arb.base) do (
+    if not exist "%%F" (
+        if exist "%%F.example" (
+            copy /Y "%%F.example" "%%F" >nul
+            echo [INIT] Created %%F from %%F.example
+        )
+    )
 )
 
 set "MORPHO_CHAINS=base worldchain hyperevm arbitrum polygon katana monad optimism ethereum"
