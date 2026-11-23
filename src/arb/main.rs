@@ -61,6 +61,7 @@ async fn main() -> Result<()> {
     let mut backoff_secs = 1u64;
 
     loop {
+        let session_started = Instant::now();
         match run_session(&config, started_at, &dash_tx).await {
             Ok(true) => {
                 info!("Shutdown signal handled cleanly. Exiting.");
@@ -71,6 +72,9 @@ async fn main() -> Result<()> {
                 break;
             }
             Err(err) => {
+                if session_started.elapsed() > Duration::from_secs(60) {
+                    backoff_secs = 1;
+                }
                 error!(
                     error = %err,
                     reconnect_in_secs = backoff_secs,

@@ -122,15 +122,22 @@ async fn run_session(
         );
     }
 
-    let mut block_stream = if let Some(ref wss_url) = config.rpc_wss_url {
-        let ws_provider = connect_ws_provider(wss_url).await?;
-        let sub = ws_provider
-            .subscribe_blocks()
-            .await
-            .context("Failed to subscribe to newHeads via WSS")?;
-        Some(sub.into_stream())
+    let (mut ws_provider_opt, mut block_stream) = if let Some(ref wss_url) = config.rpc_wss_url {
+        match connect_ws_provider(wss_url).await {
+            Ok(ws_provider) => match ws_provider.subscribe_blocks().await {
+                Ok(sub) => (Some(ws_provider), Some(sub.into_stream())),
+                Err(err) => {
+                    warn!(error = %err, "Failed to subscribe to WSS newHeads; falling back to HTTP polling");
+                    (None, None)
+                }
+            },
+            Err(err) => {
+                warn!(error = %err, "Failed to connect WSS RPC; falling back to HTTP polling");
+                (None, None)
+            }
+        }
     } else {
-        None
+        (None, None)
     };
 
     let gql_client = build_graphql_client()?;
@@ -198,6 +205,7 @@ async fn run_session(
                 if let Err(err) = state.save_history(&config.history_path) {
                     warn!(error = %err, "Failed to save Morpho history on shutdown");
                 }
+                drop(ws_provider_opt);
                 return Ok(true);
             }
 
@@ -222,7 +230,9 @@ async fn run_session(
                         }
                     }
                     None => {
-                        bail!("WSS newHeads stream closed unexpectedly");
+                        warn!("WSS newHeads stream closed; switching to HTTP polling fallback");
+                        block_stream = None;
+                        ws_provider_opt = None;
                     }
                 }
             }
