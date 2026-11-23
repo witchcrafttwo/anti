@@ -252,6 +252,12 @@
     .chain-card.arb-accent:hover {
       border-color: rgba(56, 189, 248, 0.85);
     }
+    .chain-card.morpho-accent {
+      border-color: rgba(16, 185, 129, 0.38);
+    }
+    .chain-card.morpho-accent:hover {
+      border-color: rgba(16, 185, 129, 0.9);
+    }
 
     .chain-card-top {
       display: flex;
@@ -416,7 +422,12 @@
         <div class="card">
           <div class="card-label">稼働中 Bot 総数</div>
           <div class="card-value" id="homeActiveBots">-</div>
-          <div class="card-sub" id="homeActiveBotsSub">Aave / DEX Arb</div>
+          <div class="card-sub" id="homeActiveBotsSub">Morpho / Aave / DEX Arb</div>
+        </div>
+        <div class="card">
+          <div class="card-label">Morpho Blue 監視 / Hot</div>
+          <div class="card-value text-green" id="homeMorphoTracked">-</div>
+          <div class="card-sub" id="homeMorphoSub">24h実清算 / 2blk残存</div>
         </div>
         <div class="card">
           <div class="card-label">Aave 監視中借り手 / Hot</div>
@@ -424,15 +435,18 @@
           <div class="card-sub" id="homeAaveLowestHf">最小観測 HF: -</div>
         </div>
         <div class="card">
-          <div class="card-label">DEX Arb 監視 / 2blk以上残存</div>
-          <div class="card-value text-cyan" id="homeArbSummary">-</div>
-          <div class="card-sub" id="homeArbSub">リアルタイムスプレッド監視</div>
-        </div>
-        <div class="card">
           <div class="card-label">全Bot 累計予想純利益（試算）</div>
           <div class="card-value text-green" id="homeTotalProfit">$0.00</div>
-          <div class="card-sub" id="homeProfitSub">Aave + DEX Arb 合算</div>
+          <div class="card-sub" id="homeProfitSub">Morpho + Aave + DEX Arb 合算</div>
         </div>
+      </div>
+
+      <div class="section">
+        <div class="section-header">
+          <h2 class="section-title">Morpho Blue 清算監視 Bot（本命・クリックで詳細へ）</h2>
+          <button class="btn-ghost" onclick="openMorpho(null)">Morpho Blue 詳細画面を開く →</button>
+        </div>
+        <div id="homeMorphoCards" class="chain-cards" style="margin-bottom: 0;"></div>
       </div>
 
       <div class="section">
@@ -449,6 +463,158 @@
           <button class="btn-ghost" onclick="openArb(null)">DEX アービトラージ詳細画面を開く →</button>
         </div>
         <div id="homeArbCards" class="chain-cards" style="margin-bottom: 0;"></div>
+      </div>
+    </div>
+
+    <!-- ========================================================= -->
+    <!-- VIEW 2: Morpho Blue 清算監視 (MORPHO)                     -->
+    <!-- ========================================================= -->
+    <div id="viewMorpho" class="hidden">
+      <div id="morphoTabBar" class="tab-bar"></div>
+
+      <div id="morphoEmptyState" class="section hidden">
+        <h2 class="section-title" style="margin-bottom:8px;">Morpho Blue 清算監視 Bot がまだ起動していません</h2>
+        <p class="text-muted" style="margin:0 0 8px;">
+          設定ファイルをコピーして起動すると、この統合管理画面の「統合ホーム」および「Morpho Blue 清算」タブへ自動で集約表示されます（World Chain / HyperEVM は API キー不要でそのまま起動可能）。
+        </p>
+        <div class="code-box">Copy-Item .env.morpho.base.example .env.morpho.base
+Copy-Item .env.morpho.worldchain.example .env.morpho.worldchain
+Copy-Item .env.morpho.hyperevm.example .env.morpho.hyperevm
+docker compose --profile morpho up -d --build</div>
+      </div>
+
+      <div id="morphoContent" class="hidden">
+        <div class="grid-4">
+          <div class="card">
+            <div class="card-label">最新ブロック / 遅延</div>
+            <div class="card-value mono" id="morphoBlockValue">-</div>
+            <div class="card-sub" id="morphoBlockSub">-</div>
+          </div>
+          <div class="card">
+            <div class="card-label" id="morphoNativeLabel">ETH 価格 / ガス単価</div>
+            <div class="card-value" id="morphoNativeValue">-</div>
+            <div class="card-sub" id="morphoGasSub">BaseFee: - gwei</div>
+          </div>
+          <div class="card">
+            <div class="card-label">監視ポジション / Hot (HF &lt; 1.05)</div>
+            <div class="card-value" id="morphoPosValue">-</div>
+            <div class="card-sub" id="morphoLowestHfSub">最小 HF: -</div>
+          </div>
+          <div class="card">
+            <div class="card-label">チェーン全体 24h実清算 / LIVE検知</div>
+            <div class="card-value text-cyan" id="morphoPulseValue">-</div>
+            <div class="card-sub" id="morphoThresholdSub">Morpho公式 24時間集計</div>
+          </div>
+        </div>
+
+        <div class="section">
+          <div class="section-header">
+            <h2 class="section-title">Phase 2 実弾化判断指標（Morpho ゼロ原資フラッシュ清算ドライラン統計）</h2>
+            <span class="text-muted">※ 2ブロック以上残存が多いほど、コールバック契約デプロイ後の本番勝率が高い目安になります</span>
+          </div>
+          <div class="grid-4" style="margin-bottom: 0;">
+            <div class="tier-box">
+              <div class="tier-name">黒字チャンス検知総数</div>
+              <div class="tier-count" id="morphoStatTotal">0</div>
+              <div class="card-sub">終了済みチャンス累計</div>
+            </div>
+            <div class="tier-box">
+              <div class="tier-name" style="color:#6ee7b7;">2ブロック以上残存回数</div>
+              <div class="tier-count text-green" id="morphoStatMulti">0</div>
+              <div class="card-sub" id="morphoStatMultiRate">残存率: -</div>
+            </div>
+            <div class="tier-box">
+              <div class="tier-name">平均 / 最大 残存時間</div>
+              <div class="tier-count" id="morphoStatDuration">-</div>
+              <div class="card-sub" id="morphoStatMaxDuration">最大: -</div>
+            </div>
+            <div class="tier-box">
+              <div class="tier-name">累計予想純利益（ピーク合算）</div>
+              <div class="tier-count text-green" id="morphoStatProfit">$0.00</div>
+              <div class="card-sub">※ シミュレーション上の参考合計</div>
+            </div>
+          </div>
+        </div>
+
+        <div class="section">
+          <div class="section-header">
+            <h2 class="section-title">危険ポジション一覧（オンチェーン実測 HF 低い上位 25 件）</h2>
+            <span class="text-muted">HF &lt; 1.00 で清算可能（オラクル乖離の不良債権は自動除外）</span>
+          </div>
+          <div class="table-wrap">
+            <table>
+              <thead>
+                <tr>
+                  <th>#</th>
+                  <th>ペア (担保/借入)</th>
+                  <th>借り手</th>
+                  <th class="num">Health Factor</th>
+                  <th class="num">LLTV / ボーナス</th>
+                  <th class="num">担保額 (Spot)</th>
+                  <th class="num">借入額</th>
+                  <th class="num">予想純利益</th>
+                  <th>状態</th>
+                </tr>
+              </thead>
+              <tbody id="morphoRiskyTbody">
+                <tr><td colspan="9" class="empty-msg">オンチェーン位置データを読み込み中...</td></tr>
+              </tbody>
+            </table>
+          </div>
+        </div>
+
+        <div class="section">
+          <div class="section-header">
+            <h2 class="section-title">黒字チャンス検知＆残存時間ログ（直近 100 件）</h2>
+            <span class="text-muted">スリッページ・L2ガス代控除後の純利益と何ブロック放置されたかを記録</span>
+          </div>
+          <div class="table-wrap">
+            <table>
+              <thead>
+                <tr>
+                  <th>状態</th>
+                  <th>検知時刻</th>
+                  <th class="num">残存</th>
+                  <th>ペア</th>
+                  <th>借り手</th>
+                  <th class="num">HF</th>
+                  <th class="num">返済額</th>
+                  <th class="num">粗利</th>
+                  <th class="num">Slip+ガス</th>
+                  <th class="num">最大純利益</th>
+                </tr>
+              </thead>
+              <tbody id="morphoHistoryTbody">
+                <tr><td colspan="10" class="empty-msg">まだ黒字チャンスは検知されていません（監視継続中）</td></tr>
+              </tbody>
+            </table>
+          </div>
+        </div>
+
+        <div class="section">
+          <div class="section-header">
+            <h2 class="section-title">チェーン全体 直近の実清算フィード（直近 15 件 / 他Bot含む実績）</h2>
+            <span class="text-muted">対象チェーン上で実際に発生している清算の規模感・競争相手を確認できます</span>
+          </div>
+          <div class="table-wrap">
+            <table>
+              <thead>
+                <tr>
+                  <th>時刻</th>
+                  <th>ペア</th>
+                  <th>清算実行者 (Bot)</th>
+                  <th class="num">返済額</th>
+                  <th class="num">差押担保額</th>
+                  <th class="num">推定ボーナス</th>
+                  <th>Tx</th>
+                </tr>
+              </thead>
+              <tbody id="morphoChainFeedTbody">
+                <tr><td colspan="7" class="empty-msg">チェーン清算フィードを取得中...</td></tr>
+              </tbody>
+            </table>
+          </div>
+        </div>
       </div>
     </div>
 
@@ -725,7 +891,8 @@ docker compose --profile base --profile arb up -d --build</div>
   <script>
     let countdown = 5;
     let loading = false;
-    let activePortal = "HOME"; // "HOME" | "AAVE" | "ARB"
+    let activePortal = "HOME"; // "HOME" | "MORPHO" | "AAVE" | "ARB"
+    let selectedMorphoTab = null; // morpho bot name
     let selectedAaveTab = null; // "ALL" or chain name
     let selectedArbTab = null;  // arb bot name
     let latestOverview = null;
@@ -832,6 +999,12 @@ docker compose --profile base --profile arb up -d --build</div>
       if (latestOverview) renderAll(latestOverview);
     }
 
+    function openMorpho(botName) {
+      activePortal = "MORPHO";
+      if (botName) selectedMorphoTab = botName;
+      if (latestOverview) renderAll(latestOverview);
+    }
+
     function openAave(tab) {
       activePortal = "AAVE";
       if (tab) selectedAaveTab = tab;
@@ -857,14 +1030,22 @@ docker compose --profile base --profile arb up -d --build</div>
     function renderPortalNav(overview) {
       const chains = overview.chains || [];
       const arbBots = overview.arb_bots || [];
+      const morphoBots = overview.morpho_bots || [];
       const agg = overview.aggregate || {};
       const arbLiveCount = arbBots.reduce((acc, b) => acc + ((b.active_opportunities || []).length), 0);
+      const morphoHot = morphoBots.reduce((acc, b) => acc + Number(b.hot_count || 0), 0);
+      const morphoLive = morphoBots.reduce((acc, b) => acc + ((b.active_opportunities || []).length), 0);
+      const totalBots = chains.length + arbBots.length + morphoBots.length;
 
       const nav = document.getElementById("portalNav");
       nav.innerHTML = `
         <button class="portal-btn ${activePortal === "HOME" ? "active" : ""}" onclick="selectPortal('HOME')">
           <span>統合ホーム</span>
-          <span class="tab-count">${chains.length + arbBots.length} Bots</span>
+          <span class="tab-count">${totalBots} Bots</span>
+        </button>
+        <button class="portal-btn ${activePortal === "MORPHO" ? "active" : ""}" onclick="selectPortal('MORPHO')">
+          <span>Morpho Blue 清算</span>
+          <span class="tab-count">${morphoBots.length > 0 ? `${morphoBots.length} chains / Hot ${morphoHot}${morphoLive > 0 ? ` / LIVE ${morphoLive}` : ""}` : "未起動"}</span>
         </button>
         <button class="portal-btn ${activePortal === "AAVE" ? "active" : ""}" onclick="selectPortal('AAVE')">
           <span>Aave V3 清算監視</span>
@@ -880,9 +1061,14 @@ docker compose --profile base --profile arb up -d --build</div>
     function renderHomeView(overview) {
       const chains = overview.chains || [];
       const arbBots = overview.arb_bots || [];
+      const morphoBots = overview.morpho_bots || [];
       const agg = overview.aggregate || {};
 
-      const allStatuses = [...chains.map(c => c.status), ...arbBots.map(b => b.status)];
+      const allStatuses = [
+        ...chains.map(c => c.status),
+        ...morphoBots.map(b => b.status),
+        ...arbBots.map(b => b.status)
+      ];
       const overallStatus = allStatuses.includes("STALE")
         ? "STALE"
         : allStatuses.includes("RECONNECTING")
@@ -891,41 +1077,81 @@ docker compose --profile base --profile arb up -d --build</div>
             ? "HEALTHY"
             : "INITIALIZING";
 
-      document.getElementById("contextBadge").textContent = `ALL-IN-ONE (${chains.length + arbBots.length} 稼働)`;
+      const totalBots = chains.length + morphoBots.length + arbBots.length;
+      document.getElementById("contextBadge").textContent = `ALL-IN-ONE (${totalBots} 稼働)`;
       document.getElementById("uptimeText").textContent = fmtDuration(chains[0]?.uptime_secs);
       setHealthHeader(
         overallStatus,
-        `Aave 清算監視 ${chains.length}チェーン + DEX アービトラージ ${arbBots.length}体 を1画面で統合監視中`
+        `Morpho ${morphoBots.length}チェーン + Aave ${chains.length}チェーン + DEX Arb ${arbBots.length}体 を1画面で統合監視中`
       );
       document.getElementById("bannerRightText").textContent =
         "各カードまたは上部タブをクリックすると詳細画面へ移動します";
 
-      const arbPairs = arbBots.reduce((s, b) => s + Number(b.monitored_pairs || 0), 0);
-      const arbPools = arbBots.reduce((s, b) => s + Number(b.monitored_pools || 0), 0);
-      const arbMulti = arbBots.reduce((s, b) => s + Number(b.stats?.multi_block_opportunities || 0), 0);
-      const arbOpps = arbBots.reduce((s, b) => s + Number(b.stats?.total_opportunities || 0), 0);
+      const morphoPos = morphoBots.reduce((s, b) => s + Number(b.tracked_positions || 0), 0);
+      const morphoHot = morphoBots.reduce((s, b) => s + Number(b.hot_count || 0), 0);
+      const morpho24h = morphoBots.reduce((s, b) => s + Number(b.chain_24h_liquidations || 0), 0);
+      const morphoMulti = morphoBots.reduce((s, b) => s + Number(b.stats?.multi_block_opportunities || 0), 0);
+      const morphoProfit = morphoBots.reduce((s, b) => s + Number(b.stats?.cumulative_peak_profit_usd || 0), 0);
       const arbProfit = arbBots.reduce((s, b) => s + Number(b.stats?.cumulative_peak_profit_usd || 0), 0);
       const aaveProfit = Number(agg.cumulative_net_profit_usd || 0);
 
-      document.getElementById("homeActiveBots").textContent = `${chains.length + arbBots.length} 体`;
+      document.getElementById("homeActiveBots").textContent = `${totalBots} 体`;
       document.getElementById("homeActiveBotsSub").textContent =
-        `Aave: ${chains.length}チェーン / DEX Arb: ${arbBots.length}体`;
+        `Morpho: ${morphoBots.length} / Aave: ${chains.length} / DEX Arb: ${arbBots.length}`;
+
+      document.getElementById("homeMorphoTracked").innerHTML = morphoBots.length > 0
+        ? `${morphoPos.toLocaleString("en-US")} <span class="text-orange" style="font-size:0.95rem;">(Hot: ${morphoHot})</span>`
+        : "未起動";
+      document.getElementById("homeMorphoSub").textContent = morphoBots.length > 0
+        ? `24h実清算: ${morpho24h.toLocaleString("en-US")}件 / 2blk残存: ${morphoMulti}回`
+        : "docker compose --profile morpho で起動";
 
       document.getElementById("homeAaveTracked").innerHTML =
         `${(agg.total_tracked ?? 0).toLocaleString("en-US")} <span class="text-red" style="font-size:0.95rem;">(Hot: ${agg.hot ?? 0})</span>`;
       document.getElementById("homeAaveLowestHf").textContent =
         `最小観測 HF: ${agg.lowest_hf != null ? Number(agg.lowest_hf).toFixed(4) : "N/A"}`;
 
-      document.getElementById("homeArbSummary").textContent =
-        arbBots.length > 0 ? `${arbPairs}ペア / ${arbMulti}回` : "未起動";
-      document.getElementById("homeArbSub").textContent =
-        arbBots.length > 0
-          ? `${arbPools}プール監視 / 検知計 ${arbOpps}回`
-          : "docker compose --profile arb で起動可能";
-
-      document.getElementById("homeTotalProfit").textContent = fmtUsd(aaveProfit + arbProfit, 2);
+      document.getElementById("homeTotalProfit").textContent = fmtUsd(morphoProfit + aaveProfit + arbProfit, 2);
       document.getElementById("homeProfitSub").textContent =
-        `Aave: ${fmtUsd(aaveProfit, 2)} / DEX Arb: ${fmtUsd(arbProfit, 2)}`;
+        `Morpho: ${fmtUsd(morphoProfit, 2)} / Aave: ${fmtUsd(aaveProfit, 2)} / Arb: ${fmtUsd(arbProfit, 2)}`;
+
+      // Home Morpho Cards
+      const homeMorphoEl = document.getElementById("homeMorphoCards");
+      if (morphoBots.length === 0) {
+        homeMorphoEl.innerHTML = `
+          <div class="chain-card morpho-accent" onclick="openMorpho(null)">
+            <div class="chain-card-top">
+              <strong>MORPHO BLUE (未起動)</strong>
+              <span class="badge badge-init">OFFLINE</span>
+            </div>
+            <div class="text-muted" style="font-size:0.82rem;">
+              .env.morpho.base / .env.morpho.worldchain / .env.morpho.hyperevm を作成し <span class="mono">docker compose --profile morpho up -d --build</span> で起動できます（クリックで手順確認）。
+            </div>
+          </div>
+        `;
+      } else {
+        homeMorphoEl.innerHTML = morphoBots.map(b => {
+          const st = b.stats || {};
+          const liveCount = (b.active_opportunities || []).length;
+          const lowHf = b.lowest_hf != null ? Number(b.lowest_hf).toFixed(4) : "N/A";
+          return `
+            <div class="chain-card morpho-accent" onclick="openMorpho('${escapeHtml(b.name)}')">
+              <div class="chain-card-top">
+                <strong>MORPHO: ${escapeHtml(String(b.chain || b.name).toUpperCase())} <span class="text-muted" style="font-size:0.78rem;">(${b.chain_id || "-"})</span></strong>
+                <span class="badge ${statusClass(b.status)}"><span class="dot"></span>${escapeHtml(b.status || "INIT")}</span>
+              </div>
+              <div class="chain-card-metrics">
+                <div><span class="text-muted">Block:</span> <span class="mono">${b.latest_block_number > 0 ? Number(b.latest_block_number).toLocaleString("en-US") : "-"}</span> <span class="text-muted">(${b.last_block_age_secs ?? 0}s前)</span></div>
+                <div><span class="text-muted">監視/Hot:</span> <strong>${b.tracked_positions || 0}</strong> <span class="text-orange">(Hot: ${b.hot_count || 0})</span></div>
+                <div><span class="text-muted">最小HF:</span> <strong class="text-orange">${lowHf}</strong></div>
+                <div><span class="text-muted">24h実清算:</span> <strong class="text-cyan">${Number(b.chain_24h_liquidations || 0).toLocaleString("en-US")}件</strong></div>
+                <div><span class="text-muted">2blk残存:</span> <strong class="text-green">${st.multi_block_opportunities || 0} / ${st.total_opportunities || 0}</strong> ${liveCount > 0 ? `<span class="badge badge-live">LIVE ${liveCount}</span>` : ""}</div>
+                <div><span class="text-muted">累計予想利益:</span> <strong class="text-green">${fmtUsd(st.cumulative_peak_profit_usd || 0)}</strong></div>
+              </div>
+            </div>
+          `;
+        }).join("");
+      }
 
       // Home Aave Cards
       document.getElementById("homeAaveCards").innerHTML = chains.map(c => {
@@ -1379,6 +1605,182 @@ docker compose --profile base --profile arb up -d --build</div>
       }
     }
 
+    function renderMorphoView(overview) {
+      const morphoBots = overview.morpho_bots || [];
+      const tabBar = document.getElementById("morphoTabBar");
+
+      if (morphoBots.length === 0) {
+        tabBar.innerHTML = (overview.inactive_morpho_peers && overview.inactive_morpho_peers.length > 0)
+          ? `<span class="inactive-note" style="margin-left:0;">未接続 Morpho Bot: ${escapeHtml(overview.inactive_morpho_peers.join(", "))}</span>`
+          : "";
+        document.getElementById("morphoEmptyState").classList.remove("hidden");
+        document.getElementById("morphoContent").classList.add("hidden");
+        document.getElementById("contextBadge").textContent = "MORPHO BLUE (未起動)";
+        setHealthHeader("INITIALIZING", "Morpho Blue 監視 Bot が起動していません（下記コマンドで起動できます）");
+        document.getElementById("bannerRightText").textContent = "起動すると自動でこの画面に接続されます";
+        return;
+      }
+
+      document.getElementById("morphoEmptyState").classList.add("hidden");
+      document.getElementById("morphoContent").classList.remove("hidden");
+
+      if (!selectedMorphoTab || !morphoBots.some(b => b.name === selectedMorphoTab)) {
+        selectedMorphoTab = morphoBots[0].name;
+      }
+
+      let tabHtml = "";
+      for (const b of morphoBots) {
+        const label = String(b.chain || b.name).toUpperCase();
+        tabHtml += `
+          <button class="tab-btn ${selectedMorphoTab === b.name ? "active" : ""}" onclick="openMorpho('${escapeHtml(b.name)}')">
+            <span class="dot" style="background:${statusColorDot(b.status)};"></span>
+            <span>MORPHO: ${escapeHtml(label)}</span>
+            <span class="tab-count">${b.tracked_positions || 0} pos / Hot ${b.hot_count || 0}</span>
+          </button>
+        `;
+      }
+      if (overview.inactive_morpho_peers && overview.inactive_morpho_peers.length > 0) {
+        tabHtml += `<span class="inactive-note">未起動Morpho: ${escapeHtml(overview.inactive_morpho_peers.join(", "))}</span>`;
+      }
+      tabBar.innerHTML = tabHtml;
+
+      const data = morphoBots.find(b => b.name === selectedMorphoTab) || morphoBots[0];
+      const explorer = data.explorer_url || "https://basescan.org";
+      const nativeSym = data.native_token_symbol || "ETH";
+
+      document.getElementById("contextBadge").textContent =
+        `MORPHO: ${String(data.chain || "-").toUpperCase()} (${data.chain_id || "-"})`;
+      document.getElementById("uptimeText").textContent = fmtDuration(data.uptime_secs);
+      setHealthHeader(data.status || "INITIALIZING", data.status_detail || "Morpho Blue 危険ポジション監視中");
+      document.getElementById("bannerRightText").textContent =
+        `閾値: 最小借入 ${fmtUsd(data.min_debt_usd || 10, 0)} / 最小純利益 ${fmtUsd(data.min_profit_usd || 0.5, 2)} / 監視市場 ${data.tracked_markets || 0}件`;
+
+      const blockNum = Number(data.latest_block_number || 0);
+      document.getElementById("morphoBlockValue").innerHTML = blockNum > 0
+        ? `<a href="${escapeHtml(explorer)}/block/${blockNum}" target="_blank" rel="noopener noreferrer">#${blockNum.toLocaleString("en-US")}</a>`
+        : "-";
+      document.getElementById("morphoBlockSub").textContent =
+        `最終更新: ${Number(data.last_block_age_secs || 0)}秒前 / 稼働: ${fmtDuration(data.uptime_secs)}`;
+
+      document.getElementById("morphoNativeLabel").textContent = `${nativeSym} 価格 / ガス単価`;
+      document.getElementById("morphoNativeValue").textContent =
+        data.native_price_usd > 0 ? fmtUsd(data.native_price_usd, 2) : "-";
+      document.getElementById("morphoGasSub").textContent =
+        `BaseFee: ${Number(data.base_fee_gwei || 0).toFixed(4)} gwei`;
+
+      document.getElementById("morphoPosValue").innerHTML =
+        `${data.tracked_positions || 0} <span class="text-orange" style="font-size:1rem;">(Hot: ${data.hot_count || 0})</span>`;
+      document.getElementById("morphoLowestHfSub").textContent =
+        `最小 HF: ${data.lowest_hf != null ? Number(data.lowest_hf).toFixed(4) : "N/A"} / 市場数: ${data.tracked_markets || 0}`;
+
+      const activeList = Array.isArray(data.active_opportunities) ? data.active_opportunities : [];
+      document.getElementById("morphoPulseValue").innerHTML =
+        `${Number(data.chain_24h_liquidations || 0).toLocaleString("en-US")}件 ${activeList.length > 0 ? `<span class="badge badge-live">LIVE ${activeList.length}</span>` : ""}`;
+      document.getElementById("morphoThresholdSub").textContent =
+        `現在 HF < 1.00 件数: ${data.liquidatable_now || 0}件`;
+
+      const stats = data.stats || {};
+      const total = Number(stats.total_opportunities || 0);
+      const multi = Number(stats.multi_block_opportunities || 0);
+      document.getElementById("morphoStatTotal").textContent = String(total);
+      document.getElementById("morphoStatMulti").textContent = String(multi);
+      document.getElementById("morphoStatMultiRate").textContent =
+        total > 0 ? `残存率: ${((multi / total) * 100).toFixed(1)}%` : "残存率: -";
+      document.getElementById("morphoStatDuration").textContent =
+        total > 0 ? fmtDurationMs(stats.avg_duration_ms) : "-";
+      document.getElementById("morphoStatMaxDuration").textContent =
+        total > 0 ? `最大: ${fmtDurationMs(stats.max_duration_ms)}` : "最大: -";
+      document.getElementById("morphoStatProfit").textContent =
+        fmtUsd(Number(stats.cumulative_peak_profit_usd || 0), 2);
+
+      // Top Risky Positions table
+      const risky = Array.isArray(data.top_risky_positions) ? data.top_risky_positions : [];
+      const riskyBody = document.getElementById("morphoRiskyTbody");
+      if (risky.length === 0) {
+        riskyBody.innerHTML = `<tr><td colspan="9" class="empty-msg">現在監視条件に一致するポジションはありません（待機中）</td></tr>`;
+      } else {
+        riskyBody.innerHTML = risky.map(p => {
+          const hfCls = p.health_factor < 1.0 ? "text-red" : p.health_factor < 1.05 ? "text-orange" : "";
+          const profitCls = p.est_net_profit_usd >= (data.min_profit_usd || 0.5) ? "text-green" : "text-muted";
+          let statusCell = `<span class="pill pill-unknown">監視中</span>`;
+          if (p.oracle_status === "ORACLE_MISMATCH") {
+            statusCell = `<span class="pill pill-rejected">オラクル乖離</span>`;
+          } else if (p.is_live_opportunity) {
+            statusCell = `<span class="badge badge-live">黒字発生中!</span>`;
+          }
+          return `
+            <tr class="${p.is_live_opportunity ? "row-live" : ""}">
+              <td>${p.rank}</td>
+              <td><strong>${escapeHtml(p.pair_symbol)}</strong></td>
+              <td class="mono">${poolLink(explorer, p.borrower, shortAddr(p.borrower))}</td>
+              <td class="num mono ${hfCls}"><strong>${Number(p.health_factor).toFixed(4)}</strong></td>
+              <td class="num mono">${Number(p.lltv_pct).toFixed(1)}% <span class="text-muted">(+${Number(p.lif_bonus_pct).toFixed(2)}%)</span></td>
+              <td class="num mono">${fmtUsd(p.collateral_usd, 1)}</td>
+              <td class="num mono">${fmtUsd(p.debt_usd, 1)}</td>
+              <td class="num mono ${profitCls}">${p.est_net_profit_usd >= 0 ? "+" : ""}${fmtUsd(p.est_net_profit_usd, 2)}</td>
+              <td>${statusCell}</td>
+            </tr>
+          `;
+        }).join("");
+      }
+
+      // Opportunity History Table
+      const history = Array.isArray(data.recent_history) ? data.recent_history : [];
+      const combined = [...activeList, ...history];
+      const histBody = document.getElementById("morphoHistoryTbody");
+      if (combined.length === 0) {
+        histBody.innerHTML = `<tr><td colspan="10" class="empty-msg">まだ黒字チャンスは検知されていません（監視継続中）</td></tr>`;
+      } else {
+        histBody.innerHTML = combined.map(rec => {
+          const statePill = rec.is_active
+            ? `<span class="badge badge-live">LIVE</span>`
+            : `<span class="pill pill-closed">終了</span>`;
+          const costTotal = Number(rec.slippage_cost_usd || 0) + Number(rec.gas_cost_usd || 0);
+          const blkCls = Number(rec.blocks_persisted || 0) >= 2 ? "text-green" : "";
+          return `
+            <tr class="${rec.is_active ? "row-live" : ""}">
+              <td>${statePill}</td>
+              <td class="mono">${fmtTime(rec.started_unix)}</td>
+              <td class="num mono ${blkCls}"><strong>${Number(rec.blocks_persisted || 1)} blk</strong> / ${fmtDurationMs(rec.duration_ms)}</td>
+              <td><strong>${escapeHtml(rec.pair_symbol)}</strong> <span class="dex-sub mono">#${rec.first_block}..#${rec.last_block}</span></td>
+              <td class="mono">${poolLink(explorer, rec.borrower, shortAddr(rec.borrower))}</td>
+              <td class="num mono text-red">${Number(rec.health_factor).toFixed(4)}</td>
+              <td class="num mono">${fmtUsd(rec.repaid_usd, 1)}</td>
+              <td class="num mono">${fmtUsd(rec.gross_profit_usd, 2)}</td>
+              <td class="num mono">${fmtUsd(costTotal, 2)}</td>
+              <td class="num mono text-green"><strong>+${fmtUsd(rec.peak_net_profit_usd, 2)}</strong></td>
+            </tr>
+          `;
+        }).join("");
+      }
+
+      // Live Chain Liquidation Feed Table
+      const feed = Array.isArray(data.recent_chain_liquidations) ? data.recent_chain_liquidations : [];
+      const feedBody = document.getElementById("morphoChainFeedTbody");
+      if (feed.length === 0) {
+        feedBody.innerHTML = `<tr><td colspan="7" class="empty-msg">直近24時間以内の清算ログはまだありません。</td></tr>`;
+      } else {
+        feedBody.innerHTML = feed.map(item => {
+          const safeExp = escapeHtml(explorer);
+          const safeHash = escapeHtml(item.tx_hash || "");
+          const txCell = safeHash
+            ? `<a href="${safeExp}/tx/${safeHash}" target="_blank" rel="noopener noreferrer" class="mono">${escapeHtml(safeHash.slice(0, 10))}...</a>`
+            : "-";
+          return `
+            <tr>
+              <td class="mono text-muted">${escapeHtml(fmtUnix(item.timestamp_unix))}</td>
+              <td><strong>${escapeHtml(item.pair_symbol)}</strong></td>
+              <td class="mono">${poolLink(explorer, item.liquidator, shortAddr(item.liquidator))}</td>
+              <td class="num mono">${fmtUsd(item.repaid_usd, 2)}</td>
+              <td class="num mono">${fmtUsd(item.seized_usd, 2)}</td>
+              <td class="num mono text-green">+${fmtUsd(item.est_bonus_usd, 2)}</td>
+              <td>${txCell}</td>
+            </tr>
+          `;
+        }).join("");
+      }
+    }
+
     function renderAll(overview) {
       latestOverview = overview;
       document.getElementById("lastUpdatedText").textContent =
@@ -1387,11 +1789,14 @@ docker compose --profile base --profile arb up -d --build</div>
       renderPortalNav(overview);
 
       document.getElementById("viewHome").classList.toggle("hidden", activePortal !== "HOME");
+      document.getElementById("viewMorpho").classList.toggle("hidden", activePortal !== "MORPHO");
       document.getElementById("viewAave").classList.toggle("hidden", activePortal !== "AAVE");
       document.getElementById("viewArb").classList.toggle("hidden", activePortal !== "ARB");
 
       if (activePortal === "HOME") {
         renderHomeView(overview);
+      } else if (activePortal === "MORPHO") {
+        renderMorphoView(overview);
       } else if (activePortal === "AAVE") {
         renderAaveView(overview);
       } else {

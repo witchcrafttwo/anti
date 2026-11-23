@@ -24,9 +24,10 @@ services:
     env_file:
       - .env
     environment:
-      # 他チェーンAaveコンテナおよびDEXアービトラージコンテナの稼働状況を http://localhost:18080 へ自動集約
+      # 他チェーンAaveコンテナ・DEXアービトラージ・Morphoコンテナを http://localhost:18080 へ自動集約
       DASHBOARD_PEERS: "base=http://aave-liq-bot-base:18080,optimism=http://aave-liq-bot-optimism:18080,polygon=http://aave-liq-bot-polygon:18080"
       DASHBOARD_ARB_PEERS: "dex-arb-base=http://dex-arb-bot-base:18080"
+      DASHBOARD_MORPHO_PEERS: "morpho-base=http://morpho-liq-bot-base:18080,morpho-worldchain=http://morpho-liq-bot-worldchain:18080,morpho-hyperevm=http://morpho-liq-bot-hyperevm:18080"
 
   # Base 用並列コンテナ（.env.base を作成後、`docker compose --profile base up -d` 等で起動）
   aave-liq-bot-base:
@@ -72,3 +73,45 @@ services:
       - "${ARB_BASE_DASHBOARD_PORT:-18084}:18080"
     env_file:
       - .env.arb.base
+
+  # Morpho Blue 清算 Phase 1 ドライラン監視（Base / 統合画面: http://localhost:18080）
+  morpho-liq-bot-base:
+    <<: *common-bot
+    build:
+      context: .
+      dockerfile: Dockerfile
+    profiles: ["morpho", "morpho-base", "all"]
+    entrypoint: ["morpho-liq-bot"]
+    container_name: morpho-liq-bot-base
+    ports:
+      - "${MORPHO_BASE_DASHBOARD_PORT:-18085}:18080"
+    env_file:
+      - .env.morpho.base
+
+  # Morpho Blue 清算 Phase 1 ドライラン監視（World Chain / 統合画面: http://localhost:18080）
+  morpho-liq-bot-worldchain:
+    <<: *common-bot
+    build:
+      context: .
+      dockerfile: Dockerfile
+    profiles: ["morpho", "morpho-worldchain", "all"]
+    entrypoint: ["morpho-liq-bot"]
+    container_name: morpho-liq-bot-worldchain
+    ports:
+      - "${MORPHO_WORLDCHAIN_DASHBOARD_PORT:-18086}:18080"
+    env_file:
+      - .env.morpho.worldchain
+
+  # Morpho Blue 清算 Phase 1 ドライラン監視（HyperEVM / 統合画面: http://localhost:18080）
+  morpho-liq-bot-hyperevm:
+    <<: *common-bot
+    build:
+      context: .
+      dockerfile: Dockerfile
+    profiles: ["morpho", "morpho-hyperevm", "all"]
+    entrypoint: ["morpho-liq-bot"]
+    container_name: morpho-liq-bot-hyperevm
+    ports:
+      - "${MORPHO_HYPEREVM_DASHBOARD_PORT:-18087}:18080"
+    env_file:
+      - .env.morpho.hyperevm

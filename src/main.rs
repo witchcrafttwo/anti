@@ -69,6 +69,7 @@ async fn main() -> Result<()> {
         config.dashboard_bind.clone(),
         config.dashboard_peers.clone(),
         config.dashboard_arb_peers.clone(),
+        config.dashboard_morpho_peers.clone(),
         dash_rx,
     )
     .await?;

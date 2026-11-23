@@ -787,6 +787,7 @@ mod tests {
             dashboard_bind: "0.0.0.0:18080".to_string(),
             dashboard_peers: Vec::new(),
             dashboard_arb_peers: Vec::new(),
+            dashboard_morpho_peers: Vec::new(),
             watch_addresses: Vec::new(),
             log_format: LogFormat::Pretty,
         };

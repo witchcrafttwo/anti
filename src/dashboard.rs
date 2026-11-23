@@ -25,6 +25,7 @@ struct DashboardAppState {
     rx: watch::Receiver<Arc<DashboardSnapshot>>,
     peers: Vec<DashboardPeer>,
     arb_peers: Vec<DashboardPeer>,
+    morpho_peers: Vec<DashboardPeer>,
     http_client: reqwest::Client,
 }
 
@@ -81,6 +82,8 @@ pub struct OverviewSnapshot {
     pub recent_simulations: Vec<CrossChainSimulationEntry>,
     pub arb_bots: Vec<ArbBotEntry>,
     pub inactive_arb_peers: Vec<String>,
+    pub morpho_bots: Vec<ArbBotEntry>,
+    pub inactive_morpho_peers: Vec<String>,
 }
 
 /// Starts the lightweight read-only Axum dashboard server on a separate Tokio task.
@@ -89,6 +92,7 @@ pub async fn spawn_dashboard_server(
     bind_addr: String,
     peers: Vec<DashboardPeer>,
     arb_peers: Vec<DashboardPeer>,
+    morpho_peers: Vec<DashboardPeer>,
     rx: watch::Receiver<Arc<DashboardSnapshot>>,
 ) -> Result<tokio::task::JoinHandle<()>> {
     let listener = tokio::net::TcpListener::bind(&bind_addr)
@@ -102,11 +106,13 @@ pub async fn spawn_dashboard_server(
 
     let peer_names: Vec<&str> = peers.iter().map(|p| p.name.as_str()).collect();
     let arb_peer_names: Vec<&str> = arb_peers.iter().map(|p| p.name.as_str()).collect();
+    let morpho_peer_names: Vec<&str> = morpho_peers.iter().map(|p| p.name.as_str()).collect();
     info!(
         bind = %bind_addr,
         url = %format!("http://{bind_addr}"),
         peers = ?peer_names,
         arb_peers = ?arb_peer_names,
+        morpho_peers = ?morpho_peer_names,
         "Web management dashboard listening (read-only)"
     );
 
@@ -114,6 +120,7 @@ pub async fn spawn_dashboard_server(
         rx,
         peers,
         arb_peers,
+        morpho_peers,
         http_client,
     };
 
@@ -178,8 +185,34 @@ async fn overview_handler(State(state): State<DashboardAppState>) -> impl IntoRe
         }
     });
 
-    let (peer_results, arb_results) = tokio::join!(join_all(aave_futures), join_all(arb_futures));
-    Json(build_overview_snapshot(local, peer_results, arb_results))
+    let morpho_futures = state.morpho_peers.iter().map(|peer| {
+        let client = state.http_client.clone();
+        let name = peer.name.clone();
+        let url = format!("{}/api/status", peer.url);
+        async move {
+            match client.get(&url).send().await {
+                Ok(resp) if resp.status().is_success() => {
+                    match resp.json::<serde_json::Value>().await {
+                        Ok(snap) => (name, Some(snap)),
+                        Err(_) => (name, None),
+                    }
+                }
+                _ => (name, None),
+            }
+        }
+    });
+
+    let (peer_results, arb_results, morpho_results) = tokio::join!(
+        join_all(aave_futures),
+        join_all(arb_futures),
+        join_all(morpho_futures)
+    );
+    Json(build_overview_snapshot(
+        local,
+        peer_results,
+        arb_results,
+        morpho_results,
+    ))
 }
 
 async fn healthz_handler() -> &'static str {
@@ -190,6 +223,7 @@ pub fn build_overview_snapshot(
     local: DashboardSnapshot,
     peer_results: Vec<(String, Option<DashboardSnapshot>)>,
     arb_results: Vec<(String, Option<serde_json::Value>)>,
+    morpho_results: Vec<(String, Option<serde_json::Value>)>,
 ) -> OverviewSnapshot {
     let mut chains = Vec::with_capacity(1 + peer_results.len());
     chains.push(local);
@@ -289,6 +323,15 @@ pub fn build_overview_snapshot(
         }
     }
 
+    let mut morpho_bots = Vec::new();
+    let mut inactive_morpho_peers = Vec::new();
+    for (name, maybe_morpho) in morpho_results {
+        match maybe_morpho {
+            Some(snapshot) => morpho_bots.push(ArbBotEntry { name, snapshot }),
+            None => inactive_morpho_peers.push(name),
+        }
+    }
+
     OverviewSnapshot {
         chains,
         inactive_peers,
@@ -297,6 +340,8 @@ pub fn build_overview_snapshot(
         recent_simulations: all_sims,
         arb_bots,
         inactive_arb_peers,
+        morpho_bots,
+        inactive_morpho_peers,
     }
 }
 
@@ -372,6 +417,14 @@ mod tests {
             "monitored_pools": 24
         });
 
+        let morpho_sample = serde_json::json!({
+            "chain": "worldchain",
+            "chain_id": 480,
+            "status": "HEALTHY",
+            "tracked_positions": 15,
+            "hot_count": 4
+        });
+
         let overview = build_overview_snapshot(
             arb,
             vec![
@@ -381,6 +434,10 @@ mod tests {
             vec![
                 ("dex-arb-base".to_string(), Some(arb_sample)),
                 ("dex-arb-arb".to_string(), None),
+            ],
+            vec![
+                ("morpho-worldchain".to_string(), Some(morpho_sample)),
+                ("morpho-hyperevm".to_string(), None),
             ],
         );
 
@@ -395,5 +452,11 @@ mod tests {
         assert_eq!(overview.arb_bots.len(), 1);
         assert_eq!(overview.arb_bots[0].name, "dex-arb-base");
         assert_eq!(overview.inactive_arb_peers, vec!["dex-arb-arb".to_string()]);
+        assert_eq!(overview.morpho_bots.len(), 1);
+        assert_eq!(overview.morpho_bots[0].name, "morpho-worldchain");
+        assert_eq!(
+            overview.inactive_morpho_peers,
+            vec!["morpho-hyperevm".to_string()]
+        );
     }
 }
