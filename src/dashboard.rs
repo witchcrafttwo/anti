@@ -24,6 +24,7 @@ const DASHBOARD_HTML: &str = include_str!("dashboard.html");
 struct DashboardAppState {
     rx: watch::Receiver<Arc<DashboardSnapshot>>,
     peers: Vec<DashboardPeer>,
+    arb_peers: Vec<DashboardPeer>,
     http_client: reqwest::Client,
 }
 
@@ -65,12 +66,21 @@ pub struct CrossChainSimulationEntry {
 }
 
 #[derive(Debug, Clone, Serialize)]
+pub struct ArbBotEntry {
+    pub name: String,
+    #[serde(flatten)]
+    pub snapshot: serde_json::Value,
+}
+
+#[derive(Debug, Clone, Serialize)]
 pub struct OverviewSnapshot {
     pub chains: Vec<DashboardSnapshot>,
     pub inactive_peers: Vec<String>,
     pub aggregate: AggregateSummary,
     pub top_risky_positions: Vec<CrossChainRiskyPosition>,
     pub recent_simulations: Vec<CrossChainSimulationEntry>,
+    pub arb_bots: Vec<ArbBotEntry>,
+    pub inactive_arb_peers: Vec<String>,
 }
 
 /// Starts the lightweight read-only Axum dashboard server on a separate Tokio task.
@@ -78,6 +88,7 @@ pub struct OverviewSnapshot {
 pub async fn spawn_dashboard_server(
     bind_addr: String,
     peers: Vec<DashboardPeer>,
+    arb_peers: Vec<DashboardPeer>,
     rx: watch::Receiver<Arc<DashboardSnapshot>>,
 ) -> Result<tokio::task::JoinHandle<()>> {
     let listener = tokio::net::TcpListener::bind(&bind_addr)
@@ -90,16 +101,19 @@ pub async fn spawn_dashboard_server(
         .context("Failed to initialize dashboard HTTP aggregator client")?;
 
     let peer_names: Vec<&str> = peers.iter().map(|p| p.name.as_str()).collect();
+    let arb_peer_names: Vec<&str> = arb_peers.iter().map(|p| p.name.as_str()).collect();
     info!(
         bind = %bind_addr,
         url = %format!("http://{bind_addr}"),
         peers = ?peer_names,
+        arb_peers = ?arb_peer_names,
         "Web management dashboard listening (read-only)"
     );
 
     let app_state = DashboardAppState {
         rx,
         peers,
+        arb_peers,
         http_client,
     };
 
@@ -131,7 +145,7 @@ async fn status_handler(State(state): State<DashboardAppState>) -> impl IntoResp
 async fn overview_handler(State(state): State<DashboardAppState>) -> impl IntoResponse {
     let local = (*state.rx.borrow().clone()).clone();
 
-    let futures = state.peers.iter().map(|peer| {
+    let aave_futures = state.peers.iter().map(|peer| {
         let client = state.http_client.clone();
         let name = peer.name.clone();
         let url = format!("{}/api/status", peer.url);
@@ -147,8 +161,25 @@ async fn overview_handler(State(state): State<DashboardAppState>) -> impl IntoRe
         }
     });
 
-    let peer_results = join_all(futures).await;
-    Json(build_overview_snapshot(local, peer_results))
+    let arb_futures = state.arb_peers.iter().map(|peer| {
+        let client = state.http_client.clone();
+        let name = peer.name.clone();
+        let url = format!("{}/api/status", peer.url);
+        async move {
+            match client.get(&url).send().await {
+                Ok(resp) if resp.status().is_success() => {
+                    match resp.json::<serde_json::Value>().await {
+                        Ok(snap) => (name, Some(snap)),
+                        Err(_) => (name, None),
+                    }
+                }
+                _ => (name, None),
+            }
+        }
+    });
+
+    let (peer_results, arb_results) = tokio::join!(join_all(aave_futures), join_all(arb_futures));
+    Json(build_overview_snapshot(local, peer_results, arb_results))
 }
 
 async fn healthz_handler() -> &'static str {
@@ -158,6 +189,7 @@ async fn healthz_handler() -> &'static str {
 pub fn build_overview_snapshot(
     local: DashboardSnapshot,
     peer_results: Vec<(String, Option<DashboardSnapshot>)>,
+    arb_results: Vec<(String, Option<serde_json::Value>)>,
 ) -> OverviewSnapshot {
     let mut chains = Vec::with_capacity(1 + peer_results.len());
     chains.push(local);
@@ -248,12 +280,23 @@ pub fn build_overview_snapshot(
     });
     all_sims.truncate(100);
 
+    let mut arb_bots = Vec::new();
+    let mut inactive_arb_peers = Vec::new();
+    for (name, maybe_arb) in arb_results {
+        match maybe_arb {
+            Some(snapshot) => arb_bots.push(ArbBotEntry { name, snapshot }),
+            None => inactive_arb_peers.push(name),
+        }
+    }
+
     OverviewSnapshot {
         chains,
         inactive_peers,
         aggregate: agg,
         top_risky_positions: all_risky,
         recent_simulations: all_sims,
+        arb_bots,
+        inactive_arb_peers,
     }
 }
 
@@ -321,11 +364,23 @@ mod tests {
         let arb = sample_snapshot("arbitrum-one", 42161, 1.04, 12.5);
         let base = sample_snapshot("base", 8453, 0.99, 25.0);
 
+        let arb_sample = serde_json::json!({
+            "chain": "base",
+            "chain_id": 8453,
+            "status": "HEALTHY",
+            "monitored_pairs": 9,
+            "monitored_pools": 24
+        });
+
         let overview = build_overview_snapshot(
             arb,
             vec![
                 ("base".to_string(), Some(base)),
                 ("optimism".to_string(), None),
+            ],
+            vec![
+                ("dex-arb-base".to_string(), Some(arb_sample)),
+                ("dex-arb-arb".to_string(), None),
             ],
         );
 
@@ -337,5 +392,8 @@ mod tests {
         assert_eq!(overview.top_risky_positions.len(), 2);
         assert_eq!(overview.top_risky_positions[0].chain, "base");
         assert_eq!(overview.inactive_peers, vec!["optimism".to_string()]);
+        assert_eq!(overview.arb_bots.len(), 1);
+        assert_eq!(overview.arb_bots[0].name, "dex-arb-base");
+        assert_eq!(overview.inactive_arb_peers, vec!["dex-arb-arb".to_string()]);
     }
 }

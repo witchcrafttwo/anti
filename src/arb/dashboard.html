@@ -1,0 +1,601 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>DEX アービトラージ監視ダッシュボード (Phase 1 Dry-Run)</title>
+  <style>
+    :root {
+      --bg: #0b0f19;
+      --card: #121826;
+      --card-2: #182033;
+      --border: #24304a;
+      --text: #e6edf7;
+      --muted: #8ea0bd;
+      --green: #22c55e;
+      --green-bg: rgba(34, 197, 94, 0.14);
+      --yellow: #eab308;
+      --yellow-bg: rgba(234, 179, 8, 0.14);
+      --red: #ef4444;
+      --red-bg: rgba(239, 68, 68, 0.14);
+      --blue: #38bdf8;
+      --blue-bg: rgba(56, 189, 248, 0.14);
+      --purple: #a78bfa;
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      padding: 20px;
+      background: var(--bg);
+      color: var(--text);
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "Hiragino Sans", "Meiryo", sans-serif;
+      line-height: 1.5;
+    }
+    .container {
+      max-width: 1360px;
+      margin: 0 auto;
+    }
+    .header {
+      display: flex;
+      flex-wrap: wrap;
+      justify-content: space-between;
+      align-items: center;
+      gap: 12px;
+      margin-bottom: 16px;
+      padding-bottom: 14px;
+      border-bottom: 1px solid var(--border);
+    }
+    .title-wrap h1 {
+      margin: 0;
+      font-size: 20px;
+      font-weight: 700;
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      flex-wrap: wrap;
+    }
+    .subtitle {
+      margin: 4px 0 0;
+      font-size: 12px;
+      color: var(--muted);
+    }
+    .controls {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      flex-wrap: wrap;
+    }
+    .badge {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      padding: 3px 10px;
+      border-radius: 999px;
+      font-size: 12px;
+      font-weight: 700;
+      letter-spacing: 0.03em;
+    }
+    .badge-chain { background: var(--blue-bg); color: var(--blue); border: 1px solid rgba(56, 189, 248, 0.35); }
+    .badge-healthy { background: var(--green-bg); color: var(--green); border: 1px solid rgba(34, 197, 94, 0.35); }
+    .badge-warn { background: var(--yellow-bg); color: var(--yellow); border: 1px solid rgba(234, 179, 8, 0.35); }
+    .badge-error { background: var(--red-bg); color: var(--red); border: 1px solid rgba(239, 68, 68, 0.35); }
+    .badge-live {
+      background: var(--green-bg);
+      color: var(--green);
+      border: 1px solid rgba(34, 197, 94, 0.5);
+      animation: pulse 1.6s infinite;
+    }
+    @keyframes pulse {
+      0%, 100% { opacity: 1; }
+      50% { opacity: 0.55; }
+    }
+    button {
+      background: var(--card-2);
+      color: var(--text);
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 6px 12px;
+      font-size: 12px;
+      cursor: pointer;
+      transition: background 0.15s;
+    }
+    button:hover { background: #222d46; }
+    .toggle-label {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      font-size: 12px;
+      color: var(--muted);
+      background: var(--card);
+      border: 1px solid var(--border);
+      padding: 5px 10px;
+      border-radius: 8px;
+      cursor: pointer;
+    }
+    .banner {
+      background: rgba(56, 189, 248, 0.08);
+      border: 1px solid rgba(56, 189, 248, 0.28);
+      border-radius: 10px;
+      padding: 10px 14px;
+      font-size: 12px;
+      color: #c5e7fb;
+      margin-bottom: 16px;
+      display: flex;
+      justify-content: space-between;
+      flex-wrap: wrap;
+      gap: 8px;
+    }
+    .grid-4 {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(230px, 1fr));
+      gap: 12px;
+      margin-bottom: 16px;
+    }
+    .card {
+      background: var(--card);
+      border: 1px solid var(--border);
+      border-radius: 12px;
+      padding: 14px 16px;
+    }
+    .card-title {
+      font-size: 11px;
+      text-transform: uppercase;
+      letter-spacing: 0.04em;
+      color: var(--muted);
+      margin-bottom: 6px;
+    }
+    .card-value {
+      font-size: 22px;
+      font-weight: 700;
+      font-variant-numeric: tabular-nums;
+    }
+    .card-sub {
+      font-size: 12px;
+      color: var(--muted);
+      margin-top: 4px;
+    }
+    .section {
+      background: var(--card);
+      border: 1px solid var(--border);
+      border-radius: 12px;
+      padding: 16px;
+      margin-bottom: 16px;
+    }
+    .section-header {
+      display: flex;
+      justify-content: space-between;
+      align-items: baseline;
+      flex-wrap: wrap;
+      gap: 8px;
+      margin-bottom: 12px;
+    }
+    .section-header h2 {
+      margin: 0;
+      font-size: 15px;
+      font-weight: 700;
+    }
+    .section-note {
+      font-size: 12px;
+      color: var(--muted);
+    }
+    .table-wrap {
+      overflow-x: auto;
+    }
+    table {
+      width: 100%;
+      border-collapse: collapse;
+      font-size: 13px;
+      font-variant-numeric: tabular-nums;
+    }
+    th {
+      text-align: left;
+      padding: 9px 10px;
+      border-bottom: 1px solid var(--border);
+      color: var(--muted);
+      font-weight: 600;
+      font-size: 11px;
+      white-space: nowrap;
+    }
+    td {
+      padding: 9px 10px;
+      border-bottom: 1px solid rgba(36, 48, 74, 0.55);
+      vertical-align: middle;
+      white-space: nowrap;
+    }
+    tr:last-child td { border-bottom: none; }
+    tr.row-live { background: rgba(34, 197, 94, 0.08); }
+    .num { text-align: right; }
+    .pos { color: var(--green); font-weight: 700; }
+    .neg { color: var(--muted); }
+    .warn { color: var(--yellow); font-weight: 600; }
+    .mono { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 12px; }
+    a {
+      color: var(--blue);
+      text-decoration: none;
+    }
+    a:hover { text-decoration: underline; }
+    .dex-sub {
+      display: block;
+      font-size: 11px;
+      color: var(--muted);
+    }
+    .empty {
+      text-align: center;
+      padding: 26px 12px;
+      color: var(--muted);
+      font-size: 13px;
+    }
+    .pill-mini {
+      display: inline-block;
+      padding: 2px 7px;
+      border-radius: 6px;
+      font-size: 11px;
+      font-weight: 700;
+    }
+    .pill-ok { background: var(--green-bg); color: var(--green); }
+    .pill-idle { background: rgba(142, 160, 189, 0.14); color: var(--muted); }
+    .pill-closed { background: rgba(167, 139, 250, 0.15); color: var(--purple); }
+    .footer-note {
+      font-size: 11px;
+      color: var(--muted);
+      text-align: right;
+      margin-top: 8px;
+    }
+  </style>
+</head>
+<body>
+  <div class="container">
+    <div class="header">
+      <div class="title-wrap">
+        <h1>
+          DEX アービトラージ監視ダッシュボード
+          <span id="chainBadge" class="badge badge-chain">LOADING...</span>
+          <span id="statusBadge" class="badge badge-warn">INITIALIZING</span>
+        </h1>
+        <p id="statusDetail" class="subtitle">ステータスを取得しています...</p>
+      </div>
+      <div class="controls">
+        <label class="toggle-label">
+          <input type="checkbox" id="autoRefresh" checked />
+          自動更新 (<span id="countdown">5</span>秒)
+        </label>
+        <button id="refreshBtn" type="button">今すぐ更新</button>
+      </div>
+    </div>
+
+    <div class="banner">
+      <span><strong>Phase 1 ドライラン専用（秘密鍵なし・実取引ゼロ）</strong> — 複数DEXの価格差を毎ブロック監視し、QuoterV2等で実スリッページ込みの2レッグ試算と「何ブロック残存したか」を計測します。</span>
+      <span id="thresholdNote">閾値: 読み込み中...</span>
+    </div>
+
+    <div class="grid-4">
+      <div class="card">
+        <div class="card-title">最新ブロック / 遅延</div>
+        <div class="card-value" id="blockValue">-</div>
+        <div class="card-sub" id="blockSub">稼働時間: -</div>
+      </div>
+      <div class="card">
+        <div class="card-title">ガス単価 / ETH 価格</div>
+        <div class="card-value" id="ethValue">-</div>
+        <div class="card-sub" id="gasSub">BaseFee: - gwei</div>
+      </div>
+      <div class="card">
+        <div class="card-title">監視ペア / プール数</div>
+        <div class="card-value" id="poolValue">-</div>
+        <div class="card-sub" id="poolSub">Uniswap V3 / Aerodrome / Pancake / Sushi</div>
+      </div>
+      <div class="card">
+        <div class="card-title">現在発生中の黒字チャンス</div>
+        <div class="card-value" id="liveOppValue">0</div>
+        <div class="card-sub" id="liveOppSub">リアルタイム検知数</div>
+      </div>
+    </div>
+
+    <div class="section">
+      <div class="section-header">
+        <h2>実運用可否の判断指標（累計ドライラン統計）</h2>
+        <span class="section-note">※ 「2ブロック以上残存」が多いほど、外部RPC経由でも実戦で獲れる確率が高い目安になります</span>
+      </div>
+      <div class="grid-4" style="margin-bottom: 0;">
+        <div class="card" style="background: var(--card-2);">
+          <div class="card-title">黒字チャンス検知総数</div>
+          <div class="card-value" id="statTotal">0</div>
+          <div class="card-sub">終了済みチャンス累計</div>
+        </div>
+        <div class="card" style="background: var(--card-2);">
+          <div class="card-title">2ブロック以上残存回数</div>
+          <div class="card-value pos" id="statMulti">0</div>
+          <div class="card-sub" id="statMultiRate">残存率: -</div>
+        </div>
+        <div class="card" style="background: var(--card-2);">
+          <div class="card-title">平均 / 最大 残存時間</div>
+          <div class="card-value" id="statDuration">-</div>
+          <div class="card-sub" id="statMaxDuration">最大: -</div>
+        </div>
+        <div class="card" style="background: var(--card-2);">
+          <div class="card-title">累計予想純利益（ピーク合算）</div>
+          <div class="card-value pos" id="statProfit">$0.00</div>
+          <div class="card-sub">※ シミュレーション上の参考合計</div>
+        </div>
+      </div>
+    </div>
+
+    <div class="section">
+      <div class="section-header">
+        <h2>リアルタイム ペア別DEX価格差（手数料控除後の降順）</h2>
+        <span class="section-note">生スプレッドから両DEXのスワップ手数料を差し引いた正味スプレッドを表示</span>
+      </div>
+      <div class="table-wrap">
+        <table>
+          <thead>
+            <tr>
+              <th>ペア</th>
+              <th class="num">プール数</th>
+              <th>買いDEX（最安）</th>
+              <th>売りDEX（最高）</th>
+              <th class="num">生スプレッド</th>
+              <th class="num">手数料後</th>
+              <th class="num">最小流動性目安</th>
+              <th>状態</th>
+            </tr>
+          </thead>
+          <tbody id="spreadsBody">
+            <tr><td colspan="8" class="empty">初回スキャン結果を待機中...</td></tr>
+          </tbody>
+        </table>
+      </div>
+    </div>
+
+    <div class="section">
+      <div class="section-header">
+        <h2>黒字チャンス検知履歴 &amp; 残存時間ログ（直近100件）</h2>
+        <span class="section-note">実オンチェーンQuoter試算でガス代・フラッシュローン手数料控除後に黒字だった機会</span>
+      </div>
+      <div class="table-wrap">
+        <table>
+          <thead>
+            <tr>
+              <th>状態</th>
+              <th>検知時刻</th>
+              <th class="num">残存</th>
+              <th>ペア</th>
+              <th>ルート（買い → 売り）</th>
+              <th class="num">最適投入額</th>
+              <th class="num">粗利</th>
+              <th class="num">FL+ガス代</th>
+              <th class="num">最大純利益</th>
+              <th>試算方式</th>
+            </tr>
+          </thead>
+          <tbody id="historyBody">
+            <tr><td colspan="10" class="empty">まだ黒字チャンスは検知されていません（監視継続中）</td></tr>
+          </tbody>
+        </table>
+      </div>
+    </div>
+
+    <div class="footer-note" id="lastUpdated">最終更新: -</div>
+  </div>
+
+  <script>
+    const REFRESH_INTERVAL = 5;
+    let countdown = REFRESH_INTERVAL;
+
+    function escapeHtml(str) {
+      return String(str ?? "")
+        .replace(/&/g, "&amp;")
+        .replace(/</g, "&lt;")
+        .replace(/>/g, "&gt;")
+        .replace(/"/g, "&quot;")
+        .replace(/'/g, "&#39;");
+    }
+
+    function fmtUsd(v, digits = 2) {
+      if (typeof v !== "number" || !Number.isFinite(v)) return "-";
+      const sign = v < 0 ? "-" : "";
+      return sign + "$" + Math.abs(v).toLocaleString("en-US", {
+        minimumFractionDigits: digits,
+        maximumFractionDigits: digits
+      });
+    }
+
+    function fmtPrice(v) {
+      if (typeof v !== "number" || !Number.isFinite(v) || v <= 0) return "-";
+      if (v >= 1000) return v.toLocaleString("en-US", { maximumFractionDigits: 2 });
+      if (v >= 1) return v.toLocaleString("en-US", { maximumFractionDigits: 5 });
+      return v.toExponential(4);
+    }
+
+    function fmtUptime(secs) {
+      const s = Number(secs || 0);
+      const h = Math.floor(s / 3600);
+      const m = Math.floor((s % 3600) / 60);
+      const r = s % 60;
+      if (h > 0) return `${h}時間${m}分`;
+      if (m > 0) return `${m}分${r}秒`;
+      return `${r}秒`;
+    }
+
+    function fmtDurationMs(ms) {
+      const n = Number(ms || 0);
+      if (n < 1000) return `${n}ms`;
+      return `${(n / 1000).toFixed(1)}秒`;
+    }
+
+    function fmtTime(unixSec) {
+      if (!unixSec) return "-";
+      const d = new Date(unixSec * 1000);
+      return d.toLocaleTimeString("ja-JP", { hour12: false });
+    }
+
+    function shortAddr(addr) {
+      if (!addr || addr.length < 12) return addr || "-";
+      return `${addr.slice(0, 6)}...${addr.slice(-4)}`;
+    }
+
+    function poolLink(explorer, addr, label) {
+      const safeExp = escapeHtml(explorer || "");
+      const safeAddr = escapeHtml(addr || "");
+      const safeLabel = escapeHtml(label || shortAddr(addr));
+      if (!safeExp || !safeAddr) return safeLabel;
+      return `<a href="${safeExp}/address/${safeAddr}" target="_blank" rel="noopener noreferrer">${safeLabel}</a>`;
+    }
+
+    function render(data) {
+      const explorer = data.explorer_url || "https://basescan.org";
+
+      document.getElementById("chainBadge").textContent =
+        `${String(data.chain || "-").toUpperCase()} (${data.chain_id || "-"})`;
+
+      const statusEl = document.getElementById("statusBadge");
+      const st = String(data.status || "INITIALIZING");
+      statusEl.textContent = st;
+      statusEl.className = "badge " + (
+        st === "HEALTHY" ? "badge-healthy" :
+        st === "INITIALIZING" ? "badge-warn" : "badge-error"
+      );
+
+      document.getElementById("statusDetail").textContent = data.status_detail || "";
+      document.getElementById("thresholdNote").textContent =
+        `検知閾値: 手数料後スプレッド ≥ ${Number(data.min_net_spread_bps || 0).toFixed(1)} bps / 純利益 ≥ ${fmtUsd(data.min_profit_usd || 0, 2)}`;
+
+      const blockNum = Number(data.latest_block_number || 0);
+      document.getElementById("blockValue").innerHTML = blockNum > 0
+        ? `<a href="${escapeHtml(explorer)}/block/${blockNum}" target="_blank" rel="noopener noreferrer">#${blockNum.toLocaleString("en-US")}</a>`
+        : "-";
+      document.getElementById("blockSub").textContent =
+        `${Number(data.last_block_age_secs || 0)}秒前 / 稼働: ${fmtUptime(data.uptime_secs)}`;
+
+      document.getElementById("ethValue").textContent =
+        data.eth_price_usd > 0 ? fmtUsd(data.eth_price_usd, 2) : "取得中...";
+      document.getElementById("gasSub").textContent =
+        `BaseFee: ${Number(data.base_fee_gwei || 0).toFixed(4)} gwei`;
+
+      document.getElementById("poolValue").textContent =
+        `${data.monitored_pairs || 0} ペア / ${data.monitored_pools || 0} プール`;
+
+      const activeList = Array.isArray(data.active_opportunities) ? data.active_opportunities : [];
+      document.getElementById("liveOppValue").textContent = String(activeList.length);
+      document.getElementById("liveOppValue").className =
+        "card-value " + (activeList.length > 0 ? "pos" : "");
+
+      const stats = data.stats || {};
+      const total = Number(stats.total_opportunities || 0);
+      const multi = Number(stats.multi_block_opportunities || 0);
+      document.getElementById("statTotal").textContent = String(total);
+      document.getElementById("statMulti").textContent = String(multi);
+      document.getElementById("statMultiRate").textContent =
+        total > 0 ? `残存率: ${((multi / total) * 100).toFixed(1)}%` : "残存率: -";
+      document.getElementById("statDuration").textContent =
+        total > 0 ? fmtDurationMs(stats.avg_duration_ms) : "-";
+      document.getElementById("statMaxDuration").textContent =
+        total > 0 ? `最大: ${fmtDurationMs(stats.max_duration_ms)}` : "最大: -";
+      document.getElementById("statProfit").textContent =
+        fmtUsd(Number(stats.cumulative_peak_profit_usd || 0), 2);
+
+      // Pair spreads table
+      const spreads = Array.isArray(data.pair_spreads) ? data.pair_spreads : [];
+      const spreadsBody = document.getElementById("spreadsBody");
+      if (spreads.length === 0) {
+        spreadsBody.innerHTML = `<tr><td colspan="8" class="empty">対象ペアの流動性プールをスキャン中...</td></tr>`;
+      } else {
+        spreadsBody.innerHTML = spreads.map(row => {
+          const netCls = row.net_spread_bps >= data.min_net_spread_bps
+            ? "pos"
+            : (row.net_spread_bps > 0 ? "warn" : "neg");
+          const statusCell = row.is_live_opportunity
+            ? `<span class="badge badge-live">黒字発生中 +${fmtUsd(row.live_net_profit_usd, 2)}</span>`
+            : `<span class="pill-mini pill-idle">監視中</span>`;
+          return `
+            <tr class="${row.is_live_opportunity ? "row-live" : ""}">
+              <td><strong>${escapeHtml(row.pair_symbol)}</strong></td>
+              <td class="num">${Number(row.active_pools || 0)}</td>
+              <td>
+                ${poolLink(explorer, row.best_buy_pool, row.best_buy_dex)}
+                <span class="dex-sub mono">価格 ${fmtPrice(row.best_buy_price)} (fee ${Number(row.best_buy_fee_bps).toFixed(1)}bps)</span>
+              </td>
+              <td>
+                ${poolLink(explorer, row.best_sell_pool, row.best_sell_dex)}
+                <span class="dex-sub mono">価格 ${fmtPrice(row.best_sell_price)} (fee ${Number(row.best_sell_fee_bps).toFixed(1)}bps)</span>
+              </td>
+              <td class="num mono">${Number(row.gross_spread_bps).toFixed(2)} bps</td>
+              <td class="num mono ${netCls}">${row.net_spread_bps >= 0 ? "+" : ""}${Number(row.net_spread_bps).toFixed(2)} bps</td>
+              <td class="num mono">${fmtUsd(row.min_depth_usd, 0)}</td>
+              <td>${statusCell}</td>
+            </tr>
+          `;
+        }).join("");
+      }
+
+      // History table (active on top + recent closed)
+      const history = Array.isArray(data.recent_history) ? data.recent_history : [];
+      const combined = [...activeList, ...history];
+      const historyBody = document.getElementById("historyBody");
+      if (combined.length === 0) {
+        historyBody.innerHTML = `<tr><td colspan="10" class="empty">まだ黒字チャンスは検知されていません（監視継続中）</td></tr>`;
+      } else {
+        historyBody.innerHTML = combined.map(rec => {
+          const statePill = rec.is_active
+            ? `<span class="badge badge-live">LIVE</span>`
+            : `<span class="pill-mini pill-closed">終了</span>`;
+          const feeAndGas = Number(rec.flashloan_fee_usd || 0) + Number(rec.gas_cost_usd || 0);
+          const blocksCls = Number(rec.blocks_persisted || 0) >= 2 ? "pos" : "";
+          return `
+            <tr class="${rec.is_active ? "row-live" : ""}">
+              <td>${statePill}</td>
+              <td class="mono">${fmtTime(rec.started_unix)}</td>
+              <td class="num mono ${blocksCls}">${Number(rec.blocks_persisted || 1)} blk / ${fmtDurationMs(rec.duration_ms)}</td>
+              <td><strong>${escapeHtml(rec.pair_symbol)}</strong></td>
+              <td>
+                ${poolLink(explorer, rec.buy_pool, rec.buy_dex)} → ${poolLink(explorer, rec.sell_pool, rec.sell_dex)}
+                <span class="dex-sub mono">正味 ${Number(rec.net_spread_bps).toFixed(2)} bps (#${rec.first_block}..#${rec.last_block})</span>
+              </td>
+              <td class="num mono">${fmtUsd(rec.best_trade_size_usd, 0)}</td>
+              <td class="num mono">${fmtUsd(rec.gross_profit_usd, 3)}</td>
+              <td class="num mono">${fmtUsd(feeAndGas, 3)}</td>
+              <td class="num mono pos">+${fmtUsd(rec.peak_net_profit_usd, 3)}</td>
+              <td class="mono">${escapeHtml(rec.quote_method)}</td>
+            </tr>
+          `;
+        }).join("");
+      }
+
+      document.getElementById("lastUpdated").textContent =
+        `最終更新: ${new Date().toLocaleTimeString("ja-JP", { hour12: false })}`;
+    }
+
+    async function fetchStatus() {
+      try {
+        const res = await fetch("/api/status", { cache: "no-store" });
+        if (!res.ok) throw new Error(`HTTP ${res.status}`);
+        const data = await res.json();
+        render(data);
+      } catch (err) {
+        document.getElementById("statusBadge").textContent = "DISCONNECTED";
+        document.getElementById("statusBadge").className = "badge badge-error";
+        document.getElementById("statusDetail").textContent =
+          `ダッシュボードAPI接続エラー: ${err.message}`;
+      }
+    }
+
+    document.getElementById("refreshBtn").addEventListener("click", () => {
+      countdown = REFRESH_INTERVAL;
+      document.getElementById("countdown").textContent = String(countdown);
+      fetchStatus();
+    });
+
+    setInterval(() => {
+      const enabled = document.getElementById("autoRefresh").checked;
+      if (!enabled) return;
+      countdown -= 1;
+      if (countdown <= 0) {
+        countdown = REFRESH_INTERVAL;
+        fetchStatus();
+      }
+      document.getElementById("countdown").textContent = String(countdown);
+    }, 1000);
+
+    fetchStatus();
+  </script>
+</body>
+</html>

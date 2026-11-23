@@ -14,16 +14,17 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     ca-certificates \
     && rm -rf /var/lib/apt/lists/*
 
-# Cache dependency compilation using a dummy main.rs
+# Cache dependency compilation using dummy entrypoints for both binaries
 COPY Cargo.toml Cargo.lock* ./
-RUN mkdir -p src && \
+RUN mkdir -p src/arb && \
     echo "fn main() { println!(\"placeholder\"); }" > src/main.rs && \
-    cargo build --release && \
+    echo "fn main() { println!(\"placeholder\"); }" > src/arb/main.rs && \
+    cargo build --release --bins && \
     rm -rf src
 
-# Copy actual source code and build the final release binary
+# Copy actual source code and build both release binaries
 COPY src ./src
-RUN touch src/main.rs && cargo build --release --bin aave-liq-bot
+RUN touch src/main.rs src/arb/main.rs && cargo build --release --bins
 
 # ==============================================================================
 # Stage 2: Minimal runtime image
@@ -40,6 +41,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     && chmod 0777 /app/data
 
 COPY --from=builder /app/target/release/aave-liq-bot /usr/local/bin/aave-liq-bot
+COPY --from=builder /app/target/release/dex-arb-bot /usr/local/bin/dex-arb-bot
 
 EXPOSE 18080
 

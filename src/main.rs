@@ -68,6 +68,7 @@ async fn main() -> Result<()> {
     let _dashboard_handle = spawn_dashboard_server(
         config.dashboard_bind.clone(),
         config.dashboard_peers.clone(),
+        config.dashboard_arb_peers.clone(),
         dash_rx,
     )
     .await?;

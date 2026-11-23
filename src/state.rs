@@ -786,6 +786,7 @@ mod tests {
             dry_run_history_path: std::path::PathBuf::from("data/dry_run_history.json"),
             dashboard_bind: "0.0.0.0:18080".to_string(),
             dashboard_peers: Vec::new(),
+            dashboard_arb_peers: Vec::new(),
             watch_addresses: Vec::new(),
             log_format: LogFormat::Pretty,
         };

@@ -168,6 +168,7 @@ pub struct BotConfig {
     pub dry_run_history_path: PathBuf,
     pub dashboard_bind: String,
     pub dashboard_peers: Vec<DashboardPeer>,
+    pub dashboard_arb_peers: Vec<DashboardPeer>,
     pub watch_addresses: Vec<Address>,
     pub log_format: LogFormat,
 }
@@ -252,6 +253,8 @@ impl BotConfig {
         ));
         let dashboard_bind = env_or_default("DASHBOARD_BIND", "0.0.0.0:18080");
         let dashboard_peers = parse_dashboard_peers(&env_or_default("DASHBOARD_PEERS", ""))?;
+        let dashboard_arb_peers =
+            parse_dashboard_peers(&env_or_default("DASHBOARD_ARB_PEERS", ""))?;
 
         let watch_addresses = parse_address_list("WATCH_ADDRESSES")?;
         let log_format = LogFormat::from_env_str(&env_or_default("LOG_FORMAT", "pretty"))?;
@@ -297,6 +300,7 @@ impl BotConfig {
             dry_run_history_path,
             dashboard_bind,
             dashboard_peers,
+            dashboard_arb_peers,
             watch_addresses,
             log_format,
         })

@@ -3,7 +3,7 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>Aave V3 Liquidation Bot - 統合管理ダッシュボード (Phase 1 Dry-Run)</title>
+  <title>DeFi Bot 統合管理ダッシュボード (Phase 1 Dry-Run)</title>
   <style>
     :root {
       --bg: #0b101b;
@@ -16,6 +16,8 @@
       --green-bg: rgba(16, 185, 129, 0.14);
       --blue: #3b82f6;
       --blue-bg: rgba(59, 130, 246, 0.16);
+      --cyan: #38bdf8;
+      --cyan-bg: rgba(56, 189, 248, 0.14);
       --yellow: #f59e0b;
       --yellow-bg: rgba(245, 158, 11, 0.14);
       --orange: #f97316;
@@ -36,7 +38,7 @@
       line-height: 1.5;
     }
 
-    .container { max-width: 1380px; margin: 0 auto; }
+    .container { max-width: 1400px; margin: 0 auto; }
 
     header {
       display: flex;
@@ -52,7 +54,7 @@
     }
 
     .title-group { display: flex; flex-wrap: wrap; align-items: center; gap: 10px; }
-    h1 { margin: 0; font-size: 1.2rem; font-weight: 700; }
+    h1 { margin: 0; font-size: 1.22rem; font-weight: 700; }
 
     .badge {
       display: inline-flex;
@@ -70,6 +72,16 @@
     .badge-stale { background: var(--red-bg); color: #fca5a5; border-color: rgba(239, 68, 68, 0.45); }
     .badge-init { background: var(--blue-bg); color: #93c5fd; border-color: rgba(59, 130, 246, 0.35); }
     .badge-reconnecting { background: var(--orange-bg); color: #fdba74; border-color: rgba(249, 115, 22, 0.4); }
+    .badge-live {
+      background: var(--green-bg);
+      color: #6ee7b7;
+      border-color: rgba(16, 185, 129, 0.5);
+      animation: pulse 1.6s infinite;
+    }
+    @keyframes pulse {
+      0%, 100% { opacity: 1; }
+      50% { opacity: 0.55; }
+    }
 
     .dot { width: 8px; height: 8px; border-radius: 50%; background: currentColor; }
 
@@ -96,6 +108,55 @@
     }
     button.btn:hover { opacity: 0.9; }
     button.btn:disabled { opacity: 0.55; cursor: wait; }
+
+    button.btn-ghost {
+      background: var(--surface-alt);
+      color: #93c5fd;
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 5px 12px;
+      font-size: 0.8rem;
+      font-weight: 600;
+      cursor: pointer;
+    }
+    button.btn-ghost:hover { border-color: rgba(59, 130, 246, 0.65); }
+
+    /* Top-level Portal Navigation */
+    .portal-nav {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 10px;
+      padding: 8px;
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 12px;
+      margin-bottom: 14px;
+    }
+
+    .portal-btn {
+      display: inline-flex;
+      align-items: center;
+      gap: 8px;
+      background: transparent;
+      color: var(--muted);
+      border: 1px solid transparent;
+      border-radius: 9px;
+      padding: 9px 16px;
+      font-size: 0.9rem;
+      font-weight: 700;
+      cursor: pointer;
+      transition: all 0.15s ease;
+    }
+    .portal-btn:hover {
+      color: var(--text);
+      background: rgba(255, 255, 255, 0.04);
+    }
+    .portal-btn.active {
+      background: linear-gradient(135deg, rgba(59, 130, 246, 0.22), rgba(139, 92, 246, 0.2));
+      color: #f0f6ff;
+      border-color: rgba(96, 165, 250, 0.55);
+    }
 
     .tab-bar {
       display: flex;
@@ -126,7 +187,7 @@
       border-color: rgba(59, 130, 246, 0.6);
     }
     .tab-count {
-      background: rgba(255, 255, 255, 0.08);
+      background: rgba(255, 255, 255, 0.09);
       padding: 1px 7px;
       border-radius: 999px;
       font-size: 0.74rem;
@@ -143,7 +204,7 @@
       padding: 10px 16px;
       border-radius: 10px;
       margin-bottom: 18px;
-      font-size: 0.88rem;
+      font-size: 0.86rem;
       border: 1px solid var(--border);
       background: var(--surface);
       display: flex;
@@ -168,13 +229,13 @@
 
     .chain-cards {
       display: grid;
-      grid-template-columns: repeat(auto-fit, minmax(280px, 1fr));
+      grid-template-columns: repeat(auto-fit, minmax(290px, 1fr));
       gap: 14px;
       margin-bottom: 18px;
     }
 
     .chain-card {
-      background: var(--surface);
+      background: var(--surface-alt);
       border: 1px solid var(--border);
       border-radius: 12px;
       padding: 15px 17px;
@@ -182,14 +243,21 @@
       transition: border-color 0.15s ease, transform 0.1s ease;
     }
     .chain-card:hover {
-      border-color: rgba(59, 130, 246, 0.6);
+      border-color: rgba(59, 130, 246, 0.7);
       transform: translateY(-1px);
+    }
+    .chain-card.arb-accent {
+      border-color: rgba(56, 189, 248, 0.35);
+    }
+    .chain-card.arb-accent:hover {
+      border-color: rgba(56, 189, 248, 0.85);
     }
 
     .chain-card-top {
       display: flex;
       align-items: center;
       justify-content: space-between;
+      gap: 8px;
       margin-bottom: 10px;
     }
 
@@ -207,7 +275,7 @@
       padding: 15px 18px;
     }
     .card-label { font-size: 0.78rem; color: var(--muted); margin-bottom: 6px; }
-    .card-value { font-size: 1.45rem; font-weight: 700; font-variant-numeric: tabular-nums; }
+    .card-value { font-size: 1.42rem; font-weight: 700; font-variant-numeric: tabular-nums; }
     .card-sub { margin-top: 5px; font-size: 0.78rem; color: var(--muted); font-variant-numeric: tabular-nums; }
 
     .section {
@@ -262,10 +330,14 @@
       padding: 9px 10px;
       border-bottom: 1px solid rgba(37, 51, 82, 0.55);
       white-space: nowrap;
+      vertical-align: middle;
     }
     tr:hover td { background: rgba(255, 255, 255, 0.02); }
+    tr.row-live td { background: rgba(16, 185, 129, 0.08); }
+    .num { text-align: right; }
 
     .mono { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 0.82rem; }
+    .dex-sub { display: block; font-size: 0.74rem; color: var(--muted); }
     a { color: #7dd3fc; text-decoration: none; }
     a:hover { text-decoration: underline; }
 
@@ -284,21 +356,36 @@
     .pill-loss { background: var(--yellow-bg); color: #fcd34d; }
     .pill-rejected { background: rgba(142, 160, 192, 0.14); color: #94a3b8; }
     .pill-chain { background: var(--blue-bg); color: #93c5fd; }
+    .pill-closed { background: var(--purple-bg); color: #c4b5fd; }
+
+    .code-box {
+      background: #0a0f1c;
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 12px 14px;
+      font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+      font-size: 0.82rem;
+      color: #bae6fd;
+      overflow-x: auto;
+      margin-top: 10px;
+    }
 
     .text-green { color: #34d399; }
     .text-red { color: #f87171; }
     .text-orange { color: #fb923c; }
+    .text-yellow { color: #fbbf24; }
+    .text-cyan { color: #38bdf8; }
     .text-muted { color: var(--muted); }
-    .empty-msg { padding: 20px; text-align: center; color: var(--muted); font-size: 0.86rem; }
-    .hidden { display: none; }
+    .empty-msg { padding: 22px; text-align: center; color: var(--muted); font-size: 0.86rem; }
+    .hidden { display: none !important; }
   </style>
 </head>
 <body>
   <div class="container">
     <header>
       <div class="title-group">
-        <h1>Aave V3 清算チャンス検知 Bot</h1>
-        <span id="chainBadge" class="badge badge-chain">LOADING</span>
+        <h1>DeFi Bot 統合管理ダッシュボード</h1>
+        <span id="contextBadge" class="badge badge-chain">LOADING</span>
         <span class="badge badge-dryrun">PHASE 1: DRY-RUN専用</span>
         <span id="healthBadge" class="badge badge-init"><span class="dot"></span><span id="healthText">確認中</span></span>
       </div>
@@ -313,147 +400,324 @@
       </div>
     </header>
 
-    <div id="tabBar" class="tab-bar"></div>
+    <!-- Top-Level Portal Navigation -->
+    <nav id="portalNav" class="portal-nav"></nav>
 
     <div id="statusBanner" class="status-banner">
       <div><strong>状態詳細:</strong> <span id="statusDetailText">データを取得しています...</span></div>
       <div id="bannerRightText" class="text-muted">-</div>
     </div>
 
-    <!-- ALLモード用: 各チェーン稼働カード一覧 -->
-    <div id="allChainsSection" class="chain-cards hidden"></div>
+    <!-- ========================================================= -->
+    <!-- VIEW 1: 統合ホーム (HOME)                                 -->
+    <!-- ========================================================= -->
+    <div id="viewHome" class="hidden">
+      <div class="grid-4">
+        <div class="card">
+          <div class="card-label">稼働中 Bot 総数</div>
+          <div class="card-value" id="homeActiveBots">-</div>
+          <div class="card-sub" id="homeActiveBotsSub">Aave / DEX Arb</div>
+        </div>
+        <div class="card">
+          <div class="card-label">Aave 監視中借り手 / Hot</div>
+          <div class="card-value" id="homeAaveTracked">-</div>
+          <div class="card-sub" id="homeAaveLowestHf">最小観測 HF: -</div>
+        </div>
+        <div class="card">
+          <div class="card-label">DEX Arb 監視 / 2blk以上残存</div>
+          <div class="card-value text-cyan" id="homeArbSummary">-</div>
+          <div class="card-sub" id="homeArbSub">リアルタイムスプレッド監視</div>
+        </div>
+        <div class="card">
+          <div class="card-label">全Bot 累計予想純利益（試算）</div>
+          <div class="card-value text-green" id="homeTotalProfit">$0.00</div>
+          <div class="card-sub" id="homeProfitSub">Aave + DEX Arb 合算</div>
+        </div>
+      </div>
 
-    <!-- 単一チェーンモード用: 1. ステータス概要 -->
-    <div id="singleStatusCards" class="grid-4">
-      <div class="card">
-        <div class="card-label">稼働状態 / ブロック遅延</div>
-        <div class="card-value" id="cardStatus">-</div>
-        <div class="card-sub" id="cardBlockAge">最終ブロック: -</div>
+      <div class="section">
+        <div class="section-header">
+          <h2 class="section-title">Aave V3 清算監視 Bot（クリックで詳細へ）</h2>
+          <button class="btn-ghost" onclick="openAave('ALL')">Aave 全チェーン統合画面を開く →</button>
+        </div>
+        <div id="homeAaveCards" class="chain-cards" style="margin-bottom: 0;"></div>
       </div>
-      <div class="card">
-        <div class="card-label">現在ブロック</div>
-        <div class="card-value mono" id="cardBlockNumber">-</div>
-        <div class="card-sub" id="cardBlockLink">Explorer: -</div>
-      </div>
-      <div class="card">
-        <div class="card-label">ガス代 (Base Fee)</div>
-        <div class="card-value" id="cardGasGwei">-</div>
-        <div class="card-sub">ネットワーク基本手数料</div>
-      </div>
-      <div class="card">
-        <div class="card-label" id="cardNativePriceLabel">ETH 価格 (Aave Oracle)</div>
-        <div class="card-value" id="cardEthPrice">-</div>
-        <div class="card-sub">ガスコスト USD 換算基準</div>
+
+      <div class="section">
+        <div class="section-header">
+          <h2 class="section-title">DEX アービトラージ監視 Bot（クリックで詳細へ）</h2>
+          <button class="btn-ghost" onclick="openArb(null)">DEX アービトラージ詳細画面を開く →</button>
+        </div>
+        <div id="homeArbCards" class="chain-cards" style="margin-bottom: 0;"></div>
       </div>
     </div>
 
-    <!-- 2. 監視サマリー -->
-    <div class="section">
-      <div class="section-header">
-        <h2 class="section-title" id="summaryTitle">監視サマリー</h2>
-        <div class="text-muted">
-          <span id="crawlerStatusText" style="margin-right:16px;">過去探索: -</span>
-          最小観測 HF: <strong id="lowestHfText" class="text-orange">-</strong>
+    <!-- ========================================================= -->
+    <!-- VIEW 2: Aave V3 清算監視 (AAVE)                           -->
+    <!-- ========================================================= -->
+    <div id="viewAave" class="hidden">
+      <div id="aaveTabBar" class="tab-bar"></div>
+
+      <!-- ALLモード用: 各チェーン稼働カード一覧 -->
+      <div id="allChainsSection" class="chain-cards hidden"></div>
+
+      <!-- 単一チェーンモード用: ステータス概要 -->
+      <div id="singleStatusCards" class="grid-4">
+        <div class="card">
+          <div class="card-label">稼働状態 / ブロック遅延</div>
+          <div class="card-value" id="cardStatus">-</div>
+          <div class="card-sub" id="cardBlockAge">最終ブロック: -</div>
+        </div>
+        <div class="card">
+          <div class="card-label">現在ブロック</div>
+          <div class="card-value mono" id="cardBlockNumber">-</div>
+          <div class="card-sub" id="cardBlockLink">Explorer: -</div>
+        </div>
+        <div class="card">
+          <div class="card-label">ガス代 (Base Fee)</div>
+          <div class="card-value" id="cardGasGwei">-</div>
+          <div class="card-sub">ネットワーク基本手数料</div>
+        </div>
+        <div class="card">
+          <div class="card-label" id="cardNativePriceLabel">ETH 価格 (Aave Oracle)</div>
+          <div class="card-value" id="cardEthPrice">-</div>
+          <div class="card-sub">ガスコスト USD 換算基準</div>
         </div>
       </div>
-      <div class="tier-grid">
-        <div class="tier-box">
-          <div class="tier-name">監視中総数 (tracked)</div>
-          <div class="tier-count" id="tierTotal">0</div>
+
+      <!-- 監視サマリー -->
+      <div class="section">
+        <div class="section-header">
+          <h2 class="section-title" id="summaryTitle">監視サマリー</h2>
+          <div class="text-muted">
+            <span id="crawlerStatusText" style="margin-right:16px;">過去探索: -</span>
+            最小観測 HF: <strong id="lowestHfText" class="text-orange">-</strong>
+          </div>
         </div>
-        <div class="tier-box">
-          <div class="tier-name" style="color:#fca5a5;">Hot (HF &lt; 1.05)</div>
-          <div class="tier-count text-red" id="tierHot">0</div>
+        <div class="tier-grid">
+          <div class="tier-box">
+            <div class="tier-name">監視中総数 (tracked)</div>
+            <div class="tier-count" id="tierTotal">0</div>
+          </div>
+          <div class="tier-box">
+            <div class="tier-name" style="color:#fca5a5;">Hot (HF &lt; 1.05)</div>
+            <div class="tier-count text-red" id="tierHot">0</div>
+          </div>
+          <div class="tier-box">
+            <div class="tier-name" style="color:#fdba74;">Warm (1.05 ～ 1.25)</div>
+            <div class="tier-count text-orange" id="tierWarm">0</div>
+          </div>
+          <div class="tier-box">
+            <div class="tier-name" style="color:#6ee7b7;">Cold (HF ≥ 1.25)</div>
+            <div class="tier-count text-green" id="tierCold">0</div>
+          </div>
+          <div class="tier-box">
+            <div class="tier-name">Unknown (未スキャン)</div>
+            <div class="tier-count text-muted" id="tierUnknown">0</div>
+          </div>
         </div>
-        <div class="tier-box">
-          <div class="tier-name" style="color:#fdba74;">Warm (1.05 ～ 1.25)</div>
-          <div class="tier-count text-orange" id="tierWarm">0</div>
+      </div>
+
+      <!-- 危険ポジション一覧 -->
+      <div class="section">
+        <div class="section-header">
+          <h2 class="section-title" id="riskyTitle">危険ポジション一覧（Health Factor が低い上位20件）</h2>
+          <span class="text-muted">HF &lt; 1.00 で清算対象</span>
         </div>
-        <div class="tier-box">
-          <div class="tier-name" style="color:#6ee7b7;">Cold (HF ≥ 1.25)</div>
-          <div class="tier-count text-green" id="tierCold">0</div>
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th>#</th>
+                <th class="col-chain hidden">チェーン</th>
+                <th>借り手アドレス</th>
+                <th>ティア</th>
+                <th>Health Factor</th>
+                <th>担保額 (目安)</th>
+                <th>借入額 (目安)</th>
+                <th>最終チェック</th>
+              </tr>
+            </thead>
+            <tbody id="riskyTbody">
+              <tr><td colspan="8" class="empty-msg">データを読み込み中...</td></tr>
+            </tbody>
+          </table>
         </div>
-        <div class="tier-box">
-          <div class="tier-name">Unknown (未スキャン)</div>
-          <div class="tier-count text-muted" id="tierUnknown">0</div>
+      </div>
+
+      <!-- ドライラン履歴 & 累計予想利益 -->
+      <div class="section">
+        <div class="section-header">
+          <h2 class="section-title" id="historyTitle">ドライラン履歴 &amp; 予想利益（ガス代差し引き後）</h2>
+          <span class="text-muted">※ 実取引は行わないシミュレーション結果</span>
+        </div>
+
+        <div class="grid-4" style="margin-bottom: 14px;">
+          <div class="tier-box">
+            <div class="tier-name">累計予想純利益（黒字合計）</div>
+            <div class="tier-count text-green" id="cumNetProfit">$0.00</div>
+          </div>
+          <div class="tier-box">
+            <div class="tier-name">黒字チャンス検知数 (PROFITABLE)</div>
+            <div class="tier-count text-green" id="profitableCount">0</div>
+          </div>
+          <div class="tier-box">
+            <div class="tier-name">清算可能検知数 (HF &lt; 1.0 / eth_call通過)</div>
+            <div class="tier-count" id="liquidatableCount">0</div>
+          </div>
+          <div class="tier-box">
+            <div class="tier-name">ドライラン実行総数</div>
+            <div class="tier-count text-muted" id="totalSimulations">0</div>
+          </div>
+        </div>
+
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th>検知時刻</th>
+                <th class="col-chain hidden">チェーン</th>
+                <th>Block</th>
+                <th>借り手</th>
+                <th>HF</th>
+                <th>ペア (返済→担保)</th>
+                <th>清算額</th>
+                <th>粗利</th>
+                <th>ガス代</th>
+                <th>予想純利益</th>
+                <th>判定 / eth_call 検証</th>
+              </tr>
+            </thead>
+            <tbody id="historyTbody">
+              <tr><td colspan="11" class="empty-msg">まだドライラン履歴はありません。</td></tr>
+            </tbody>
+          </table>
         </div>
       </div>
     </div>
 
-    <!-- 3. 危険ポジション一覧（HFが低い上位20件） -->
-    <div class="section">
-      <div class="section-header">
-        <h2 class="section-title" id="riskyTitle">危険ポジション一覧（Health Factor が低い上位20件）</h2>
-        <span class="text-muted">HF &lt; 1.00 で清算対象</span>
-      </div>
-      <div class="table-wrap">
-        <table>
-          <thead>
-            <tr>
-              <th>#</th>
-              <th class="col-chain hidden">チェーン</th>
-              <th>借り手アドレス</th>
-              <th>ティア</th>
-              <th>Health Factor</th>
-              <th>担保額 (目安)</th>
-              <th>借入額 (目安)</th>
-              <th>最終チェック</th>
-            </tr>
-          </thead>
-          <tbody id="riskyTbody">
-            <tr><td colspan="8" class="empty-msg">データを読み込み中...</td></tr>
-          </tbody>
-        </table>
-      </div>
-    </div>
+    <!-- ========================================================= -->
+    <!-- VIEW 3: DEX アービトラージ監視 (ARB)                      -->
+    <!-- ========================================================= -->
+    <div id="viewArb" class="hidden">
+      <div id="arbTabBar" class="tab-bar"></div>
 
-    <!-- 4. ドライラン履歴 & 累計予想利益 -->
-    <div class="section">
-      <div class="section-header">
-        <h2 class="section-title" id="historyTitle">ドライラン履歴 &amp; 予想利益（ガス代差し引き後）</h2>
-        <span class="text-muted">※ 実取引は行わないシミュレーション結果</span>
+      <div id="arbEmptyState" class="section hidden">
+        <h2 class="section-title" style="margin-bottom:8px;">DEX アービトラージ監視 Bot がまだ起動していません</h2>
+        <p class="text-muted" style="margin:0 0 8px;">
+          `.env.arb.base` を作成して以下のコマンドで起動すると、この統合管理画面に自動で接続・表示されます。
+        </p>
+        <div class="code-box">Copy-Item .env.arb.base.example .env.arb.base
+# .env.arb.base に Base 用 RPC_WSS_URL / RPC_HTTP_URL を入力して保存後:
+docker compose --profile base --profile arb up -d --build</div>
       </div>
 
-      <div class="grid-4" style="margin-bottom: 14px;">
-        <div class="tier-box">
-          <div class="tier-name">累計予想純利益（黒字合計）</div>
-          <div class="tier-count text-green" id="cumNetProfit">$0.00</div>
+      <div id="arbContent" class="hidden">
+        <div class="grid-4">
+          <div class="card">
+            <div class="card-label">最新ブロック / 遅延</div>
+            <div class="card-value mono" id="arbBlockValue">-</div>
+            <div class="card-sub" id="arbBlockSub">-</div>
+          </div>
+          <div class="card">
+            <div class="card-label">ETH 価格 / ガス単価</div>
+            <div class="card-value" id="arbEthValue">-</div>
+            <div class="card-sub" id="arbGasSub">BaseFee: - gwei</div>
+          </div>
+          <div class="card">
+            <div class="card-label">監視ペア / プール数</div>
+            <div class="card-value" id="arbPoolValue">-</div>
+            <div class="card-sub">Uniswap V3 / Aerodrome / Pancake / Sushi</div>
+          </div>
+          <div class="card">
+            <div class="card-label">現在発生中の黒字チャンス</div>
+            <div class="card-value" id="arbLiveOppValue">0</div>
+            <div class="card-sub" id="arbThresholdSub">リアルタイム検知数</div>
+          </div>
         </div>
-        <div class="tier-box">
-          <div class="tier-name">黒字チャンス検知数 (PROFITABLE)</div>
-          <div class="tier-count text-green" id="profitableCount">0</div>
-        </div>
-        <div class="tier-box">
-          <div class="tier-name">清算可能検知数 (HF &lt; 1.0 / eth_call通過)</div>
-          <div class="tier-count" id="liquidatableCount">0</div>
-        </div>
-        <div class="tier-box">
-          <div class="tier-name">ドライラン実行総数</div>
-          <div class="tier-count text-muted" id="totalSimulations">0</div>
-        </div>
-      </div>
 
-      <div class="table-wrap">
-        <table>
-          <thead>
-            <tr>
-              <th>検知時刻</th>
-              <th class="col-chain hidden">チェーン</th>
-              <th>Block</th>
-              <th>借り手</th>
-              <th>HF</th>
-              <th>ペア (返済→担保)</th>
-              <th>清算額</th>
-              <th>粗利</th>
-              <th>ガス代</th>
-              <th>予想純利益</th>
-              <th>判定 / eth_call 検証</th>
-            </tr>
-          </thead>
-          <tbody id="historyTbody">
-            <tr><td colspan="11" class="empty-msg">まだドライラン履歴はありません。</td></tr>
-          </tbody>
-        </table>
+        <div class="section">
+          <div class="section-header">
+            <h2 class="section-title">実運用可否の判断指標（累計ドライラン統計）</h2>
+            <span class="text-muted">※ 「2ブロック以上残存」が多いほど、外部RPC経由でも実戦で獲れる確率が高い目安になります</span>
+          </div>
+          <div class="grid-4" style="margin-bottom: 0;">
+            <div class="tier-box">
+              <div class="tier-name">黒字チャンス検知総数</div>
+              <div class="tier-count" id="arbStatTotal">0</div>
+              <div class="card-sub">終了済みチャンス累計</div>
+            </div>
+            <div class="tier-box">
+              <div class="tier-name" style="color:#6ee7b7;">2ブロック以上残存回数</div>
+              <div class="tier-count text-green" id="arbStatMulti">0</div>
+              <div class="card-sub" id="arbStatMultiRate">残存率: -</div>
+            </div>
+            <div class="tier-box">
+              <div class="tier-name">平均 / 最大 残存時間</div>
+              <div class="tier-count" id="arbStatDuration">-</div>
+              <div class="card-sub" id="arbStatMaxDuration">最大: -</div>
+            </div>
+            <div class="tier-box">
+              <div class="tier-name">累計予想純利益（ピーク合算）</div>
+              <div class="tier-count text-green" id="arbStatProfit">$0.00</div>
+              <div class="card-sub">※ シミュレーション上の参考合計</div>
+            </div>
+          </div>
+        </div>
+
+        <div class="section">
+          <div class="section-header">
+            <h2 class="section-title">リアルタイム ペア別DEX価格差（手数料控除後の降順）</h2>
+            <span class="text-muted">生スプレッドから両DEXのスワップ手数料を差し引いた正味スプレッド</span>
+          </div>
+          <div class="table-wrap">
+            <table>
+              <thead>
+                <tr>
+                  <th>ペア</th>
+                  <th class="num">プール数</th>
+                  <th>買いDEX（最安）</th>
+                  <th>売りDEX（最高）</th>
+                  <th class="num">生スプレッド</th>
+                  <th class="num">手数料後</th>
+                  <th class="num">最小流動性目安</th>
+                  <th>状態</th>
+                </tr>
+              </thead>
+              <tbody id="arbSpreadsTbody">
+                <tr><td colspan="8" class="empty-msg">初回スキャン結果を待機中...</td></tr>
+              </tbody>
+            </table>
+          </div>
+        </div>
+
+        <div class="section">
+          <div class="section-header">
+            <h2 class="section-title">黒字チャンス検知履歴 &amp; 残存時間ログ（直近100件）</h2>
+            <span class="text-muted">実オンチェーンQuoter試算でガス代・フラッシュローン手数料控除後に黒字だった機会</span>
+          </div>
+          <div class="table-wrap">
+            <table>
+              <thead>
+                <tr>
+                  <th>状態</th>
+                  <th>検知時刻</th>
+                  <th class="num">残存</th>
+                  <th>ペア</th>
+                  <th>ルート（買い → 売り）</th>
+                  <th class="num">最適投入額</th>
+                  <th class="num">粗利</th>
+                  <th class="num">FL+ガス代</th>
+                  <th class="num">最大純利益</th>
+                  <th>試算方式</th>
+                </tr>
+              </thead>
+              <tbody id="arbHistoryTbody">
+                <tr><td colspan="10" class="empty-msg">まだ黒字チャンスは検知されていません（監視継続中）</td></tr>
+              </tbody>
+            </table>
+          </div>
+        </div>
       </div>
     </div>
   </div>
@@ -461,11 +725,13 @@
   <script>
     let countdown = 5;
     let loading = false;
-    let selectedTab = null; // null until first response, then "ALL" or chain name
+    let activePortal = "HOME"; // "HOME" | "AAVE" | "ARB"
+    let selectedAaveTab = null; // "ALL" or chain name
+    let selectedArbTab = null;  // arb bot name
     let latestOverview = null;
 
     function escapeHtml(str) {
-      return String(str)
+      return String(str ?? "")
         .replace(/&/g, "&amp;")
         .replace(/</g, "&lt;")
         .replace(/>/g, "&gt;")
@@ -478,14 +744,29 @@
       return addr.slice(0, 8) + "..." + addr.slice(-6);
     }
 
-    function fmtUsd(v) {
+    function fmtUsd(v, digits = 2) {
       if (v === null || v === undefined || !isFinite(v)) return "-";
-      return "$" + Number(v).toLocaleString("en-US", { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+      const sign = v < 0 ? "-" : "";
+      return sign + "$" + Math.abs(Number(v)).toLocaleString("en-US", {
+        minimumFractionDigits: digits,
+        maximumFractionDigits: digits
+      });
     }
 
     function fmtUsd4(v) {
       if (v === null || v === undefined || !isFinite(v)) return "-";
-      return "$" + Number(v).toLocaleString("en-US", { minimumFractionDigits: 2, maximumFractionDigits: 4 });
+      const sign = v < 0 ? "-" : "";
+      return sign + "$" + Math.abs(Number(v)).toLocaleString("en-US", {
+        minimumFractionDigits: 2,
+        maximumFractionDigits: 4
+      });
+    }
+
+    function fmtPrice(v) {
+      if (typeof v !== "number" || !Number.isFinite(v) || v <= 0) return "-";
+      if (v >= 1000) return v.toLocaleString("en-US", { maximumFractionDigits: 2 });
+      if (v >= 1) return v.toLocaleString("en-US", { maximumFractionDigits: 5 });
+      return v.toExponential(4);
     }
 
     function fmtDuration(secs) {
@@ -501,9 +782,20 @@
       return `${r}s`;
     }
 
+    function fmtDurationMs(ms) {
+      const n = Number(ms || 0);
+      if (n < 1000) return `${n}ms`;
+      return `${(n / 1000).toFixed(1)}秒`;
+    }
+
     function fmtUnix(ts) {
       if (!ts) return "-";
       return new Date(ts * 1000).toLocaleString("ja-JP", { hour12: false });
+    }
+
+    function fmtTime(ts) {
+      if (!ts) return "-";
+      return new Date(ts * 1000).toLocaleTimeString("ja-JP", { hour12: false });
     }
 
     function statusClass(status) {
@@ -527,9 +819,29 @@
       return "#60a5fa";
     }
 
-    function selectTab(tab) {
-      selectedTab = tab;
-      if (latestOverview) renderOverview(latestOverview);
+    function poolLink(explorer, addr, label) {
+      const safeExp = escapeHtml(explorer || "");
+      const safeAddr = escapeHtml(addr || "");
+      const safeLabel = escapeHtml(label || shortAddr(addr));
+      if (!safeExp || !safeAddr) return safeLabel;
+      return `<a href="${safeExp}/address/${safeAddr}" target="_blank" rel="noopener noreferrer">${safeLabel}</a>`;
+    }
+
+    function selectPortal(portal) {
+      activePortal = portal;
+      if (latestOverview) renderAll(latestOverview);
+    }
+
+    function openAave(tab) {
+      activePortal = "AAVE";
+      if (tab) selectedAaveTab = tab;
+      if (latestOverview) renderAll(latestOverview);
+    }
+
+    function openArb(botName) {
+      activePortal = "ARB";
+      if (botName) selectedArbTab = botName;
+      if (latestOverview) renderAll(latestOverview);
     }
 
     function setHealthHeader(status, detail) {
@@ -542,37 +854,146 @@
       document.getElementById("statusDetailText").textContent = detail || "-";
     }
 
-    function renderTabBar(overview) {
-      const bar = document.getElementById("tabBar");
+    function renderPortalNav(overview) {
       const chains = overview.chains || [];
+      const arbBots = overview.arb_bots || [];
       const agg = overview.aggregate || {};
-      let html = `
-        <button class="tab-btn ${selectedTab === "ALL" ? "active" : ""}" onclick="selectTab('ALL')">
-          <span>全チェーン統合</span>
-          <span class="tab-count">${chains.length} chains / ${(agg.total_tracked ?? 0).toLocaleString("en-US")}</span>
+      const arbLiveCount = arbBots.reduce((acc, b) => acc + ((b.active_opportunities || []).length), 0);
+
+      const nav = document.getElementById("portalNav");
+      nav.innerHTML = `
+        <button class="portal-btn ${activePortal === "HOME" ? "active" : ""}" onclick="selectPortal('HOME')">
+          <span>統合ホーム</span>
+          <span class="tab-count">${chains.length + arbBots.length} Bots</span>
+        </button>
+        <button class="portal-btn ${activePortal === "AAVE" ? "active" : ""}" onclick="selectPortal('AAVE')">
+          <span>Aave V3 清算監視</span>
+          <span class="tab-count">${chains.length} chains / Hot ${agg.hot ?? 0}</span>
+        </button>
+        <button class="portal-btn ${activePortal === "ARB" ? "active" : ""}" onclick="selectPortal('ARB')">
+          <span>DEX アービトラージ</span>
+          <span class="tab-count">${arbBots.length > 0 ? `${arbBots.length} bot / LIVE ${arbLiveCount}` : "未起動"}</span>
         </button>
       `;
-
-      for (const c of chains) {
-        const activeCls = selectedTab === c.chain ? "active" : "";
-        const dotColor = statusColorDot(c.status);
-        html += `
-          <button class="tab-btn ${activeCls}" onclick="selectTab('${escapeHtml(c.chain)}')">
-            <span class="dot" style="background:${dotColor};"></span>
-            <span>${escapeHtml(c.chain.toUpperCase())}</span>
-            <span class="tab-count">${(c.summary?.total_tracked ?? 0).toLocaleString("en-US")}</span>
-          </button>
-        `;
-      }
-
-      if (overview.inactive_peers && overview.inactive_peers.length > 0) {
-        html += `<span class="inactive-note">未起動チェーン: ${escapeHtml(overview.inactive_peers.join(", "))}</span>`;
-      }
-
-      bar.innerHTML = html;
     }
 
-    function renderSummary(summary, lowestHf, cumProfit, profitableCount, liquidatableCount, totalSims) {
+    function renderHomeView(overview) {
+      const chains = overview.chains || [];
+      const arbBots = overview.arb_bots || [];
+      const agg = overview.aggregate || {};
+
+      const allStatuses = [...chains.map(c => c.status), ...arbBots.map(b => b.status)];
+      const overallStatus = allStatuses.includes("STALE")
+        ? "STALE"
+        : allStatuses.includes("RECONNECTING")
+          ? "RECONNECTING"
+          : allStatuses.every(s => s === "HEALTHY")
+            ? "HEALTHY"
+            : "INITIALIZING";
+
+      document.getElementById("contextBadge").textContent = `ALL-IN-ONE (${chains.length + arbBots.length} 稼働)`;
+      document.getElementById("uptimeText").textContent = fmtDuration(chains[0]?.uptime_secs);
+      setHealthHeader(
+        overallStatus,
+        `Aave 清算監視 ${chains.length}チェーン + DEX アービトラージ ${arbBots.length}体 を1画面で統合監視中`
+      );
+      document.getElementById("bannerRightText").textContent =
+        "各カードまたは上部タブをクリックすると詳細画面へ移動します";
+
+      const arbPairs = arbBots.reduce((s, b) => s + Number(b.monitored_pairs || 0), 0);
+      const arbPools = arbBots.reduce((s, b) => s + Number(b.monitored_pools || 0), 0);
+      const arbMulti = arbBots.reduce((s, b) => s + Number(b.stats?.multi_block_opportunities || 0), 0);
+      const arbOpps = arbBots.reduce((s, b) => s + Number(b.stats?.total_opportunities || 0), 0);
+      const arbProfit = arbBots.reduce((s, b) => s + Number(b.stats?.cumulative_peak_profit_usd || 0), 0);
+      const aaveProfit = Number(agg.cumulative_net_profit_usd || 0);
+
+      document.getElementById("homeActiveBots").textContent = `${chains.length + arbBots.length} 体`;
+      document.getElementById("homeActiveBotsSub").textContent =
+        `Aave: ${chains.length}チェーン / DEX Arb: ${arbBots.length}体`;
+
+      document.getElementById("homeAaveTracked").innerHTML =
+        `${(agg.total_tracked ?? 0).toLocaleString("en-US")} <span class="text-red" style="font-size:0.95rem;">(Hot: ${agg.hot ?? 0})</span>`;
+      document.getElementById("homeAaveLowestHf").textContent =
+        `最小観測 HF: ${agg.lowest_hf != null ? Number(agg.lowest_hf).toFixed(4) : "N/A"}`;
+
+      document.getElementById("homeArbSummary").textContent =
+        arbBots.length > 0 ? `${arbPairs}ペア / ${arbMulti}回` : "未起動";
+      document.getElementById("homeArbSub").textContent =
+        arbBots.length > 0
+          ? `${arbPools}プール監視 / 検知計 ${arbOpps}回`
+          : "docker compose --profile arb で起動可能";
+
+      document.getElementById("homeTotalProfit").textContent = fmtUsd(aaveProfit + arbProfit, 2);
+      document.getElementById("homeProfitSub").textContent =
+        `Aave: ${fmtUsd(aaveProfit, 2)} / DEX Arb: ${fmtUsd(arbProfit, 2)}`;
+
+      // Home Aave Cards
+      document.getElementById("homeAaveCards").innerHTML = chains.map(c => {
+        const sym = c.native_token_symbol || "ETH";
+        const hfStr = c.summary?.lowest_hf != null ? Number(c.summary.lowest_hf).toFixed(4) : "N/A";
+        const crawlStr = !c.crawler_enabled
+          ? "無効"
+          : c.oldest_crawled_block > 0
+            ? `${Number(c.crawler_progress_pct || 0).toFixed(1)}%`
+            : "準備中";
+        return `
+          <div class="chain-card" onclick="openAave('${escapeHtml(c.chain)}')">
+            <div class="chain-card-top">
+              <strong>AAVE: ${escapeHtml(c.chain.toUpperCase())} <span class="text-muted" style="font-size:0.78rem;">(${c.chain_id})</span></strong>
+              <span class="badge ${statusClass(c.status)}"><span class="dot"></span>${escapeHtml(c.status)}</span>
+            </div>
+            <div class="chain-card-metrics">
+              <div><span class="text-muted">Block:</span> <span class="mono">${c.latest_block_number > 0 ? c.latest_block_number.toLocaleString("en-US") : "-"}</span> <span class="text-muted">(${c.last_block_age_secs}s前)</span></div>
+              <div><span class="text-muted">Tracked:</span> <strong>${(c.summary?.total_tracked ?? 0).toLocaleString("en-US")}</strong> <span class="text-red">(Hot: ${c.summary?.hot ?? 0})</span></div>
+              <div><span class="text-muted">最小HF:</span> <strong class="text-orange">${hfStr}</strong></div>
+              <div><span class="text-muted">${escapeHtml(sym)}:</span> ${c.eth_price_usd > 0 ? fmtUsd(c.eth_price_usd) : "-"}</div>
+              <div><span class="text-muted">過去探索:</span> ${crawlStr}</div>
+              <div><span class="text-muted">予想利益:</span> <span class="text-green">${fmtUsd(c.dry_run_stats?.cumulative_net_profit_usd || 0)}</span></div>
+            </div>
+          </div>
+        `;
+      }).join("");
+
+      // Home DEX Arb Cards
+      const homeArbEl = document.getElementById("homeArbCards");
+      if (arbBots.length === 0) {
+        homeArbEl.innerHTML = `
+          <div class="chain-card arb-accent" onclick="openArb(null)">
+            <div class="chain-card-top">
+              <strong>DEX ARB: BASE (未起動)</strong>
+              <span class="badge badge-init">OFFLINE</span>
+            </div>
+            <div class="text-muted" style="font-size:0.82rem;">
+              .env.arb.base を作成し <span class="mono">docker compose --profile base --profile arb up -d --build</span> で起動すると自動でここに表示されます（クリックで手順確認）。
+            </div>
+          </div>
+        `;
+      } else {
+        homeArbEl.innerHTML = arbBots.map(b => {
+          const bestSpread = (b.pair_spreads && b.pair_spreads.length > 0) ? b.pair_spreads[0] : null;
+          const liveCount = (b.active_opportunities || []).length;
+          const st = b.stats || {};
+          return `
+            <div class="chain-card arb-accent" onclick="openArb('${escapeHtml(b.name)}')">
+              <div class="chain-card-top">
+                <strong>DEX ARB: ${escapeHtml(String(b.chain || b.name).toUpperCase())} <span class="text-muted" style="font-size:0.78rem;">(${b.chain_id || "-"})</span></strong>
+                <span class="badge ${statusClass(b.status)}"><span class="dot"></span>${escapeHtml(b.status || "INIT")}</span>
+              </div>
+              <div class="chain-card-metrics">
+                <div><span class="text-muted">Block:</span> <span class="mono">${b.latest_block_number > 0 ? Number(b.latest_block_number).toLocaleString("en-US") : "-"}</span> <span class="text-muted">(${b.last_block_age_secs ?? 0}s前)</span></div>
+                <div><span class="text-muted">監視:</span> <strong>${b.monitored_pairs || 0}ペア / ${b.monitored_pools || 0}プール</strong></div>
+                <div><span class="text-muted">最大正味差:</span> <strong class="text-cyan">${bestSpread ? `${escapeHtml(bestSpread.pair_symbol)} (${bestSpread.net_spread_bps >= 0 ? "+" : ""}${Number(bestSpread.net_spread_bps).toFixed(1)}bps)` : "-"}</strong></div>
+                <div><span class="text-muted">LIVE黒字:</span> <strong class="${liveCount > 0 ? "text-green" : ""}">${liveCount}件</strong></div>
+                <div><span class="text-muted">2blk以上残存:</span> <strong class="text-green">${st.multi_block_opportunities || 0} / ${st.total_opportunities || 0}</strong></div>
+                <div><span class="text-muted">累計予想利益:</span> <strong class="text-green">${fmtUsd(st.cumulative_peak_profit_usd || 0)}</strong></div>
+              </div>
+            </div>
+          `;
+        }).join("");
+      }
+    }
+
+    function renderAaveSummary(summary, lowestHf, cumProfit, profitableCount, liquidatableCount, totalSims) {
       document.getElementById("tierTotal").textContent = (summary.total_tracked ?? 0).toLocaleString("en-US");
       document.getElementById("tierHot").textContent = (summary.hot ?? 0).toLocaleString("en-US");
       document.getElementById("tierWarm").textContent = (summary.warm ?? 0).toLocaleString("en-US");
@@ -653,23 +1074,40 @@
       }).join("");
     }
 
-    function renderOverview(overview) {
-      latestOverview = overview;
+    function renderAaveView(overview) {
       const chains = overview.chains || [];
       if (chains.length === 0) return;
 
-      if (selectedTab === null) {
-        selectedTab = chains.length > 1 ? "ALL" : chains[0].chain;
+      if (selectedAaveTab === null) {
+        selectedAaveTab = chains.length > 1 ? "ALL" : chains[0].chain;
       }
-      if (selectedTab !== "ALL" && !chains.some(c => c.chain === selectedTab)) {
-        selectedTab = chains[0].chain;
+      if (selectedAaveTab !== "ALL" && !chains.some(c => c.chain === selectedAaveTab)) {
+        selectedAaveTab = chains[0].chain;
       }
 
-      renderTabBar(overview);
-      document.getElementById("lastUpdatedText").textContent = new Date().toLocaleTimeString("ja-JP", { hour12: false });
+      // Render Aave sub-tabs
+      const agg = overview.aggregate || {};
+      let tabHtml = `
+        <button class="tab-btn ${selectedAaveTab === "ALL" ? "active" : ""}" onclick="openAave('ALL')">
+          <span>全チェーン統合</span>
+          <span class="tab-count">${chains.length} chains / ${(agg.total_tracked ?? 0).toLocaleString("en-US")}</span>
+        </button>
+      `;
+      for (const c of chains) {
+        tabHtml += `
+          <button class="tab-btn ${selectedAaveTab === c.chain ? "active" : ""}" onclick="openAave('${escapeHtml(c.chain)}')">
+            <span class="dot" style="background:${statusColorDot(c.status)};"></span>
+            <span>${escapeHtml(c.chain.toUpperCase())}</span>
+            <span class="tab-count">${(c.summary?.total_tracked ?? 0).toLocaleString("en-US")}</span>
+          </button>
+        `;
+      }
+      if (overview.inactive_peers && overview.inactive_peers.length > 0) {
+        tabHtml += `<span class="inactive-note">未起動Aaveチェーン: ${escapeHtml(overview.inactive_peers.join(", "))}</span>`;
+      }
+      document.getElementById("aaveTabBar").innerHTML = tabHtml;
 
-      if (selectedTab === "ALL") {
-        const agg = overview.aggregate || {};
+      if (selectedAaveTab === "ALL") {
         const anyStale = chains.some(c => c.status === "STALE");
         const anyReconn = chains.some(c => c.status === "RECONNECTING");
         const allHealthy = chains.every(c => c.status === "HEALTHY");
@@ -678,7 +1116,7 @@
           ? "ブロック受信が遅延しているチェーンがあります（下の各チェーンカードを確認してください）"
           : `稼働中 ${chains.length} チェーンのリアルタイム統合ビュー（カードクリックで個別詳細へ）`;
 
-        document.getElementById("chainBadge").textContent = `MULTI-CHAIN (${chains.length} 稼働)`;
+        document.getElementById("contextBadge").textContent = `AAVE MULTI-CHAIN (${chains.length})`;
         document.getElementById("uptimeText").textContent = fmtDuration(chains[0].uptime_secs);
         setHealthHeader(overallStatus, detailMsg);
         document.getElementById("bannerRightText").textContent = `総監視アドレス: ${(agg.total_tracked ?? 0).toLocaleString("en-US")} / 累計純利益: ${fmtUsd4(agg.cumulative_net_profit_usd || 0)}`;
@@ -695,7 +1133,7 @@
               ? `${Number(c.crawler_progress_pct || 0).toFixed(1)}%`
               : "準備中";
           return `
-            <div class="chain-card" onclick="selectTab('${escapeHtml(c.chain)}')">
+            <div class="chain-card" onclick="openAave('${escapeHtml(c.chain)}')">
               <div class="chain-card-top">
                 <strong style="font-size:1rem;">${escapeHtml(c.chain.toUpperCase())} <span class="text-muted" style="font-size:0.78rem;">(${c.chain_id})</span></strong>
                 <span class="badge ${statusClass(c.status)}"><span class="dot"></span>${escapeHtml(c.status)}</span>
@@ -714,7 +1152,7 @@
 
         document.getElementById("summaryTitle").textContent = "統合監視サマリー（全稼働チェーン合算）";
         document.getElementById("crawlerStatusText").textContent = `稼働チェーン数: ${chains.length}`;
-        renderSummary(
+        renderAaveSummary(
           agg,
           agg.lowest_hf,
           agg.cumulative_net_profit_usd || 0,
@@ -729,11 +1167,11 @@
         document.getElementById("historyTitle").textContent = "全チェーン統合 ドライラン履歴 & 累計予想利益";
         renderHistoryTable(overview.recent_simulations || [], true, chains[0].explorer_url);
       } else {
-        const data = chains.find(c => c.chain === selectedTab) || chains[0];
+        const data = chains.find(c => c.chain === selectedAaveTab) || chains[0];
         document.getElementById("allChainsSection").classList.add("hidden");
         document.getElementById("singleStatusCards").classList.remove("hidden");
 
-        document.getElementById("chainBadge").textContent = `${data.chain.toUpperCase()} (${data.chain_id})`;
+        document.getElementById("contextBadge").textContent = `AAVE: ${data.chain.toUpperCase()} (${data.chain_id})`;
         document.getElementById("uptimeText").textContent = fmtDuration(data.uptime_secs);
         setHealthHeader(data.status, data.status_detail);
         document.getElementById("bannerRightText").textContent =
@@ -771,7 +1209,7 @@
         const s = data.summary || {};
         const stats = data.dry_run_stats || {};
         document.getElementById("summaryTitle").textContent = `監視サマリー (${data.chain.toUpperCase()})`;
-        renderSummary(
+        renderAaveSummary(
           s,
           s.lowest_hf,
           Number(stats.cumulative_net_profit_usd || 0),
@@ -788,6 +1226,179 @@
       }
     }
 
+    function renderArbView(overview) {
+      const arbBots = overview.arb_bots || [];
+      const tabBar = document.getElementById("arbTabBar");
+
+      if (arbBots.length === 0) {
+        tabBar.innerHTML = (overview.inactive_arb_peers && overview.inactive_arb_peers.length > 0)
+          ? `<span class="inactive-note" style="margin-left:0;">未接続 DEX Arb Bot: ${escapeHtml(overview.inactive_arb_peers.join(", "))}</span>`
+          : "";
+        document.getElementById("arbEmptyState").classList.remove("hidden");
+        document.getElementById("arbContent").classList.add("hidden");
+        document.getElementById("contextBadge").textContent = "DEX ARB (未起動)";
+        setHealthHeader("INITIALIZING", "DEX アービトラージ Bot が起動していません（下記コマンドで起動できます）");
+        document.getElementById("bannerRightText").textContent = "起動すると自動でこの画面に接続されます";
+        return;
+      }
+
+      document.getElementById("arbEmptyState").classList.add("hidden");
+      document.getElementById("arbContent").classList.remove("hidden");
+
+      if (!selectedArbTab || !arbBots.some(b => b.name === selectedArbTab)) {
+        selectedArbTab = arbBots[0].name;
+      }
+
+      let tabHtml = "";
+      for (const b of arbBots) {
+        const label = String(b.chain || b.name).toUpperCase();
+        tabHtml += `
+          <button class="tab-btn ${selectedArbTab === b.name ? "active" : ""}" onclick="openArb('${escapeHtml(b.name)}')">
+            <span class="dot" style="background:${statusColorDot(b.status)};"></span>
+            <span>DEX ARB: ${escapeHtml(label)}</span>
+            <span class="tab-count">${b.monitored_pairs || 0} pairs / ${b.monitored_pools || 0} pools</span>
+          </button>
+        `;
+      }
+      if (overview.inactive_arb_peers && overview.inactive_arb_peers.length > 0) {
+        tabHtml += `<span class="inactive-note">未起動DEX Arb: ${escapeHtml(overview.inactive_arb_peers.join(", "))}</span>`;
+      }
+      tabBar.innerHTML = tabHtml;
+
+      const data = arbBots.find(b => b.name === selectedArbTab) || arbBots[0];
+      const explorer = data.explorer_url || "https://basescan.org";
+
+      document.getElementById("contextBadge").textContent =
+        `DEX ARB: ${String(data.chain || "-").toUpperCase()} (${data.chain_id || "-"})`;
+      document.getElementById("uptimeText").textContent = fmtDuration(data.uptime_secs);
+      setHealthHeader(data.status || "INITIALIZING", data.status_detail || "複数DEXプール価格をリアルタイム監視中");
+      document.getElementById("bannerRightText").textContent =
+        `検知閾値: 正味スプレッド ≥ ${Number(data.min_net_spread_bps || 0).toFixed(1)} bps / 純利益 ≥ ${fmtUsd(data.min_profit_usd || 0, 2)}`;
+
+      const blockNum = Number(data.latest_block_number || 0);
+      document.getElementById("arbBlockValue").innerHTML = blockNum > 0
+        ? `<a href="${escapeHtml(explorer)}/block/${blockNum}" target="_blank" rel="noopener noreferrer">#${blockNum.toLocaleString("en-US")}</a>`
+        : "-";
+      document.getElementById("arbBlockSub").textContent =
+        `最終更新: ${Number(data.last_block_age_secs || 0)}秒前 / 稼働: ${fmtDuration(data.uptime_secs)}`;
+
+      document.getElementById("arbEthValue").textContent =
+        data.eth_price_usd > 0 ? fmtUsd(data.eth_price_usd, 2) : "取得中...";
+      document.getElementById("arbGasSub").textContent =
+        `BaseFee: ${Number(data.base_fee_gwei || 0).toFixed(4)} gwei`;
+
+      document.getElementById("arbPoolValue").textContent =
+        `${data.monitored_pairs || 0} ペア / ${data.monitored_pools || 0} プール`;
+
+      const activeList = Array.isArray(data.active_opportunities) ? data.active_opportunities : [];
+      const liveEl = document.getElementById("arbLiveOppValue");
+      liveEl.textContent = String(activeList.length);
+      liveEl.className = "card-value " + (activeList.length > 0 ? "text-green" : "");
+      document.getElementById("arbThresholdSub").textContent =
+        `閾値: ≥ ${Number(data.min_net_spread_bps || 0).toFixed(1)} bps / ${fmtUsd(data.min_profit_usd || 0, 2)}`;
+
+      const stats = data.stats || {};
+      const total = Number(stats.total_opportunities || 0);
+      const multi = Number(stats.multi_block_opportunities || 0);
+      document.getElementById("arbStatTotal").textContent = String(total);
+      document.getElementById("arbStatMulti").textContent = String(multi);
+      document.getElementById("arbStatMultiRate").textContent =
+        total > 0 ? `残存率: ${((multi / total) * 100).toFixed(1)}%` : "残存率: -";
+      document.getElementById("arbStatDuration").textContent =
+        total > 0 ? fmtDurationMs(stats.avg_duration_ms) : "-";
+      document.getElementById("arbStatMaxDuration").textContent =
+        total > 0 ? `最大: ${fmtDurationMs(stats.max_duration_ms)}` : "最大: -";
+      document.getElementById("arbStatProfit").textContent =
+        fmtUsd(Number(stats.cumulative_peak_profit_usd || 0), 2);
+
+      // Pair spreads table
+      const spreads = Array.isArray(data.pair_spreads) ? data.pair_spreads : [];
+      const spreadsBody = document.getElementById("arbSpreadsTbody");
+      if (spreads.length === 0) {
+        spreadsBody.innerHTML = `<tr><td colspan="8" class="empty-msg">対象ペアの流動性プールをスキャン中...</td></tr>`;
+      } else {
+        spreadsBody.innerHTML = spreads.map(row => {
+          const netCls = row.net_spread_bps >= (data.min_net_spread_bps || 5)
+            ? "text-green"
+            : (row.net_spread_bps > 0 ? "text-yellow" : "text-muted");
+          const statusCell = row.is_live_opportunity
+            ? `<span class="badge badge-live">黒字発生中 +${fmtUsd(row.live_net_profit_usd, 2)}</span>`
+            : `<span class="pill pill-unknown">監視中</span>`;
+          return `
+            <tr class="${row.is_live_opportunity ? "row-live" : ""}">
+              <td><strong>${escapeHtml(row.pair_symbol)}</strong></td>
+              <td class="num">${Number(row.active_pools || 0)}</td>
+              <td>
+                ${poolLink(explorer, row.best_buy_pool, row.best_buy_dex)}
+                <span class="dex-sub mono">価格 ${fmtPrice(row.best_buy_price)} (fee ${Number(row.best_buy_fee_bps).toFixed(1)}bps)</span>
+              </td>
+              <td>
+                ${poolLink(explorer, row.best_sell_pool, row.best_sell_dex)}
+                <span class="dex-sub mono">価格 ${fmtPrice(row.best_sell_price)} (fee ${Number(row.best_sell_fee_bps).toFixed(1)}bps)</span>
+              </td>
+              <td class="num mono">${Number(row.gross_spread_bps).toFixed(2)} bps</td>
+              <td class="num mono ${netCls}"><strong>${row.net_spread_bps >= 0 ? "+" : ""}${Number(row.net_spread_bps).toFixed(2)} bps</strong></td>
+              <td class="num mono">${fmtUsd(row.min_depth_usd, 0)}</td>
+              <td>${statusCell}</td>
+            </tr>
+          `;
+        }).join("");
+      }
+
+      // History table
+      const history = Array.isArray(data.recent_history) ? data.recent_history : [];
+      const combined = [...activeList, ...history];
+      const historyBody = document.getElementById("arbHistoryTbody");
+      if (combined.length === 0) {
+        historyBody.innerHTML = `<tr><td colspan="10" class="empty-msg">まだ黒字チャンスは検知されていません（監視継続中）</td></tr>`;
+      } else {
+        historyBody.innerHTML = combined.map(rec => {
+          const statePill = rec.is_active
+            ? `<span class="badge badge-live">LIVE</span>`
+            : `<span class="pill pill-closed">終了</span>`;
+          const feeAndGas = Number(rec.flashloan_fee_usd || 0) + Number(rec.gas_cost_usd || 0);
+          const blocksCls = Number(rec.blocks_persisted || 0) >= 2 ? "text-green" : "";
+          return `
+            <tr class="${rec.is_active ? "row-live" : ""}">
+              <td>${statePill}</td>
+              <td class="mono">${fmtTime(rec.started_unix)}</td>
+              <td class="num mono ${blocksCls}"><strong>${Number(rec.blocks_persisted || 1)} blk</strong> / ${fmtDurationMs(rec.duration_ms)}</td>
+              <td><strong>${escapeHtml(rec.pair_symbol)}</strong></td>
+              <td>
+                ${poolLink(explorer, rec.buy_pool, rec.buy_dex)} → ${poolLink(explorer, rec.sell_pool, rec.sell_dex)}
+                <span class="dex-sub mono">正味 ${Number(rec.net_spread_bps).toFixed(2)} bps (#${rec.first_block}..#${rec.last_block})</span>
+              </td>
+              <td class="num mono">${fmtUsd(rec.best_trade_size_usd, 0)}</td>
+              <td class="num mono">${fmtUsd(rec.gross_profit_usd, 3)}</td>
+              <td class="num mono">${fmtUsd(feeAndGas, 3)}</td>
+              <td class="num mono text-green"><strong>+${fmtUsd(rec.peak_net_profit_usd, 3)}</strong></td>
+              <td class="mono">${escapeHtml(rec.quote_method)}</td>
+            </tr>
+          `;
+        }).join("");
+      }
+    }
+
+    function renderAll(overview) {
+      latestOverview = overview;
+      document.getElementById("lastUpdatedText").textContent =
+        new Date().toLocaleTimeString("ja-JP", { hour12: false });
+
+      renderPortalNav(overview);
+
+      document.getElementById("viewHome").classList.toggle("hidden", activePortal !== "HOME");
+      document.getElementById("viewAave").classList.toggle("hidden", activePortal !== "AAVE");
+      document.getElementById("viewArb").classList.toggle("hidden", activePortal !== "ARB");
+
+      if (activePortal === "HOME") {
+        renderHomeView(overview);
+      } else if (activePortal === "AAVE") {
+        renderAaveView(overview);
+      } else {
+        renderArbView(overview);
+      }
+    }
+
     async function fetchOverview(manual = false) {
       if (loading) return;
       loading = true;
@@ -798,10 +1409,11 @@
         const res = await fetch("/api/overview", { cache: "no-store" });
         if (!res.ok) throw new Error(`HTTP ${res.status}`);
         const overview = await res.json();
-        renderOverview(overview);
+        renderAll(overview);
         countdown = 5;
+        document.getElementById("countdownText").textContent = String(countdown);
       } catch (err) {
-        setHealthHeader("RECONNECTING", `ダッシュボード API 接続エラー: ${err.message}`);
+        setHealthHeader("STALE", `ダッシュボードAPIとの通信に失敗しました: ${err.message}`);
       } finally {
         loading = false;
         btn.disabled = false;
@@ -810,16 +1422,13 @@
 
     setInterval(() => {
       const enabled = document.getElementById("autoRefresh").checked;
-      if (!enabled) {
-        document.getElementById("countdownText").textContent = "-";
-        return;
-      }
+      if (!enabled) return;
       countdown -= 1;
       if (countdown <= 0) {
-        countdown = 5;
         fetchOverview(false);
+      } else {
+        document.getElementById("countdownText").textContent = String(countdown);
       }
-      document.getElementById("countdownText").textContent = countdown;
     }, 1000);
 
     fetchOverview(false);

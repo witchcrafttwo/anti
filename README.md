@@ -207,3 +207,29 @@ docker compose logs -f --tail=100 aave-liq-bot-base
 
 > **Subgraph で一瞬で数千人ロードしたい場合**
 > The Graph（無料枠あり）の API キーを取得して各 `.env*` の `SUBGRAPH_URL` に設定すると、バックグラウンド探索を待たずに起動後数秒で数千〜1 万人のアクティブ借り手を一気に監視対象へ取り込めます。
+
+---
+
+## 6. DEX アービトラージ監視 Bot（Phase 1 Dry-Run / Base Mainnet）
+
+同じリポジトリ・同一 Docker イメージ内に、**Base Mainnet 上の複数 DEX（Uniswap V3 / Aerodrome Slipstream CL / Aerodrome V2 / PancakeSwap V3 / SushiSwap V3）** の価格差を毎ブロック監視する第 2 バイナリ `dex-arb-bot` を同梱しています。こちらも **秘密鍵なし・実取引ゼロの完全ドライラン専用** です。
+
+- **監視内容**: 1 回の `Multicall3` で全プール状態を取得し、手数料控除後スプレッドが閾値を超えたペアに対し `QuoterV2` / `AeroV2.getAmountOut` で 2 レッグ実スリッページ試算を実行。
+- **実運用可否の判断指標**: 黒字チャンスが **「何ブロック・何ミリ秒残存したか（特に 2 ブロック以上残存した回数）」** を計測・永続化（`data/arb/base_history.json`）します。
+- **管理画面**: 起動すると自動で統合管理画面 **`http://localhost:18080`** の「統合ホーム」および「DEX アービトラージ」タブに表示されます（単体起動時は `http://localhost:18084` からも直接閲覧可能）。
+
+### 起動手順
+```powershell
+# 1. 設定ファイルを作成し、Base 用 RPC_WSS_URL / RPC_HTTP_URL を入力
+#    （既に .env.base がある場合は同じ Chainstack 等の Base URL をそのまま流用できます）
+Copy-Item .env.arb.base.example .env.arb.base
+
+# 2. DEX アービトラージ監視のみ起動する場合
+docker compose --profile arb up -d --build dex-arb-bot-base
+
+# 3. Aave 清算監視（Arbitrum + Base）と DEX アービトラージ監視をまとめて並列起動する場合
+docker compose --profile base --profile arb up -d --build
+
+# 4. ログ確認
+docker compose logs -f --tail=100 dex-arb-bot-base
+```
