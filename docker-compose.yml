@@ -27,7 +27,7 @@ services:
       # 他チェーンAaveコンテナ・DEXアービトラージ・Morphoコンテナを http://localhost:18080 へ自動集約
       DASHBOARD_PEERS: "base=http://aave-liq-bot-base:18080,optimism=http://aave-liq-bot-optimism:18080,polygon=http://aave-liq-bot-polygon:18080"
       DASHBOARD_ARB_PEERS: "dex-arb-base=http://dex-arb-bot-base:18080"
-      DASHBOARD_MORPHO_PEERS: "morpho-base=http://morpho-liq-bot-base:18080,morpho-worldchain=http://morpho-liq-bot-worldchain:18080,morpho-hyperevm=http://morpho-liq-bot-hyperevm:18080"
+      DASHBOARD_MORPHO_PEERS: "morpho-base=http://morpho-liq-bot-base:18080,morpho-worldchain=http://morpho-liq-bot-worldchain:18080,morpho-hyperevm=http://morpho-liq-bot-hyperevm:18080,morpho-arbitrum=http://morpho-liq-bot-arbitrum:18080,morpho-polygon=http://morpho-liq-bot-polygon:18080,morpho-katana=http://morpho-liq-bot-katana:18080,morpho-monad=http://morpho-liq-bot-monad:18080,morpho-optimism=http://morpho-liq-bot-optimism:18080,morpho-ethereum=http://morpho-liq-bot-ethereum:18080"
 
   # Base 用並列コンテナ（.env.base を作成後、`docker compose --profile base up -d` 等で起動）
   aave-liq-bot-base:
@@ -115,3 +115,87 @@ services:
       - "${MORPHO_HYPEREVM_DASHBOARD_PORT:-18087}:18080"
     env_file:
       - .env.morpho.hyperevm
+
+  # Morpho Blue 清算（Arbitrum One）
+  morpho-liq-bot-arbitrum:
+    <<: *common-bot
+    build:
+      context: .
+      dockerfile: Dockerfile
+    profiles: ["morpho", "morpho-arbitrum", "all"]
+    entrypoint: ["morpho-liq-bot"]
+    container_name: morpho-liq-bot-arbitrum
+    ports:
+      - "${MORPHO_ARBITRUM_DASHBOARD_PORT:-18088}:18080"
+    env_file:
+      - .env.morpho.arbitrum
+
+  # Morpho Blue 清算（Polygon）
+  morpho-liq-bot-polygon:
+    <<: *common-bot
+    build:
+      context: .
+      dockerfile: Dockerfile
+    profiles: ["morpho", "morpho-polygon", "all"]
+    entrypoint: ["morpho-liq-bot"]
+    container_name: morpho-liq-bot-polygon
+    ports:
+      - "${MORPHO_POLYGON_DASHBOARD_PORT:-18089}:18080"
+    env_file:
+      - .env.morpho.polygon
+
+  # Morpho Blue 清算（Katana）
+  morpho-liq-bot-katana:
+    <<: *common-bot
+    build:
+      context: .
+      dockerfile: Dockerfile
+    profiles: ["morpho", "morpho-katana", "all"]
+    entrypoint: ["morpho-liq-bot"]
+    container_name: morpho-liq-bot-katana
+    ports:
+      - "${MORPHO_KATANA_DASHBOARD_PORT:-18090}:18080"
+    env_file:
+      - .env.morpho.katana
+
+  # Morpho Blue 清算（Monad）
+  morpho-liq-bot-monad:
+    <<: *common-bot
+    build:
+      context: .
+      dockerfile: Dockerfile
+    profiles: ["morpho", "morpho-monad", "all"]
+    entrypoint: ["morpho-liq-bot"]
+    container_name: morpho-liq-bot-monad
+    ports:
+      - "${MORPHO_MONAD_DASHBOARD_PORT:-18091}:18080"
+    env_file:
+      - .env.morpho.monad
+
+  # Morpho Blue 清算（Optimism）
+  morpho-liq-bot-optimism:
+    <<: *common-bot
+    build:
+      context: .
+      dockerfile: Dockerfile
+    profiles: ["morpho", "morpho-optimism", "all"]
+    entrypoint: ["morpho-liq-bot"]
+    container_name: morpho-liq-bot-optimism
+    ports:
+      - "${MORPHO_OPTIMISM_DASHBOARD_PORT:-18092}:18080"
+    env_file:
+      - .env.morpho.optimism
+
+  # Morpho Blue 清算（Ethereum Mainnet）
+  morpho-liq-bot-ethereum:
+    <<: *common-bot
+    build:
+      context: .
+      dockerfile: Dockerfile
+    profiles: ["morpho", "morpho-ethereum", "all"]
+    entrypoint: ["morpho-liq-bot"]
+    container_name: morpho-liq-bot-ethereum
+    ports:
+      - "${MORPHO_ETHEREUM_DASHBOARD_PORT:-18093}:18080"
+    env_file:
+      - .env.morpho.ethereum

@@ -23,7 +23,7 @@ use tracing::{error, info, warn};
 use tracing_subscriber::{fmt, EnvFilter};
 
 use crate::{
-    config::{LogFormat, MorphoBotConfig},
+    config::{redact_url, LogFormat, MorphoBotConfig},
     dashboard::spawn_morpho_dashboard_server,
     graphql::{build_graphql_client, fetch_morpho_graphql},
     scanner::{scan_morpho_positions_onchain, MorphoDashboardSnapshot, MorphoState},
@@ -40,7 +40,7 @@ async fn main() -> Result<()> {
         chain = config.chain.name(),
         chain_id = config.chain.chain_id(),
         morpho = %config.chain.default_morpho_address(),
-        http = %config.redacted_http_url(),
+        http = ?config.redacted_http_urls(),
         wss = ?config.redacted_wss_url(),
         graphql = %config.graphql_url,
         max_scan_positions = config.max_scan_positions,
@@ -108,19 +108,8 @@ async fn run_session(
     started_at: Instant,
     dash_tx: &watch::Sender<Arc<MorphoDashboardSnapshot>>,
 ) -> Result<bool> {
-    let read_provider = connect_http_provider(&config.rpc_http_url)?;
-    let chain_id = read_provider
-        .get_chain_id()
-        .await
-        .context("Failed to fetch chain_id from HTTP RPC")?;
-
-    if chain_id != config.chain.chain_id() {
-        bail!(
-            "Chain ID mismatch: RPC returned {chain_id}, but CHAIN={} expects {}",
-            config.chain.name(),
-            config.chain.chain_id()
-        );
-    }
+    let mut http_pool = HttpProviderPool::connect_all(&config.rpc_http_urls, config.chain.chain_id()).await?;
+    let mut consecutive_rpc_errors = 0u32;
 
     let (mut ws_provider_opt, mut block_stream) = if let Some(ref wss_url) = config.rpc_wss_url {
         match connect_ws_provider(wss_url).await {
@@ -160,7 +149,8 @@ async fn run_session(
         "Initial Morpho GraphQL seeding completed"
     );
 
-    if let Ok(Some(latest_block)) = read_provider
+    if let Ok(Some(latest_block)) = http_pool
+        .current()
         .get_block_by_number(BlockNumberOrTag::Latest)
         .await
     {
@@ -169,7 +159,7 @@ async fn run_session(
             state.latest_base_fee_wei = u128::from(base_fee);
         }
         state.last_block_received_at = Instant::now();
-        run_one_scan(&read_provider, config, &mut state).await;
+        let _ = run_one_scan(http_pool.current(), config, &mut state).await;
     }
     publish_dashboard(&state, config, started_at, dash_tx, None);
 
@@ -225,7 +215,15 @@ async fn run_session(
 
                         if last_scan_at.elapsed() >= scan_debounce {
                             last_scan_at = Instant::now();
-                            run_one_scan(&read_provider, config, &mut state).await;
+                            if run_one_scan(http_pool.current(), config, &mut state).await {
+                                consecutive_rpc_errors = 0;
+                            } else {
+                                consecutive_rpc_errors += 1;
+                                if consecutive_rpc_errors >= 2 {
+                                    http_pool.rotate();
+                                    consecutive_rpc_errors = 0;
+                                }
+                            }
                             publish_dashboard(&state, config, started_at, dash_tx, None);
                         }
                     }
@@ -238,7 +236,7 @@ async fn run_session(
             }
 
             _ = poll_ticker.tick(), if block_stream.is_none() => {
-                match read_provider.get_block_by_number(BlockNumberOrTag::Latest).await {
+                match http_pool.current().get_block_by_number(BlockNumberOrTag::Latest).await {
                     Ok(Some(block)) => {
                         if block.header.number > state.latest_block_number || state.latest_block_number == 0 {
                             state.latest_block_number = block.header.number;
@@ -247,13 +245,28 @@ async fn run_session(
                             }
                             state.last_block_received_at = Instant::now();
                             last_scan_at = Instant::now();
-                            run_one_scan(&read_provider, config, &mut state).await;
+                            if run_one_scan(http_pool.current(), config, &mut state).await {
+                                consecutive_rpc_errors = 0;
+                            } else {
+                                consecutive_rpc_errors += 1;
+                                if consecutive_rpc_errors >= 2 {
+                                    http_pool.rotate();
+                                    consecutive_rpc_errors = 0;
+                                }
+                            }
                             publish_dashboard(&state, config, started_at, dash_tx, None);
+                        } else {
+                            consecutive_rpc_errors = 0;
                         }
                     }
                     Ok(None) => {}
                     Err(err) => {
-                        warn!(error = %err, "HTTP block poll failed");
+                        warn!(error = %err, rpc = %http_pool.current_label(), "HTTP block poll failed");
+                        consecutive_rpc_errors += 1;
+                        if consecutive_rpc_errors >= 2 {
+                            http_pool.rotate();
+                            consecutive_rpc_errors = 0;
+                        }
                     }
                 }
             }
@@ -310,7 +323,7 @@ async fn run_one_scan(
     provider: &DynProvider,
     config: &MorphoBotConfig,
     state: &mut MorphoState,
-) {
+) -> bool {
     match scan_morpho_positions_onchain(
         provider,
         config,
@@ -337,9 +350,69 @@ async fn run_one_scan(
                     warn!(error = %err, "Failed to persist Morpho dry-run history");
                 }
             }
+            true
         }
         Err(err) => {
             warn!(error = %err, block = state.latest_block_number, "Morpho Multicall3 scan failed");
+            false
+        }
+    }
+}
+
+struct HttpProviderPool {
+    entries: Vec<(String, DynProvider)>,
+    idx: usize,
+}
+
+impl HttpProviderPool {
+    async fn connect_all(urls: &[String], expected_chain_id: u64) -> Result<Self> {
+        let mut entries = Vec::new();
+        for url in urls {
+            match connect_http_provider(url) {
+                Ok(provider) => match provider.get_chain_id().await {
+                    Ok(cid) if cid == expected_chain_id => {
+                        entries.push((redact_url(url), provider));
+                    }
+                    Ok(cid) => {
+                        warn!(
+                            rpc = %redact_url(url),
+                            returned_chain_id = cid,
+                            expected_chain_id,
+                            "Skipping HTTP RPC due to chain ID mismatch"
+                        );
+                    }
+                    Err(err) => {
+                        warn!(rpc = %redact_url(url), error = %err, "HTTP RPC initial check failed");
+                    }
+                },
+                Err(err) => {
+                    warn!(rpc = %redact_url(url), error = %err, "Invalid HTTP RPC URL");
+                }
+            }
+        }
+        if entries.is_empty() {
+            bail!("All configured HTTP RPC endpoints failed chain ID verification");
+        }
+        Ok(Self { entries, idx: 0 })
+    }
+
+    fn current(&self) -> &DynProvider {
+        &self.entries[self.idx].1
+    }
+
+    fn current_label(&self) -> &str {
+        &self.entries[self.idx].0
+    }
+
+    fn rotate(&mut self) {
+        if self.entries.len() > 1 {
+            let prev = self.idx;
+            self.idx = (self.idx + 1) % self.entries.len();
+            warn!(
+                from = %self.entries[prev].0,
+                to = %self.entries[self.idx].0,
+                "Rotating to fallback HTTP RPC endpoint"
+            );
         }
     }
 }

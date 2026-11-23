@@ -241,24 +241,11 @@ docker compose logs -f --tail=100 dex-arb-bot-base
 第 3 バイナリ `morpho-liq-bot` は、Base・World Chain・HyperEVM などをはじめとする **Morpho Blue** の清算チャンスを毎ブロック監視し、「1 回の機会が何ブロック・何ミリ秒残存するか」「ゼロ原資コールバック清算＋スリッページ＋L2 ガス代差し引き後の予想純利益」を自動計測します（秘密鍵不要の完全ドライラン専用）。
 
 - **監視方式**: Morpho 公式 GraphQL API（`https://blue-api.morpho.org/graphql`）からダスト除外済み危険ポジションを定期シードし、`Multicall3` でオンチェーン実測 `HF` と清算ボーナス（LIF）を計算。オラクル乖離のある不良債権は自動除外します。
-- **対応チェーン**: `base`, `worldchain`, `hyperevm`, `arbitrum`, `polygon`, `katana`, `monad`, `optimism`, `ethereum`
-- **管理画面**: 起動すると自動で統合管理画面 **`http://localhost:18080`** の「統合ホーム」および「Morpho Blue 清算」タブへ集約表示されます（個別画面: Base `18085` / World Chain `18086` / HyperEVM `18087`）。
+- **対応チェーン**: `base`, `worldchain`, `hyperevm`, `arbitrum`, `polygon`, `katana`, `monad`, `optimism`, `ethereum`（**全 9 チェーンが無料公開 RPC 複数本＆自動フェイルオーバー入り**）
+- **管理画面**: 起動すると自動で統合管理画面 **`http://localhost:18080`** の「統合ホーム」および「Morpho Blue 清算」タブへ全チェーン集約表示されます。
 
 ### 起動手順
 ```powershell
-# 1. 設定ファイルを作成（World Chain / HyperEVM は公開 RPC プリセット入りで API キー不要のまま起動可）
-#    Base 用も公開 RPC で動きますが、既存の .env.base がある場合は Chainstack URL を流用可能です
-Copy-Item .env.morpho.base.example .env.morpho.base
-Copy-Item .env.morpho.worldchain.example .env.morpho.worldchain
-Copy-Item .env.morpho.hyperevm.example .env.morpho.hyperevm
-
-# 2. Morpho 3チェーン（Base + World Chain + HyperEVM）をまとめて起動する場合
-docker compose --profile base --profile morpho up -d --build
-
-# 3. Morpho だけ、または特定チェーンだけ起動する場合
-# docker compose --profile morpho up -d --build
-# docker compose --profile morpho-worldchain up -d --build morpho-liq-bot-worldchain
-
-# 4. ログ確認
-docker compose logs -f --tail=100 morpho-liq-bot-base morpho-liq-bot-worldchain morpho-liq-bot-hyperevm
+# start-all.bat を実行すると、全9チェーンの .env.morpho.* が未作成なら自動生成して一斉起動します
+.\start-all.bat
 ```

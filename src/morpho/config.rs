@@ -105,16 +105,52 @@ impl MorphoChainPreset {
         }
     }
 
-    pub fn default_http_rpc(self) -> &'static str {
+    pub fn default_http_rpcs(self) -> &'static [&'static str] {
         match self {
-            Self::Base => "https://base-rpc.publicnode.com",
-            Self::WorldChain => "https://worldchain-mainnet.g.alchemy.com/public",
-            Self::HyperEVM => "https://rpc.hyperliquid.xyz/evm",
-            Self::Arbitrum => "https://arbitrum-one-rpc.publicnode.com",
-            Self::Polygon => "https://polygon-bor-rpc.publicnode.com",
-            Self::Optimism => "https://optimism-rpc.publicnode.com",
-            Self::Ethereum => "https://ethereum-rpc.publicnode.com",
-            Self::Katana | Self::Monad => "",
+            Self::Base => &[
+                "https://base-rpc.publicnode.com",
+                "https://mainnet.base.org",
+                "https://base.drpc.org",
+            ],
+            Self::WorldChain => &[
+                "https://worldchain-mainnet.g.alchemy.com/public",
+                "https://worldchain.drpc.org",
+                "https://480.rpc.thirdweb.com",
+            ],
+            Self::HyperEVM => &[
+                "https://rpc.hyperliquid.xyz/evm",
+                "https://hyperliquid.drpc.org",
+            ],
+            Self::Arbitrum => &[
+                "https://arbitrum-one-rpc.publicnode.com",
+                "https://arb1.arbitrum.io/rpc",
+                "https://arbitrum.drpc.org",
+                "https://1rpc.io/arb",
+            ],
+            Self::Polygon => &[
+                "https://polygon-bor-rpc.publicnode.com",
+                "https://polygon.drpc.org",
+            ],
+            Self::Katana => &[
+                "https://rpc.katana.network",
+                "https://rpc.katanarpc.com",
+            ],
+            Self::Monad => &[
+                "https://rpc.monad.xyz",
+                "https://rpc1.monad.xyz",
+                "https://rpc3.monad.xyz",
+                "https://monad-mainnet.drpc.org",
+            ],
+            Self::Optimism => &[
+                "https://optimism-rpc.publicnode.com",
+                "https://mainnet.optimism.io",
+                "https://optimism.drpc.org",
+                "https://1rpc.io/op",
+            ],
+            Self::Ethereum => &[
+                "https://ethereum-rpc.publicnode.com",
+                "https://eth.drpc.org",
+            ],
         }
     }
 
@@ -159,7 +195,7 @@ impl LogFormat {
 pub struct MorphoBotConfig {
     pub chain: MorphoChainPreset,
     pub rpc_wss_url: Option<String>,
-    pub rpc_http_url: String,
+    pub rpc_http_urls: Vec<String>,
     pub graphql_url: String,
     pub graphql_refresh_secs: u64,
     pub seed_hf_min: f64,
@@ -197,18 +233,33 @@ impl MorphoBotConfig {
             }
         }
 
-        let rpc_http_url = env_or_default("RPC_HTTP_URL", chain.default_http_rpc());
-        if rpc_http_url.is_empty() {
+        let rpc_http_raw = env_or_default("RPC_HTTP_URL", "");
+        let rpc_http_urls: Vec<String> = if rpc_http_raw.is_empty() {
+            chain
+                .default_http_rpcs()
+                .iter()
+                .map(|s| (*s).to_string())
+                .collect()
+        } else {
+            rpc_http_raw
+                .split(',')
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .collect()
+        };
+        if rpc_http_urls.is_empty() {
             bail!(
                 "RPC_HTTP_URL is required for CHAIN={} (no default public HTTP RPC preset)",
                 chain.name()
             );
         }
-        if !(rpc_http_url.starts_with("https://") || rpc_http_url.starts_with("http://")) {
-            bail!("RPC_HTTP_URL must start with https:// or http://");
-        }
-        if rpc_http_url.contains("YOUR_API_KEY") {
-            bail!("RPC_HTTP_URL still contains placeholder YOUR_API_KEY");
+        for url in &rpc_http_urls {
+            if !(url.starts_with("https://") || url.starts_with("http://")) {
+                bail!("RPC_HTTP_URL entry '{url}' must start with https:// or http://");
+            }
+            if url.contains("YOUR_API_KEY") {
+                bail!("RPC_HTTP_URL still contains placeholder YOUR_API_KEY");
+            }
         }
 
         let graphql_url = env_or_default("MORPHO_GRAPHQL_URL", "https://blue-api.morpho.org/graphql");
@@ -239,7 +290,7 @@ impl MorphoBotConfig {
         Ok(Self {
             chain,
             rpc_wss_url,
-            rpc_http_url,
+            rpc_http_urls,
             graphql_url,
             graphql_refresh_secs,
             seed_hf_min,
@@ -265,8 +316,8 @@ impl MorphoBotConfig {
         self.rpc_wss_url.as_deref().map(redact_url)
     }
 
-    pub fn redacted_http_url(&self) -> String {
-        redact_url(&self.rpc_http_url)
+    pub fn redacted_http_urls(&self) -> Vec<String> {
+        self.rpc_http_urls.iter().map(|u| redact_url(u)).collect()
     }
 }
 
@@ -296,7 +347,7 @@ where
     }
 }
 
-fn redact_url(url: &str) -> String {
+pub fn redact_url(url: &str) -> String {
     let without_query = url.split('?').next().unwrap_or(url);
     if let Some((scheme, rest)) = without_query.split_once("://") {
         let mut parts = rest.splitn(2, '/');
