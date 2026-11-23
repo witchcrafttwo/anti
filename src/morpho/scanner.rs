@@ -661,15 +661,17 @@ pub async fn scan_morpho_positions_onchain(
         };
 
         let hf = eval.view.health_factor;
-        lowest_hf = Some(match lowest_hf {
-            Some(prev) => prev.min(hf),
-            None => hf,
-        });
-        if hf < 1.05 {
-            hot_count += 1;
-        }
-        if hf < 1.00 {
-            liquidatable_now += 1;
+        if eval.view.oracle_status == "OK" {
+            lowest_hf = Some(match lowest_hf {
+                Some(prev) => prev.min(hf),
+                None => hf,
+            });
+            if hf < 1.05 {
+                hot_count += 1;
+            }
+            if hf < 1.00 {
+                liquidatable_now += 1;
+            }
         }
         if let Some(opp) = eval.live_opportunity {
             live_opportunities.push(opp);
@@ -682,7 +684,23 @@ pub async fn scan_morpho_positions_onchain(
             .total_cmp(&b.health_factor)
             .then_with(|| b.debt_usd.total_cmp(&a.debt_usd))
     });
-    evaluated.truncate(25);
+    let mut ok_kept = 0usize;
+    let mut non_ok_kept = 0usize;
+    evaluated.retain(|v| {
+        if v.oracle_status == "OK" {
+            if ok_kept < 25 {
+                ok_kept += 1;
+                true
+            } else {
+                false
+            }
+        } else if non_ok_kept < 15 {
+            non_ok_kept += 1;
+            true
+        } else {
+            false
+        }
+    });
     for (idx, view) in evaluated.iter_mut().enumerate() {
         view.rank = idx + 1;
     }

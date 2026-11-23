@@ -539,7 +539,10 @@ docker compose --profile morpho up -d --build</div>
         <div class="section">
           <div class="section-header">
             <h2 class="section-title">危険ポジション一覧（オンチェーン実測 HF 低い上位 25 件）</h2>
-            <span class="text-muted">HF &lt; 1.00 で清算可能（オラクル乖離の不良債権は自動除外）</span>
+            <label class="toggle" style="font-size:0.82rem; color:var(--muted);">
+              <input type="checkbox" id="showMorphoExcluded" onchange="if(latestOverview) renderMorphoView(latestOverview)" />
+              <span>オラクル乖離・ゾンビ・赤字も表示 <span id="morphoHiddenCountText" class="text-muted"></span></span>
+            </label>
           </div>
           <div class="table-wrap">
             <table>
@@ -1695,22 +1698,38 @@ docker compose --profile base --profile arb up -d --build</div>
 
       // Top Risky Positions table
       const risky = Array.isArray(data.top_risky_positions) ? data.top_risky_positions : [];
+      const showExcluded = document.getElementById("showMorphoExcluded")?.checked ?? false;
+      const healthyRisky = risky.filter(
+        p => p.oracle_status === "OK" && Number(p.est_net_profit_usd || 0) > 0
+      );
+      const hiddenCount = risky.length - healthyRisky.length;
+      const hiddenCountEl = document.getElementById("morphoHiddenCountText");
+      if (hiddenCountEl) {
+        hiddenCountEl.textContent = hiddenCount > 0 ? `(現在 ${hiddenCount}件を非表示中)` : "";
+      }
+      const visibleRisky = (showExcluded ? risky : healthyRisky).slice(0, 25);
+
       const riskyBody = document.getElementById("morphoRiskyTbody");
-      if (risky.length === 0) {
-        riskyBody.innerHTML = `<tr><td colspan="9" class="empty-msg">現在監視条件に一致するポジションはありません（待機中）</td></tr>`;
+      if (visibleRisky.length === 0) {
+        const msg = risky.length > 0 && !showExcluded
+          ? `正常・黒字見込みのポジションは現在ありません（除外中 ${hiddenCount}件は右上のチェックで表示可）`
+          : "現在監視条件に一致するポジションはありません（待機中）";
+        riskyBody.innerHTML = `<tr><td colspan="9" class="empty-msg">${escapeHtml(msg)}</td></tr>`;
       } else {
-        riskyBody.innerHTML = risky.map(p => {
+        riskyBody.innerHTML = visibleRisky.map((p, idx) => {
           const hfCls = p.health_factor < 1.0 ? "text-red" : p.health_factor < 1.05 ? "text-orange" : "";
           const profitCls = p.est_net_profit_usd >= (data.min_profit_usd || 0.5) ? "text-green" : "text-muted";
           let statusCell = `<span class="pill pill-unknown">監視中</span>`;
           if (p.oracle_status === "ORACLE_MISMATCH") {
             statusCell = `<span class="pill pill-rejected">オラクル乖離</span>`;
+          } else if (p.oracle_status === "ZOMBIE") {
+            statusCell = `<span class="pill pill-rejected">ゾンビ除外</span>`;
           } else if (p.is_live_opportunity) {
             statusCell = `<span class="badge badge-live">黒字発生中!</span>`;
           }
           return `
             <tr class="${p.is_live_opportunity ? "row-live" : ""}">
-              <td>${p.rank}</td>
+              <td>${idx + 1}</td>
               <td><strong>${escapeHtml(p.pair_symbol)}</strong></td>
               <td class="mono">${poolLink(explorer, p.borrower, shortAddr(p.borrower))}</td>
               <td class="num mono ${hfCls}"><strong>${Number(p.health_factor).toFixed(4)}</strong></td>
