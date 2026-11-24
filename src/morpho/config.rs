@@ -238,6 +238,13 @@ impl MorphoChainPreset {
             _ => 0.005,
         }
     }
+
+    pub fn default_hot_scan_interval_ms(self) -> u64 {
+        match self {
+            Self::Ethereum => 1_500,
+            _ => 500,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -297,6 +304,8 @@ pub struct MorphoBotConfig {
     pub max_seed_fetch: usize,
     pub max_scan_positions: usize,
     pub scan_interval_ms: u64,
+    pub hot_scan_interval_ms: u64,
+    pub hot_scan_limit: usize,
     pub min_debt_usd: f64,
     pub min_profit_usd: f64,
     pub slippage_bps: u64,
@@ -377,6 +386,12 @@ impl MorphoBotConfig {
         let max_seed_fetch = parse_env("MORPHO_MAX_SEED_FETCH", 2_000usize)?.max(100);
         let max_scan_positions = parse_env("MORPHO_MAX_SCAN_POSITIONS", 350usize)?.max(10);
         let scan_interval_ms = parse_env("MORPHO_SCAN_INTERVAL_MS", 2_000u64)?.max(250);
+        let hot_scan_interval_ms = parse_env(
+            "MORPHO_HOT_SCAN_INTERVAL_MS",
+            chain.default_hot_scan_interval_ms(),
+        )?
+        .max(200);
+        let hot_scan_limit = parse_env("MORPHO_HOT_SCAN_LIMIT", 25usize)?.clamp(5, 80);
         let min_debt_usd = parse_env("MORPHO_MIN_DEBT_USD", 10.0f64)?;
         let min_profit_usd = parse_env("MORPHO_MIN_PROFIT_USD", 0.30f64)?;
         let slippage_bps = parse_env("MORPHO_SLIPPAGE_BPS", 40u64)?;
@@ -466,6 +481,8 @@ impl MorphoBotConfig {
             max_seed_fetch,
             max_scan_positions,
             scan_interval_ms,
+            hot_scan_interval_ms,
+            hot_scan_limit,
             min_debt_usd,
             min_profit_usd,
             slippage_bps,

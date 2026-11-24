@@ -15,12 +15,12 @@ use alloy::{
 use anyhow::{anyhow, Context, Result};
 use reqwest::Client;
 use serde::{Deserialize, Serialize};
-use tracing::{error, info, warn};
+use tracing::{debug, error, info, warn};
 
 use crate::{
     config::{redact_url, ExecutionMode, MorphoBotConfig},
-    contracts::{IMorpho, IMorphoFlashLiquidator, MarketParams, IERC20},
-    graphql::u256_to_f64,
+    contracts::{IMorpho, IMorphoFlashLiquidator, IMulticall3, MarketParams, IERC20},
+    graphql::{u256_to_f64, MorphoMarketMeta},
     scanner::SimulatedMorphoLiquidation,
     swap::{build_swap_http_client, fetch_swap_quote},
 };
@@ -494,8 +494,19 @@ impl MorphoExecutor {
             sim_tx = sim_tx.from(exec_addr);
         }
 
-        // Mandatory pre-flight full EVM simulation (`eth_call`, 0 gas cost)
-        let raw_ret = match read_provider.call(sim_tx.clone()).await {
+        // Mandatory pre-flight full EVM simulation (`eth_call`, 0 gas cost).
+        // In LIVE mode, race `estimate_gas` concurrently so we don't pay a sequential RTT!
+        let (call_res, est_gas_opt) = if self.mode == ExecutionMode::Live {
+            let (c_res, g_res) = tokio::join!(
+                read_provider.call(sim_tx.clone()),
+                read_provider.estimate_gas(sim_tx.clone())
+            );
+            (c_res, g_res.ok())
+        } else {
+            (read_provider.call(sim_tx.clone()).await, None)
+        };
+
+        let raw_ret = match call_res {
             Ok(bytes) => bytes,
             Err(err) => {
                 self.telemetry.simulations_failed += 1;
@@ -526,15 +537,12 @@ impl MorphoExecutor {
             return Ok(());
         }
 
-        // LIVE MODE: estimate gas, verify net profit covers gas, sign & broadcast
+        // LIVE MODE: verify net profit covers estimated gas, then sign & broadcast
         let Some(ref wallet_provider) = self.wallet_provider else {
             return Err(anyhow!("Wallet provider not initialized for LIVE mode"));
         };
 
-        let est_gas = read_provider
-            .estimate_gas(sim_tx.clone())
-            .await
-            .unwrap_or(config.estimated_gas);
+        let est_gas = est_gas_opt.unwrap_or(config.estimated_gas);
         let gas_limit = ((est_gas as f64) * 1.25).ceil() as u64;
         let priority_wei = (config.priority_fee_gwei.max(0.001) * 1e9) as u128;
         let max_cap_wei = (config.max_gas_price_gwei * 1e9) as u128;
@@ -763,6 +771,82 @@ impl MorphoExecutor {
         }
     }
 
+    /// Pre-warms `MarketParams` cache for all active markets in batched parallel `Multicall3` calls
+    /// so live liquidation dispatch pays zero extra RPC latency when HF drops below 1.0.
+    pub async fn prewarm_market_params(
+        &mut self,
+        read_provider: &DynProvider,
+        config: &MorphoBotConfig,
+        markets: &HashMap<FixedBytes<32>, MorphoMarketMeta>,
+    ) -> usize {
+        let missing: Vec<(FixedBytes<32>, Address)> = markets
+            .iter()
+            .filter(|(id, _)| !self.market_params_cache.contains_key(*id))
+            .map(|(id, meta)| (*id, meta.morpho_address))
+            .collect();
+
+        if missing.is_empty() {
+            return 0;
+        }
+
+        let calls: Vec<IMulticall3::Call3> = missing
+            .iter()
+            .map(|&(id, morpho_addr)| IMulticall3::Call3 {
+                target: morpho_addr,
+                allowFailure: true,
+                callData: Bytes::from(IMorpho::idToMarketParamsCall { id }.abi_encode()),
+            })
+            .collect();
+
+        let mc_addr = config.chain.multicall3_address();
+        let chunk_futs = calls.chunks(120).map(|chunk| {
+            let multicall = IMulticall3::new(mc_addr, read_provider);
+            let batch = chunk.to_vec();
+            async move { multicall.aggregate3(batch).call().await }
+        });
+
+        let Ok(chunk_results) = futures_util::future::try_join_all(chunk_futs).await else {
+            warn!(
+                chain = config.chain.name(),
+                missing = missing.len(),
+                "MarketParams pre-warm Multicall3 failed (will fall back to lazy lookup)"
+            );
+            return 0;
+        };
+
+        let mut cached = 0usize;
+        for ((id, _), res) in missing
+            .iter()
+            .zip(chunk_results.into_iter().flat_map(|r| r.into_iter()))
+        {
+            if !res.success {
+                continue;
+            }
+            if let Ok(ret) = IMorpho::idToMarketParamsCall::abi_decode_returns(&res.returnData) {
+                let params = MarketParams {
+                    loanToken: ret.loanToken,
+                    collateralToken: ret.collateralToken,
+                    oracle: ret.oracle,
+                    irm: ret.irm,
+                    lltv: ret.lltv,
+                };
+                self.tracked_loan_tokens.insert(params.loanToken);
+                self.market_params_cache.insert(*id, params);
+                cached += 1;
+            }
+        }
+
+        if cached > 0 {
+            debug!(
+                chain = config.chain.name(),
+                newly_cached = cached,
+                total_cached = self.market_params_cache.len(),
+                "Pre-warmed Morpho MarketParams cache"
+            );
+        }
+        cached
+    }
+
     async fn resolve_market_params(
         &mut self,
         read_provider: &DynProvider,
@@ -898,6 +982,8 @@ mod tests {
             max_seed_fetch: 2000,
             max_scan_positions: 350,
             scan_interval_ms: 2000,
+            hot_scan_interval_ms: 500,
+            hot_scan_limit: 25,
             min_debt_usd: 10.0,
             min_profit_usd: 0.3,
             slippage_bps: 40,

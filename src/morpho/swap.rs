@@ -18,14 +18,15 @@ pub struct SwapQuote {
 
 pub fn build_swap_http_client() -> Result<Client> {
     Client::builder()
-        .timeout(Duration::from_secs(10))
+        .timeout(Duration::from_secs(4))
         .user_agent("morpho-liq-bot/0.2")
         .build()
         .context("Failed to initialize DEX swap aggregator HTTP client")
 }
 
-/// Fetches optimal swap calldata (`token_in` -> `token_out`) for the target chain using
-/// verified free public aggregators (KyberSwap, SushiSwap v7, Li.Fi) with automatic fallback.
+/// Fetches optimal swap calldata (`token_in` -> `token_out`) for the target chain by racing
+/// verified free public aggregators (KyberSwap, SushiSwap v7, Li.Fi) concurrently and
+/// selecting the highest expected output among allowlisted routers.
 pub async fn fetch_swap_quote(
     client: &Client,
     chain: MorphoChainPreset,
@@ -48,43 +49,32 @@ pub async fn fetch_swap_quote(
         });
     }
 
-    let mut errors: Vec<String> = Vec::new();
-
-    match chain {
+    let candidates: Vec<(&'static str, Result<SwapQuote>)> = match chain {
         MorphoChainPreset::Katana => {
-            match fetch_sushi_v7_quote(
-                client,
-                chain.chain_id(),
-                token_in,
-                token_out,
-                amount_in,
-                liquidator_contract,
-                slippage_bps,
-            )
-            .await
-            {
-                Ok(q) if is_router_allowed(q.router, allowed_routers) => return Ok(q),
-                Ok(q) => errors.push(format!("sushi-v7 router {} not in allowlist", q.router)),
-                Err(e) => errors.push(format!("sushi-v7: {e}")),
-            }
-            match fetch_lifi_quote(
-                client,
-                chain.chain_id(),
-                token_in,
-                token_out,
-                amount_in,
-                liquidator_contract,
-                slippage_bps,
-            )
-            .await
-            {
-                Ok(q) if is_router_allowed(q.router, allowed_routers) => return Ok(q),
-                Ok(q) => errors.push(format!("lifi router {} not in allowlist", q.router)),
-                Err(e) => errors.push(format!("lifi: {e}")),
-            }
+            let (sushi_res, lifi_res) = tokio::join!(
+                fetch_sushi_v7_quote(
+                    client,
+                    chain.chain_id(),
+                    token_in,
+                    token_out,
+                    amount_in,
+                    liquidator_contract,
+                    slippage_bps,
+                ),
+                fetch_lifi_quote(
+                    client,
+                    chain.chain_id(),
+                    token_in,
+                    token_out,
+                    amount_in,
+                    liquidator_contract,
+                    slippage_bps,
+                ),
+            );
+            vec![("sushi-v7", sushi_res), ("lifi", lifi_res)]
         }
         MorphoChainPreset::WorldChain => {
-            match fetch_lifi_quote(
+            let lifi_res = fetch_lifi_quote(
                 client,
                 chain.chain_id(),
                 token_in,
@@ -93,59 +83,87 @@ pub async fn fetch_swap_quote(
                 liquidator_contract,
                 slippage_bps,
             )
-            .await
-            {
-                Ok(q) if is_router_allowed(q.router, allowed_routers) => return Ok(q),
-                Ok(q) => errors.push(format!("lifi router {} not in allowlist", q.router)),
-                Err(e) => errors.push(format!("lifi: {e}")),
-            }
+            .await;
+            vec![("lifi", lifi_res)]
         }
         _ => {
             if let Some(slug) = chain.kyberswap_slug() {
-                match fetch_kyberswap_quote(
+                let (kyber_res, lifi_res) = tokio::join!(
+                    fetch_kyberswap_quote(
+                        client,
+                        slug,
+                        token_in,
+                        token_out,
+                        amount_in,
+                        liquidator_contract,
+                        slippage_bps,
+                    ),
+                    fetch_lifi_quote(
+                        client,
+                        chain.chain_id(),
+                        token_in,
+                        token_out,
+                        amount_in,
+                        liquidator_contract,
+                        slippage_bps,
+                    ),
+                );
+                if let Err(ref e) = kyber_res {
+                    warn!(chain = chain.name(), error = %e, "KyberSwap quote failed during parallel race");
+                }
+                vec![("kyberswap", kyber_res), ("lifi", lifi_res)]
+            } else {
+                let lifi_res = fetch_lifi_quote(
                     client,
-                    slug,
+                    chain.chain_id(),
                     token_in,
                     token_out,
                     amount_in,
                     liquidator_contract,
                     slippage_bps,
                 )
-                .await
-                {
-                    Ok(q) if is_router_allowed(q.router, allowed_routers) => return Ok(q),
-                    Ok(q) => {
-                        errors.push(format!("kyberswap router {} not in allowlist", q.router));
-                    }
-                    Err(e) => {
-                        warn!(chain = chain.name(), error = %e, "KyberSwap quote failed; trying Li.Fi fallback");
-                        errors.push(format!("kyberswap: {e}"));
-                    }
+                .await;
+                vec![("lifi", lifi_res)]
+            }
+        }
+    };
+
+    select_best_quote(candidates, allowed_routers).map_err(|msg| {
+        anyhow!(
+            "All swap aggregators failed for {}: {}",
+            chain.name(),
+            msg
+        )
+    })
+}
+
+fn select_best_quote(
+    candidates: Vec<(&str, Result<SwapQuote>)>,
+    allowed_routers: &[Address],
+) -> std::result::Result<SwapQuote, String> {
+    let mut best: Option<SwapQuote> = None;
+    let mut errors: Vec<String> = Vec::new();
+
+    for (name, res) in candidates {
+        match res {
+            Ok(q) => {
+                if !is_router_allowed(q.router, allowed_routers) {
+                    errors.push(format!("{name} router {} not in allowlist", q.router));
+                    continue;
+                }
+                let replace = match &best {
+                    Some(prev) => q.expected_amount_out > prev.expected_amount_out,
+                    None => true,
+                };
+                if replace {
+                    best = Some(q);
                 }
             }
-            match fetch_lifi_quote(
-                client,
-                chain.chain_id(),
-                token_in,
-                token_out,
-                amount_in,
-                liquidator_contract,
-                slippage_bps,
-            )
-            .await
-            {
-                Ok(q) if is_router_allowed(q.router, allowed_routers) => return Ok(q),
-                Ok(q) => errors.push(format!("lifi router {} not in allowlist", q.router)),
-                Err(e) => errors.push(format!("lifi: {e}")),
-            }
+            Err(e) => errors.push(format!("{name}: {e}")),
         }
     }
 
-    Err(anyhow!(
-        "All swap aggregators failed for {}: {}",
-        chain.name(),
-        errors.join(" | ")
-    ))
+    best.ok_or_else(|| errors.join(" | "))
 }
 
 fn is_router_allowed(router: Address, allowed_routers: &[Address]) -> bool {
@@ -420,5 +438,44 @@ mod tests {
         let ql = parse_lifi_response(&lifi_json).unwrap();
         assert_eq!(ql.router, address!("1231DEB6f5749EF6cE6943a275A1D3E7486F4EaE"));
         assert_eq!(ql.expected_amount_out, U256::from(555_000u64));
+    }
+
+    #[test]
+    fn picks_highest_output_and_rejects_disallowed_router() {
+        let allowed_kyber = address!("6131B5fae19EA4f9D964eAc0408E4408b66337b5");
+        let allowed_lifi = address!("1231DEB6f5749EF6cE6943a275A1D3E7486F4EaE");
+        let rogue_router = address!("9999999999999999999999999999999999999999");
+
+        let mk = |name: &str, router: Address, out: u64| SwapQuote {
+            provider_name: name.to_string(),
+            router,
+            calldata: Bytes::from_static(&[0x01]),
+            expected_amount_out: U256::from(out),
+        };
+
+        // Disallowed highest output must be skipped in favor of best allowlisted quote
+        let best = select_best_quote(
+            vec![
+                ("rogue", Ok(mk("rogue", rogue_router, 9_999_999))),
+                ("kyberswap", Ok(mk("kyberswap", allowed_kyber, 1_500))),
+                ("lifi", Ok(mk("lifi", allowed_lifi, 1_850))),
+            ],
+            &[allowed_kyber, allowed_lifi],
+        )
+        .unwrap();
+        assert_eq!(best.provider_name, "lifi");
+        assert_eq!(best.expected_amount_out, U256::from(1_850u64));
+
+        // Returns combined error string if none qualify
+        let err = select_best_quote(
+            vec![
+                ("kyberswap", Err(anyhow!("timeout"))),
+                ("lifi", Ok(mk("lifi", rogue_router, 500))),
+            ],
+            &[allowed_kyber],
+        )
+        .unwrap_err();
+        assert!(err.contains("kyberswap: timeout"));
+        assert!(err.contains("not in allowlist"));
     }
 }

@@ -7,16 +7,18 @@ mod scanner;
 mod swap;
 
 use std::{
+    collections::HashMap,
     sync::Arc,
     time::{Duration, Instant},
 };
 
 use alloy::{
     eips::BlockNumberOrTag,
+    primitives::FixedBytes,
     providers::{DynProvider, Provider, ProviderBuilder, WsConnect},
 };
 use anyhow::{bail, Context, Result};
-use futures_util::StreamExt;
+use futures_util::{future::select_ok, StreamExt};
 use tokio::{
     sync::{mpsc, watch},
     time::{interval, MissedTickBehavior},
@@ -30,8 +32,12 @@ use crate::{
         spawn_morpho_dashboard_server, ExecutionControlAction, ExecutionControlCommand,
     },
     executor::{ExecutionTelemetry, MorphoExecutor},
-    graphql::{build_graphql_client, fetch_morpho_graphql},
-    scanner::{scan_morpho_positions_onchain, MorphoDashboardSnapshot, MorphoState},
+    graphql::{
+        build_graphql_client, fetch_morpho_graphql, MorphoMarketMeta, MorphoSeededPosition,
+    },
+    scanner::{
+        scan_morpho_positions_onchain, MorphoDashboardSnapshot, MorphoState, OnchainScanSummary,
+    },
 };
 
 #[tokio::main]
@@ -159,6 +165,9 @@ async fn run_session(
         .await
         .context("Initial Morpho GraphQL seed failed")?;
     state.apply_graphql_refresh(initial_gql);
+    executor
+        .prewarm_market_params(http_pool.current(), config, &state.markets)
+        .await;
 
     info!(
         chain = config.chain.name(),
@@ -167,17 +176,15 @@ async fn run_session(
         chain_24h_liquidations = state.chain_24h_liquidations,
         mode = if block_stream.is_some() { "WSS+HTTP" } else { "HTTP-Polling" },
         execution_mode = config.execution_mode.label(),
+        hot_scan_ms = config.hot_scan_interval_ms,
+        hot_limit = config.hot_scan_limit,
         "Initial Morpho GraphQL seeding completed"
     );
 
-    if let Ok(Some(latest_block)) = http_pool
-        .current()
-        .get_block_by_number(BlockNumberOrTag::Latest)
-        .await
-    {
-        state.latest_block_number = latest_block.header.number;
-        if let Some(base_fee) = latest_block.header.base_fee_per_gas {
-            state.latest_base_fee_wei = u128::from(base_fee);
+    if let Ok(Some((bn, base_fee_opt))) = http_pool.race_latest_block().await {
+        state.latest_block_number = bn;
+        if let Some(base_fee) = base_fee_opt {
+            state.latest_base_fee_wei = base_fee;
         }
         state.last_block_received_at = Instant::now();
         executor
@@ -188,15 +195,21 @@ async fn run_session(
                 state.native_price_usd,
             )
             .await;
-        let _ = run_one_scan(http_pool.current(), config, &mut state, &mut executor).await;
+        let _ = run_one_scan(&http_pool, config, &mut state, &mut executor).await;
     }
     publish_dashboard(&state, &executor.telemetry, config, started_at, dash_tx, None);
 
     let scan_debounce = Duration::from_millis(config.scan_interval_ms);
+    let hot_debounce = Duration::from_millis(config.hot_scan_interval_ms);
     let mut last_scan_at = Instant::now();
+    let mut last_hot_scan_at = Instant::now();
 
     let mut poll_ticker = interval(scan_debounce);
     poll_ticker.set_missed_tick_behavior(MissedTickBehavior::Skip);
+
+    let mut hot_ticker = interval(hot_debounce);
+    hot_ticker.set_missed_tick_behavior(MissedTickBehavior::Skip);
+    hot_ticker.tick().await; // consume immediate first tick
 
     let mut gql_ticker = interval(Duration::from_secs(config.graphql_refresh_secs));
     gql_ticker.set_missed_tick_behavior(MissedTickBehavior::Skip);
@@ -264,7 +277,8 @@ async fn run_session(
 
                         if last_scan_at.elapsed() >= scan_debounce {
                             last_scan_at = Instant::now();
-                            if run_one_scan(http_pool.current(), config, &mut state, &mut executor).await {
+                            last_hot_scan_at = last_scan_at;
+                            if run_one_scan(&http_pool, config, &mut state, &mut executor).await {
                                 consecutive_rpc_errors = 0;
                             } else {
                                 consecutive_rpc_errors += 1;
@@ -274,6 +288,11 @@ async fn run_session(
                                 }
                             }
                             publish_dashboard(&state, &executor.telemetry, config, started_at, dash_tx, None);
+                        } else if last_hot_scan_at.elapsed() >= hot_debounce {
+                            last_hot_scan_at = Instant::now();
+                            if run_hot_scan(&http_pool, config, &mut state, &mut executor).await {
+                                publish_dashboard(&state, &executor.telemetry, config, started_at, dash_tx, None);
+                            }
                         }
                     }
                     None => {
@@ -285,16 +304,17 @@ async fn run_session(
             }
 
             _ = poll_ticker.tick(), if block_stream.is_none() => {
-                match http_pool.current().get_block_by_number(BlockNumberOrTag::Latest).await {
-                    Ok(Some(block)) => {
-                        if block.header.number > state.latest_block_number || state.latest_block_number == 0 {
-                            state.latest_block_number = block.header.number;
-                            if let Some(base_fee) = block.header.base_fee_per_gas {
-                                state.latest_base_fee_wei = u128::from(base_fee);
+                match http_pool.race_latest_block().await {
+                    Ok(Some((bn, base_fee_opt))) => {
+                        if bn > state.latest_block_number || state.latest_block_number == 0 {
+                            state.latest_block_number = bn;
+                            if let Some(base_fee) = base_fee_opt {
+                                state.latest_base_fee_wei = base_fee;
                             }
                             state.last_block_received_at = Instant::now();
                             last_scan_at = Instant::now();
-                            if run_one_scan(http_pool.current(), config, &mut state, &mut executor).await {
+                            last_hot_scan_at = last_scan_at;
+                            if run_one_scan(&http_pool, config, &mut state, &mut executor).await {
                                 consecutive_rpc_errors = 0;
                             } else {
                                 consecutive_rpc_errors += 1;
@@ -310,7 +330,7 @@ async fn run_session(
                     }
                     Ok(None) => {}
                     Err(err) => {
-                        warn!(error = %err, rpc = %http_pool.current_label(), "HTTP block poll failed");
+                        warn!(error = %err, rpc = %http_pool.current_label(), "HTTP hedged block poll failed");
                         consecutive_rpc_errors += 1;
                         if consecutive_rpc_errors >= 2 {
                             http_pool.rotate();
@@ -320,10 +340,20 @@ async fn run_session(
                 }
             }
 
+            _ = hot_ticker.tick(), if !state.positions.is_empty() && last_hot_scan_at.elapsed() >= hot_debounce => {
+                last_hot_scan_at = Instant::now();
+                if run_hot_scan(&http_pool, config, &mut state, &mut executor).await {
+                    publish_dashboard(&state, &executor.telemetry, config, started_at, dash_tx, None);
+                }
+            }
+
             _ = gql_ticker.tick() => {
                 match fetch_morpho_graphql(&gql_client, config).await {
                     Ok(refresh) => {
                         state.apply_graphql_refresh(refresh);
+                        executor
+                            .prewarm_market_params(http_pool.current(), config, &state.markets)
+                            .await;
                         publish_dashboard(&state, &executor.telemetry, config, started_at, dash_tx, None);
                     }
                     Err(err) => {
@@ -379,20 +409,20 @@ async fn run_session(
 }
 
 async fn run_one_scan(
-    provider: &DynProvider,
+    http_pool: &HttpProviderPool,
     config: &MorphoBotConfig,
     state: &mut MorphoState,
     executor: &mut MorphoExecutor,
 ) -> bool {
-    match scan_morpho_positions_onchain(
-        provider,
-        config,
-        &state.markets,
-        &state.positions,
-        state.latest_base_fee_wei,
-        state.native_price_usd,
-    )
-    .await
+    match http_pool
+        .race_scan_positions(
+            config,
+            &state.markets,
+            &state.positions,
+            state.latest_base_fee_wei,
+            state.native_price_usd,
+        )
+        .await
     {
         Ok(mut summary) => {
             state.hot_count = summary.hot_count;
@@ -401,7 +431,7 @@ async fn run_one_scan(
             if executor.is_enabled() && !summary.live_opportunities.is_empty() {
                 executor
                     .process_opportunities(
-                        provider,
+                        http_pool.current(),
                         config,
                         &summary.live_opportunities,
                         state.latest_base_fee_wei,
@@ -424,9 +454,61 @@ async fn run_one_scan(
             true
         }
         Err(err) => {
-            warn!(error = %err, block = state.latest_block_number, "Morpho Multicall3 scan failed");
+            warn!(error = %err, block = state.latest_block_number, "Morpho Multicall3 scan failed across RPC pool");
             false
         }
+    }
+}
+
+/// High-frequency fast scan targeting only top hot-priority positions (single Multicall3 batch),
+/// dispatching Phase 2 execution immediately without modifying full-scan stats.
+/// Returns `true` when any live opportunity was detected.
+async fn run_hot_scan(
+    http_pool: &HttpProviderPool,
+    config: &MorphoBotConfig,
+    state: &mut MorphoState,
+    executor: &mut MorphoExecutor,
+) -> bool {
+    let slice_len = state.positions.len().min(config.hot_scan_limit);
+    if slice_len == 0 {
+        return false;
+    }
+
+    match http_pool
+        .race_scan_positions(
+            config,
+            &state.markets,
+            &state.positions[..slice_len],
+            state.latest_base_fee_wei,
+            state.native_price_usd,
+        )
+        .await
+    {
+        Ok(summary) => {
+            if let Some(hf) = summary.lowest_hf {
+                state.lowest_hf = Some(match state.lowest_hf {
+                    Some(prev) => prev.min(hf),
+                    None => hf,
+                });
+            }
+            if summary.live_opportunities.is_empty() {
+                return false;
+            }
+            state.liquidatable_now = state.liquidatable_now.max(summary.liquidatable_now);
+            if executor.is_enabled() {
+                executor
+                    .process_opportunities(
+                        http_pool.current(),
+                        config,
+                        &summary.live_opportunities,
+                        state.latest_base_fee_wei,
+                        state.native_price_usd,
+                    )
+                    .await;
+            }
+            true
+        }
+        Err(_) => false,
     }
 }
 
@@ -473,6 +555,95 @@ impl HttpProviderPool {
 
     fn current_label(&self) -> &str {
         &self.entries[self.idx].0
+    }
+
+    fn race_providers(&self, max_n: usize) -> Vec<DynProvider> {
+        let count = self.entries.len().min(max_n.max(1));
+        (0..count)
+            .map(|offset| {
+                let idx = (self.idx + offset) % self.entries.len();
+                self.entries[idx].1.clone()
+            })
+            .collect()
+    }
+
+    async fn race_latest_block(&self) -> Result<Option<(u64, Option<u128>)>> {
+        let providers = self.race_providers(2);
+        if providers.len() == 1 {
+            let blk = providers[0]
+                .get_block_by_number(BlockNumberOrTag::Latest)
+                .await?;
+            return Ok(blk.map(|b| {
+                (
+                    b.header.number,
+                    b.header.base_fee_per_gas.map(u128::from),
+                )
+            }));
+        }
+
+        let futs: Vec<_> = providers
+            .into_iter()
+            .map(|p| {
+                Box::pin(async move {
+                    let blk = p.get_block_by_number(BlockNumberOrTag::Latest).await?;
+                    Ok::<_, alloy::transports::TransportError>(blk.map(|b| {
+                        (
+                            b.header.number,
+                            b.header.base_fee_per_gas.map(u128::from),
+                        )
+                    }))
+                })
+            })
+            .collect();
+
+        match select_ok(futs).await {
+            Ok((res, _remaining)) => Ok(res),
+            Err(err) => Err(err.into()),
+        }
+    }
+
+    async fn race_scan_positions(
+        &self,
+        config: &MorphoBotConfig,
+        markets: &HashMap<FixedBytes<32>, MorphoMarketMeta>,
+        positions: &[MorphoSeededPosition],
+        base_fee_wei: u128,
+        native_price_usd: f64,
+    ) -> Result<OnchainScanSummary> {
+        let providers = self.race_providers(2);
+        if providers.len() == 1 {
+            return scan_morpho_positions_onchain(
+                &providers[0],
+                config,
+                markets,
+                positions,
+                base_fee_wei,
+                native_price_usd,
+            )
+            .await;
+        }
+
+        let futs: Vec<_> = providers
+            .into_iter()
+            .map(|p| {
+                Box::pin(async move {
+                    scan_morpho_positions_onchain(
+                        &p,
+                        config,
+                        markets,
+                        positions,
+                        base_fee_wei,
+                        native_price_usd,
+                    )
+                    .await
+                })
+            })
+            .collect();
+
+        match select_ok(futs).await {
+            Ok((res, _remaining)) => Ok(res),
+            Err(err) => Err(err),
+        }
     }
 
     fn rotate(&mut self) {
