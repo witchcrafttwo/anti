@@ -497,6 +497,7 @@
           <div class="exec-toolbar">
             <button class="btn-live" onclick="setAllMorphoMode('live')">準備済みを一斉 本番 ON</button>
             <button class="btn-stop" onclick="setAllMorphoMode('dry_run')">全チェーン緊急停止 (DRY_RUN)</button>
+            <button class="btn-ghost" onclick="resetAllMorphoStats()">累計利益リセット (全チェーン)</button>
             <button class="btn-ghost" onclick="openMorpho(null)">Morpho Blue 詳細画面を開く →</button>
           </div>
         </div>
@@ -598,6 +599,7 @@ docker compose --profile morpho up -d --build</div>
               <button id="morphoBtnDryRun" class="btn-ghost" onclick="setSelectedMorphoMode('dry_run')">ドライラン (停止)</button>
               <button id="morphoBtnSim" class="btn-sim" onclick="setSelectedMorphoMode('simulate_contract')">本番契約検証 (eth_call)</button>
               <button id="morphoBtnLive" class="btn-live" onclick="setSelectedMorphoMode('live')">本番取引 ON (実弾)</button>
+              <button class="btn-ghost" onclick="resetSelectedMorphoStats()">累計リセット</button>
               <button id="morphoBtnResetBreaker" class="btn-stop hidden" onclick="resetSelectedMorphoBreaker()">ブレーカー解除</button>
             </div>
           </div>
@@ -2097,6 +2099,48 @@ docker compose --profile base --profile arb up -d --build</div>
         }
       } catch (err) {
         alert(`一斉切替エラー: ${err.message}`);
+      }
+    }
+
+    async function resetSelectedMorphoStats() {
+      if (!selectedMorphoTab) return;
+      if (!confirm("このチェーンの累計利益・ドライラン履歴を 0 にリセットしますか？（日次ガス上限の保護は維持されます）")) {
+        return;
+      }
+      try {
+        const res = await fetch(`/api/morpho/${encodeURIComponent(selectedMorphoTab)}/mode`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ reset_stats: true })
+        });
+        const data = await res.json();
+        if (!res.ok || !data.ok) {
+          alert(`リセットエラー: ${data.error || ("HTTP " + res.status)}`);
+        } else {
+          await fetchOverview(true);
+        }
+      } catch (err) {
+        alert(`通信エラー: ${err.message}`);
+      }
+    }
+
+    async function resetAllMorphoStats() {
+      if (!confirm("起動中の全 Morpho チェーンの累計利益・履歴を 0 にリセットしますか？（日次ガス上限の保護は維持されます）")) {
+        return;
+      }
+      try {
+        const res = await fetch("/api/morpho/mode-all", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ reset_stats: true })
+        });
+        if (!res.ok) {
+          alert(`一斉リセットエラー: HTTP ${res.status}`);
+        } else {
+          await fetchOverview(true);
+        }
+      } catch (err) {
+        alert(`通信エラー: ${err.message}`);
       }
     }
 

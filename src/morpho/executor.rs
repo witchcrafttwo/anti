@@ -324,6 +324,21 @@ impl MorphoExecutor {
         warn!("Circuit breaker manually reset via dashboard");
     }
 
+    /// Resets cumulative profit and simulation/execution counters while preserving daily gas-spend protection.
+    pub fn reset_stats(&mut self) {
+        self.telemetry.simulations_passed = 0;
+        self.telemetry.simulations_failed = 0;
+        self.telemetry.live_txs_sent = 0;
+        self.telemetry.live_txs_succeeded = 0;
+        self.telemetry.live_txs_reverted = 0;
+        self.telemetry.gas_refills_succeeded = 0;
+        self.telemetry.realized_profit_usd = 0.0;
+        self.telemetry.last_tx_hash = None;
+        self.telemetry.last_status_message =
+            Some("累計利益・履歴を管理画面からリセットしました".to_string());
+        info!("Cumulative stats and execution counters reset via dashboard");
+    }
+
     pub fn is_enabled(&self) -> bool {
         self.mode != ExecutionMode::DryRun && self.liquidator_contract.is_some()
     }
@@ -1051,6 +1066,14 @@ mod tests {
         exec_ready.reset_circuit_breaker();
         assert!(!exec_ready.telemetry.circuit_breaker_tripped);
         assert_eq!(exec_ready.telemetry.mode, "LIVE");
+
+        exec_ready.telemetry.simulations_passed = 4;
+        exec_ready.telemetry.realized_profit_usd = 42.5;
+        exec_ready.reset_stats();
+        assert_eq!(exec_ready.telemetry.simulations_passed, 0);
+        assert_eq!(exec_ready.telemetry.realized_profit_usd, 0.0);
+        assert!((exec_ready.breaker.daily_gas_spent_usd - 3.0).abs() < 1e-9);
+
         assert!(exec_ready.set_mode(ExecutionMode::DryRun).is_ok());
         assert_eq!(exec_ready.telemetry.mode, "DRY_RUN");
     }

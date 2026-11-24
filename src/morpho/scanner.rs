@@ -250,6 +250,11 @@ impl MorphoState {
         Ok(())
     }
 
+    pub fn reset_stats(&mut self) {
+        self.stats = MorphoStats::default();
+        self.recent_history.clear();
+    }
+
     /// Updates active opportunity tracking, evicts stuck unliquidatable zombies, and
     /// finalizes any opportunities that closed on this block.
     /// Returns `true` if any opportunity closed (so caller can persist history).

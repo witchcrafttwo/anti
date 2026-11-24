@@ -256,6 +256,14 @@ async fn run_session(
                         executor.reset_circuit_breaker();
                         Ok(executor.telemetry.clone())
                     }
+                    ExecutionControlAction::ResetStats => {
+                        state.reset_stats();
+                        if let Err(err) = state.save_history(&config.history_path) {
+                            warn!(error = %err, "Failed to persist cleared Morpho history");
+                        }
+                        executor.reset_stats();
+                        Ok(executor.telemetry.clone())
+                    }
                 };
                 publish_dashboard(&state, &executor.telemetry, config, started_at, dash_tx, None);
                 let _ = cmd.reply_tx.send(res);

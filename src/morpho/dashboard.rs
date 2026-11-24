@@ -22,6 +22,7 @@ use crate::{
 pub enum ExecutionControlAction {
     SetMode(ExecutionMode),
     ResetCircuitBreaker,
+    ResetStats,
 }
 
 #[derive(Debug)]
@@ -35,6 +36,8 @@ struct ModeControlRequest {
     mode: Option<String>,
     #[serde(default)]
     reset_breaker: bool,
+    #[serde(default)]
+    reset_stats: bool,
 }
 
 #[derive(Debug, Serialize)]
@@ -147,7 +150,9 @@ async fn mode_handler(
     State(state): State<MorphoDashboardAppState>,
     Json(req): Json<ModeControlRequest>,
 ) -> impl IntoResponse {
-    let action = if req.reset_breaker {
+    let action = if req.reset_stats {
+        ExecutionControlAction::ResetStats
+    } else if req.reset_breaker {
         ExecutionControlAction::ResetCircuitBreaker
     } else if let Some(ref mode_str) = req.mode {
         match ExecutionMode::from_env_str(mode_str) {
