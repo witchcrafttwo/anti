@@ -72,6 +72,7 @@
     .badge-stale { background: var(--red-bg); color: #fca5a5; border-color: rgba(239, 68, 68, 0.45); }
     .badge-init { background: var(--blue-bg); color: #93c5fd; border-color: rgba(59, 130, 246, 0.35); }
     .badge-reconnecting { background: var(--orange-bg); color: #fdba74; border-color: rgba(249, 115, 22, 0.4); }
+    .badge-paused { background: rgba(148, 163, 184, 0.14); color: #94a3b8; border-color: rgba(148, 163, 184, 0.35); }
     .badge-live {
       background: var(--green-bg);
       color: #6ee7b7;
@@ -158,6 +159,30 @@
       cursor: pointer;
     }
     button.btn-stop:hover:not(:disabled) { background: rgba(239, 68, 68, 0.3); }
+
+    button.btn-power-off {
+      background: rgba(148, 163, 184, 0.14);
+      color: #cbd5e1;
+      border: 1px solid rgba(148, 163, 184, 0.42);
+      border-radius: 8px;
+      padding: 6px 12px;
+      font-size: 0.8rem;
+      font-weight: 700;
+      cursor: pointer;
+    }
+    button.btn-power-off:hover:not(:disabled) { background: rgba(148, 163, 184, 0.26); }
+
+    button.btn-power-on {
+      background: rgba(16, 185, 129, 0.18);
+      color: #6ee7b7;
+      border: 1px solid rgba(16, 185, 129, 0.45);
+      border-radius: 8px;
+      padding: 6px 12px;
+      font-size: 0.8rem;
+      font-weight: 700;
+      cursor: pointer;
+    }
+    button.btn-power-on:hover:not(:disabled) { background: rgba(16, 185, 129, 0.3); }
 
     button.btn-sm {
       padding: 3px 9px;
@@ -307,6 +332,10 @@
     }
     .chain-card.morpho-accent:hover {
       border-color: rgba(16, 185, 129, 0.9);
+    }
+    .chain-card.is-paused {
+      opacity: 0.62;
+      border-style: dashed;
     }
 
     .chain-card-top {
@@ -491,12 +520,27 @@
         </div>
       </div>
 
+      <div class="section" style="padding: 12px 18px;">
+        <div class="section-header" style="margin-bottom: 0;">
+          <div>
+            <h2 class="section-title">ネットワーク帯域節約コントロール（監視 ON / OFF・再起動後も記憶）</h2>
+            <div class="text-muted" style="font-size:0.78rem; margin-top:2px;">監視 OFF にした Bot は RPC / WebSocket / GraphQL 通信を完全停止します（管理画面からいつでも即再開）</div>
+          </div>
+          <div class="exec-toolbar">
+            <button class="btn-power-off" onclick="pauseNonLiveMonitoringBots()">帯域節約: 監視専用Botを一括 監視OFF（LIVE本番のみ維持）</button>
+            <button class="btn-power-on" onclick="setAllBotsPower(true)">全 Bot 一括 監視ON</button>
+          </div>
+        </div>
+      </div>
+
       <div class="section">
         <div class="section-header">
           <h2 class="section-title">Morpho Blue 清算監視 Bot（本命・各カードまたは一括ボタンで本番 ON/OFF 可能）</h2>
           <div class="exec-toolbar">
             <button class="btn-live" onclick="setAllMorphoMode('live')">準備済みを一斉 本番 ON</button>
             <button class="btn-stop" onclick="setAllMorphoMode('dry_run')">全チェーン緊急停止 (DRY_RUN)</button>
+            <button class="btn-power-off" onclick="pauseDryRunMorphoBots()">未稼働チェーンを 監視OFF</button>
+            <button class="btn-power-on" onclick="setGroupPower('morpho', true)">Morpho 全監視ON</button>
             <button class="btn-ghost" onclick="resetAllMorphoStats()">累計利益リセット (全チェーン)</button>
             <button class="btn-ghost" onclick="openMorpho(null)">Morpho Blue 詳細画面を開く →</button>
           </div>
@@ -507,7 +551,11 @@
       <div class="section">
         <div class="section-header">
           <h2 class="section-title">Aave V3 清算監視 Bot（クリックで詳細へ）</h2>
-          <button class="btn-ghost" onclick="openAave('ALL')">Aave 全チェーン統合画面を開く →</button>
+          <div class="exec-toolbar">
+            <button class="btn-power-off" onclick="setGroupPower('aave', false)">Aave 全監視OFF</button>
+            <button class="btn-power-on" onclick="setGroupPower('aave', true)">Aave 全監視ON</button>
+            <button class="btn-ghost" onclick="openAave('ALL')">Aave 全チェーン統合画面を開く →</button>
+          </div>
         </div>
         <div id="homeAaveCards" class="chain-cards" style="margin-bottom: 0;"></div>
       </div>
@@ -515,7 +563,11 @@
       <div class="section">
         <div class="section-header">
           <h2 class="section-title">DEX アービトラージ監視 Bot（クリックで詳細へ）</h2>
-          <button class="btn-ghost" onclick="openArb(null)">DEX アービトラージ詳細画面を開く →</button>
+          <div class="exec-toolbar">
+            <button class="btn-power-off" onclick="setGroupPower('arb', false)">Arb 監視OFF</button>
+            <button class="btn-power-on" onclick="setGroupPower('arb', true)">Arb 監視ON</button>
+            <button class="btn-ghost" onclick="openArb(null)">DEX アービトラージ詳細画面を開く →</button>
+          </div>
         </div>
         <div id="homeArbCards" class="chain-cards" style="margin-bottom: 0;"></div>
       </div>
@@ -600,6 +652,7 @@ docker compose --profile morpho up -d --build</div>
               <button id="morphoBtnSim" class="btn-sim" onclick="setSelectedMorphoMode('simulate_contract')">本番契約検証 (eth_call)</button>
               <button id="morphoBtnLive" class="btn-live" onclick="setSelectedMorphoMode('live')">本番取引 ON (実弾)</button>
               <button class="btn-ghost" onclick="resetSelectedMorphoStats()">累計リセット</button>
+              <button id="morphoBtnPower" class="btn-power-off" onclick="toggleSelectedMorphoPower()">監視 OFF</button>
               <button id="morphoBtnDiscordTest" class="btn-ghost" onclick="testSelectedMorphoDiscord()">Discordテスト</button>
               <button id="morphoBtnResetBreaker" class="btn-stop hidden" onclick="resetSelectedMorphoBreaker()">ブレーカー解除</button>
             </div>
@@ -1065,6 +1118,7 @@ docker compose --profile base --profile arb up -d --build</div>
       if (status === "HEALTHY") return "badge-healthy";
       if (status === "STALE") return "badge-stale";
       if (status === "RECONNECTING") return "badge-reconnecting";
+      if (status === "PAUSED") return "badge-paused";
       return "badge-init";
     }
 
@@ -1072,6 +1126,7 @@ docker compose --profile base --profile arb up -d --build</div>
       if (status === "HEALTHY") return "正常稼働 (HEALTHY)";
       if (status === "STALE") return "異常: ブロック遅延 (STALE)";
       if (status === "RECONNECTING") return "再接続中 (RECONNECTING)";
+      if (status === "PAUSED") return "監視 OFF (PAUSED)";
       return "初期化中 (INITIALIZING)";
     }
 
@@ -1079,6 +1134,7 @@ docker compose --profile base --profile arb up -d --build</div>
       if (status === "HEALTHY") return "#34d399";
       if (status === "STALE") return "#f87171";
       if (status === "RECONNECTING") return "#fb923c";
+      if (status === "PAUSED") return "#64748b";
       return "#60a5fa";
     }
 
@@ -1160,28 +1216,33 @@ docker compose --profile base --profile arb up -d --build</div>
       const morphoBots = overview.morpho_bots || [];
       const agg = overview.aggregate || {};
 
-      const allStatuses = [
-        ...chains.map(c => c.status),
-        ...morphoBots.map(b => b.status),
-        ...arbBots.map(b => b.status)
-      ];
-      const overallStatus = allStatuses.includes("STALE")
-        ? "STALE"
-        : allStatuses.includes("RECONNECTING")
-          ? "RECONNECTING"
-          : allStatuses.every(s => s === "HEALTHY")
-            ? "HEALTHY"
-            : "INITIALIZING";
+      const allBots = [...chains, ...morphoBots, ...arbBots];
+      const pausedCount = allBots.filter(b => b.status === "PAUSED").length;
+      const totalBots = allBots.length;
+      const activeCount = totalBots - pausedCount;
+      const activeStatuses = allBots.filter(b => b.status !== "PAUSED").map(b => b.status);
+      const overallStatus = activeStatuses.length === 0 && totalBots > 0
+        ? "PAUSED"
+        : activeStatuses.includes("STALE")
+          ? "STALE"
+          : activeStatuses.includes("RECONNECTING")
+            ? "RECONNECTING"
+            : activeStatuses.every(s => s === "HEALTHY")
+              ? "HEALTHY"
+              : "INITIALIZING";
 
-      const totalBots = chains.length + morphoBots.length + arbBots.length;
-      document.getElementById("contextBadge").textContent = `ALL-IN-ONE (${totalBots} 稼働)`;
+      const activeMorpho = morphoBots.filter(b => b.status !== "PAUSED").length;
+      const activeAave = chains.filter(c => c.status !== "PAUSED").length;
+      const activeArb = arbBots.filter(b => b.status !== "PAUSED").length;
+
+      document.getElementById("contextBadge").textContent = `ALL-IN-ONE (${activeCount}/${totalBots} 稼働)`;
       document.getElementById("uptimeText").textContent = fmtDuration(chains[0]?.uptime_secs);
       setHealthHeader(
         overallStatus,
-        `Morpho ${morphoBots.length}チェーン + Aave ${chains.length}チェーン + DEX Arb ${arbBots.length}体 を1画面で統合監視中`
+        `Morpho ${activeMorpho}/${morphoBots.length} + Aave ${activeAave}/${chains.length} + Arb ${activeArb}/${arbBots.length} を監視中（監視OFF: ${pausedCount}体）`
       );
       document.getElementById("bannerRightText").textContent =
-        "各カードまたは上部タブをクリックすると詳細画面へ移動します";
+        "各カードの「監視 OFF / ON」で RPC・WSS 通信を即時停止・再開できます";
 
       const morphoPos = morphoBots.reduce((s, b) => s + Number(b.tracked_positions || 0), 0);
       const morphoHot = morphoBots.reduce((s, b) => s + Number(b.hot_count || 0), 0);
@@ -1191,9 +1252,9 @@ docker compose --profile base --profile arb up -d --build</div>
       const arbProfit = arbBots.reduce((s, b) => s + Number(b.stats?.cumulative_peak_profit_usd || 0), 0);
       const aaveProfit = Number(agg.cumulative_net_profit_usd || 0);
 
-      document.getElementById("homeActiveBots").textContent = `${totalBots} 体`;
+      document.getElementById("homeActiveBots").textContent = `稼働 ${activeCount} / ${totalBots} 体`;
       document.getElementById("homeActiveBotsSub").textContent =
-        `Morpho: ${morphoBots.length} / Aave: ${chains.length} / DEX Arb: ${arbBots.length}`;
+        `Morpho: ${activeMorpho}/${morphoBots.length} | Aave: ${activeAave}/${chains.length} | Arb: ${activeArb}/${arbBots.length} (OFF ${pausedCount})`;
 
       document.getElementById("homeMorphoTracked").innerHTML = morphoBots.length > 0
         ? `${morphoPos.toLocaleString("en-US")} <span class="text-orange" style="font-size:0.95rem;">(Hot: ${morphoHot})</span>`
@@ -1230,34 +1291,42 @@ docker compose --profile base --profile arb up -d --build</div>
           const st = b.stats || {};
           const ex = b.execution || {};
           const exMode = String(ex.mode || "DRY_RUN");
+          const isPaused = b.status === "PAUSED";
           const sym = b.native_token_symbol || "ETH";
           const liveCount = (b.active_opportunities || []).length;
           const lowHf = b.lowest_hf != null ? Number(b.lowest_hf).toFixed(4) : "N/A";
-          const modePill = exMode === "LIVE"
-            ? `<span class="badge badge-live">LIVE 本番</span>`
-            : exMode === "CIRCUIT_BREAKER"
-              ? `<span class="pill pill-rejected">BREAKER停止</span>`
-              : exMode === "SIMULATE_CONTRACT"
-                ? `<span class="pill pill-profit">契約検証</span>`
-                : `<span class="pill pill-unknown">DRY_RUN</span>`;
-          const quickBtn = exMode === "LIVE"
-            ? `<button class="btn-stop btn-sm" onclick="event.stopPropagation(); setMorphoMode('${escapeHtml(b.name)}', 'dry_run')">停止 (DRY_RUN)</button>`
-            : ex.can_go_live
-              ? `<button class="btn-live btn-sm" onclick="event.stopPropagation(); setMorphoMode('${escapeHtml(b.name)}', 'live')">本番 ON</button>`
-              : ex.can_simulate
-                ? `<button class="btn-sim btn-sm" onclick="event.stopPropagation(); setMorphoMode('${escapeHtml(b.name)}', 'simulate_contract')">検証 ON</button>`
-                : `<button class="btn-live btn-sm" disabled title=".env に契約アドレスと秘密鍵を設定すると本番 ON できます">未配備</button>`;
+          const modePill = isPaused
+            ? `<span class="badge badge-paused">監視 OFF</span>`
+            : exMode === "LIVE"
+              ? `<span class="badge badge-live">LIVE 本番</span>`
+              : exMode === "CIRCUIT_BREAKER"
+                ? `<span class="pill pill-rejected">BREAKER停止</span>`
+                : exMode === "SIMULATE_CONTRACT"
+                  ? `<span class="pill pill-profit">契約検証</span>`
+                  : `<span class="pill pill-unknown">DRY_RUN</span>`;
+          const powerBtn = isPaused
+            ? `<button class="btn-power-on btn-sm" onclick="event.stopPropagation(); setBotPower('morpho', '${escapeHtml(b.name)}', true)">監視 ON</button>`
+            : `<button class="btn-power-off btn-sm" onclick="event.stopPropagation(); setBotPower('morpho', '${escapeHtml(b.name)}', false)">監視 OFF</button>`;
+          const quickBtn = isPaused
+            ? ``
+            : exMode === "LIVE"
+              ? `<button class="btn-stop btn-sm" onclick="event.stopPropagation(); setMorphoMode('${escapeHtml(b.name)}', 'dry_run')">停止 (DRY_RUN)</button>`
+              : ex.can_go_live
+                ? `<button class="btn-live btn-sm" onclick="event.stopPropagation(); setMorphoMode('${escapeHtml(b.name)}', 'live')">本番 ON</button>`
+                : ex.can_simulate
+                  ? `<button class="btn-sim btn-sm" onclick="event.stopPropagation(); setMorphoMode('${escapeHtml(b.name)}', 'simulate_contract')">検証 ON</button>`
+                  : `<button class="btn-live btn-sm" disabled title=".env に契約アドレスと秘密鍵を設定すると本番 ON できます">未配備</button>`;
           const gasStr = ex.executor_native_balance != null
             ? `${Number(ex.executor_native_balance).toFixed(4)} ${sym}`
             : "-";
           return `
-            <div class="chain-card morpho-accent" onclick="openMorpho('${escapeHtml(b.name)}')">
+            <div class="chain-card morpho-accent ${isPaused ? "is-paused" : ""}" onclick="openMorpho('${escapeHtml(b.name)}')">
               <div class="chain-card-top">
                 <strong>MORPHO: ${escapeHtml(String(b.chain || b.name).toUpperCase())} <span class="text-muted" style="font-size:0.78rem;">(${b.chain_id || "-"})</span></strong>
-                <div class="exec-toolbar">${modePill}${quickBtn}</div>
+                <div class="exec-toolbar">${modePill}${powerBtn}${quickBtn}</div>
               </div>
               <div class="chain-card-metrics">
-                <div><span class="text-muted">Block:</span> <span class="mono">${b.latest_block_number > 0 ? Number(b.latest_block_number).toLocaleString("en-US") : "-"}</span> <span class="text-muted">(${b.last_block_age_secs ?? 0}s前)</span></div>
+                <div><span class="text-muted">Block:</span> <span class="mono">${b.latest_block_number > 0 ? Number(b.latest_block_number).toLocaleString("en-US") : "-"}</span> <span class="text-muted">(${isPaused ? "通信停止中" : `${b.last_block_age_secs ?? 0}s前`})</span></div>
                 <div><span class="text-muted">監視/Hot:</span> <strong>${b.tracked_positions || 0}</strong> <span class="text-orange">(Hot: ${b.hot_count || 0})</span></div>
                 <div><span class="text-muted">最小HF:</span> <strong class="text-orange">${lowHf}</strong></div>
                 <div><span class="text-muted">ガス残高:</span> <strong class="mono">${gasStr}</strong></div>
@@ -1272,20 +1341,24 @@ docker compose --profile base --profile arb up -d --build</div>
       // Home Aave Cards
       document.getElementById("homeAaveCards").innerHTML = chains.map(c => {
         const sym = c.native_token_symbol || "ETH";
+        const isPaused = c.status === "PAUSED";
         const hfStr = c.summary?.lowest_hf != null ? Number(c.summary.lowest_hf).toFixed(4) : "N/A";
         const crawlStr = !c.crawler_enabled
           ? "無効"
           : c.oldest_crawled_block > 0
             ? `${Number(c.crawler_progress_pct || 0).toFixed(1)}%`
             : "準備中";
+        const powerBtn = isPaused
+          ? `<button class="btn-power-on btn-sm" onclick="event.stopPropagation(); setBotPower('aave', '${escapeHtml(c.chain)}', true)">監視 ON</button>`
+          : `<button class="btn-power-off btn-sm" onclick="event.stopPropagation(); setBotPower('aave', '${escapeHtml(c.chain)}', false)">監視 OFF</button>`;
         return `
-          <div class="chain-card" onclick="openAave('${escapeHtml(c.chain)}')">
+          <div class="chain-card ${isPaused ? "is-paused" : ""}" onclick="openAave('${escapeHtml(c.chain)}')">
             <div class="chain-card-top">
               <strong>AAVE: ${escapeHtml(c.chain.toUpperCase())} <span class="text-muted" style="font-size:0.78rem;">(${c.chain_id})</span></strong>
-              <span class="badge ${statusClass(c.status)}"><span class="dot"></span>${escapeHtml(c.status)}</span>
+              <div class="exec-toolbar"><span class="badge ${statusClass(c.status)}"><span class="dot"></span>${escapeHtml(c.status)}</span>${powerBtn}</div>
             </div>
             <div class="chain-card-metrics">
-              <div><span class="text-muted">Block:</span> <span class="mono">${c.latest_block_number > 0 ? c.latest_block_number.toLocaleString("en-US") : "-"}</span> <span class="text-muted">(${c.last_block_age_secs}s前)</span></div>
+              <div><span class="text-muted">Block:</span> <span class="mono">${c.latest_block_number > 0 ? c.latest_block_number.toLocaleString("en-US") : "-"}</span> <span class="text-muted">(${isPaused ? "通信停止中" : `${c.last_block_age_secs}s前`})</span></div>
               <div><span class="text-muted">Tracked:</span> <strong>${(c.summary?.total_tracked ?? 0).toLocaleString("en-US")}</strong> <span class="text-red">(Hot: ${c.summary?.hot ?? 0})</span></div>
               <div><span class="text-muted">最小HF:</span> <strong class="text-orange">${hfStr}</strong></div>
               <div><span class="text-muted">${escapeHtml(sym)}:</span> ${c.eth_price_usd > 0 ? fmtUsd(c.eth_price_usd) : "-"}</div>
@@ -1315,14 +1388,18 @@ docker compose --profile base --profile arb up -d --build</div>
           const bestSpread = (b.pair_spreads && b.pair_spreads.length > 0) ? b.pair_spreads[0] : null;
           const liveCount = (b.active_opportunities || []).length;
           const st = b.stats || {};
+          const isPaused = b.status === "PAUSED";
+          const powerBtn = isPaused
+            ? `<button class="btn-power-on btn-sm" onclick="event.stopPropagation(); setBotPower('arb', '${escapeHtml(b.name)}', true)">監視 ON</button>`
+            : `<button class="btn-power-off btn-sm" onclick="event.stopPropagation(); setBotPower('arb', '${escapeHtml(b.name)}', false)">監視 OFF</button>`;
           return `
-            <div class="chain-card arb-accent" onclick="openArb('${escapeHtml(b.name)}')">
+            <div class="chain-card arb-accent ${isPaused ? "is-paused" : ""}" onclick="openArb('${escapeHtml(b.name)}')">
               <div class="chain-card-top">
                 <strong>DEX ARB: ${escapeHtml(String(b.chain || b.name).toUpperCase())} <span class="text-muted" style="font-size:0.78rem;">(${b.chain_id || "-"})</span></strong>
-                <span class="badge ${statusClass(b.status)}"><span class="dot"></span>${escapeHtml(b.status || "INIT")}</span>
+                <div class="exec-toolbar"><span class="badge ${statusClass(b.status)}"><span class="dot"></span>${escapeHtml(b.status || "INIT")}</span>${powerBtn}</div>
               </div>
               <div class="chain-card-metrics">
-                <div><span class="text-muted">Block:</span> <span class="mono">${b.latest_block_number > 0 ? Number(b.latest_block_number).toLocaleString("en-US") : "-"}</span> <span class="text-muted">(${b.last_block_age_secs ?? 0}s前)</span></div>
+                <div><span class="text-muted">Block:</span> <span class="mono">${b.latest_block_number > 0 ? Number(b.latest_block_number).toLocaleString("en-US") : "-"}</span> <span class="text-muted">(${isPaused ? "通信停止中" : `${b.last_block_age_secs ?? 0}s前`})</span></div>
                 <div><span class="text-muted">監視:</span> <strong>${b.monitored_pairs || 0}ペア / ${b.monitored_pools || 0}プール</strong></div>
                 <div><span class="text-muted">最大正味差:</span> <strong class="text-cyan">${bestSpread ? `${escapeHtml(bestSpread.pair_symbol)} (${bestSpread.net_spread_bps >= 0 ? "+" : ""}${Number(bestSpread.net_spread_bps).toFixed(1)}bps)` : "-"}</strong></div>
                 <div><span class="text-muted">LIVE黒字:</span> <strong class="${liveCount > 0 ? "text-green" : ""}">${liveCount}件</strong></div>
@@ -1447,18 +1524,29 @@ docker compose --profile base --profile arb up -d --build</div>
       if (overview.inactive_peers && overview.inactive_peers.length > 0) {
         tabHtml += `<span class="inactive-note">未起動Aaveチェーン: ${escapeHtml(overview.inactive_peers.join(", "))}</span>`;
       }
+      if (selectedAaveTab !== "ALL") {
+        const sel = chains.find(c => c.chain === selectedAaveTab);
+        if (sel) {
+          const isPaused = sel.status === "PAUSED";
+          tabHtml += `<button class="${isPaused ? "btn-power-on" : "btn-power-off"}" style="margin-left:${overview.inactive_peers?.length ? "8px" : "auto"};" onclick="setBotPower('aave', '${escapeHtml(sel.chain)}', ${isPaused ? "true" : "false"})">${isPaused ? "監視 ON (再開)" : "監視 OFF (帯域節約)"}</button>`;
+        }
+      }
       document.getElementById("aaveTabBar").innerHTML = tabHtml;
 
       if (selectedAaveTab === "ALL") {
-        const anyStale = chains.some(c => c.status === "STALE");
-        const anyReconn = chains.some(c => c.status === "RECONNECTING");
-        const allHealthy = chains.every(c => c.status === "HEALTHY");
-        const overallStatus = anyStale ? "STALE" : anyReconn ? "RECONNECTING" : allHealthy ? "HEALTHY" : "INITIALIZING";
-        const detailMsg = anyStale
-          ? "ブロック受信が遅延しているチェーンがあります（下の各チェーンカードを確認してください）"
-          : `稼働中 ${chains.length} チェーンのリアルタイム統合ビュー（カードクリックで個別詳細へ）`;
+        const activeChains = chains.filter(c => c.status !== "PAUSED");
+        const activeStatuses = activeChains.map(c => c.status);
+        const anyStale = activeStatuses.includes("STALE");
+        const anyReconn = activeStatuses.includes("RECONNECTING");
+        const allHealthy = activeStatuses.length > 0 && activeStatuses.every(s => s === "HEALTHY");
+        const overallStatus = activeStatuses.length === 0 ? "PAUSED" : anyStale ? "STALE" : anyReconn ? "RECONNECTING" : allHealthy ? "HEALTHY" : "INITIALIZING";
+        const detailMsg = activeStatuses.length === 0
+          ? "全 Aave チェーンの監視が OFF です（帯域消費 0）"
+          : anyStale
+            ? "ブロック受信が遅延しているチェーンがあります（下の各チェーンカードを確認してください）"
+            : `稼働中 ${activeChains.length}/${chains.length} チェーンのリアルタイム統合ビュー（カードクリックで個別詳細へ）`;
 
-        document.getElementById("contextBadge").textContent = `AAVE MULTI-CHAIN (${chains.length})`;
+        document.getElementById("contextBadge").textContent = `AAVE MULTI-CHAIN (${activeChains.length}/${chains.length})`;
         document.getElementById("uptimeText").textContent = fmtDuration(chains[0].uptime_secs);
         setHealthHeader(overallStatus, detailMsg);
         document.getElementById("bannerRightText").textContent = `総監視アドレス: ${(agg.total_tracked ?? 0).toLocaleString("en-US")} / 累計純利益: ${fmtUsd4(agg.cumulative_net_profit_usd || 0)}`;
@@ -1468,20 +1556,24 @@ docker compose --profile base --profile arb up -d --build</div>
         cardsEl.classList.remove("hidden");
         cardsEl.innerHTML = chains.map(c => {
           const sym = c.native_token_symbol || "ETH";
+          const isPaused = c.status === "PAUSED";
           const hfStr = c.summary?.lowest_hf != null ? Number(c.summary.lowest_hf).toFixed(4) : "N/A";
           const crawlStr = !c.crawler_enabled
             ? "無効"
             : c.oldest_crawled_block > 0
               ? `${Number(c.crawler_progress_pct || 0).toFixed(1)}%`
               : "準備中";
+          const powerBtn = isPaused
+            ? `<button class="btn-power-on btn-sm" onclick="event.stopPropagation(); setBotPower('aave', '${escapeHtml(c.chain)}', true)">監視 ON</button>`
+            : `<button class="btn-power-off btn-sm" onclick="event.stopPropagation(); setBotPower('aave', '${escapeHtml(c.chain)}', false)">監視 OFF</button>`;
           return `
-            <div class="chain-card" onclick="openAave('${escapeHtml(c.chain)}')">
+            <div class="chain-card ${isPaused ? "is-paused" : ""}" onclick="openAave('${escapeHtml(c.chain)}')">
               <div class="chain-card-top">
                 <strong style="font-size:1rem;">${escapeHtml(c.chain.toUpperCase())} <span class="text-muted" style="font-size:0.78rem;">(${c.chain_id})</span></strong>
-                <span class="badge ${statusClass(c.status)}"><span class="dot"></span>${escapeHtml(c.status)}</span>
+                <div class="exec-toolbar"><span class="badge ${statusClass(c.status)}"><span class="dot"></span>${escapeHtml(c.status)}</span>${powerBtn}</div>
               </div>
               <div class="chain-card-metrics">
-                <div><span class="text-muted">Block:</span> <span class="mono">${c.latest_block_number > 0 ? c.latest_block_number.toLocaleString("en-US") : "-"}</span> <span class="text-muted">(${c.last_block_age_secs}s前)</span></div>
+                <div><span class="text-muted">Block:</span> <span class="mono">${c.latest_block_number > 0 ? c.latest_block_number.toLocaleString("en-US") : "-"}</span> <span class="text-muted">(${isPaused ? "通信停止中" : `${c.last_block_age_secs}s前`})</span></div>
                 <div><span class="text-muted">Tracked:</span> <strong>${(c.summary?.total_tracked ?? 0).toLocaleString("en-US")}</strong> <span class="text-red">(Hot: ${c.summary?.hot ?? 0})</span></div>
                 <div><span class="text-muted">Gas:</span> ${Number(c.base_fee_gwei).toFixed(4)} gwei</div>
                 <div><span class="text-muted">${escapeHtml(sym)}:</span> ${c.eth_price_usd > 0 ? fmtUsd(c.eth_price_usd) : "-"}</div>
@@ -1605,9 +1697,11 @@ docker compose --profile base --profile arb up -d --build</div>
       if (overview.inactive_arb_peers && overview.inactive_arb_peers.length > 0) {
         tabHtml += `<span class="inactive-note">未起動DEX Arb: ${escapeHtml(overview.inactive_arb_peers.join(", "))}</span>`;
       }
+      const data = arbBots.find(b => b.name === selectedArbTab) || arbBots[0];
+      const arbPaused = data.status === "PAUSED";
+      tabHtml += `<button class="${arbPaused ? "btn-power-on" : "btn-power-off"}" style="margin-left:${overview.inactive_arb_peers?.length ? "8px" : "auto"};" onclick="setBotPower('arb', '${escapeHtml(data.name)}', ${arbPaused ? "true" : "false"})">${arbPaused ? "監視 ON (再開)" : "監視 OFF (帯域節約)"}</button>`;
       tabBar.innerHTML = tabHtml;
 
-      const data = arbBots.find(b => b.name === selectedArbTab) || arbBots[0];
       const explorer = data.explorer_url || "https://basescan.org";
 
       document.getElementById("contextBadge").textContent =
@@ -1909,6 +2003,15 @@ docker compose --profile base --profile arb up -d --build</div>
       if (btnReset) {
         btnReset.classList.toggle("hidden", !exec.circuit_breaker_tripped);
       }
+      const btnPower = document.getElementById("morphoBtnPower");
+      if (btnPower) {
+        const isPaused = data.status === "PAUSED";
+        btnPower.textContent = isPaused ? "監視 ON (再開)" : "監視 OFF";
+        btnPower.className = isPaused ? "btn-power-on" : "btn-power-off";
+        btnPower.title = isPaused
+          ? "このチェーンの RPC / WSS / GraphQL 監視を再開します"
+          : "帯域節約のためこのチェーンの監視通信を完全停止します";
+      }
 
       // Top Risky Positions table
       const risky = Array.isArray(data.top_risky_positions) ? data.top_risky_positions : [];
@@ -2018,7 +2121,7 @@ docker compose --profile base --profile arb up -d --build</div>
       const badge = document.getElementById("globalModeBadge");
       if (!badge) return;
       const morphoBots = overview.morpho_bots || [];
-      const liveCount = morphoBots.filter(b => b.execution && b.execution.mode === "LIVE").length;
+      const liveCount = morphoBots.filter(b => b.status !== "PAUSED" && b.execution && b.execution.mode === "LIVE").length;
       const breakerCount = morphoBots.filter(b => b.execution && b.execution.circuit_breaker_tripped).length;
       if (liveCount > 0) {
         badge.className = "badge badge-live";
@@ -2175,6 +2278,109 @@ docker compose --profile base --profile arb up -d --build</div>
       } catch (err) {
         alert(`通信エラー: ${err.message}`);
       }
+    }
+
+    async function setBotPower(kind, target, enabled) {
+      try {
+        const res = await fetch(`/api/bot/${encodeURIComponent(kind)}/${encodeURIComponent(target)}/power`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ enabled })
+        });
+        const data = await res.json();
+        if (!res.ok || !data.ok) {
+          alert(`切替エラー: ${data.error || ("HTTP " + res.status)}`);
+        } else {
+          await fetchOverview(true);
+        }
+      } catch (err) {
+        alert(`通信エラー: ${err.message}`);
+      }
+    }
+
+    async function setGroupPower(kind, enabled, targets = null) {
+      try {
+        const payload = targets ? { enabled, targets } : { enabled };
+        const res = await fetch(`/api/bot/${encodeURIComponent(kind)}/power-all`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify(payload)
+        });
+        const data = await res.json();
+        if (!res.ok || !data.ok) {
+          alert(`一括切替エラー: ${data.error || ("HTTP " + res.status)}`);
+        } else {
+          await fetchOverview(true);
+        }
+      } catch (err) {
+        alert(`通信エラー: ${err.message}`);
+      }
+    }
+
+    function toggleSelectedMorphoPower() {
+      if (!selectedMorphoTab) return;
+      const bot = (latestOverview?.morpho_bots || []).find(b => b.name === selectedMorphoTab);
+      const isPaused = bot?.status === "PAUSED";
+      setBotPower("morpho", selectedMorphoTab, isPaused);
+    }
+
+    async function pauseDryRunMorphoBots() {
+      const bots = latestOverview?.morpho_bots || [];
+      const targets = bots
+        .filter(b => !(b.execution && b.execution.mode === "LIVE"))
+        .map(b => b.name);
+      if (targets.length === 0) {
+        alert("対象となる非 LIVE の Morpho Bot がありません。");
+        return;
+      }
+      await setGroupPower("morpho", false, targets);
+    }
+
+    async function pauseNonLiveMonitoringBots() {
+      const morphoBots = latestOverview?.morpho_bots || [];
+      const nonLiveMorpho = morphoBots
+        .filter(b => !(b.execution && b.execution.mode === "LIVE"))
+        .map(b => b.name);
+      const liveNames = morphoBots
+        .filter(b => b.execution && b.execution.mode === "LIVE")
+        .map(b => String(b.chain || b.name).toUpperCase());
+      const liveNote = liveNames.length > 0
+        ? `（LIVE 本番稼働中の ${liveNames.join(", ")} は継続します）`
+        : "（現在稼働中の全監視専用 Bot が停止します）";
+      if (!confirm(`監視専用 Bot（Aave / DEX Arb / 非LIVE Morpho）を一斉に 監視OFF にしますか？\n${liveNote}\n※ 管理画面からいつでも 1クリックで再開できます。`)) {
+        return;
+      }
+      try {
+        const reqs = [
+          fetch("/api/bot/aave/power-all", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ enabled: false })
+          }),
+          fetch("/api/bot/arb/power-all", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ enabled: false })
+          })
+        ];
+        if (nonLiveMorpho.length > 0) {
+          reqs.push(
+            fetch("/api/bot/morpho/power-all", {
+              method: "POST",
+              headers: { "Content-Type": "application/json" },
+              body: JSON.stringify({ enabled: false, targets: nonLiveMorpho })
+            })
+          );
+        }
+        await Promise.all(reqs);
+        await fetchOverview(true);
+      } catch (err) {
+        alert(`一括切替エラー: ${err.message}`);
+      }
+    }
+
+    async function setAllBotsPower(enabled) {
+      await setGroupPower("all", enabled);
     }
 
     function renderAll(overview) {

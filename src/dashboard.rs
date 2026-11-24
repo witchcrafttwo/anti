@@ -1,16 +1,22 @@
-use std::{sync::Arc, time::Duration};
+use std::{
+    fs,
+    io::ErrorKind,
+    path::{Path, PathBuf},
+    sync::Arc,
+    time::{Duration, Instant},
+};
 
 use alloy::primitives::Address;
 use anyhow::{Context, Result};
 use axum::{
-    extract::{Path, State},
+    extract::{Path as AxumPath, State},
     http::StatusCode,
     response::{Html, IntoResponse},
     routing::{get, post},
     Json, Router,
 };
 use futures_util::future::join_all;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use tokio::sync::watch;
 use tracing::{error, info};
 
@@ -20,10 +26,78 @@ use crate::{
 };
 
 const DASHBOARD_HTML: &str = include_str!("dashboard.html");
+pub const PAUSED_STATUS_DETAIL: &str =
+    "帯域節約のため監視 OFF 中（RPC/WSS 通信停止・管理画面から即再開可能）";
+
+#[derive(Debug, Deserialize)]
+pub struct PowerRequest {
+    pub enabled: bool,
+}
+
+#[derive(Debug, Deserialize)]
+struct BulkPowerRequest {
+    enabled: bool,
+    #[serde(default)]
+    targets: Option<Vec<String>>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct PowerResponse {
+    pub ok: bool,
+    pub enabled: bool,
+    pub status: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
+pub fn pause_marker_path(bot_kind: &str, chain_name: &str) -> PathBuf {
+    PathBuf::from(format!("data/power/{bot_kind}_{chain_name}.paused"))
+}
+
+pub fn load_initial_monitoring_enabled(marker_path: &Path) -> bool {
+    if marker_path.exists() {
+        return false;
+    }
+    if let Ok(raw) = std::env::var("START_PAUSED") {
+        let trimmed = raw.trim();
+        if trimmed.eq_ignore_ascii_case("true") || trimmed == "1" {
+            return false;
+        }
+    }
+    true
+}
+
+pub fn persist_monitoring_state(marker_path: &Path, enabled: bool) -> Result<()> {
+    if enabled {
+        match fs::remove_file(marker_path) {
+            Ok(()) => {}
+            Err(err) if err.kind() == ErrorKind::NotFound => {}
+            Err(err) => {
+                return Err(err).with_context(|| {
+                    format!("Failed to remove pause marker {}", marker_path.display())
+                });
+            }
+        }
+    } else {
+        if let Some(parent) = marker_path.parent() {
+            if !parent.as_os_str().is_empty() {
+                fs::create_dir_all(parent)?;
+            }
+        }
+        fs::write(marker_path, b"paused\n").with_context(|| {
+            format!("Failed to write pause marker {}", marker_path.display())
+        })?;
+    }
+    Ok(())
+}
 
 #[derive(Clone)]
 struct DashboardAppState {
     rx: watch::Receiver<Arc<DashboardSnapshot>>,
+    dash_tx: watch::Sender<Arc<DashboardSnapshot>>,
+    power_tx: watch::Sender<bool>,
+    pause_marker_path: PathBuf,
+    started_at: Instant,
     peers: Vec<DashboardPeer>,
     arb_peers: Vec<DashboardPeer>,
     morpho_peers: Vec<DashboardPeer>,
@@ -94,7 +168,10 @@ pub async fn spawn_dashboard_server(
     peers: Vec<DashboardPeer>,
     arb_peers: Vec<DashboardPeer>,
     morpho_peers: Vec<DashboardPeer>,
-    rx: watch::Receiver<Arc<DashboardSnapshot>>,
+    dash_tx: watch::Sender<Arc<DashboardSnapshot>>,
+    power_tx: watch::Sender<bool>,
+    pause_marker_path: PathBuf,
+    started_at: Instant,
 ) -> Result<tokio::task::JoinHandle<()>> {
     let listener = tokio::net::TcpListener::bind(&bind_addr)
         .await
@@ -114,11 +191,16 @@ pub async fn spawn_dashboard_server(
         peers = ?peer_names,
         arb_peers = ?arb_peer_names,
         morpho_peers = ?morpho_peer_names,
-        "Web management dashboard listening (read-only)"
+        "Web management dashboard listening (control enabled)"
     );
 
+    let rx = dash_tx.subscribe();
     let app_state = DashboardAppState {
         rx,
+        dash_tx,
+        power_tx,
+        pause_marker_path,
+        started_at,
         peers,
         arb_peers,
         morpho_peers,
@@ -129,6 +211,9 @@ pub async fn spawn_dashboard_server(
         .route("/", get(index_handler))
         .route("/api/status", get(status_handler))
         .route("/api/overview", get(overview_handler))
+        .route("/api/power", post(local_power_handler))
+        .route("/api/bot/{kind}/{target}/power", post(bot_power_proxy_handler))
+        .route("/api/bot/{kind}/power-all", post(bot_power_all_proxy_handler))
         .route("/api/morpho/mode-all", post(morpho_mode_all_proxy_handler))
         .route("/api/morpho/{peer}/mode", post(morpho_mode_proxy_handler))
         .route("/healthz", get(healthz_handler))
@@ -224,7 +309,7 @@ async fn healthz_handler() -> &'static str {
 
 async fn morpho_mode_proxy_handler(
     State(state): State<DashboardAppState>,
-    Path(peer_name): Path<String>,
+    AxumPath(peer_name): AxumPath<String>,
     Json(body): Json<serde_json::Value>,
 ) -> impl IntoResponse {
     let Some(peer) = state.morpho_peers.iter().find(|p| p.name == peer_name) else {
@@ -313,6 +398,251 @@ async fn morpho_mode_all_proxy_handler(
     });
 
     let results = join_all(futs).await;
+    (
+        StatusCode::OK,
+        Json(serde_json::json!({
+            "ok": true,
+            "results": results,
+        })),
+    )
+}
+
+fn matches_aave_local(local_chain: &str, target: &str) -> bool {
+    target.eq_ignore_ascii_case(local_chain)
+        || target.eq_ignore_ascii_case("local")
+        || (local_chain.eq_ignore_ascii_case("arbitrum-one")
+            && target.eq_ignore_ascii_case("arbitrum"))
+}
+
+fn apply_local_power(state: &DashboardAppState, enabled: bool) -> Result<String, String> {
+    if let Err(err) = persist_monitoring_state(&state.pause_marker_path, enabled) {
+        return Err(format!("監視状態の保存に失敗しました: {err}"));
+    }
+    state.power_tx.send_replace(enabled);
+
+    let mut snap = (*state.dash_tx.borrow().clone()).clone();
+    snap.uptime_secs = state.started_at.elapsed().as_secs();
+    if enabled {
+        snap.status = "INITIALIZING".to_string();
+        snap.status_detail = "監視を再開しています（RPC 再接続中）...".to_string();
+    } else {
+        snap.status = "PAUSED".to_string();
+        snap.status_detail = PAUSED_STATUS_DETAIL.to_string();
+    }
+    let new_status = snap.status.clone();
+    let _ = state.dash_tx.send(Arc::new(snap));
+    Ok(new_status)
+}
+
+async fn local_power_handler(
+    State(state): State<DashboardAppState>,
+    Json(req): Json<PowerRequest>,
+) -> impl IntoResponse {
+    match apply_local_power(&state, req.enabled) {
+        Ok(status) => (
+            StatusCode::OK,
+            Json(PowerResponse {
+                ok: true,
+                enabled: req.enabled,
+                status,
+                error: None,
+            }),
+        ),
+        Err(msg) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(PowerResponse {
+                ok: false,
+                enabled: !req.enabled,
+                status: "ERROR".to_string(),
+                error: Some(msg),
+            }),
+        ),
+    }
+}
+
+async fn post_peer_power(
+    client: &reqwest::Client,
+    peer_url: &str,
+    enabled: bool,
+) -> (StatusCode, serde_json::Value) {
+    let url = format!("{peer_url}/api/power");
+    match client
+        .post(&url)
+        .timeout(Duration::from_secs(5))
+        .json(&serde_json::json!({ "enabled": enabled }))
+        .send()
+        .await
+    {
+        Ok(resp) => {
+            let status = StatusCode::from_u16(resp.status().as_u16())
+                .unwrap_or(StatusCode::BAD_GATEWAY);
+            match resp.json::<serde_json::Value>().await {
+                Ok(val) => (status, val),
+                Err(err) => (
+                    StatusCode::BAD_GATEWAY,
+                    serde_json::json!({
+                        "ok": false,
+                        "error": format!("ピア応答の解析に失敗しました: {err}"),
+                    }),
+                ),
+            }
+        }
+        Err(err) => (
+            StatusCode::BAD_GATEWAY,
+            serde_json::json!({
+                "ok": false,
+                "error": format!("ピアへ接続できません (停止中の可能性): {err}"),
+            }),
+        ),
+    }
+}
+
+async fn bot_power_proxy_handler(
+    State(state): State<DashboardAppState>,
+    AxumPath((kind, target)): AxumPath<(String, String)>,
+    Json(req): Json<PowerRequest>,
+) -> impl IntoResponse {
+    let kind_lc = kind.trim().to_ascii_lowercase();
+    if kind_lc == "aave" {
+        let local_chain = state.dash_tx.borrow().chain.clone();
+        if matches_aave_local(&local_chain, &target) {
+            return match apply_local_power(&state, req.enabled) {
+                Ok(status) => (
+                    StatusCode::OK,
+                    Json(serde_json::json!({
+                        "ok": true,
+                        "enabled": req.enabled,
+                        "status": status,
+                    })),
+                ),
+                Err(err) => (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    Json(serde_json::json!({
+                        "ok": false,
+                        "error": err,
+                    })),
+                ),
+            };
+        }
+    }
+
+    let peer_list = match kind_lc.as_str() {
+        "aave" => &state.peers,
+        "arb" => &state.arb_peers,
+        "morpho" => &state.morpho_peers,
+        _ => {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(serde_json::json!({
+                    "ok": false,
+                    "error": format!("未知の Bot 種別: {kind}"),
+                })),
+            );
+        }
+    };
+
+    let Some(peer) = peer_list
+        .iter()
+        .find(|p| p.name.eq_ignore_ascii_case(target.trim()))
+    else {
+        return (
+            StatusCode::NOT_FOUND,
+            Json(serde_json::json!({
+                "ok": false,
+                "error": format!("未知のターゲット ({kind}/{target})"),
+            })),
+        );
+    };
+
+    let (status, body) = post_peer_power(&state.http_client, &peer.url, req.enabled).await;
+    (status, Json(body))
+}
+
+fn target_in_filter(candidate: &str, targets: &Option<Vec<String>>) -> bool {
+    match targets {
+        None => true,
+        Some(list) => list.iter().any(|t| t.eq_ignore_ascii_case(candidate)),
+    }
+}
+
+async fn bot_power_all_proxy_handler(
+    State(state): State<DashboardAppState>,
+    AxumPath(kind): AxumPath<String>,
+    Json(req): Json<BulkPowerRequest>,
+) -> impl IntoResponse {
+    let kind_lc = kind.trim().to_ascii_lowercase();
+    if !matches!(kind_lc.as_str(), "aave" | "arb" | "morpho" | "all") {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({
+                "ok": false,
+                "error": format!("未知の Bot 種別: {kind}"),
+            })),
+        );
+    }
+
+    let mut results: Vec<serde_json::Value> = Vec::new();
+    let mut remote_targets: Vec<(String, String)> = Vec::new();
+
+    if kind_lc == "aave" || kind_lc == "all" {
+        let local_chain = state.dash_tx.borrow().chain.clone();
+        let include_local = match &req.targets {
+            None => true,
+            Some(list) => list.iter().any(|t| matches_aave_local(&local_chain, t)),
+        };
+        if include_local {
+            match apply_local_power(&state, req.enabled) {
+                Ok(status) => results.push(serde_json::json!({
+                    "peer": local_chain,
+                    "ok": true,
+                    "status": status,
+                })),
+                Err(err) => results.push(serde_json::json!({
+                    "peer": local_chain,
+                    "ok": false,
+                    "error": err,
+                })),
+            }
+        }
+        for p in &state.peers {
+            if target_in_filter(&p.name, &req.targets) {
+                remote_targets.push((p.name.clone(), p.url.clone()));
+            }
+        }
+    }
+
+    if kind_lc == "arb" || kind_lc == "all" {
+        for p in &state.arb_peers {
+            if target_in_filter(&p.name, &req.targets) {
+                remote_targets.push((p.name.clone(), p.url.clone()));
+            }
+        }
+    }
+
+    if kind_lc == "morpho" || kind_lc == "all" {
+        for p in &state.morpho_peers {
+            if target_in_filter(&p.name, &req.targets) {
+                remote_targets.push((p.name.clone(), p.url.clone()));
+            }
+        }
+    }
+
+    let enabled = req.enabled;
+    let client = state.http_client.clone();
+    let remote_futs = remote_targets.into_iter().map(|(name, url)| {
+        let c = client.clone();
+        async move {
+            let (status, val) = post_peer_power(&c, &url, enabled).await;
+            serde_json::json!({
+                "peer": name,
+                "ok": status.is_success() && val.get("ok").and_then(|v| v.as_bool()).unwrap_or(false),
+                "status": val.get("status").cloned().unwrap_or(serde_json::Value::Null),
+                "error": val.get("error").cloned().unwrap_or(serde_json::Value::Null),
+            })
+        }
+    });
+
+    results.extend(join_all(remote_futs).await);
     (
         StatusCode::OK,
         Json(serde_json::json!({
@@ -561,5 +891,26 @@ mod tests {
             overview.inactive_morpho_peers,
             vec!["morpho-hyperevm".to_string()]
         );
+    }
+
+    #[test]
+    fn persists_pause_marker_and_matches_local_aave_target() {
+        assert!(matches_aave_local("arbitrum-one", "arbitrum-one"));
+        assert!(matches_aave_local("arbitrum-one", "ARBITRUM"));
+        assert!(matches_aave_local("arbitrum-one", "local"));
+        assert!(!matches_aave_local("arbitrum-one", "base"));
+
+        let tmp = std::env::temp_dir().join(format!(
+            "defi_bot_pause_marker_test_{}.paused",
+            std::process::id()
+        ));
+        let _ = fs::remove_file(&tmp);
+        assert!(load_initial_monitoring_enabled(&tmp));
+
+        persist_monitoring_state(&tmp, false).unwrap();
+        assert!(!load_initial_monitoring_enabled(&tmp));
+
+        persist_monitoring_state(&tmp, true).unwrap();
+        assert!(load_initial_monitoring_enabled(&tmp));
     }
 }

@@ -34,7 +34,8 @@ use tracing_subscriber::{fmt, EnvFilter};
 use crate::{
     config::{redact_url, ExecutionMode, LogFormat, MorphoBotConfig},
     dashboard::{
-        spawn_morpho_dashboard_server, ExecutionControlAction, ExecutionControlCommand,
+        load_initial_monitoring_enabled, pause_marker_path, spawn_morpho_dashboard_server,
+        ExecutionControlAction, ExecutionControlCommand, PAUSED_STATUS_DETAIL,
     },
     executor::{ExecutionTelemetry, MorphoExecutor},
     graphql::{
@@ -44,6 +45,22 @@ use crate::{
         scan_morpho_positions_onchain, MorphoDashboardSnapshot, MorphoState, OnchainScanSummary,
     },
 };
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SessionOutcome {
+    Shutdown,
+    Paused,
+}
+
+struct AbortOnDrop(Vec<JoinHandle<()>>);
+
+impl Drop for AbortOnDrop {
+    fn drop(&mut self) {
+        for h in &self.0 {
+            h.abort();
+        }
+    }
+}
 
 #[derive(Debug)]
 enum WssEvent {
@@ -63,6 +80,10 @@ async fn main() -> Result<()> {
     let config = MorphoBotConfig::from_env()?;
     init_tracing(config.log_format);
 
+    let pause_marker = pause_marker_path("morpho", config.chain.name());
+    let initial_enabled = load_initial_monitoring_enabled(&pause_marker);
+    let (power_tx, mut power_rx) = watch::channel(initial_enabled);
+
     info!(
         chain = config.chain.name(),
         chain_id = config.chain.chain_id(),
@@ -79,23 +100,61 @@ async fn main() -> Result<()> {
         liquidator_contract = ?config.liquidator_contract,
         discord_enabled = config.discord_webhook_url.is_some(),
         dashboard_bind = %config.dashboard_bind,
+        monitoring_enabled = initial_enabled,
         "Starting Morpho Blue Liquidation Bot (Turbo Multi-RPC Edition)"
     );
 
     let started_at = Instant::now();
-    let initial_dash = Arc::new(MorphoDashboardSnapshot::initializing(
+    let mut initial_dash = MorphoDashboardSnapshot::initializing(
         &config,
         "Morpho GraphQL API および マルチRPC へ接続中...",
-    ));
-    let (dash_tx, dash_rx) = watch::channel(initial_dash);
+    );
+    if !initial_enabled {
+        initial_dash.status = "PAUSED".to_string();
+        initial_dash.status_detail = PAUSED_STATUS_DETAIL.to_string();
+    }
+    let (dash_tx, _) = watch::channel(Arc::new(initial_dash));
     let (ctrl_tx, mut ctrl_rx) = mpsc::unbounded_channel::<ExecutionControlCommand>();
-    let _dashboard_handle =
-        spawn_morpho_dashboard_server(config.dashboard_bind.clone(), dash_rx, ctrl_tx).await?;
+    let _dashboard_handle = spawn_morpho_dashboard_server(
+        config.dashboard_bind.clone(),
+        dash_tx.clone(),
+        ctrl_tx,
+        power_tx,
+        pause_marker,
+        started_at,
+    )
+    .await?;
 
     let mut runtime_mode = config.execution_mode;
     let mut backoff_secs = 1u64;
 
     loop {
+        if !*power_rx.borrow_and_update() {
+            let mut snap = (*dash_tx.borrow()).as_ref().clone();
+            snap.status = "PAUSED".to_string();
+            snap.status_detail = PAUSED_STATUS_DETAIL.to_string();
+            snap.uptime_secs = started_at.elapsed().as_secs();
+            let _ = dash_tx.send(Arc::new(snap));
+
+            tokio::select! {
+                _ = shutdown_signal() => {
+                    info!("Shutdown signal handled cleanly while paused. Exiting.");
+                    break;
+                }
+                res = power_rx.changed() => {
+                    if res.is_err() {
+                        break;
+                    }
+                }
+                Some(cmd) = ctrl_rx.recv() => {
+                    let _ = cmd.reply_tx.send(Err(
+                        "監視 OFF 中のため、先に「監視 ON」にしてから操作してください".to_string(),
+                    ));
+                }
+            }
+            continue;
+        }
+
         let session_started = Instant::now();
         match run_session(
             &config,
@@ -103,18 +162,24 @@ async fn main() -> Result<()> {
             &dash_tx,
             &mut ctrl_rx,
             &mut runtime_mode,
+            &mut power_rx,
         )
         .await
         {
-            Ok(true) => {
+            Ok(SessionOutcome::Shutdown) => {
                 info!("Shutdown signal handled cleanly. Exiting.");
                 break;
             }
-            Ok(false) => {
-                info!("Session ended cleanly.");
-                break;
+            Ok(SessionOutcome::Paused) => {
+                info!("Morpho monitoring paused via dashboard; WSS/RPC/GraphQL traffic stopped.");
+                backoff_secs = 1;
+                continue;
             }
             Err(err) => {
+                if !*power_rx.borrow_and_update() {
+                    backoff_secs = 1;
+                    continue;
+                }
                 if session_started.elapsed() > Duration::from_secs(60) {
                     backoff_secs = 1;
                 }
@@ -133,6 +198,19 @@ async fn main() -> Result<()> {
                     _ = shutdown_signal() => {
                         info!("Shutdown signal received during reconnect wait.");
                         break;
+                    }
+                    res = power_rx.changed() => {
+                        if res.is_err() {
+                            break;
+                        }
+                        if *power_rx.borrow_and_update() {
+                            backoff_secs = 1;
+                        }
+                    }
+                    Some(cmd) = ctrl_rx.recv() => {
+                        let _ = cmd.reply_tx.send(Err(
+                            "RPC 再接続中のため少し待ってから再試行してください".to_string(),
+                        ));
                     }
                     _ = tokio::time::sleep(Duration::from_secs(backoff_secs)) => {}
                 }
@@ -217,13 +295,15 @@ async fn run_session(
     dash_tx: &watch::Sender<Arc<MorphoDashboardSnapshot>>,
     ctrl_rx: &mut mpsc::UnboundedReceiver<ExecutionControlCommand>,
     runtime_mode: &mut ExecutionMode,
-) -> Result<bool> {
+    power_rx: &mut watch::Receiver<bool>,
+) -> Result<SessionOutcome> {
     let mut http_pool =
         HttpProviderPool::connect_all(&config.rpc_http_urls, config.chain.chain_id()).await?;
     let mut consecutive_rpc_errors = 0u32;
 
     let (mut wss_rx, wss_handles, mut active_wss_count) =
         spawn_wss_fan_in(&config.rpc_wss_urls).await;
+    let _wss_guard = AbortOnDrop(wss_handles);
 
     let gql_client = build_graphql_client()?;
     let mut executor = MorphoExecutor::initialize(config, *runtime_mode)?;
@@ -239,6 +319,9 @@ async fn run_session(
     executor
         .prewarm_market_params(http_pool.current(), config, &state.markets)
         .await;
+    if !*power_rx.borrow_and_update() {
+        return Ok(SessionOutcome::Paused);
+    }
 
     info!(
         chain = config.chain.name(),
@@ -310,10 +393,14 @@ async fn run_session(
                 if let Err(err) = state.save_history(&config.history_path) {
                     warn!(error = %err, "Failed to save Morpho history on shutdown");
                 }
-                for h in &wss_handles {
-                    h.abort();
+                return Ok(SessionOutcome::Shutdown);
+            }
+
+            res = power_rx.changed() => {
+                if res.is_err() || !*power_rx.borrow_and_update() {
+                    let _ = state.save_history(&config.history_path);
+                    return Ok(SessionOutcome::Paused);
                 }
-                return Ok(true);
             }
 
             Some(cmd) = ctrl_rx.recv() => {
@@ -467,9 +554,6 @@ async fn run_session(
             _ = ui_ticker.tick() => {
                 let stale_secs = state.last_block_received_at.elapsed().as_secs();
                 if stale_secs > config.stale_block_timeout_secs {
-                    for h in &wss_handles {
-                        h.abort();
-                    }
                     publish_dashboard(&state, &executor.telemetry, config, started_at, dash_tx, None);
                     bail!(
                         "No new block received for {stale_secs}s (timeout: {}s); reconnecting",

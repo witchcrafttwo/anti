@@ -26,7 +26,10 @@ use tracing_subscriber::{fmt, EnvFilter};
 use crate::{
     config::{BotConfig, LogFormat},
     contracts::ResolvedContracts,
-    dashboard::spawn_dashboard_server,
+    dashboard::{
+        load_initial_monitoring_enabled, pause_marker_path, spawn_dashboard_server,
+        PAUSED_STATUS_DETAIL,
+    },
     monitor::{
         apply_crawl_step_result, backfill_borrowers, build_pool_event_filter,
         fetch_pool_logs_range, handle_pool_log, load_reserves_and_prices, plan_next_crawl_step,
@@ -39,6 +42,12 @@ use crate::{
     state::{BotState, DashboardSnapshot},
 };
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SessionOutcome {
+    Shutdown,
+    Paused,
+}
+
 #[tokio::main]
 async fn main() -> Result<()> {
     // Load .env if present (in Docker Compose, env_file injects variables directly)
@@ -46,6 +55,10 @@ async fn main() -> Result<()> {
 
     let config = BotConfig::from_env()?;
     init_tracing(config.log_format);
+
+    let pause_marker = pause_marker_path("aave", config.chain.name());
+    let initial_enabled = load_initial_monitoring_enabled(&pause_marker);
+    let (power_tx, mut power_rx) = watch::channel(initial_enabled);
 
     info!(
         chain = config.chain.name(),
@@ -56,38 +69,72 @@ async fn main() -> Result<()> {
         dashboard_bind = %config.dashboard_bind,
         simulate_hf_threshold = config.simulate_hf_threshold,
         min_profit_usd = config.min_profit_usd,
+        monitoring_enabled = initial_enabled,
         "Starting Aave V3 Liquidation Detector Bot (PHASE 1: DRY-RUN ONLY, NO TX SENDING)"
     );
 
     let started_at = Instant::now();
-    let initial_dash = Arc::new(DashboardSnapshot::initializing(
+    let mut initial_snap = DashboardSnapshot::initializing(
         &config,
         "RPC接続および初期バックフィルを実行中...",
-    ));
-    let (dash_tx, dash_rx) = watch::channel(initial_dash);
+    );
+    if !initial_enabled {
+        initial_snap.status = "PAUSED".to_string();
+        initial_snap.status_detail = PAUSED_STATUS_DETAIL.to_string();
+    }
+    let (dash_tx, _) = watch::channel(Arc::new(initial_snap));
     let _dashboard_handle = spawn_dashboard_server(
         config.dashboard_bind.clone(),
         config.dashboard_peers.clone(),
         config.dashboard_arb_peers.clone(),
         config.dashboard_morpho_peers.clone(),
-        dash_rx,
+        dash_tx.clone(),
+        power_tx,
+        pause_marker,
+        started_at,
     )
     .await?;
 
     let mut backoff_secs = 1u64;
 
     loop {
+        if !*power_rx.borrow_and_update() {
+            let mut snap = (*dash_tx.borrow()).as_ref().clone();
+            snap.status = "PAUSED".to_string();
+            snap.status_detail = PAUSED_STATUS_DETAIL.to_string();
+            snap.uptime_secs = started_at.elapsed().as_secs();
+            let _ = dash_tx.send(Arc::new(snap));
+
+            tokio::select! {
+                _ = shutdown_signal() => {
+                    info!("Shutdown signal handled cleanly while paused. Exiting.");
+                    break;
+                }
+                res = power_rx.changed() => {
+                    if res.is_err() {
+                        break;
+                    }
+                }
+            }
+            continue;
+        }
+
         let session_started = Instant::now();
-        match run_session(&config, started_at, &dash_tx).await {
-            Ok(true) => {
+        match run_session(&config, started_at, &dash_tx, &mut power_rx).await {
+            Ok(SessionOutcome::Shutdown) => {
                 info!("Shutdown signal handled cleanly. Exiting.");
                 break;
             }
-            Ok(false) => {
-                info!("Session ended cleanly.");
-                break;
+            Ok(SessionOutcome::Paused) => {
+                info!("Aave monitoring paused via dashboard; RPC/WSS sockets closed.");
+                backoff_secs = 1;
+                continue;
             }
             Err(err) => {
+                if !*power_rx.borrow_and_update() {
+                    backoff_secs = 1;
+                    continue;
+                }
                 if session_started.elapsed() > Duration::from_secs(60) {
                     backoff_secs = 1;
                 }
@@ -107,6 +154,14 @@ async fn main() -> Result<()> {
                         info!("Shutdown signal received during reconnect wait.");
                         break;
                     }
+                    res = power_rx.changed() => {
+                        if res.is_err() {
+                            break;
+                        }
+                        if *power_rx.borrow_and_update() {
+                            backoff_secs = 1;
+                        }
+                    }
                     _ = tokio::time::sleep(Duration::from_secs(backoff_secs)) => {}
                 }
                 backoff_secs = (backoff_secs * 2).min(60);
@@ -121,8 +176,12 @@ async fn run_session(
     config: &BotConfig,
     started_at: Instant,
     dash_tx: &watch::Sender<Arc<DashboardSnapshot>>,
-) -> Result<bool> {
+    power_rx: &mut watch::Receiver<bool>,
+) -> Result<SessionOutcome> {
     let ws_provider = connect_ws_provider(&config.rpc_wss_url).await?;
+    if !*power_rx.borrow_and_update() {
+        return Ok(SessionOutcome::Paused);
+    }
     let chain_id = ws_provider
         .get_chain_id()
         .await
@@ -168,6 +227,10 @@ async fn run_session(
     }
 
     backfill_borrowers(&read_provider, &contracts, config, &mut initial_state).await?;
+    if !*power_rx.borrow_and_update() {
+        let _ = initial_state.save_borrowers_cache(&config.borrowers_cache_path);
+        return Ok(SessionOutcome::Paused);
+    }
 
     match scan_borrowers_by_scope(
         &read_provider,
@@ -267,7 +330,16 @@ async fn run_session(
                 if let Err(err) = guard.save_dry_run_history(&config.dry_run_history_path) {
                     warn!(error = %err, "Failed to save dry-run history on shutdown");
                 }
-                return Ok(true);
+                return Ok(SessionOutcome::Shutdown);
+            }
+
+            res = power_rx.changed() => {
+                if res.is_err() || !*power_rx.borrow_and_update() {
+                    let mut guard = state.lock().await;
+                    let _ = guard.save_borrowers_cache(&config.borrowers_cache_path);
+                    let _ = guard.save_dry_run_history(&config.dry_run_history_path);
+                    return Ok(SessionOutcome::Paused);
+                }
             }
 
             maybe_header = block_stream.next() => {
