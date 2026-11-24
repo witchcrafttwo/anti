@@ -116,6 +116,7 @@ pub struct CircuitBreaker {
     pub consecutive_reverts: u32,
     pub tripped_reason: Option<String>,
     cooldowns: HashMap<String, Instant>,
+    sim_fail_strikes: HashMap<String, u32>,
 }
 
 impl CircuitBreaker {
@@ -129,6 +130,7 @@ impl CircuitBreaker {
             consecutive_reverts: 0,
             tripped_reason: None,
             cooldowns: HashMap::new(),
+            sim_fail_strikes: HashMap::new(),
         }
     }
 
@@ -161,8 +163,8 @@ impl CircuitBreaker {
             self.tripped_reason = Some(reason.clone());
             return Err(reason);
         }
-        if let Some(last) = self.cooldowns.get(key) {
-            if last.elapsed() < Duration::from_secs(self.cooldown_secs) {
+        if let Some(&expires_at) = self.cooldowns.get(key) {
+            if Instant::now() < expires_at {
                 return Err("position in cooldown".to_string());
             }
         }
@@ -170,11 +172,40 @@ impl CircuitBreaker {
     }
 
     pub fn mark_attempt(&mut self, key: &str) {
-        self.cooldowns.insert(key.to_string(), Instant::now());
+        let now = Instant::now();
+        self.cooldowns
+            .insert(key.to_string(), now + Duration::from_secs(self.cooldown_secs));
         if self.cooldowns.len() > 512 {
-            let cutoff = Duration::from_secs(self.cooldown_secs.saturating_mul(2).max(60));
-            self.cooldowns.retain(|_, ts| ts.elapsed() < cutoff);
+            self.cooldowns.retain(|_, expires_at| *expires_at > now);
         }
+    }
+
+    /// Applies escalating per-position cooldown after `eth_call`/quote failure so dead/broken
+    /// markets do not waste RPC budget or block other candidates (1m -> 3m -> 10m).
+    pub fn mark_sim_failure(&mut self, key: &str) -> u64 {
+        let strikes = {
+            let entry = self.sim_fail_strikes.entry(key.to_string()).or_insert(0);
+            *entry = entry.saturating_add(1);
+            *entry
+        };
+        let backoff_secs = match strikes {
+            1 => self.cooldown_secs.max(60),
+            2 => self.cooldown_secs.max(180),
+            _ => self.cooldown_secs.max(600),
+        };
+        let now = Instant::now();
+        self.cooldowns
+            .insert(key.to_string(), now + Duration::from_secs(backoff_secs));
+        if self.sim_fail_strikes.len() > 512 {
+            self.cooldowns.retain(|_, expires_at| *expires_at > now);
+            self.sim_fail_strikes
+                .retain(|k, _| self.cooldowns.contains_key(k));
+        }
+        backoff_secs
+    }
+
+    pub fn clear_sim_failures(&mut self, key: &str) {
+        self.sim_fail_strikes.remove(key);
     }
 
     pub fn record_tx_outcome(&mut self, succeeded: bool, gas_spent_usd: f64) {
@@ -481,11 +512,16 @@ impl MorphoExecutor {
             return;
         };
 
-        // Process highest net-profit opportunities first (cap at 3 per scan cycle)
+        // Process highest net-profit eligible opportunities first, skipping cooled-down or
+        // failing candidates so they never starve valid lower-ranked positions (max 3 attempts).
         let mut sorted = opportunities.to_vec();
         sorted.sort_by(|a, b| b.net_profit_usd.total_cmp(&a.net_profit_usd));
 
-        for opp in sorted.into_iter().take(3) {
+        let mut attempted = 0usize;
+        for opp in sorted {
+            if attempted >= 3 {
+                break;
+            }
             if opp.net_profit_usd < config.min_live_profit_usd {
                 continue;
             }
@@ -506,12 +542,13 @@ impl MorphoExecutor {
                     base_fee_gwei + config.priority_fee_gwei,
                     config.max_gas_price_gwei
                 ));
-                continue;
+                break;
             }
 
+            attempted += 1;
             self.breaker.mark_attempt(&key);
 
-            if let Err(err) = self
+            match self
                 .attempt_one_liquidation(
                     read_provider,
                     config,
@@ -522,17 +559,25 @@ impl MorphoExecutor {
                 )
                 .await
             {
-                warn!(
-                    pair = %opp.pair_symbol,
-                    borrower = %opp.borrower,
-                    error = %err,
-                    "Phase 2 liquidation attempt did not execute"
-                );
-                self.telemetry.last_status_message = Some(format!(
-                    "{} 検証スキップ: {}",
-                    opp.pair_symbol,
-                    truncate_msg(&err.to_string(), 110)
-                ));
+                Ok(()) => {
+                    self.breaker.clear_sim_failures(&key);
+                }
+                Err(err) => {
+                    let backoff_secs = self.breaker.mark_sim_failure(&key);
+                    warn!(
+                        pair = %opp.pair_symbol,
+                        borrower = %opp.borrower,
+                        backoff_secs,
+                        error = %err,
+                        "Phase 2 liquidation attempt did not execute"
+                    );
+                    self.telemetry.last_status_message = Some(format!(
+                        "{} 検証スキップ ({}秒待機): {}",
+                        opp.pair_symbol,
+                        backoff_secs,
+                        truncate_msg(&err.to_string(), 95)
+                    ));
+                }
             }
             self.sync_breaker_telemetry();
         }
@@ -1280,6 +1325,23 @@ mod tests {
         cb2.record_tx_outcome(true, 2.5);
         assert!(cb2.tripped_reason.is_some());
         assert!(cb2.check_can_attempt("any").is_err());
+    }
+
+    #[test]
+    fn circuit_breaker_applies_exponential_backoff_on_sim_failures() {
+        let mut cb = CircuitBreaker::new(5.0, 3, 30);
+        let key = "0xmarket|0xborrower";
+
+        assert!(cb.check_can_attempt(key).is_ok());
+        assert_eq!(cb.mark_sim_failure(key), 60);
+        assert!(cb.check_can_attempt(key).is_err());
+
+        assert_eq!(cb.mark_sim_failure(key), 180);
+        assert_eq!(cb.mark_sim_failure(key), 600);
+        assert_eq!(cb.mark_sim_failure(key), 600);
+
+        cb.clear_sim_failures(key);
+        assert_eq!(cb.mark_sim_failure(key), 60);
     }
 
     #[test]

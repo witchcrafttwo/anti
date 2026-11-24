@@ -535,20 +535,26 @@ async fn run_one_scan(
             state.hot_count = summary.hot_count;
             state.liquidatable_now = summary.liquidatable_now;
             state.lowest_hf = summary.lowest_hf;
+            let actionable_opps: Vec<_> = summary
+                .live_opportunities
+                .iter()
+                .filter(|opp| !state.is_ignored_zombie(opp.market_id, opp.borrower))
+                .cloned()
+                .collect();
             if config.discord_notify_dry_run {
-                for opp in &summary.live_opportunities {
+                for opp in &actionable_opps {
                     if !state.is_active_opportunity(opp.market_id, opp.borrower) {
                         executor.notify_dry_run_opportunity(opp);
                     }
                 }
             }
             if executor.is_enabled() {
-                if !summary.live_opportunities.is_empty() {
+                if !actionable_opps.is_empty() {
                     executor
                         .process_opportunities(
                             http_pool.current(),
                             config,
-                            &summary.live_opportunities,
+                            &actionable_opps,
                             state.latest_base_fee_wei,
                             state.native_price_usd,
                         )
@@ -564,6 +570,7 @@ async fn run_one_scan(
                 state.latest_block_number,
                 config.max_zombie_blocks,
                 summary.live_opportunities,
+                &summary.underwater_keys,
             );
             state.mark_ignored_zombies(&mut summary.top_risky_positions);
             state.top_risky_positions = summary.top_risky_positions;
@@ -617,7 +624,12 @@ async fn run_hot_scan(
                     .prewarm_near_quotes(config, &summary.near_candidates)
                     .await;
             }
-            if summary.live_opportunities.is_empty() {
+            let actionable_opps: Vec<_> = summary
+                .live_opportunities
+                .into_iter()
+                .filter(|opp| !state.is_ignored_zombie(opp.market_id, opp.borrower))
+                .collect();
+            if actionable_opps.is_empty() {
                 return false;
             }
             state.liquidatable_now = state.liquidatable_now.max(summary.liquidatable_now);
@@ -626,7 +638,7 @@ async fn run_hot_scan(
                     .process_opportunities(
                         http_pool.current(),
                         config,
-                        &summary.live_opportunities,
+                        &actionable_opps,
                         state.latest_base_fee_wei,
                         state.native_price_usd,
                     )

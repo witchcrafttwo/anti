@@ -260,6 +260,11 @@ impl MorphoState {
         self.active_opps.contains_key(&key)
     }
 
+    pub fn is_ignored_zombie(&self, market_id: FixedBytes<32>, borrower: Address) -> bool {
+        let key = format!("{market_id}|{borrower}");
+        self.ignored_zombies.contains(&key)
+    }
+
     /// Updates active opportunity tracking, evicts stuck unliquidatable zombies, and
     /// finalizes any opportunities that closed on this block.
     /// Returns `true` if any opportunity closed (so caller can persist history).
@@ -268,6 +273,7 @@ impl MorphoState {
         block_number: u64,
         max_zombie_blocks: u64,
         detected: Vec<SimulatedMorphoLiquidation>,
+        underwater_keys: &HashSet<String>,
     ) -> bool {
         let now = Instant::now();
         let raw_detected_keys: HashSet<String> = detected
@@ -275,7 +281,7 @@ impl MorphoState {
             .map(|opp| format!("{}|{}", opp.market_id, opp.borrower))
             .collect();
         self.ignored_zombies
-            .retain(|k| raw_detected_keys.contains(k));
+            .retain(|k| raw_detected_keys.contains(k) || underwater_keys.contains(k));
 
         let mut seen_keys = HashSet::new();
         let mut zombie_keys = Vec::new();
@@ -348,6 +354,24 @@ impl MorphoState {
                         record: rec,
                     },
                 );
+            }
+        }
+
+        // Hysteresis: keep an active opportunity open while the borrower remains underwater
+        // (HF < 1.0 & OK oracle) so minor baseFee/threshold jitter doesn't inflate stats.
+        for (key, active) in self.active_opps.iter_mut() {
+            if !seen_keys.contains(key) && underwater_keys.contains(key) {
+                seen_keys.insert(key.clone());
+                active.record.last_block = block_number.max(active.record.last_block);
+                active.record.blocks_persisted = active
+                    .record
+                    .last_block
+                    .saturating_sub(active.record.first_block)
+                    + 1;
+                active.record.duration_ms = now.duration_since(active.started_at).as_millis() as u64;
+                if max_zombie_blocks > 0 && active.record.blocks_persisted > max_zombie_blocks {
+                    zombie_keys.push(key.clone());
+                }
             }
         }
 
@@ -541,6 +565,7 @@ pub struct OnchainScanSummary {
     pub top_risky_positions: Vec<MorphoRiskyPositionView>,
     pub live_opportunities: Vec<SimulatedMorphoLiquidation>,
     pub near_candidates: Vec<NearLiquidationCandidate>,
+    pub underwater_keys: HashSet<String>,
 }
 
 /// Executes batched Multicall3 queries (`IMorpho.market`, `IOracle.price`, `IMorpho.position`)
@@ -561,6 +586,7 @@ pub async fn scan_morpho_positions_onchain(
             top_risky_positions: Vec::new(),
             live_opportunities: Vec::new(),
             near_candidates: Vec::new(),
+            underwater_keys: HashSet::new(),
         });
     }
 
@@ -664,6 +690,7 @@ pub async fn scan_morpho_positions_onchain(
     let mut lowest_hf: Option<f64> = None;
     let mut live_opportunities = Vec::new();
     let mut near_candidates = Vec::new();
+    let mut underwater_keys = HashSet::new();
 
     for (idx, pos) in valid_positions.iter().enumerate() {
         let r_pos = &all_results[pos_start_idx + idx];
@@ -707,6 +734,7 @@ pub async fn scan_morpho_positions_onchain(
             }
             if hf < 1.00 {
                 liquidatable_now += 1;
+                underwater_keys.insert(format!("{}|{}", eval.view.market_id, eval.view.borrower));
             } else if hf <= 1.02
                 && eval.view.est_net_profit_usd >= config.min_live_profit_usd * 0.5
                 && !eval.seized_coll_raw.is_zero()
@@ -760,6 +788,7 @@ pub async fn scan_morpho_positions_onchain(
         top_risky_positions: evaluated,
         live_opportunities,
         near_candidates,
+        underwater_keys,
     })
 }
 
@@ -852,9 +881,12 @@ pub fn evaluate_morpho_position(
         repaid_usd * lif
     };
 
+    let spot_to_oracle_mismatch = coll_oracle_usd > 0.0 && {
+        let ratio = coll_spot_usd / coll_oracle_usd;
+        !(0.85..=1.08).contains(&ratio)
+    };
     let oracle_mismatch = meta.coll_price_usd > 0.0
-        && (seized_spot_usd <= repaid_usd
-            || (coll_oracle_usd > 0.0 && (coll_spot_usd / coll_oracle_usd) < 0.80));
+        && (seized_spot_usd <= repaid_usd || spot_to_oracle_mismatch);
 
     let gross_profit_usd = seized_spot_usd - repaid_usd;
     let slippage_cost_usd = seized_spot_usd.max(0.0) * (slippage_bps as f64 / 10_000.0);
@@ -1067,15 +1099,129 @@ mod tests {
         let mut opp2 = opp1.clone();
         opp2.net_profit_usd = 6.20;
 
-        assert!(!config_env_safe.reconcile_opportunities(200, 30, vec![opp1]));
-        assert!(!config_env_safe.reconcile_opportunities(202, 30, vec![opp2]));
-        assert!(config_env_safe.reconcile_opportunities(203, 30, Vec::new()));
+        let empty_uw = HashSet::new();
+        assert!(!config_env_safe.reconcile_opportunities(200, 30, vec![opp1], &empty_uw));
+        assert!(!config_env_safe.reconcile_opportunities(202, 30, vec![opp2], &empty_uw));
+        assert!(config_env_safe.reconcile_opportunities(203, 30, Vec::new(), &empty_uw));
 
         assert_eq!(config_env_safe.stats.total_opportunities, 1);
         assert_eq!(config_env_safe.stats.multi_block_opportunities, 1);
         assert!((config_env_safe.stats.cumulative_peak_profit_usd - 6.20).abs() < 1e-9);
         assert_eq!(config_env_safe.recent_history.len(), 1);
         assert_eq!(config_env_safe.recent_history[0].blocks_persisted, 3);
+    }
+
+    #[test]
+    fn rejects_inflated_spot_vs_oracle_mismatch() {
+        let meta = MorphoMarketMeta {
+            market_id: FixedBytes::from([0x33; 32]),
+            morpho_address: address!("BBBBBbbBBb9cC5e90e3b3Af64bdAF62C37EEFFCb"),
+            oracle_address: address!("2222222222222222222222222222222222222222"),
+            lltv_wad: U256::from(915_000_000_000_000_000u64), // 91.5%
+            loan_symbol: "msETH".to_string(),
+            loan_decimals: 18,
+            loan_price_usd: 1475.0,
+            coll_symbol: "ynETHx".to_string(),
+            coll_decimals: 18,
+            coll_price_usd: 1871.0,
+        };
+        // On-chain oracle says 1 ynETHx = 1.10 msETH, whereas GraphQL spot implies 1871/1475 = 1.268x (>1.08x)
+        let oracle_px = U256::from(11u128) * U256::from(10u128).pow(U256::from(35));
+
+        let eval = evaluate_morpho_position(
+            &meta,
+            address!("3333333333333333333333333333333333333333"),
+            1_020_000_000_000_000_000u128,
+            1_000_000_000_000_000_000u128,
+            1_020_000_000_000_000_000u128,
+            1_020_000_000_000_000_000u128,
+            oracle_px,
+            0.50,
+            10.0,
+            2.0,
+            40,
+        )
+        .expect("should evaluate");
+
+        assert_eq!(eval.view.oracle_status, "ORACLE_MISMATCH");
+        assert!(!eval.view.is_live_opportunity);
+        assert!(eval.live_opportunity.is_none());
+    }
+
+    #[test]
+    fn suppresses_threshold_flicker_while_position_stays_underwater() {
+        let mut state = MorphoState {
+            markets: HashMap::new(),
+            positions: Vec::new(),
+            latest_block_number: 0,
+            latest_base_fee_wei: 10_000_000,
+            native_price_usd: 2500.0,
+            last_block_received_at: Instant::now(),
+            hot_count: 0,
+            liquidatable_now: 0,
+            lowest_hf: None,
+            chain_24h_liquidations: 0,
+            recent_chain_liquidations: Vec::new(),
+            top_risky_positions: Vec::new(),
+            active_opps: HashMap::new(),
+            ignored_zombies: HashSet::new(),
+            stats: MorphoStats::default(),
+            recent_history: Vec::new(),
+        };
+
+        let opp = SimulatedMorphoLiquidation {
+            market_id: FixedBytes::from([0x44; 32]),
+            morpho_address: address!("BBBBBbbBBb9cC5e90e3b3Af64bdAF62C37EEFFCb"),
+            pair_symbol: "srRoyUSDC/USDC".to_string(),
+            borrower: address!("6666666666666666666666666666666666666666"),
+            health_factor: 0.9998,
+            lltv_pct: 91.5,
+            lif_bonus_pct: 2.62,
+            seized_coll_raw: U256::from(110_000_000u64),
+            loan_decimals: 6,
+            loan_price_usd: 1.0,
+            repaid_usd: 109.5,
+            seized_spot_usd: 112.3,
+            gross_profit_usd: 2.84,
+            slippage_cost_usd: 0.40,
+            gas_cost_usd: 0.43,
+            net_profit_usd: 2.01,
+        };
+        let key = format!("{}|{}", opp.market_id, opp.borrower);
+        let uw = HashSet::from([key.clone()]);
+        let empty_uw = HashSet::new();
+
+        // Detected on block 100
+        assert!(!state.reconcile_opportunities(100, 5, vec![opp.clone()], &uw));
+        assert_eq!(state.active_opps.len(), 1);
+
+        // Net profit flickers slightly below min_profit_usd on blocks 101..=103, but still underwater
+        for blk in 101..=103 {
+            assert!(!state.reconcile_opportunities(blk, 5, Vec::new(), &uw));
+            assert_eq!(state.active_opps.len(), 1);
+            assert_eq!(state.stats.total_opportunities, 0);
+            assert!(state.recent_history.is_empty());
+        }
+
+        // Re-enters detected with higher peak on block 104 (5 blocks <= max_zombie_blocks 5) -> same opp
+        let mut opp_peak = opp.clone();
+        opp_peak.net_profit_usd = 2.15;
+        assert!(!state.reconcile_opportunities(104, 5, vec![opp_peak], &uw));
+        assert_eq!(state.active_opps.len(), 1);
+        assert!((state.active_opps[&key].record.peak_net_profit_usd - 2.15).abs() < 1e-9);
+        assert_eq!(state.stats.total_opportunities, 0);
+
+        // Past max_zombie_blocks (5) on block 105 (6 blocks) while underwater -> evicted as zombie
+        assert!(!state.reconcile_opportunities(105, 5, Vec::new(), &uw));
+        assert!(state.active_opps.is_empty());
+        assert!(state.ignored_zombies.contains(&key));
+        assert_eq!(state.stats.total_opportunities, 0);
+
+        // Still ignored while underwater on block 106; cleared on block 107 when no longer underwater
+        assert!(!state.reconcile_opportunities(106, 5, Vec::new(), &uw));
+        assert!(state.ignored_zombies.contains(&key));
+        assert!(!state.reconcile_opportunities(107, 5, Vec::new(), &empty_uw));
+        assert!(!state.ignored_zombies.contains(&key));
     }
 
     #[test]
@@ -1120,8 +1266,9 @@ mod tests {
         let key = format!("{}|{}", zombie_opp.market_id, zombie_opp.borrower);
 
         // Seen blocks 100..=106 with max_zombie_blocks = 5 -> evicted once > 5 blocks
+        let empty_uw = HashSet::new();
         for blk in 100..=106 {
-            assert!(!state.reconcile_opportunities(blk, 5, vec![zombie_opp.clone()]));
+            assert!(!state.reconcile_opportunities(blk, 5, vec![zombie_opp.clone()], &empty_uw));
         }
         assert!(state.active_opps.is_empty());
         assert!(state.ignored_zombies.contains(&key));
@@ -1129,12 +1276,12 @@ mod tests {
         assert!(state.recent_history.is_empty());
 
         // Still ignored on block 107 while continuously present
-        assert!(!state.reconcile_opportunities(107, 5, vec![zombie_opp]));
+        assert!(!state.reconcile_opportunities(107, 5, vec![zombie_opp], &empty_uw));
         assert!(state.active_opps.is_empty());
         assert!(state.ignored_zombies.contains(&key));
 
         // Cleared once absent on block 108
-        assert!(!state.reconcile_opportunities(108, 5, Vec::new()));
+        assert!(!state.reconcile_opportunities(108, 5, Vec::new(), &empty_uw));
         assert!(!state.ignored_zombies.contains(&key));
     }
 }
