@@ -536,6 +536,36 @@ docker compose --profile morpho up -d --build</div>
           </div>
         </div>
 
+        <div class="section" id="morphoExecSection">
+          <div class="section-header">
+            <h2 class="section-title">Phase 2 本番フラッシュ執行 &amp; 利益→ガス代自動補充ステータス</h2>
+            <span id="morphoExecModeBadge" class="pill pill-unknown">DRY_RUN</span>
+          </div>
+          <div class="grid-4" style="margin-bottom: 10px;">
+            <div class="tier-box">
+              <div class="tier-name">執行ウォレット ガス残高</div>
+              <div class="tier-count mono" id="morphoExecBalance">-</div>
+              <div class="card-sub" id="morphoExecRefillSub">自動ガス補充: -</div>
+            </div>
+            <div class="tier-box">
+              <div class="tier-name">本番コントラクト eth_call 検証</div>
+              <div class="tier-count text-cyan" id="morphoExecSims">0 / 0</div>
+              <div class="card-sub">合格 / 失敗（ガス消費 $0）</div>
+            </div>
+            <div class="tier-box">
+              <div class="tier-name" style="color:#6ee7b7;">実清算 成功 / リバート</div>
+              <div class="tier-count text-green" id="morphoExecLiveTxs">0 / 0</div>
+              <div class="card-sub" id="morphoExecRealized">実獲得純利益: $0.00</div>
+            </div>
+            <div class="tier-box">
+              <div class="tier-name">本日消費ガス / 上限（安全装置）</div>
+              <div class="tier-count" id="morphoExecDailyGas">$0.00 / $5.00</div>
+              <div class="card-sub" id="morphoExecBreakerSub">サーキットブレーカー: 正常</div>
+            </div>
+          </div>
+          <div class="card-sub mono" id="morphoExecDetailLine">Phase 1 ドライラン中（EXECUTION_MODE=dry_run）</div>
+        </div>
+
         <div class="section">
           <div class="section-header">
             <h2 class="section-title">危険ポジション一覧（オンチェーン実測 HF 低い上位 25 件）</h2>
@@ -1695,6 +1725,71 @@ docker compose --profile base --profile arb up -d --build</div>
         total > 0 ? `最大: ${fmtDurationMs(stats.max_duration_ms)}` : "最大: -";
       document.getElementById("morphoStatProfit").textContent =
         fmtUsd(Number(stats.cumulative_peak_profit_usd || 0), 2);
+
+      // Phase 2 Execution & Auto Gas Refill panel
+      const exec = data.execution || {};
+      const execMode = String(exec.mode || "DRY_RUN");
+      const modeBadge = document.getElementById("morphoExecModeBadge");
+      if (modeBadge) {
+        modeBadge.textContent = execMode;
+        modeBadge.className = execMode === "LIVE"
+          ? "badge badge-live"
+          : execMode === "CIRCUIT_BREAKER"
+            ? "pill pill-rejected"
+            : execMode === "SIMULATE_CONTRACT"
+              ? "pill pill-profit"
+              : "pill pill-unknown";
+      }
+      const balEl = document.getElementById("morphoExecBalance");
+      if (balEl) {
+        balEl.textContent = exec.executor_native_balance != null
+          ? `${Number(exec.executor_native_balance).toFixed(5)} ${nativeSym}`
+          : "-";
+      }
+      const refillEl = document.getElementById("morphoExecRefillSub");
+      if (refillEl) {
+        refillEl.textContent = exec.auto_gas_refill_enabled
+          ? `利益→ガス自動補充: ON (実行 ${Number(exec.gas_refills_succeeded || 0)}回)`
+          : "利益→ガス自動補充: OFF";
+      }
+      const simsEl = document.getElementById("morphoExecSims");
+      if (simsEl) {
+        simsEl.textContent = `${Number(exec.simulations_passed || 0)} / ${Number(exec.simulations_failed || 0)}`;
+      }
+      const liveTxEl = document.getElementById("morphoExecLiveTxs");
+      if (liveTxEl) {
+        liveTxEl.textContent = `${Number(exec.live_txs_succeeded || 0)} / ${Number(exec.live_txs_reverted || 0)}`;
+      }
+      const realizedEl = document.getElementById("morphoExecRealized");
+      if (realizedEl) {
+        realizedEl.textContent = `実獲得純利益: ${fmtUsd(Number(exec.realized_profit_usd || 0), 3)}`;
+      }
+      const dailyGasEl = document.getElementById("morphoExecDailyGas");
+      if (dailyGasEl) {
+        dailyGasEl.textContent = `${fmtUsd(Number(exec.daily_gas_spent_usd || 0), 3)} / ${fmtUsd(Number(exec.max_daily_gas_spend_usd || 5), 2)}`;
+      }
+      const breakerEl = document.getElementById("morphoExecBreakerSub");
+      if (breakerEl) {
+        breakerEl.textContent = exec.circuit_breaker_tripped
+          ? `自動停止中: ${exec.circuit_breaker_reason || "安全上限到達"}`
+          : `サーキットブレーカー: 正常 (連続リバート ${Number(exec.consecutive_reverts || 0)})`;
+      }
+      const detailEl = document.getElementById("morphoExecDetailLine");
+      if (detailEl) {
+        const parts = [];
+        if (exec.liquidator_contract) {
+          parts.push(`契約: ${poolLink(explorer, exec.liquidator_contract, shortAddr(exec.liquidator_contract))}`);
+        }
+        if (exec.last_tx_hash) {
+          parts.push(`最新TX: <a href="${escapeHtml(explorer)}/tx/${escapeHtml(exec.last_tx_hash)}" target="_blank" rel="noopener noreferrer">${escapeHtml(shortAddr(exec.last_tx_hash))} ↗</a>`);
+        }
+        if (exec.last_status_message) {
+          parts.push(escapeHtml(exec.last_status_message));
+        } else if (execMode === "DRY_RUN") {
+          parts.push("Phase 1 ドライラン中（コントラクト配備後に EXECUTION_MODE=simulate_contract → live へ段階移行可能）");
+        }
+        detailEl.innerHTML = parts.join(" &nbsp;|&nbsp; ");
+      }
 
       // Top Risky Positions table
       const risky = Array.isArray(data.top_risky_positions) ? data.top_risky_positions : [];

@@ -1,8 +1,10 @@
 mod config;
 mod contracts;
 mod dashboard;
+mod executor;
 mod graphql;
 mod scanner;
+mod swap;
 
 use std::{
     sync::Arc,
@@ -25,6 +27,7 @@ use tracing_subscriber::{fmt, EnvFilter};
 use crate::{
     config::{redact_url, LogFormat, MorphoBotConfig},
     dashboard::spawn_morpho_dashboard_server,
+    executor::{ExecutionTelemetry, MorphoExecutor},
     graphql::{build_graphql_client, fetch_morpho_graphql},
     scanner::{scan_morpho_positions_onchain, MorphoDashboardSnapshot, MorphoState},
 };
@@ -47,8 +50,10 @@ async fn main() -> Result<()> {
         scan_interval_ms = config.scan_interval_ms,
         min_debt_usd = config.min_debt_usd,
         min_profit_usd = config.min_profit_usd,
+        execution_mode = config.execution_mode.label(),
+        liquidator_contract = ?config.liquidator_contract,
         dashboard_bind = %config.dashboard_bind,
-        "Starting Morpho Blue Liquidation Detector Bot (PHASE 1: DRY-RUN ONLY, NO TX SENDING)"
+        "Starting Morpho Blue Liquidation Bot"
     );
 
     let started_at = Instant::now();
@@ -130,6 +135,7 @@ async fn run_session(
     };
 
     let gql_client = build_graphql_client()?;
+    let mut executor = MorphoExecutor::initialize(config)?;
     let mut state = MorphoState::new(config);
     if let Err(err) = state.load_history(&config.history_path) {
         warn!(error = %err, "Failed to load Morpho history; starting with clean stats");
@@ -146,6 +152,7 @@ async fn run_session(
         positions = state.positions.len(),
         chain_24h_liquidations = state.chain_24h_liquidations,
         mode = if block_stream.is_some() { "WSS+HTTP" } else { "HTTP-Polling" },
+        execution_mode = config.execution_mode.label(),
         "Initial Morpho GraphQL seeding completed"
     );
 
@@ -159,9 +166,17 @@ async fn run_session(
             state.latest_base_fee_wei = u128::from(base_fee);
         }
         state.last_block_received_at = Instant::now();
-        let _ = run_one_scan(http_pool.current(), config, &mut state).await;
+        executor
+            .refresh_executor_balance(
+                http_pool.current(),
+                config,
+                state.latest_base_fee_wei,
+                state.native_price_usd,
+            )
+            .await;
+        let _ = run_one_scan(http_pool.current(), config, &mut state, &mut executor).await;
     }
-    publish_dashboard(&state, config, started_at, dash_tx, None);
+    publish_dashboard(&state, &executor.telemetry, config, started_at, dash_tx, None);
 
     let scan_debounce = Duration::from_millis(config.scan_interval_ms);
     let mut last_scan_at = Instant::now();
@@ -215,7 +230,7 @@ async fn run_session(
 
                         if last_scan_at.elapsed() >= scan_debounce {
                             last_scan_at = Instant::now();
-                            if run_one_scan(http_pool.current(), config, &mut state).await {
+                            if run_one_scan(http_pool.current(), config, &mut state, &mut executor).await {
                                 consecutive_rpc_errors = 0;
                             } else {
                                 consecutive_rpc_errors += 1;
@@ -224,7 +239,7 @@ async fn run_session(
                                     consecutive_rpc_errors = 0;
                                 }
                             }
-                            publish_dashboard(&state, config, started_at, dash_tx, None);
+                            publish_dashboard(&state, &executor.telemetry, config, started_at, dash_tx, None);
                         }
                     }
                     None => {
@@ -245,7 +260,7 @@ async fn run_session(
                             }
                             state.last_block_received_at = Instant::now();
                             last_scan_at = Instant::now();
-                            if run_one_scan(http_pool.current(), config, &mut state).await {
+                            if run_one_scan(http_pool.current(), config, &mut state, &mut executor).await {
                                 consecutive_rpc_errors = 0;
                             } else {
                                 consecutive_rpc_errors += 1;
@@ -254,7 +269,7 @@ async fn run_session(
                                     consecutive_rpc_errors = 0;
                                 }
                             }
-                            publish_dashboard(&state, config, started_at, dash_tx, None);
+                            publish_dashboard(&state, &executor.telemetry, config, started_at, dash_tx, None);
                         } else {
                             consecutive_rpc_errors = 0;
                         }
@@ -275,7 +290,7 @@ async fn run_session(
                 match fetch_morpho_graphql(&gql_client, config).await {
                     Ok(refresh) => {
                         state.apply_graphql_refresh(refresh);
-                        publish_dashboard(&state, config, started_at, dash_tx, None);
+                        publish_dashboard(&state, &executor.telemetry, config, started_at, dash_tx, None);
                     }
                     Err(err) => {
                         warn!(error = %err, "Periodic Morpho GraphQL refresh failed (keeping previous positions)");
@@ -286,16 +301,24 @@ async fn run_session(
             _ = ui_ticker.tick() => {
                 let stale_secs = state.last_block_received_at.elapsed().as_secs();
                 if stale_secs > config.stale_block_timeout_secs {
-                    publish_dashboard(&state, config, started_at, dash_tx, None);
+                    publish_dashboard(&state, &executor.telemetry, config, started_at, dash_tx, None);
                     bail!(
                         "No new block received for {stale_secs}s (timeout: {}s); reconnecting",
                         config.stale_block_timeout_secs
                     );
                 }
-                publish_dashboard(&state, config, started_at, dash_tx, None);
+                publish_dashboard(&state, &executor.telemetry, config, started_at, dash_tx, None);
             }
 
             _ = heartbeat_ticker.tick() => {
+                executor
+                    .refresh_executor_balance(
+                        http_pool.current(),
+                        config,
+                        state.latest_base_fee_wei,
+                        state.native_price_usd,
+                    )
+                    .await;
                 let lowest = state
                     .lowest_hf
                     .map(|hf| format!("{hf:.4}"))
@@ -312,6 +335,8 @@ async fn run_session(
                     total_opps = state.stats.total_opportunities,
                     multi_block_opps = state.stats.multi_block_opportunities,
                     cum_peak_profit_usd = format!("{:.2}", state.stats.cumulative_peak_profit_usd),
+                    exec_mode = %executor.telemetry.mode,
+                    realized_profit_usd = format!("{:.2}", executor.telemetry.realized_profit_usd),
                     "Morpho liquidation heartbeat"
                 );
             }
@@ -323,6 +348,7 @@ async fn run_one_scan(
     provider: &DynProvider,
     config: &MorphoBotConfig,
     state: &mut MorphoState,
+    executor: &mut MorphoExecutor,
 ) -> bool {
     match scan_morpho_positions_onchain(
         provider,
@@ -338,6 +364,17 @@ async fn run_one_scan(
             state.hot_count = summary.hot_count;
             state.liquidatable_now = summary.liquidatable_now;
             state.lowest_hf = summary.lowest_hf;
+            if executor.is_enabled() && !summary.live_opportunities.is_empty() {
+                executor
+                    .process_opportunities(
+                        provider,
+                        config,
+                        &summary.live_opportunities,
+                        state.latest_base_fee_wei,
+                        state.native_price_usd,
+                    )
+                    .await;
+            }
             let closed_any = state.reconcile_opportunities(
                 state.latest_block_number,
                 config.max_zombie_blocks,
@@ -419,12 +456,13 @@ impl HttpProviderPool {
 
 fn publish_dashboard(
     state: &MorphoState,
+    execution: &ExecutionTelemetry,
     config: &MorphoBotConfig,
     started_at: Instant,
     dash_tx: &watch::Sender<Arc<MorphoDashboardSnapshot>>,
     status_override: Option<(&str, &str)>,
 ) {
-    let snap = state.build_dashboard_snapshot(config, started_at, status_override);
+    let snap = state.build_dashboard_snapshot(config, execution, started_at, status_override);
     let _ = dash_tx.send(Arc::new(snap));
 }
 

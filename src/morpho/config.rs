@@ -172,6 +172,100 @@ impl MorphoChainPreset {
             _ => up == "ETH" || up == "WETH",
         }
     }
+
+    pub fn kyberswap_slug(self) -> Option<&'static str> {
+        match self {
+            Self::Base => Some("base"),
+            Self::HyperEVM => Some("hyperevm"),
+            Self::Arbitrum => Some("arbitrum"),
+            Self::Polygon => Some("polygon"),
+            Self::Monad => Some("monad"),
+            Self::Optimism => Some("optimism"),
+            Self::Ethereum => Some("ethereum"),
+            Self::WorldChain | Self::Katana => None,
+        }
+    }
+
+    pub fn default_allowed_routers(self) -> &'static [Address] {
+        const KYBER: Address = address!("6131B5fae19EA4f9D964eAc0408E4408b66337b5");
+        const LIFI: Address = address!("1231DEB6f5749EF6cE6943a275A1D3E7486F4EaE");
+        const SUSHI_KATANA: Address = address!("ac4c6e212a361c968f1725b4d055b47e63f80b75");
+        const UNIV3_WORLD: Address = address!("091AD9e2e6e5eD44c1c66dB50e49A601F9f36cF6");
+
+        match self {
+            Self::Katana => &[SUSHI_KATANA, LIFI],
+            Self::WorldChain => &[LIFI, UNIV3_WORLD],
+            _ => &[KYBER, LIFI],
+        }
+    }
+
+    pub fn wrapped_native_address(self) -> Option<Address> {
+        match self {
+            Self::Ethereum => Some(address!("C02aaA39b223FE8D0A0e5C4F27eAD9083C756Cc2")),
+            Self::Base | Self::Optimism | Self::WorldChain => {
+                Some(address!("4200000000000000000000000000000000000006"))
+            }
+            Self::Arbitrum => Some(address!("82aF49447D8a07e3bd95BD0d56f35241523fBab1")),
+            Self::Polygon => Some(address!("0d500B1d8E8eF31E21C99d1Db9A6444d3ADf1270")),
+            Self::HyperEVM => Some(address!("5555555555555555555555555555555555555555")),
+            Self::Monad => Some(address!("3bd359C1119dA7Da1D913D1C4D2B7c461115433A")),
+            Self::Katana => None,
+        }
+    }
+
+    pub fn default_execution_rpc(self) -> Option<&'static str> {
+        match self {
+            // Mandatory MEV / zero-revert-gas protection on Ethereum Mainnet
+            Self::Ethereum => Some("https://rpc.flashbots.net/fast"),
+            _ => None,
+        }
+    }
+
+    pub fn default_max_gas_price_gwei(self) -> f64 {
+        match self {
+            Self::Ethereum => 80.0,
+            Self::Polygon => 300.0,
+            _ => 20.0,
+        }
+    }
+
+    pub fn default_gas_refill_trigger_native(self) -> f64 {
+        match self {
+            Self::Ethereum => 0.015,
+            Self::HyperEVM => 0.5,
+            Self::Monad => 1.5,
+            Self::Polygon => 5.0,
+            _ => 0.005,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ExecutionMode {
+    DryRun,
+    SimulateContract,
+    Live,
+}
+
+impl ExecutionMode {
+    pub fn from_env_str(value: &str) -> Result<Self> {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "" | "dry_run" | "dryrun" | "dry-run" => Ok(Self::DryRun),
+            "simulate_contract" | "simulate" | "sim" => Ok(Self::SimulateContract),
+            "live" | "prod" | "production" => Ok(Self::Live),
+            other => bail!(
+                "Unsupported EXECUTION_MODE '{other}'. Expected 'dry_run', 'simulate_contract', or 'live'"
+            ),
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::DryRun => "DRY_RUN",
+            Self::SimulateContract => "SIMULATE_CONTRACT",
+            Self::Live => "LIVE",
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -190,7 +284,7 @@ impl LogFormat {
     }
 }
 
-/// Phase 1 Dry-Run Morpho Blue Liquidation Detector configuration (read-only, NO private keys).
+/// Morpho Blue Liquidation Detector & Staged Flash-Execution configuration.
 #[derive(Debug, Clone)]
 pub struct MorphoBotConfig {
     pub chain: MorphoChainPreset,
@@ -214,6 +308,20 @@ pub struct MorphoBotConfig {
     pub history_path: PathBuf,
     pub dashboard_bind: String,
     pub log_format: LogFormat,
+    // Phase 2 staged execution & safety parameters
+    pub execution_mode: ExecutionMode,
+    pub liquidator_contract: Option<Address>,
+    pub executor_private_key: Option<String>,
+    pub executor_address_override: Option<Address>,
+    pub execution_rpc_url: Option<String>,
+    pub allowed_routers: Vec<Address>,
+    pub min_live_profit_usd: f64,
+    pub max_gas_price_gwei: f64,
+    pub max_daily_gas_spend_usd: f64,
+    pub max_consecutive_reverts: u32,
+    pub liq_cooldown_secs: u64,
+    pub auto_gas_refill_enabled: bool,
+    pub auto_gas_refill_trigger_native: f64,
 }
 
 impl MorphoBotConfig {
@@ -283,6 +391,66 @@ impl MorphoBotConfig {
         let dashboard_bind = env_or_default("DASHBOARD_BIND", "0.0.0.0:18080");
         let log_format = LogFormat::from_env_str(&env_or_default("LOG_FORMAT", "pretty"))?;
 
+        let execution_mode =
+            ExecutionMode::from_env_str(&env_or_default("EXECUTION_MODE", "dry_run"))?;
+        let liquidator_contract = parse_optional_address("LIQUIDATOR_CONTRACT_ADDRESS")?;
+        let executor_private_key = env::var("EXECUTOR_PRIVATE_KEY")
+            .ok()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty() && !s.contains("YOUR_"));
+        let executor_address_override = parse_optional_address("EXECUTOR_ADDRESS")?;
+        let execution_rpc_url = env::var("EXECUTION_RPC_URL")
+            .ok()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .or_else(|| chain.default_execution_rpc().map(|s| s.to_string()));
+        if let Some(ref exec_rpc) = execution_rpc_url {
+            if !(exec_rpc.starts_with("https://") || exec_rpc.starts_with("http://")) {
+                bail!("EXECUTION_RPC_URL must start with https:// or http://");
+            }
+        }
+
+        let allowed_routers_raw = env_or_default("ALLOWED_ROUTERS", "");
+        let allowed_routers: Vec<Address> = if allowed_routers_raw.is_empty() {
+            chain.default_allowed_routers().to_vec()
+        } else {
+            let mut out = Vec::new();
+            for item in allowed_routers_raw.split(',') {
+                let t = item.trim();
+                if t.is_empty() {
+                    continue;
+                }
+                let addr: Address = t
+                    .parse()
+                    .map_err(|e| anyhow::anyhow!("Invalid address '{t}' in ALLOWED_ROUTERS: {e}"))?;
+                out.push(addr);
+            }
+            out
+        };
+
+        let min_live_profit_usd =
+            parse_env("MIN_LIVE_PROFIT_USD", min_profit_usd.max(0.50))?.max(0.01);
+        let max_gas_price_gwei =
+            parse_env("MAX_GAS_PRICE_GWEI", chain.default_max_gas_price_gwei())?.max(0.01);
+        let max_daily_gas_spend_usd = parse_env("MAX_DAILY_GAS_SPEND_USD", 5.0f64)?.max(0.10);
+        let max_consecutive_reverts = parse_env("MAX_CONSECUTIVE_REVERTS", 3u32)?.max(1);
+        let liq_cooldown_secs = parse_env("LIQ_COOLDOWN_SECS", 30u64)?;
+        let auto_gas_refill_enabled = parse_env("AUTO_GAS_REFILL_ENABLED", true)?;
+        let auto_gas_refill_trigger_native = parse_env(
+            "AUTO_GAS_REFILL_TRIGGER_NATIVE",
+            chain.default_gas_refill_trigger_native(),
+        )?;
+
+        if execution_mode != ExecutionMode::DryRun && liquidator_contract.is_none() {
+            bail!(
+                "LIQUIDATOR_CONTRACT_ADDRESS is required when EXECUTION_MODE={}",
+                execution_mode.label()
+            );
+        }
+        if execution_mode == ExecutionMode::Live && executor_private_key.is_none() {
+            bail!("EXECUTOR_PRIVATE_KEY is required when EXECUTION_MODE=live");
+        }
+
         if seed_hf_min <= 0.0 || seed_hf_max <= seed_hf_min {
             bail!("Invalid MORPHO_SEED_HF_MIN/MAX range ({seed_hf_min}..{seed_hf_max})");
         }
@@ -309,6 +477,19 @@ impl MorphoBotConfig {
             history_path,
             dashboard_bind,
             log_format,
+            execution_mode,
+            liquidator_contract,
+            executor_private_key,
+            executor_address_override,
+            execution_rpc_url,
+            allowed_routers,
+            min_live_profit_usd,
+            max_gas_price_gwei,
+            max_daily_gas_spend_usd,
+            max_consecutive_reverts,
+            liq_cooldown_secs,
+            auto_gas_refill_enabled,
+            auto_gas_refill_trigger_native,
         })
     }
 
@@ -318,6 +499,22 @@ impl MorphoBotConfig {
 
     pub fn redacted_http_urls(&self) -> Vec<String> {
         self.rpc_http_urls.iter().map(|u| redact_url(u)).collect()
+    }
+}
+
+fn parse_optional_address(key: &str) -> Result<Option<Address>> {
+    match env::var(key) {
+        Ok(raw) => {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() || trimmed.contains("YOUR_") {
+                return Ok(None);
+            }
+            let addr: Address = trimmed
+                .parse()
+                .map_err(|e| anyhow::anyhow!("Invalid address for {key} ('{trimmed}'): {e}"))?;
+            Ok(Some(addr))
+        }
+        Err(_) => Ok(None),
     }
 }
 

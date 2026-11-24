@@ -1,7 +1,13 @@
 # Secrets & local environment overrides (NEVER commit .env or .env.<chain>)
 .env
 .env.*
+contracts/.env.deploy
 !.env*.example
+!contracts/.env.deploy.example
+
+# Smart contract build dependencies & artifacts
+/contracts/node_modules/
+/contracts/artifacts/
 
 # Rust build artifacts
 /target/

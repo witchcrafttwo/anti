@@ -1,0 +1,804 @@
+use std::{
+    collections::{HashMap, HashSet},
+    str::FromStr,
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
+};
+
+use alloy::{
+    network::EthereumWallet,
+    primitives::{Address, Bytes, FixedBytes, U256},
+    providers::{DynProvider, Provider, ProviderBuilder},
+    rpc::types::TransactionRequest,
+    signers::local::PrivateKeySigner,
+    sol_types::SolCall,
+};
+use anyhow::{anyhow, Context, Result};
+use reqwest::Client;
+use serde::{Deserialize, Serialize};
+use tracing::{error, info, warn};
+
+use crate::{
+    config::{redact_url, ExecutionMode, MorphoBotConfig},
+    contracts::{IMorpho, IMorphoFlashLiquidator, MarketParams, IERC20},
+    graphql::u256_to_f64,
+    scanner::SimulatedMorphoLiquidation,
+    swap::{build_swap_http_client, fetch_swap_quote},
+};
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ExecutionTelemetry {
+    pub mode: String,
+    pub liquidator_contract: Option<String>,
+    pub executor_address: Option<String>,
+    pub executor_native_balance: Option<f64>,
+    pub execution_rpc: Option<String>,
+    pub auto_gas_refill_enabled: bool,
+    pub simulations_passed: u64,
+    pub simulations_failed: u64,
+    pub live_txs_sent: u64,
+    pub live_txs_succeeded: u64,
+    pub live_txs_reverted: u64,
+    pub gas_refills_succeeded: u64,
+    pub realized_profit_usd: f64,
+    pub daily_gas_spent_usd: f64,
+    pub max_daily_gas_spend_usd: f64,
+    pub consecutive_reverts: u32,
+    pub circuit_breaker_tripped: bool,
+    pub circuit_breaker_reason: Option<String>,
+    pub last_tx_hash: Option<String>,
+    pub last_status_message: Option<String>,
+}
+
+impl ExecutionTelemetry {
+    pub fn from_config(config: &MorphoBotConfig, executor_address: Option<Address>) -> Self {
+        Self {
+            mode: config.execution_mode.label().to_string(),
+            liquidator_contract: config.liquidator_contract.map(|a| format!("{a:#x}")),
+            executor_address: executor_address.map(|a| format!("{a:#x}")),
+            executor_native_balance: None,
+            execution_rpc: config.execution_rpc_url.as_deref().map(redact_url),
+            auto_gas_refill_enabled: config.auto_gas_refill_enabled,
+            simulations_passed: 0,
+            simulations_failed: 0,
+            live_txs_sent: 0,
+            live_txs_succeeded: 0,
+            live_txs_reverted: 0,
+            gas_refills_succeeded: 0,
+            realized_profit_usd: 0.0,
+            daily_gas_spent_usd: 0.0,
+            max_daily_gas_spend_usd: config.max_daily_gas_spend_usd,
+            consecutive_reverts: 0,
+            circuit_breaker_tripped: false,
+            circuit_breaker_reason: None,
+            last_tx_hash: None,
+            last_status_message: None,
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct CircuitBreaker {
+    max_daily_gas_spend_usd: f64,
+    max_consecutive_reverts: u32,
+    cooldown_secs: u64,
+    utc_day: u64,
+    pub daily_gas_spent_usd: f64,
+    pub consecutive_reverts: u32,
+    pub tripped_reason: Option<String>,
+    cooldowns: HashMap<String, Instant>,
+}
+
+impl CircuitBreaker {
+    pub fn new(max_daily_gas_spend_usd: f64, max_consecutive_reverts: u32, cooldown_secs: u64) -> Self {
+        Self {
+            max_daily_gas_spend_usd,
+            max_consecutive_reverts,
+            cooldown_secs,
+            utc_day: current_utc_day(),
+            daily_gas_spent_usd: 0.0,
+            consecutive_reverts: 0,
+            tripped_reason: None,
+            cooldowns: HashMap::new(),
+        }
+    }
+
+    pub fn maybe_rollover_day(&mut self) {
+        let today = current_utc_day();
+        if today != self.utc_day {
+            self.utc_day = today;
+            self.daily_gas_spent_usd = 0.0;
+            // Clear daily-cap trip automatically on a new UTC day (keep revert trip manual)
+            if self
+                .tripped_reason
+                .as_deref()
+                .is_some_and(|r| r.contains("daily gas"))
+            {
+                self.tripped_reason = None;
+            }
+        }
+    }
+
+    pub fn check_can_attempt(&mut self, key: &str) -> Result<(), String> {
+        self.maybe_rollover_day();
+        if let Some(ref reason) = self.tripped_reason {
+            return Err(format!("Circuit breaker active: {reason}"));
+        }
+        if self.daily_gas_spent_usd >= self.max_daily_gas_spend_usd {
+            let reason = format!(
+                "daily gas limit reached (${:.2} / ${:.2})",
+                self.daily_gas_spent_usd, self.max_daily_gas_spend_usd
+            );
+            self.tripped_reason = Some(reason.clone());
+            return Err(reason);
+        }
+        if let Some(last) = self.cooldowns.get(key) {
+            if last.elapsed() < Duration::from_secs(self.cooldown_secs) {
+                return Err("position in cooldown".to_string());
+            }
+        }
+        Ok(())
+    }
+
+    pub fn mark_attempt(&mut self, key: &str) {
+        self.cooldowns.insert(key.to_string(), Instant::now());
+        if self.cooldowns.len() > 512 {
+            let cutoff = Duration::from_secs(self.cooldown_secs.saturating_mul(2).max(60));
+            self.cooldowns.retain(|_, ts| ts.elapsed() < cutoff);
+        }
+    }
+
+    pub fn record_tx_outcome(&mut self, succeeded: bool, gas_spent_usd: f64) {
+        self.maybe_rollover_day();
+        self.daily_gas_spent_usd += gas_spent_usd.max(0.0);
+        if succeeded {
+            self.consecutive_reverts = 0;
+        } else {
+            self.consecutive_reverts += 1;
+            if self.consecutive_reverts >= self.max_consecutive_reverts {
+                self.tripped_reason = Some(format!(
+                    "{} consecutive reverts reached (auto-paused for gas protection)",
+                    self.consecutive_reverts
+                ));
+            }
+        }
+        if self.daily_gas_spent_usd >= self.max_daily_gas_spend_usd && self.tripped_reason.is_none()
+        {
+            self.tripped_reason = Some(format!(
+                "daily gas limit reached (${:.2} / ${:.2})",
+                self.daily_gas_spent_usd, self.max_daily_gas_spend_usd
+            ));
+        }
+    }
+}
+
+pub struct MorphoExecutor {
+    mode: ExecutionMode,
+    liquidator_contract: Option<Address>,
+    executor_address: Option<Address>,
+    wallet_provider: Option<DynProvider>,
+    swap_client: Client,
+    market_params_cache: HashMap<FixedBytes<32>, MarketParams>,
+    tracked_loan_tokens: HashSet<Address>,
+    breaker: CircuitBreaker,
+    pub telemetry: ExecutionTelemetry,
+    last_gas_refill_check: Instant,
+}
+
+impl MorphoExecutor {
+    pub fn initialize(config: &MorphoBotConfig) -> Result<Self> {
+        let swap_client = build_swap_http_client()?;
+        let mut executor_address = config.executor_address_override;
+        let mut wallet_provider: Option<DynProvider> = None;
+
+        if let Some(ref raw_key) = config.executor_private_key {
+            let signer = PrivateKeySigner::from_str(raw_key)
+                .context("Invalid EXECUTOR_PRIVATE_KEY format (expected 64-hex private key)")?;
+            executor_address = Some(signer.address());
+
+            if config.execution_mode == ExecutionMode::Live {
+                let exec_url_str = config
+                    .execution_rpc_url
+                    .as_deref()
+                    .or_else(|| config.rpc_http_urls.first().map(|s| s.as_str()))
+                    .ok_or_else(|| anyhow!("No HTTP RPC available for live transaction signing"))?;
+                let parsed_url = exec_url_str
+                    .parse()
+                    .with_context(|| format!("Invalid EXECUTION_RPC_URL: {}", redact_url(exec_url_str)))?;
+                let wallet = EthereumWallet::from(signer);
+                let provider = ProviderBuilder::new().wallet(wallet).connect_http(parsed_url);
+                wallet_provider = Some(provider.erased());
+            }
+        }
+
+        let telemetry = ExecutionTelemetry::from_config(config, executor_address);
+        let breaker = CircuitBreaker::new(
+            config.max_daily_gas_spend_usd,
+            config.max_consecutive_reverts,
+            config.liq_cooldown_secs,
+        );
+
+        if config.execution_mode != ExecutionMode::DryRun {
+            info!(
+                mode = config.execution_mode.label(),
+                chain = config.chain.name(),
+                liquidator = ?config.liquidator_contract,
+                executor = ?executor_address,
+                exec_rpc = ?config.execution_rpc_url.as_deref().map(redact_url),
+                min_live_profit_usd = config.min_live_profit_usd,
+                max_daily_gas_usd = config.max_daily_gas_spend_usd,
+                auto_gas_refill = config.auto_gas_refill_enabled,
+                "Initialized Morpho Phase 2 staged execution engine"
+            );
+        }
+
+        Ok(Self {
+            mode: config.execution_mode,
+            liquidator_contract: config.liquidator_contract,
+            executor_address,
+            wallet_provider,
+            swap_client,
+            market_params_cache: HashMap::new(),
+            tracked_loan_tokens: HashSet::new(),
+            breaker,
+            telemetry,
+            last_gas_refill_check: Instant::now() - Duration::from_secs(120),
+        })
+    }
+
+    pub fn is_enabled(&self) -> bool {
+        self.mode != ExecutionMode::DryRun && self.liquidator_contract.is_some()
+    }
+
+    pub async fn refresh_executor_balance(
+        &mut self,
+        read_provider: &DynProvider,
+        config: &MorphoBotConfig,
+        base_fee_wei: u128,
+        native_price_usd: f64,
+    ) {
+        let Some(exec_addr) = self.executor_address else {
+            return;
+        };
+        match read_provider.get_balance(exec_addr).await {
+            Ok(bal) => {
+                let bal_native = u256_to_f64(bal) / 1e18;
+                self.telemetry.executor_native_balance = Some(bal_native);
+                if self.mode == ExecutionMode::Live
+                    && config.auto_gas_refill_enabled
+                    && bal_native < config.auto_gas_refill_trigger_native
+                    && self.last_gas_refill_check.elapsed() >= Duration::from_secs(60)
+                {
+                    self.last_gas_refill_check = Instant::now();
+                    self.maybe_refill_gas_from_retained_profits(
+                        read_provider,
+                        config,
+                        base_fee_wei,
+                        native_price_usd,
+                    )
+                    .await;
+                }
+            }
+            Err(err) => {
+                warn!(error = %err, "Failed to refresh executor native gas balance");
+            }
+        }
+    }
+
+    /// Evaluates profitable live liquidation candidates through `eth_call` simulation against
+    /// `MorphoFlashLiquidator`, and in `LIVE` mode submits signed EIP-1559 transactions.
+    pub async fn process_opportunities(
+        &mut self,
+        read_provider: &DynProvider,
+        config: &MorphoBotConfig,
+        opportunities: &[SimulatedMorphoLiquidation],
+        base_fee_wei: u128,
+        native_price_usd: f64,
+    ) {
+        if !self.is_enabled() || opportunities.is_empty() {
+            return;
+        }
+        let Some(liquidator_addr) = self.liquidator_contract else {
+            return;
+        };
+
+        // Process highest net-profit opportunities first (cap at 3 per scan cycle)
+        let mut sorted = opportunities.to_vec();
+        sorted.sort_by(|a, b| b.net_profit_usd.total_cmp(&a.net_profit_usd));
+
+        for opp in sorted.into_iter().take(3) {
+            if opp.net_profit_usd < config.min_live_profit_usd {
+                continue;
+            }
+            let key = format!("{}|{}", opp.market_id, opp.borrower);
+            if let Err(reason) = self.breaker.check_can_attempt(&key) {
+                self.sync_breaker_telemetry();
+                if self.breaker.tripped_reason.is_some() {
+                    warn!(reason = %reason, "Execution halted by circuit breaker");
+                    break;
+                }
+                continue;
+            }
+
+            let base_fee_gwei = base_fee_wei as f64 / 1e9;
+            if base_fee_gwei + config.priority_fee_gwei > config.max_gas_price_gwei {
+                self.telemetry.last_status_message = Some(format!(
+                    "ガス上限超過で待機中 ({:.2} > {:.2} Gwei)",
+                    base_fee_gwei + config.priority_fee_gwei,
+                    config.max_gas_price_gwei
+                ));
+                continue;
+            }
+
+            self.breaker.mark_attempt(&key);
+
+            if let Err(err) = self
+                .attempt_one_liquidation(
+                    read_provider,
+                    config,
+                    liquidator_addr,
+                    &opp,
+                    base_fee_wei,
+                    native_price_usd,
+                )
+                .await
+            {
+                warn!(
+                    pair = %opp.pair_symbol,
+                    borrower = %opp.borrower,
+                    error = %err,
+                    "Phase 2 liquidation attempt did not execute"
+                );
+                self.telemetry.last_status_message = Some(format!(
+                    "{} 検証スキップ: {}",
+                    opp.pair_symbol,
+                    truncate_msg(&err.to_string(), 110)
+                ));
+            }
+            self.sync_breaker_telemetry();
+        }
+    }
+
+    async fn attempt_one_liquidation(
+        &mut self,
+        read_provider: &DynProvider,
+        config: &MorphoBotConfig,
+        liquidator_addr: Address,
+        opp: &SimulatedMorphoLiquidation,
+        base_fee_wei: u128,
+        native_price_usd: f64,
+    ) -> Result<()> {
+        let market_params = self
+            .resolve_market_params(read_provider, opp.morpho_address, opp.market_id)
+            .await?;
+        self.tracked_loan_tokens.insert(market_params.loanToken);
+
+        // Apply a tiny 0.15% haircut to seizedAssets so 1-block rounding never exceeds borrower's debt shares
+        let seized_assets = (opp.seized_coll_raw * U256::from(9985u64)) / U256::from(10_000u64);
+        if seized_assets.is_zero() {
+            return Err(anyhow!("Calculated seizedAssets is zero"));
+        }
+
+        let quote = fetch_swap_quote(
+            &self.swap_client,
+            config.chain,
+            market_params.collateralToken,
+            market_params.loanToken,
+            seized_assets,
+            liquidator_addr,
+            config.slippage_bps.max(50),
+            &config.allowed_routers,
+        )
+        .await
+        .context("Failed to fetch DEX swap route")?;
+
+        let min_profit_raw = usd_to_token_raw(
+            config.min_live_profit_usd,
+            opp.loan_price_usd,
+            opp.loan_decimals,
+        );
+
+        let call_data = IMorphoFlashLiquidator::executeLiquidationCall {
+            marketParams: market_params.clone(),
+            borrower: opp.borrower,
+            seizedAssets: seized_assets,
+            repaidShares: U256::ZERO,
+            swapRouter: quote.router,
+            swapCalldata: quote.calldata.clone(),
+            minProfit: min_profit_raw,
+        }
+        .abi_encode();
+
+        let mut sim_tx = TransactionRequest::default()
+            .to(liquidator_addr)
+            .input(Bytes::from(call_data.clone()).into());
+        if let Some(exec_addr) = self.executor_address {
+            sim_tx = sim_tx.from(exec_addr);
+        }
+
+        // Mandatory pre-flight full EVM simulation (`eth_call`, 0 gas cost)
+        let raw_ret = match read_provider.call(sim_tx.clone()).await {
+            Ok(bytes) => bytes,
+            Err(err) => {
+                self.telemetry.simulations_failed += 1;
+                return Err(anyhow!("eth_call pre-flight reverted: {err}"));
+            }
+        };
+
+        let decoded = IMorphoFlashLiquidator::executeLiquidationCall::abi_decode_returns(&raw_ret)
+            .context("Failed to decode executeLiquidation eth_call return tuple")?;
+        let sim_profit_usd =
+            token_raw_to_usd(decoded.profit, opp.loan_price_usd, opp.loan_decimals);
+
+        self.telemetry.simulations_passed += 1;
+        info!(
+            mode = self.mode.label(),
+            pair = %opp.pair_symbol,
+            borrower = %opp.borrower,
+            router = %quote.provider_name,
+            sim_profit_usd = format!("{sim_profit_usd:.4}"),
+            "[PHASE 2 CONTRACT ETH_CALL SIMULATION PASSED]"
+        );
+
+        if self.mode == ExecutionMode::SimulateContract {
+            self.telemetry.last_status_message = Some(format!(
+                "[eth_call 検証合格] {} 予想純利益 ${:.3} (via {})",
+                opp.pair_symbol, sim_profit_usd, quote.provider_name
+            ));
+            return Ok(());
+        }
+
+        // LIVE MODE: estimate gas, verify net profit covers gas, sign & broadcast
+        let Some(ref wallet_provider) = self.wallet_provider else {
+            return Err(anyhow!("Wallet provider not initialized for LIVE mode"));
+        };
+
+        let est_gas = read_provider
+            .estimate_gas(sim_tx.clone())
+            .await
+            .unwrap_or(config.estimated_gas);
+        let gas_limit = ((est_gas as f64) * 1.25).ceil() as u64;
+        let priority_wei = (config.priority_fee_gwei.max(0.001) * 1e9) as u128;
+        let max_cap_wei = (config.max_gas_price_gwei * 1e9) as u128;
+        let max_fee_wei = (base_fee_wei.saturating_mul(2).saturating_add(priority_wei))
+            .min(max_cap_wei)
+            .max(priority_wei);
+
+        let est_gas_usd = ((gas_limit as f64) * (base_fee_wei + priority_wei) as f64 / 1e18)
+            * native_price_usd;
+        if sim_profit_usd <= est_gas_usd + config.min_live_profit_usd {
+            self.telemetry.last_status_message = Some(format!(
+                "{} ガス控除後の純利益不足 (利益 ${:.3} <= ガス ${:.3} + 閾値)",
+                opp.pair_symbol, sim_profit_usd, est_gas_usd
+            ));
+            return Ok(());
+        }
+
+        let live_tx = TransactionRequest::default()
+            .to(liquidator_addr)
+            .input(Bytes::from(call_data).into())
+            .gas_limit(gas_limit)
+            .max_priority_fee_per_gas(priority_wei)
+            .max_fee_per_gas(max_fee_wei);
+
+        self.telemetry.live_txs_sent += 1;
+        let pending = wallet_provider
+            .send_transaction(live_tx)
+            .await
+            .context("Failed to broadcast signed liquidation transaction")?;
+        let tx_hash = *pending.tx_hash();
+        self.telemetry.last_tx_hash = Some(format!("{tx_hash:#x}"));
+
+        info!(
+            tx_hash = %tx_hash,
+            pair = %opp.pair_symbol,
+            borrower = %opp.borrower,
+            sim_profit_usd = format!("{sim_profit_usd:.4}"),
+            gas_limit,
+            "[PHASE 2 LIVE TX BROADCASTED]"
+        );
+
+        match tokio::time::timeout(Duration::from_secs(45), pending.get_receipt()).await {
+            Ok(Ok(receipt)) => {
+                let gas_used = receipt.gas_used;
+                let eff_price = receipt.effective_gas_price;
+                let actual_gas_usd =
+                    ((gas_used as f64) * (eff_price as f64) / 1e18) * native_price_usd;
+
+                if receipt.status() {
+                    self.telemetry.live_txs_succeeded += 1;
+                    let net_realized = (sim_profit_usd - actual_gas_usd).max(0.0);
+                    self.telemetry.realized_profit_usd += net_realized;
+                    self.breaker.record_tx_outcome(true, actual_gas_usd);
+                    self.telemetry.last_status_message = Some(format!(
+                        "[本番清算成功] {} 純利益 +${:.3} (ガス ${:.4})",
+                        opp.pair_symbol, net_realized, actual_gas_usd
+                    ));
+                    info!(
+                        tx_hash = %tx_hash,
+                        pair = %opp.pair_symbol,
+                        gas_used,
+                        actual_gas_usd = format!("{actual_gas_usd:.4}"),
+                        net_realized_usd = format!("{net_realized:.4}"),
+                        "[PHASE 2 LIVE LIQUIDATION SUCCEEDED]"
+                    );
+                } else {
+                    self.telemetry.live_txs_reverted += 1;
+                    self.breaker.record_tx_outcome(false, actual_gas_usd);
+                    self.telemetry.last_status_message = Some(format!(
+                        "[TXリバート] {} (他Bot先着等 / 消費ガス ${:.4})",
+                        opp.pair_symbol, actual_gas_usd
+                    ));
+                    warn!(
+                        tx_hash = %tx_hash,
+                        pair = %opp.pair_symbol,
+                        gas_used,
+                        actual_gas_usd = format!("{actual_gas_usd:.4}"),
+                        consecutive_reverts = self.breaker.consecutive_reverts,
+                        "[PHASE 2 LIVE LIQUIDATION REVERTED ON-CHAIN]"
+                    );
+                }
+            }
+            Ok(Err(err)) => {
+                error!(tx_hash = %tx_hash, error = %err, "Failed while waiting for liquidation receipt");
+            }
+            Err(_) => {
+                warn!(
+                    tx_hash = %tx_hash,
+                    "Liquidation TX receipt wait timed out after 45s (may be dropped by private RPC with 0 gas loss)"
+                );
+            }
+        }
+
+        Ok(())
+    }
+
+    /// Automatically swaps retained ERC20 profit inside `MorphoFlashLiquidator` into native gas
+    /// for `executor` whenever executor's native balance falls below `auto_gas_refill_trigger_native`.
+    async fn maybe_refill_gas_from_retained_profits(
+        &mut self,
+        read_provider: &DynProvider,
+        config: &MorphoBotConfig,
+        base_fee_wei: u128,
+        native_price_usd: f64,
+    ) {
+        let Some(liquidator_addr) = self.liquidator_contract else {
+            return;
+        };
+        let Some(ref wallet_provider) = self.wallet_provider else {
+            return;
+        };
+        let Some(wrapped_native) = config.chain.wrapped_native_address() else {
+            return;
+        };
+        if self.breaker.tripped_reason.is_some() {
+            return;
+        }
+
+        // Check wrapped_native first, then any tracked loan tokens held in the liquidator contract
+        let mut candidates = vec![wrapped_native];
+        for &tok in &self.tracked_loan_tokens {
+            if tok != wrapped_native {
+                candidates.push(tok);
+            }
+        }
+
+        for token in candidates {
+            let bal = match IERC20::new(token, read_provider)
+                .balanceOf(liquidator_addr)
+                .call()
+                .await
+            {
+                Ok(b) if !b.is_zero() => b,
+                _ => continue,
+            };
+
+            let (router, calldata, min_native_out) = if token == wrapped_native {
+                (Address::ZERO, Bytes::new(), bal)
+            } else {
+                match fetch_swap_quote(
+                    &self.swap_client,
+                    config.chain,
+                    token,
+                    wrapped_native,
+                    bal,
+                    liquidator_addr,
+                    100, // 1% slippage tolerance for gas refill swap
+                    &config.allowed_routers,
+                )
+                .await
+                {
+                    Ok(q) if !q.expected_amount_out.is_zero() => {
+                        let min_out = (q.expected_amount_out * U256::from(98u64)) / U256::from(100u64);
+                        (q.router, q.calldata, min_out)
+                    }
+                    _ => continue,
+                }
+            };
+
+            // Require refill output to be at least 0.0005 native (avoid wasting gas on tiny dust)
+            let dust_floor = U256::from(500_000_000_000_000u64);
+            if min_native_out < dust_floor {
+                continue;
+            }
+
+            let call_data = IMorphoFlashLiquidator::refillGasFromTokenCall {
+                token,
+                amountIn: bal,
+                swapRouter: router,
+                swapCalldata: calldata,
+                minNativeOut: min_native_out,
+            }
+            .abi_encode();
+
+            let mut sim_tx = TransactionRequest::default()
+                .to(liquidator_addr)
+                .input(Bytes::from(call_data.clone()).into());
+            if let Some(exec_addr) = self.executor_address {
+                sim_tx = sim_tx.from(exec_addr);
+            }
+
+            if read_provider.call(sim_tx.clone()).await.is_err() {
+                continue;
+            }
+
+            let est_gas = read_provider.estimate_gas(sim_tx).await.unwrap_or(280_000);
+            let gas_limit = ((est_gas as f64) * 1.25).ceil() as u64;
+            let priority_wei = (config.priority_fee_gwei.max(0.001) * 1e9) as u128;
+            let max_cap_wei = (config.max_gas_price_gwei * 1e9) as u128;
+            let max_fee_wei = (base_fee_wei.saturating_mul(2).saturating_add(priority_wei))
+                .min(max_cap_wei)
+                .max(priority_wei);
+
+            let tx = TransactionRequest::default()
+                .to(liquidator_addr)
+                .input(Bytes::from(call_data).into())
+                .gas_limit(gas_limit)
+                .max_priority_fee_per_gas(priority_wei)
+                .max_fee_per_gas(max_fee_wei);
+
+            if let Ok(pending) = wallet_provider.send_transaction(tx).await {
+                if let Ok(Ok(receipt)) =
+                    tokio::time::timeout(Duration::from_secs(45), pending.get_receipt()).await
+                {
+                    let gas_usd = ((receipt.gas_used as f64)
+                        * (receipt.effective_gas_price as f64)
+                        / 1e18)
+                        * native_price_usd;
+                    if receipt.status() {
+                        self.telemetry.gas_refills_succeeded += 1;
+                        self.telemetry.last_status_message = Some(format!(
+                            "[ガス自動補充完了] 利益トークンからガス代を補充しました (TX: {:#x})",
+                            receipt.transaction_hash
+                        ));
+                        info!(
+                            tx = %receipt.transaction_hash,
+                            token = %token,
+                            "Automatically refilled executor native gas from retained liquidation profit"
+                        );
+                    }
+                    self.breaker.record_tx_outcome(receipt.status(), gas_usd);
+                    self.sync_breaker_telemetry();
+                    break;
+                }
+            }
+        }
+    }
+
+    async fn resolve_market_params(
+        &mut self,
+        read_provider: &DynProvider,
+        morpho_address: Address,
+        market_id: FixedBytes<32>,
+    ) -> Result<MarketParams> {
+        if let Some(cached) = self.market_params_cache.get(&market_id) {
+            return Ok(cached.clone());
+        }
+        let morpho = IMorpho::new(morpho_address, read_provider);
+        let ret = morpho
+            .idToMarketParams(market_id)
+            .call()
+            .await
+            .context("IMorpho.idToMarketParams on-chain lookup failed")?;
+        let params = MarketParams {
+            loanToken: ret.loanToken,
+            collateralToken: ret.collateralToken,
+            oracle: ret.oracle,
+            irm: ret.irm,
+            lltv: ret.lltv,
+        };
+        self.market_params_cache.insert(market_id, params.clone());
+        Ok(params)
+    }
+
+    fn sync_breaker_telemetry(&mut self) {
+        self.telemetry.daily_gas_spent_usd = self.breaker.daily_gas_spent_usd;
+        self.telemetry.consecutive_reverts = self.breaker.consecutive_reverts;
+        self.telemetry.circuit_breaker_tripped = self.breaker.tripped_reason.is_some();
+        self.telemetry.circuit_breaker_reason = self.breaker.tripped_reason.clone();
+        if self.telemetry.circuit_breaker_tripped {
+            self.telemetry.mode = "CIRCUIT_BREAKER".to_string();
+        } else {
+            self.telemetry.mode = self.mode.label().to_string();
+        }
+    }
+}
+
+fn usd_to_token_raw(usd: f64, token_price_usd: f64, decimals: u8) -> U256 {
+    if usd <= 0.0 || token_price_usd <= 0.0 || !usd.is_finite() || !token_price_usd.is_finite() {
+        return U256::ZERO;
+    }
+    let tokens = usd / token_price_usd;
+    let raw_f64 = (tokens * 10f64.powi(decimals as i32)).ceil();
+    if raw_f64 <= 0.0 || !raw_f64.is_finite() {
+        return U256::ZERO;
+    }
+    if raw_f64 >= u128::MAX as f64 {
+        return U256::from(u128::MAX);
+    }
+    U256::from(raw_f64 as u128)
+}
+
+fn token_raw_to_usd(raw: U256, token_price_usd: f64, decimals: u8) -> f64 {
+    if token_price_usd <= 0.0 {
+        return 0.0;
+    }
+    (u256_to_f64(raw) / 10f64.powi(decimals as i32)) * token_price_usd
+}
+
+fn current_utc_day() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs() / 86_400)
+        .unwrap_or(0)
+}
+
+fn truncate_msg(s: &str, max_chars: usize) -> String {
+    let mut out: String = s.chars().take(max_chars).collect();
+    if s.chars().count() > max_chars {
+        out.push_str("...");
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn circuit_breaker_enforces_cooldown_daily_gas_and_consecutive_reverts() {
+        let mut cb = CircuitBreaker::new(5.0, 3, 30);
+        assert!(cb.check_can_attempt("mkt|user").is_ok());
+
+        cb.mark_attempt("mkt|user");
+        assert!(cb.check_can_attempt("mkt|user").is_err());
+        assert!(cb.check_can_attempt("mkt|other").is_ok());
+
+        cb.record_tx_outcome(false, 1.0);
+        cb.record_tx_outcome(false, 1.0);
+        assert!(cb.tripped_reason.is_none());
+
+        // 3rd consecutive revert trips breaker
+        cb.record_tx_outcome(false, 1.0);
+        assert!(cb.tripped_reason.is_some());
+        assert!(cb.check_can_attempt("mkt|third").is_err());
+
+        // Daily gas limit test
+        let mut cb2 = CircuitBreaker::new(2.0, 5, 10);
+        cb2.record_tx_outcome(true, 2.5);
+        assert!(cb2.tripped_reason.is_some());
+        assert!(cb2.check_can_attempt("any").is_err());
+    }
+
+    #[test]
+    fn converts_usd_to_token_raw_and_back_for_6_and_18_decimals() {
+        // $1.50 USDC (6 decimals, $1.00) -> 1_500_000
+        let usdc_raw = usd_to_token_raw(1.50, 1.0, 6);
+        assert_eq!(usdc_raw, U256::from(1_500_000u64));
+        assert!((token_raw_to_usd(usdc_raw, 1.0, 6) - 1.50).abs() < 1e-6);
+
+        // $25.00 WETH (18 decimals, $2500.00) -> 0.01 ETH = 1e16 wei
+        let eth_raw = usd_to_token_raw(25.0, 2_500.0, 18);
+        assert_eq!(eth_raw, U256::from(10_000_000_000_000_000u64));
+        assert!((token_raw_to_usd(eth_raw, 2_500.0, 18) - 25.0).abs() < 1e-6);
+    }
+}

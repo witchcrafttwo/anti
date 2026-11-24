@@ -17,6 +17,7 @@ use tracing::{info, warn};
 use crate::{
     config::MorphoBotConfig,
     contracts::{IMorpho, IMulticall3, IOracle},
+    executor::ExecutionTelemetry,
     graphql::{
         u256_to_f64, MorphoGraphqlRefresh, MorphoMarketMeta, MorphoSeededPosition,
         RecentChainLiquidation,
@@ -108,6 +109,7 @@ pub struct MorphoDashboardSnapshot {
     pub min_debt_usd: f64,
     pub min_profit_usd: f64,
     pub stats: MorphoStats,
+    pub execution: ExecutionTelemetry,
     pub top_risky_positions: Vec<MorphoRiskyPositionView>,
     pub active_opportunities: Vec<MorphoOpportunityRecord>,
     pub recent_history: Vec<MorphoOpportunityRecord>,
@@ -139,6 +141,7 @@ impl MorphoDashboardSnapshot {
             min_debt_usd: config.min_debt_usd,
             min_profit_usd: config.min_profit_usd,
             stats: MorphoStats::default(),
+            execution: ExecutionTelemetry::from_config(config, config.executor_address_override),
             top_risky_positions: Vec::new(),
             active_opportunities: Vec::new(),
             recent_history: Vec::new(),
@@ -415,6 +418,7 @@ impl MorphoState {
     pub fn build_dashboard_snapshot(
         &self,
         config: &MorphoBotConfig,
+        execution: &ExecutionTelemetry,
         started_at: Instant,
         status_override: Option<(&str, &str)>,
     ) -> MorphoDashboardSnapshot {
@@ -477,6 +481,7 @@ impl MorphoState {
             min_debt_usd: config.min_debt_usd,
             min_profit_usd: config.min_profit_usd,
             stats: self.stats.clone(),
+            execution: execution.clone(),
             top_risky_positions: self.top_risky_positions.clone(),
             active_opportunities,
             recent_history: self.recent_history.clone(),
@@ -488,11 +493,15 @@ impl MorphoState {
 #[derive(Debug, Clone)]
 pub struct SimulatedMorphoLiquidation {
     pub market_id: FixedBytes<32>,
+    pub morpho_address: Address,
     pub pair_symbol: String,
     pub borrower: Address,
     pub health_factor: f64,
     pub lltv_pct: f64,
     pub lif_bonus_pct: f64,
+    pub seized_coll_raw: U256,
+    pub loan_decimals: u8,
+    pub loan_price_usd: f64,
     pub repaid_usd: f64,
     pub seized_spot_usd: f64,
     pub gross_profit_usd: f64,
@@ -843,14 +852,26 @@ pub fn evaluate_morpho_position(
         is_live_opportunity,
     };
 
+    let seized_coll_raw_u256 = if seized_coll_raw >= collateral as f64 {
+        U256::from(collateral)
+    } else if seized_coll_raw > 0.0 && seized_coll_raw.is_finite() {
+        U256::from(seized_coll_raw.floor().min(u128::MAX as f64) as u128)
+    } else {
+        U256::ZERO
+    };
+
     let live_opportunity = if is_live_opportunity {
         Some(SimulatedMorphoLiquidation {
             market_id: meta.market_id,
+            morpho_address: meta.morpho_address,
             pair_symbol,
             borrower,
             health_factor: hf,
             lltv_pct,
             lif_bonus_pct,
+            seized_coll_raw: seized_coll_raw_u256,
+            loan_decimals: meta.loan_decimals,
+            loan_price_usd: meta.loan_price_usd,
             repaid_usd,
             seized_spot_usd,
             gross_profit_usd,
@@ -992,11 +1013,15 @@ mod tests {
 
         let opp1 = SimulatedMorphoLiquidation {
             market_id: FixedBytes::from([0x22; 32]),
+            morpho_address: address!("BBBBBbbBBb9cC5e90e3b3Af64bdAF62C37EEFFCb"),
             pair_symbol: "cbETH/WETH".to_string(),
             borrower: address!("4444444444444444444444444444444444444444"),
             health_factor: 0.992,
             lltv_pct: 94.5,
             lif_bonus_pct: 1.678,
+            seized_coll_raw: U256::from(100_000_000_000_000_000u64),
+            loan_decimals: 18,
+            loan_price_usd: 2500.0,
             repaid_usd: 400.0,
             seized_spot_usd: 406.71,
             gross_profit_usd: 6.71,
@@ -1041,11 +1066,15 @@ mod tests {
 
         let zombie_opp = SimulatedMorphoLiquidation {
             market_id: FixedBytes::from([0x99; 32]),
+            morpho_address: address!("BBBBBbbBBb9cC5e90e3b3Af64bdAF62C37EEFFCb"),
             pair_symbol: "wbCOIN/USDC".to_string(),
             borrower: address!("5555555555555555555555555555555555555555"),
             health_factor: 0.9521,
             lltv_pct: 86.0,
             lif_bonus_pct: 4.384,
+            seized_coll_raw: U256::from(500_000_000u64),
+            loan_decimals: 6,
+            loan_price_usd: 1.0,
             repaid_usd: 475.0,
             seized_spot_usd: 495.0,
             gross_profit_usd: 20.0,

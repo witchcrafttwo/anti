@@ -17,8 +17,27 @@ sol! {
         function aggregate3(Call3[] calldata calls) external payable returns (Result[] memory returnData);
     }
 
+    struct MarketParams {
+        address loanToken;
+        address collateralToken;
+        address oracle;
+        address irm;
+        uint256 lltv;
+    }
+
     #[sol(rpc)]
     interface IMorpho {
+        function idToMarketParams(bytes32 id)
+            external
+            view
+            returns (
+                address loanToken,
+                address collateralToken,
+                address oracle,
+                address irm,
+                uint256 lltv
+            );
+
         function market(bytes32 id)
             external
             view
@@ -44,5 +63,35 @@ sol! {
     #[sol(rpc)]
     interface IOracle {
         function price() external view returns (uint256);
+    }
+
+    #[sol(rpc)]
+    interface IERC20 {
+        function balanceOf(address account) external view returns (uint256);
+    }
+
+    #[sol(rpc)]
+    interface IMorphoFlashLiquidator {
+        function executeLiquidation(
+            MarketParams calldata marketParams,
+            address borrower,
+            uint256 seizedAssets,
+            uint256 repaidShares,
+            address swapRouter,
+            bytes calldata swapCalldata,
+            uint256 minProfit
+        ) external returns (uint256 actualSeized, uint256 actualRepaid, uint256 profit);
+
+        function refillGasFromToken(
+            address token,
+            uint256 amountIn,
+            address swapRouter,
+            bytes calldata swapCalldata,
+            uint256 minNativeOut
+        ) external returns (uint256 nativeSentToExecutor);
+
+        function allowedRouters(address router) external view returns (bool);
+        function wrappedNative() external view returns (address);
+        function gasTopUpTarget() external view returns (uint256);
     }
 }
