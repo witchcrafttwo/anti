@@ -23,6 +23,7 @@ pub enum ExecutionControlAction {
     SetMode(ExecutionMode),
     ResetCircuitBreaker,
     ResetStats,
+    TestDiscord,
 }
 
 #[derive(Debug)]
@@ -38,6 +39,8 @@ struct ModeControlRequest {
     reset_breaker: bool,
     #[serde(default)]
     reset_stats: bool,
+    #[serde(default)]
+    test_discord: bool,
 }
 
 #[derive(Debug, Serialize)]
@@ -150,7 +153,9 @@ async fn mode_handler(
     State(state): State<MorphoDashboardAppState>,
     Json(req): Json<ModeControlRequest>,
 ) -> impl IntoResponse {
-    let action = if req.reset_stats {
+    let action = if req.test_discord {
+        ExecutionControlAction::TestDiscord
+    } else if req.reset_stats {
         ExecutionControlAction::ResetStats
     } else if req.reset_breaker {
         ExecutionControlAction::ResetCircuitBreaker

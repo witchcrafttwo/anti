@@ -5,7 +5,8 @@ use std::{
 };
 
 use alloy::{
-    network::EthereumWallet,
+    eips::eip2718::Encodable2718,
+    network::{EthereumWallet, NetworkTransactionBuilder, TransactionBuilder},
     primitives::{Address, Bytes, FixedBytes, U256},
     providers::{DynProvider, Provider, ProviderBuilder},
     rpc::types::TransactionRequest,
@@ -13,6 +14,7 @@ use alloy::{
     sol_types::SolCall,
 };
 use anyhow::{anyhow, Context, Result};
+use futures_util::future::join_all;
 use reqwest::Client;
 use serde::{Deserialize, Serialize};
 use tracing::{debug, error, info, warn};
@@ -21,8 +23,9 @@ use crate::{
     config::{redact_url, ExecutionMode, MorphoBotConfig},
     contracts::{IMorpho, IMorphoFlashLiquidator, IMulticall3, MarketParams, IERC20},
     graphql::{u256_to_f64, MorphoMarketMeta},
-    scanner::SimulatedMorphoLiquidation,
-    swap::{build_swap_http_client, fetch_swap_quote},
+    notify::DiscordNotifier,
+    scanner::{NearLiquidationCandidate, SimulatedMorphoLiquidation},
+    swap::{build_swap_http_client, fetch_swap_quote, SwapQuote},
 };
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -30,13 +33,16 @@ pub struct ExecutionTelemetry {
     pub mode: String,
     pub can_simulate: bool,
     pub can_go_live: bool,
+    pub discord_enabled: bool,
     pub liquidator_contract: Option<String>,
     pub executor_address: Option<String>,
     pub executor_native_balance: Option<f64>,
     pub execution_rpc: Option<String>,
+    pub execution_rpcs_count: usize,
     pub auto_gas_refill_enabled: bool,
     pub simulations_passed: u64,
     pub simulations_failed: u64,
+    pub quote_cache_hits: u64,
     pub live_txs_sent: u64,
     pub live_txs_succeeded: u64,
     pub live_txs_reverted: u64,
@@ -48,6 +54,7 @@ pub struct ExecutionTelemetry {
     pub circuit_breaker_tripped: bool,
     pub circuit_breaker_reason: Option<String>,
     pub last_tx_hash: Option<String>,
+    pub last_dispatch_latency_ms: Option<u64>,
     pub last_status_message: Option<String>,
 }
 
@@ -56,17 +63,32 @@ impl ExecutionTelemetry {
         let can_simulate = config.liquidator_contract.is_some();
         let can_go_live =
             config.liquidator_contract.is_some() && config.executor_private_key.is_some();
+        let exec_rpc_label = if config.execution_rpc_urls.is_empty() {
+            None
+        } else {
+            Some(
+                config
+                    .execution_rpc_urls
+                    .iter()
+                    .map(|u| redact_url(u))
+                    .collect::<Vec<_>>()
+                    .join(", "),
+            )
+        };
         Self {
             mode: config.execution_mode.label().to_string(),
             can_simulate,
             can_go_live,
+            discord_enabled: config.discord_webhook_url.is_some(),
             liquidator_contract: config.liquidator_contract.map(|a| format!("{a:#x}")),
             executor_address: executor_address.map(|a| format!("{a:#x}")),
             executor_native_balance: None,
-            execution_rpc: config.execution_rpc_url.as_deref().map(redact_url),
+            execution_rpc: exec_rpc_label,
+            execution_rpcs_count: config.execution_rpc_urls.len(),
             auto_gas_refill_enabled: config.auto_gas_refill_enabled,
             simulations_passed: 0,
             simulations_failed: 0,
+            quote_cache_hits: 0,
             live_txs_sent: 0,
             live_txs_succeeded: 0,
             live_txs_reverted: 0,
@@ -78,6 +100,7 @@ impl ExecutionTelemetry {
             circuit_breaker_tripped: false,
             circuit_breaker_reason: None,
             last_tx_hash: None,
+            last_dispatch_latency_ms: None,
             last_status_message: None,
         }
     }
@@ -178,15 +201,28 @@ impl CircuitBreaker {
     }
 }
 
+#[derive(Debug, Clone)]
+struct CachedSwapQuote {
+    quote: SwapQuote,
+    amount_in: U256,
+    fetched_at: Instant,
+}
+
 pub struct MorphoExecutor {
     mode: ExecutionMode,
     liquidator_contract: Option<Address>,
     executor_address: Option<Address>,
+    signer: Option<PrivateKeySigner>,
     wallet_provider: Option<DynProvider>,
+    broadcast_providers: Vec<(String, DynProvider)>,
     swap_client: Client,
     market_params_cache: HashMap<FixedBytes<32>, MarketParams>,
+    swap_quote_cache: HashMap<FixedBytes<32>, CachedSwapQuote>,
+    last_quote_prewarm_at: Instant,
     tracked_loan_tokens: HashSet<Address>,
     breaker: CircuitBreaker,
+    notifier: DiscordNotifier,
+    discord_notify_all: bool,
     pub telemetry: ExecutionTelemetry,
     last_gas_refill_check: Instant,
 }
@@ -194,29 +230,39 @@ pub struct MorphoExecutor {
 impl MorphoExecutor {
     pub fn initialize(config: &MorphoBotConfig, initial_mode: ExecutionMode) -> Result<Self> {
         let swap_client = build_swap_http_client()?;
+        let notifier = DiscordNotifier::new(
+            config.discord_webhook_url.clone(),
+            config.chain.name(),
+            config.chain.explorer_url(),
+        )?;
         let mut executor_address = config.executor_address_override;
+        let mut signer_opt: Option<PrivateKeySigner> = None;
         let mut wallet_provider: Option<DynProvider> = None;
+        let mut broadcast_providers: Vec<(String, DynProvider)> = Vec::new();
 
         if let Some(ref raw_key) = config.executor_private_key {
             let signer = PrivateKeySigner::from_str(raw_key)
                 .context("Invalid EXECUTOR_PRIVATE_KEY format (expected 64-hex private key)")?;
             executor_address = Some(signer.address());
 
-            // Pre-initialize wallet provider whenever a private key is configured so the user
-            // can toggle DRY_RUN -> LIVE from the dashboard without restarting the container.
-            // Strictly zero transactions are ever sent unless `self.mode == ExecutionMode::Live`.
-            if let Some(exec_url_str) = config
-                .execution_rpc_url
-                .as_deref()
-                .or_else(|| config.rpc_http_urls.first().map(|s| s.as_str()))
-            {
-                let parsed_url = exec_url_str.parse().with_context(|| {
+            // Pre-initialize wallet and raw-broadcast providers whenever a private key is present so
+            // toggling DRY_RUN -> LIVE from the dashboard works instantaneously without restart.
+            // Zero transactions are ever sent unless `self.mode == ExecutionMode::Live`.
+            for exec_url_str in &config.execution_rpc_urls {
+                let parsed_url: reqwest::Url = exec_url_str.parse().with_context(|| {
                     format!("Invalid EXECUTION_RPC_URL: {}", redact_url(exec_url_str))
                 })?;
-                let wallet = EthereumWallet::from(signer);
-                let provider = ProviderBuilder::new().wallet(wallet).connect_http(parsed_url);
-                wallet_provider = Some(provider.erased());
+                if wallet_provider.is_none() {
+                    let wallet = EthereumWallet::from(signer.clone());
+                    let wp = ProviderBuilder::new()
+                        .wallet(wallet)
+                        .connect_http(parsed_url.clone());
+                    wallet_provider = Some(wp.erased());
+                }
+                let raw_p = ProviderBuilder::new().connect_http(parsed_url);
+                broadcast_providers.push((redact_url(exec_url_str), raw_p.erased()));
             }
+            signer_opt = Some(signer);
         }
 
         let mut telemetry = ExecutionTelemetry::from_config(config, executor_address);
@@ -224,6 +270,7 @@ impl MorphoExecutor {
         telemetry.can_simulate = config.liquidator_contract.is_some();
         telemetry.can_go_live =
             config.liquidator_contract.is_some() && wallet_provider.is_some();
+        telemetry.execution_rpcs_count = broadcast_providers.len();
 
         let breaker = CircuitBreaker::new(
             config.max_daily_gas_spend_usd,
@@ -239,11 +286,12 @@ impl MorphoExecutor {
                 executor = ?executor_address,
                 can_simulate = telemetry.can_simulate,
                 can_go_live = telemetry.can_go_live,
-                exec_rpc = ?config.execution_rpc_url.as_deref().map(redact_url),
+                exec_rpcs = ?telemetry.execution_rpc,
+                broadcast_endpoints = broadcast_providers.len(),
                 min_live_profit_usd = config.min_live_profit_usd,
                 max_daily_gas_usd = config.max_daily_gas_spend_usd,
                 auto_gas_refill = config.auto_gas_refill_enabled,
-                "Initialized Morpho Phase 2 staged execution engine"
+                "Initialized Morpho Phase 2 turbo execution engine"
             );
         }
 
@@ -251,14 +299,41 @@ impl MorphoExecutor {
             mode: initial_mode,
             liquidator_contract: config.liquidator_contract,
             executor_address,
+            signer: signer_opt,
             wallet_provider,
+            broadcast_providers,
             swap_client,
             market_params_cache: HashMap::new(),
+            swap_quote_cache: HashMap::new(),
+            last_quote_prewarm_at: Instant::now() - Duration::from_secs(30),
             tracked_loan_tokens: HashSet::new(),
             breaker,
+            notifier,
+            discord_notify_all: config.discord_notify_all,
             telemetry,
             last_gas_refill_check: Instant::now() - Duration::from_secs(120),
         })
+    }
+
+    pub async fn send_discord_test(&self, native_symbol: &str) -> Result<(), String> {
+        let bal_str = self
+            .telemetry
+            .executor_native_balance
+            .map(|b| format!("{b:.5} {native_symbol}"))
+            .unwrap_or_else(|| "未設定 / -".to_string());
+        self.notifier
+            .send_test(&self.telemetry.mode, &bal_str)
+            .await
+            .map_err(|e| e.to_string())
+    }
+
+    pub fn notify_dry_run_opportunity(&self, opp: &SimulatedMorphoLiquidation) {
+        self.notifier.notify_dry_run_opportunity(
+            &opp.pair_symbol,
+            opp.health_factor,
+            opp.net_profit_usd,
+            opp.repaid_usd,
+        );
     }
 
     pub fn current_mode(&self) -> ExecutionMode {
@@ -273,6 +348,9 @@ impl MorphoExecutor {
                 self.telemetry.last_status_message =
                     Some("管理画面から DRY_RUN（実取引停止）へ切り替えました".to_string());
                 self.sync_breaker_telemetry();
+                if self.discord_notify_all {
+                    self.notifier.notify_mode_changed("DRY_RUN");
+                }
                 warn!("Execution mode switched to DRY_RUN via dashboard");
                 Ok(())
             }
@@ -289,6 +367,9 @@ impl MorphoExecutor {
                         .to_string(),
                 );
                 self.sync_breaker_telemetry();
+                if self.discord_notify_all {
+                    self.notifier.notify_mode_changed("SIMULATE_CONTRACT");
+                }
                 info!("Execution mode switched to SIMULATE_CONTRACT via dashboard");
                 Ok(())
             }
@@ -309,6 +390,9 @@ impl MorphoExecutor {
                 self.telemetry.last_status_message =
                     Some("管理画面から LIVE（本番フラッシュ清算 ON）へ切り替えました".to_string());
                 self.sync_breaker_telemetry();
+                if self.discord_notify_all {
+                    self.notifier.notify_mode_changed("LIVE");
+                }
                 warn!("Execution mode switched to LIVE (real transactions ENABLED) via dashboard");
                 Ok(())
             }
@@ -328,12 +412,14 @@ impl MorphoExecutor {
     pub fn reset_stats(&mut self) {
         self.telemetry.simulations_passed = 0;
         self.telemetry.simulations_failed = 0;
+        self.telemetry.quote_cache_hits = 0;
         self.telemetry.live_txs_sent = 0;
         self.telemetry.live_txs_succeeded = 0;
         self.telemetry.live_txs_reverted = 0;
         self.telemetry.gas_refills_succeeded = 0;
         self.telemetry.realized_profit_usd = 0.0;
         self.telemetry.last_tx_hash = None;
+        self.telemetry.last_dispatch_latency_ms = None;
         self.telemetry.last_status_message =
             Some("累計利益・履歴を管理画面からリセットしました".to_string());
         info!("Cumulative stats and execution counters reset via dashboard");
@@ -452,6 +538,76 @@ impl MorphoExecutor {
         }
     }
 
+    /// Pre-warms DEX swap calldata for imminent positions (`1.00 <= HF <= 1.02`) using zero RPC
+    /// calls, so hitting `HF < 1.0` dispatches in ~0ms quote latency.
+    pub async fn prewarm_near_quotes(
+        &mut self,
+        config: &MorphoBotConfig,
+        near: &[NearLiquidationCandidate],
+    ) {
+        if !self.is_enabled()
+            || near.is_empty()
+            || self.last_quote_prewarm_at.elapsed() < Duration::from_secs(4)
+        {
+            return;
+        }
+        let Some(liquidator_addr) = self.liquidator_contract else {
+            return;
+        };
+        self.last_quote_prewarm_at = Instant::now();
+
+        let slippage = config.slippage_bps.max(50);
+        let mut tasks = Vec::new();
+        for cand in near.iter().take(3) {
+            let Some(params) = self.market_params_cache.get(&cand.market_id).cloned() else {
+                continue;
+            };
+            let amount_in = (cand.seized_coll_raw * U256::from(9985u64)) / U256::from(10_000u64);
+            if amount_in.is_zero() {
+                continue;
+            }
+            let client = self.swap_client.clone();
+            let chain = config.chain;
+            let routers = config.allowed_routers.clone();
+            let market_id = cand.market_id;
+            tasks.push(async move {
+                let res = fetch_swap_quote(
+                    &client,
+                    chain,
+                    params.collateralToken,
+                    params.loanToken,
+                    amount_in,
+                    liquidator_addr,
+                    slippage,
+                    &routers,
+                )
+                .await;
+                (market_id, amount_in, res)
+            });
+        }
+
+        if tasks.is_empty() {
+            return;
+        }
+
+        let results = join_all(tasks).await;
+        let now = Instant::now();
+        for (market_id, amount_in, res) in results {
+            if let Ok(quote) = res {
+                self.swap_quote_cache.insert(
+                    market_id,
+                    CachedSwapQuote {
+                        quote,
+                        amount_in,
+                        fetched_at: now,
+                    },
+                );
+            }
+        }
+        self.swap_quote_cache
+            .retain(|_, v| v.fetched_at.elapsed() <= Duration::from_secs(15));
+    }
+
     async fn attempt_one_liquidation(
         &mut self,
         read_provider: &DynProvider,
@@ -461,29 +617,42 @@ impl MorphoExecutor {
         base_fee_wei: u128,
         native_price_usd: f64,
     ) -> Result<()> {
+        let attempt_started = Instant::now();
         let market_params = self
             .resolve_market_params(read_provider, opp.morpho_address, opp.market_id)
             .await?;
         self.tracked_loan_tokens.insert(market_params.loanToken);
 
         // Apply a tiny 0.15% haircut to seizedAssets so 1-block rounding never exceeds borrower's debt shares
-        let seized_assets = (opp.seized_coll_raw * U256::from(9985u64)) / U256::from(10_000u64);
-        if seized_assets.is_zero() {
+        let max_seized_assets = (opp.seized_coll_raw * U256::from(9985u64)) / U256::from(10_000u64);
+        if max_seized_assets.is_zero() {
             return Err(anyhow!("Calculated seizedAssets is zero"));
         }
 
-        let quote = fetch_swap_quote(
-            &self.swap_client,
-            config.chain,
-            market_params.collateralToken,
-            market_params.loanToken,
-            seized_assets,
-            liquidator_addr,
-            config.slippage_bps.max(50),
-            &config.allowed_routers,
-        )
-        .await
-        .context("Failed to fetch DEX swap route")?;
+        let (seized_assets, quote, cache_hit) = if let Some((cached_amt, cached_quote)) =
+            lookup_cached_quote(
+                &self.swap_quote_cache,
+                opp.market_id,
+                max_seized_assets,
+                Duration::from_secs(10),
+            ) {
+            self.telemetry.quote_cache_hits += 1;
+            (cached_amt, cached_quote, true)
+        } else {
+            let fresh = fetch_swap_quote(
+                &self.swap_client,
+                config.chain,
+                market_params.collateralToken,
+                market_params.loanToken,
+                max_seized_assets,
+                liquidator_addr,
+                config.slippage_bps.max(50),
+                &config.allowed_routers,
+            )
+            .await
+            .context("Failed to fetch DEX swap route")?;
+            (max_seized_assets, fresh, false)
+        };
 
         let min_profit_raw = usd_to_token_raw(
             config.min_live_profit_usd,
@@ -510,15 +679,23 @@ impl MorphoExecutor {
         }
 
         // Mandatory pre-flight full EVM simulation (`eth_call`, 0 gas cost).
-        // In LIVE mode, race `estimate_gas` concurrently so we don't pay a sequential RTT!
-        let (call_res, est_gas_opt) = if self.mode == ExecutionMode::Live {
-            let (c_res, g_res) = tokio::join!(
+        // In LIVE mode, race `eth_call` + `estimate_gas` + `pending nonce` in ONE single parallel RTT!
+        let (call_res, est_gas_opt, nonce_opt) = if self.mode == ExecutionMode::Live {
+            let exec_addr = self.executor_address;
+            let nonce_fut = async move {
+                match exec_addr {
+                    Some(addr) => read_provider.get_transaction_count(addr).pending().await.ok(),
+                    None => None,
+                }
+            };
+            let (c_res, g_res, n_opt) = tokio::join!(
                 read_provider.call(sim_tx.clone()),
-                read_provider.estimate_gas(sim_tx.clone())
+                read_provider.estimate_gas(sim_tx.clone()),
+                nonce_fut
             );
-            (c_res, g_res.ok())
+            (c_res, g_res.ok(), n_opt)
         } else {
-            (read_provider.call(sim_tx.clone()).await, None)
+            (read_provider.call(sim_tx.clone()).await, None, None)
         };
 
         let raw_ret = match call_res {
@@ -540,19 +717,31 @@ impl MorphoExecutor {
             pair = %opp.pair_symbol,
             borrower = %opp.borrower,
             router = %quote.provider_name,
+            cache_hit,
             sim_profit_usd = format!("{sim_profit_usd:.4}"),
+            elapsed_ms = attempt_started.elapsed().as_millis() as u64,
             "[PHASE 2 CONTRACT ETH_CALL SIMULATION PASSED]"
         );
 
         if self.mode == ExecutionMode::SimulateContract {
+            let elapsed_ms = attempt_started.elapsed().as_millis() as u64;
+            self.telemetry.last_dispatch_latency_ms = Some(elapsed_ms);
             self.telemetry.last_status_message = Some(format!(
-                "[eth_call 検証合格] {} 予想純利益 ${:.3} (via {})",
-                opp.pair_symbol, sim_profit_usd, quote.provider_name
+                "[eth_call 検証合格] {} 予想純利益 ${:.3} (via {}, {}ms)",
+                opp.pair_symbol, sim_profit_usd, quote.provider_name, elapsed_ms
             ));
+            if self.discord_notify_all {
+                self.notifier.notify_sim_passed(
+                    &opp.pair_symbol,
+                    sim_profit_usd,
+                    &quote.provider_name,
+                    elapsed_ms,
+                );
+            }
             return Ok(());
         }
 
-        // LIVE MODE: verify net profit covers estimated gas, then sign & broadcast
+        // LIVE MODE: verify net profit covers estimated gas, then sign once & broadcast to all endpoints
         let Some(ref wallet_provider) = self.wallet_provider else {
             return Err(anyhow!("Wallet provider not initialized for LIVE mode"));
         };
@@ -578,15 +767,93 @@ impl MorphoExecutor {
         let live_tx = TransactionRequest::default()
             .to(liquidator_addr)
             .input(Bytes::from(call_data).into())
+            .with_chain_id(config.chain.chain_id())
             .gas_limit(gas_limit)
             .max_priority_fee_per_gas(priority_wei)
             .max_fee_per_gas(max_fee_wei);
 
         self.telemetry.live_txs_sent += 1;
-        let pending = wallet_provider
-            .send_transaction(live_tx)
-            .await
-            .context("Failed to broadcast signed liquidation transaction")?;
+
+        let pending = if let (Some(signer), Some(nonce)) =
+            (self.signer.as_ref(), nonce_opt)
+        {
+            if self.broadcast_providers.len() > 1 {
+                let signed_tx = live_tx.clone().with_nonce(nonce);
+                let wallet = EthereumWallet::from(signer.clone());
+                match signed_tx.build(&wallet).await {
+                    Ok(envelope) => {
+                        let raw_bytes = envelope.encoded_2718();
+                        let bcast_futs = self.broadcast_providers.iter().map(|(lbl, p)| {
+                            let bytes = raw_bytes.clone();
+                            let provider = p.clone();
+                            let label = lbl.clone();
+                            async move {
+                                let r = provider.send_raw_transaction(&bytes).await;
+                                (label, r)
+                            }
+                        });
+                        let results = join_all(bcast_futs).await;
+                        let mut winner = None;
+                        let mut ok_count = 0usize;
+                        let mut first_err = None;
+                        for (lbl, res) in results {
+                            match res {
+                                Ok(p) => {
+                                    ok_count += 1;
+                                    if winner.is_none() {
+                                        winner = Some(p);
+                                    }
+                                }
+                                Err(e) => {
+                                    debug!(rpc = %lbl, error = %e, "Parallel execution RPC broadcast returned non-OK");
+                                    if first_err.is_none() {
+                                        first_err = Some(e);
+                                    }
+                                }
+                            }
+                        }
+                        match winner {
+                            Some(p) => {
+                                info!(
+                                    endpoints_ok = ok_count,
+                                    endpoints_total = self.broadcast_providers.len(),
+                                    cache_hit,
+                                    "Multi-RPC raw liquidation TX broadcast completed"
+                                );
+                                p
+                            }
+                            None => {
+                                return Err(anyhow!(
+                                    "All {} execution RPC broadcasts failed: {:?}",
+                                    self.broadcast_providers.len(),
+                                    first_err
+                                ));
+                            }
+                        }
+                    }
+                    Err(err) => {
+                        warn!(error = %err, "Local raw TX build failed; falling back to single send_transaction");
+                        wallet_provider
+                            .send_transaction(live_tx)
+                            .await
+                            .context("Failed to broadcast signed liquidation transaction")?
+                    }
+                }
+            } else {
+                wallet_provider
+                    .send_transaction(live_tx.with_nonce(nonce))
+                    .await
+                    .context("Failed to broadcast signed liquidation transaction")?
+            }
+        } else {
+            wallet_provider
+                .send_transaction(live_tx)
+                .await
+                .context("Failed to broadcast signed liquidation transaction")?
+        };
+
+        let dispatch_ms = attempt_started.elapsed().as_millis() as u64;
+        self.telemetry.last_dispatch_latency_ms = Some(dispatch_ms);
         let tx_hash = *pending.tx_hash();
         self.telemetry.last_tx_hash = Some(format!("{tx_hash:#x}"));
 
@@ -596,6 +863,8 @@ impl MorphoExecutor {
             borrower = %opp.borrower,
             sim_profit_usd = format!("{sim_profit_usd:.4}"),
             gas_limit,
+            dispatch_ms,
+            cache_hit,
             "[PHASE 2 LIVE TX BROADCASTED]"
         );
 
@@ -615,6 +884,15 @@ impl MorphoExecutor {
                         "[本番清算成功] {} 純利益 +${:.3} (ガス ${:.4})",
                         opp.pair_symbol, net_realized, actual_gas_usd
                     ));
+                    self.notifier.notify_live_success(
+                        &opp.pair_symbol,
+                        net_realized,
+                        actual_gas_usd,
+                        self.telemetry.realized_profit_usd,
+                        dispatch_ms,
+                        cache_hit,
+                        &format!("{tx_hash:#x}"),
+                    );
                     info!(
                         tx_hash = %tx_hash,
                         pair = %opp.pair_symbol,
@@ -630,6 +908,21 @@ impl MorphoExecutor {
                         "[TXリバート] {} (他Bot先着等 / 消費ガス ${:.4})",
                         opp.pair_symbol, actual_gas_usd
                     ));
+                    if self.discord_notify_all {
+                        self.notifier.notify_live_revert(
+                            &opp.pair_symbol,
+                            actual_gas_usd,
+                            self.breaker.consecutive_reverts,
+                            &format!("{tx_hash:#x}"),
+                        );
+                    }
+                    if let Some(ref reason) = self.breaker.tripped_reason {
+                        self.notifier.notify_circuit_breaker(
+                            reason,
+                            self.breaker.daily_gas_spent_usd,
+                            config.max_daily_gas_spend_usd,
+                        );
+                    }
                     warn!(
                         tx_hash = %tx_hash,
                         pair = %opp.pair_symbol,
@@ -768,10 +1061,13 @@ impl MorphoExecutor {
                         * native_price_usd;
                     if receipt.status() {
                         self.telemetry.gas_refills_succeeded += 1;
+                        let tx_hex = format!("{:#x}", receipt.transaction_hash);
                         self.telemetry.last_status_message = Some(format!(
-                            "[ガス自動補充完了] 利益トークンからガス代を補充しました (TX: {:#x})",
-                            receipt.transaction_hash
+                            "[ガス自動補充完了] 利益トークンからガス代を補充しました (TX: {tx_hex})"
                         ));
+                        if self.discord_notify_all {
+                            self.notifier.notify_gas_refill(token, &tx_hex);
+                        }
                         info!(
                             tx = %receipt.transaction_hash,
                             token = %token,
@@ -901,6 +1197,25 @@ impl MorphoExecutor {
     }
 }
 
+fn lookup_cached_quote(
+    cache: &HashMap<FixedBytes<32>, CachedSwapQuote>,
+    market_id: FixedBytes<32>,
+    max_seizable: U256,
+    ttl: Duration,
+) -> Option<(U256, SwapQuote)> {
+    let entry = cache.get(&market_id)?;
+    if entry.fetched_at.elapsed() > ttl || entry.amount_in.is_zero() {
+        return None;
+    }
+    if entry.amount_in <= max_seizable
+        && entry.amount_in * U256::from(1000u64) >= max_seizable * U256::from(970u64)
+    {
+        Some((entry.amount_in, entry.quote.clone()))
+    } else {
+        None
+    }
+}
+
 fn usd_to_token_raw(usd: f64, token_price_usd: f64, decimals: u8) -> U256 {
     if usd <= 0.0 || token_price_usd <= 0.0 || !usd.is_finite() || !token_price_usd.is_finite() {
         return U256::ZERO;
@@ -988,7 +1303,7 @@ mod tests {
 
         let base_cfg = MorphoBotConfig {
             chain: MorphoChainPreset::Base,
-            rpc_wss_url: None,
+            rpc_wss_urls: Vec::new(),
             rpc_http_urls: vec!["https://base-rpc.publicnode.com".to_string()],
             graphql_url: "https://blue-api.morpho.org/graphql".to_string(),
             graphql_refresh_secs: 30,
@@ -997,7 +1312,7 @@ mod tests {
             max_seed_fetch: 2000,
             max_scan_positions: 350,
             scan_interval_ms: 2000,
-            hot_scan_interval_ms: 500,
+            hot_scan_interval_ms: 400,
             hot_scan_limit: 25,
             min_debt_usd: 10.0,
             min_profit_usd: 0.3,
@@ -1014,7 +1329,7 @@ mod tests {
             liquidator_contract: None,
             executor_private_key: None,
             executor_address_override: None,
-            execution_rpc_url: None,
+            execution_rpc_urls: vec!["https://base-rpc.publicnode.com".to_string()],
             allowed_routers: Vec::new(),
             min_live_profit_usd: 0.5,
             max_gas_price_gwei: 20.0,
@@ -1023,6 +1338,9 @@ mod tests {
             liq_cooldown_secs: 30,
             auto_gas_refill_enabled: true,
             auto_gas_refill_trigger_native: 0.005,
+            discord_webhook_url: None,
+            discord_notify_dry_run: false,
+            discord_notify_all: false,
         };
 
         // 1. Missing contract & key -> cannot simulate or go live
@@ -1076,5 +1394,51 @@ mod tests {
 
         assert!(exec_ready.set_mode(ExecutionMode::DryRun).is_ok());
         assert_eq!(exec_ready.telemetry.mode, "DRY_RUN");
+    }
+
+    #[test]
+    fn cached_quote_matches_exact_wei_within_tolerance_and_expires() {
+        use alloy::primitives::address;
+
+        let mut cache = HashMap::new();
+        let mkt = FixedBytes::from([0x77; 32]);
+        let amt = U256::from(9_800u64);
+        cache.insert(
+            mkt,
+            CachedSwapQuote {
+                quote: SwapQuote {
+                    provider_name: "kyberswap".to_string(),
+                    router: address!("6131B5fae19EA4f9D964eAc0408E4408b66337b5"),
+                    calldata: Bytes::from_static(&[0xaa, 0xbb]),
+                    expected_amount_out: U256::from(5_000u64),
+                },
+                amount_in: amt,
+                fetched_at: Instant::now(),
+            },
+        );
+
+        // Within 3% below max_seizable -> cache HIT returning exact cached amount_in
+        let hit = lookup_cached_quote(&cache, mkt, U256::from(10_000u64), Duration::from_secs(10));
+        assert!(hit.is_some());
+        assert_eq!(hit.unwrap().0, amt);
+
+        // Cached amount exceeds max_seizable -> MISS (must not fail seizing more than available)
+        assert!(
+            lookup_cached_quote(&cache, mkt, U256::from(9_700u64), Duration::from_secs(10))
+                .is_none()
+        );
+
+        // Too much below max_seizable (>3%) -> MISS (refetch full profit)
+        assert!(
+            lookup_cached_quote(&cache, mkt, U256::from(11_000u64), Duration::from_secs(10))
+                .is_none()
+        );
+
+        // Expired TTL -> MISS
+        cache.get_mut(&mkt).unwrap().fetched_at = Instant::now() - Duration::from_secs(20);
+        assert!(
+            lookup_cached_quote(&cache, mkt, U256::from(10_000u64), Duration::from_secs(10))
+                .is_none()
+        );
     }
 }

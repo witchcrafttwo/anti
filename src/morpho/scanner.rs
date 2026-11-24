@@ -255,6 +255,11 @@ impl MorphoState {
         self.recent_history.clear();
     }
 
+    pub fn is_active_opportunity(&self, market_id: FixedBytes<32>, borrower: Address) -> bool {
+        let key = format!("{market_id}|{borrower}");
+        self.active_opps.contains_key(&key)
+    }
+
     /// Updates active opportunity tracking, evicts stuck unliquidatable zombies, and
     /// finalizes any opportunities that closed on this block.
     /// Returns `true` if any opportunity closed (so caller can persist history).
@@ -516,8 +521,16 @@ pub struct SimulatedMorphoLiquidation {
 }
 
 #[derive(Debug, Clone)]
+pub struct NearLiquidationCandidate {
+    pub market_id: FixedBytes<32>,
+    pub seized_coll_raw: U256,
+    pub est_net_profit_usd: f64,
+}
+
+#[derive(Debug, Clone)]
 pub struct EvaluatedMorphoPosition {
     pub view: MorphoRiskyPositionView,
+    pub seized_coll_raw: U256,
     pub live_opportunity: Option<SimulatedMorphoLiquidation>,
 }
 
@@ -527,6 +540,7 @@ pub struct OnchainScanSummary {
     pub lowest_hf: Option<f64>,
     pub top_risky_positions: Vec<MorphoRiskyPositionView>,
     pub live_opportunities: Vec<SimulatedMorphoLiquidation>,
+    pub near_candidates: Vec<NearLiquidationCandidate>,
 }
 
 /// Executes batched Multicall3 queries (`IMorpho.market`, `IOracle.price`, `IMorpho.position`)
@@ -546,6 +560,7 @@ pub async fn scan_morpho_positions_onchain(
             lowest_hf: None,
             top_risky_positions: Vec::new(),
             live_opportunities: Vec::new(),
+            near_candidates: Vec::new(),
         });
     }
 
@@ -648,6 +663,7 @@ pub async fn scan_morpho_positions_onchain(
     let mut liquidatable_now = 0usize;
     let mut lowest_hf: Option<f64> = None;
     let mut live_opportunities = Vec::new();
+    let mut near_candidates = Vec::new();
 
     for (idx, pos) in valid_positions.iter().enumerate() {
         let r_pos = &all_results[pos_start_idx + idx];
@@ -691,6 +707,15 @@ pub async fn scan_morpho_positions_onchain(
             }
             if hf < 1.00 {
                 liquidatable_now += 1;
+            } else if hf <= 1.02
+                && eval.view.est_net_profit_usd >= config.min_live_profit_usd * 0.5
+                && !eval.seized_coll_raw.is_zero()
+            {
+                near_candidates.push(NearLiquidationCandidate {
+                    market_id: eval.view.market_id,
+                    seized_coll_raw: eval.seized_coll_raw,
+                    est_net_profit_usd: eval.view.est_net_profit_usd,
+                });
             }
         }
         if let Some(opp) = eval.live_opportunity {
@@ -698,6 +723,9 @@ pub async fn scan_morpho_positions_onchain(
         }
         evaluated.push(eval.view);
     }
+
+    near_candidates.sort_by(|a, b| b.est_net_profit_usd.total_cmp(&a.est_net_profit_usd));
+    near_candidates.truncate(4);
 
     evaluated.sort_by(|a, b| {
         a.health_factor
@@ -731,6 +759,7 @@ pub async fn scan_morpho_positions_onchain(
         lowest_hf,
         top_risky_positions: evaluated,
         live_opportunities,
+        near_candidates,
     })
 }
 
@@ -890,6 +919,7 @@ pub fn evaluate_morpho_position(
 
     Some(EvaluatedMorphoPosition {
         view,
+        seized_coll_raw: seized_coll_raw_u256,
         live_opportunity,
     })
 }

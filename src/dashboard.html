@@ -600,6 +600,7 @@ docker compose --profile morpho up -d --build</div>
               <button id="morphoBtnSim" class="btn-sim" onclick="setSelectedMorphoMode('simulate_contract')">本番契約検証 (eth_call)</button>
               <button id="morphoBtnLive" class="btn-live" onclick="setSelectedMorphoMode('live')">本番取引 ON (実弾)</button>
               <button class="btn-ghost" onclick="resetSelectedMorphoStats()">累計リセット</button>
+              <button id="morphoBtnDiscordTest" class="btn-ghost" onclick="testSelectedMorphoDiscord()">Discordテスト</button>
               <button id="morphoBtnResetBreaker" class="btn-stop hidden" onclick="resetSelectedMorphoBreaker()">ブレーカー解除</button>
             </div>
           </div>
@@ -1862,6 +1863,12 @@ docker compose --profile base --profile arb up -d --build</div>
         if (exec.liquidator_contract) {
           parts.push(`契約: ${poolLink(explorer, exec.liquidator_contract, shortAddr(exec.liquidator_contract))}`);
         }
+        if (exec.last_dispatch_latency_ms != null) {
+          parts.push(`最新反応: <strong class="text-cyan">${Number(exec.last_dispatch_latency_ms)}ms</strong>`);
+        }
+        if (Number(exec.quote_cache_hits || 0) > 0) {
+          parts.push(`DEX先読み命中: <strong class="text-green">${Number(exec.quote_cache_hits)}回</strong>`);
+        }
         if (exec.last_tx_hash) {
           parts.push(`最新TX: <a href="${escapeHtml(explorer)}/tx/${escapeHtml(exec.last_tx_hash)}" target="_blank" rel="noopener noreferrer">${escapeHtml(shortAddr(exec.last_tx_hash))} ↗</a>`);
         }
@@ -1879,6 +1886,7 @@ docker compose --profile base --profile arb up -d --build</div>
       const btnSim = document.getElementById("morphoBtnSim");
       const btnLive = document.getElementById("morphoBtnLive");
       const btnReset = document.getElementById("morphoBtnResetBreaker");
+      const btnDiscord = document.getElementById("morphoBtnDiscordTest");
       if (btnDry) btnDry.disabled = (execMode === "DRY_RUN");
       if (btnSim) {
         btnSim.disabled = (!exec.can_simulate || execMode === "SIMULATE_CONTRACT");
@@ -1891,6 +1899,12 @@ docker compose --profile base --profile arb up -d --build</div>
         btnLive.title = exec.can_go_live
           ? "利益が出る機会のみ実トランザクションを送信します"
           : "LIQUIDATOR_CONTRACT_ADDRESS と EXECUTOR_PRIVATE_KEY を設定すると有効化できます";
+      }
+      if (btnDiscord) {
+        btnDiscord.disabled = !exec.discord_enabled;
+        btnDiscord.title = exec.discord_enabled
+          ? "このチェーンから Discord Webhook へテスト通知を送信します"
+          : ".env に DISCORD_WEBHOOK_URL を設定すると有効化されます";
       }
       if (btnReset) {
         btnReset.classList.toggle("hidden", !exec.circuit_breaker_tripped);
@@ -2138,6 +2152,25 @@ docker compose --profile base --profile arb up -d --build</div>
           alert(`一斉リセットエラー: HTTP ${res.status}`);
         } else {
           await fetchOverview(true);
+        }
+      } catch (err) {
+        alert(`通信エラー: ${err.message}`);
+      }
+    }
+
+    async function testSelectedMorphoDiscord() {
+      if (!selectedMorphoTab) return;
+      try {
+        const res = await fetch(`/api/morpho/${encodeURIComponent(selectedMorphoTab)}/mode`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ test_discord: true })
+        });
+        const data = await res.json();
+        if (!res.ok || !data.ok) {
+          alert(`Discord送信エラー: ${data.error || ("HTTP " + res.status)}`);
+        } else {
+          alert("Discord へテスト通知を送信しました！チャンネルを確認してください。");
         }
       } catch (err) {
         alert(`通信エラー: ${err.message}`);

@@ -3,6 +3,11 @@ x-common-bot: &common-bot
   # Keep default bridge network for Windows Docker Desktop (WSL2) compatibility
   # (Do NOT use network_mode: host)
   restart: unless-stopped
+  environment:
+    # Shared Discord notifications from root .env (individual .env.morpho.<chain> overrides if set)
+    DISCORD_WEBHOOK_URL_GLOBAL: "${DISCORD_WEBHOOK_URL:-}"
+    DISCORD_NOTIFY_DRY_RUN_GLOBAL: "${DISCORD_NOTIFY_DRY_RUN:-}"
+    DISCORD_NOTIFY_ALL_GLOBAL: "${DISCORD_NOTIFY_ALL:-}"
   volumes:
     - ./data:/app/data
   logging:

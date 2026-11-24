@@ -149,8 +149,31 @@ impl MorphoChainPreset {
             ],
             Self::Ethereum => &[
                 "https://ethereum-rpc.publicnode.com",
+                "https://eth-mainnet.public.blastapi.io",
                 "https://eth.drpc.org",
+                "https://rpc.mevblocker.io",
             ],
+        }
+    }
+
+    pub fn default_wss_rpcs(self) -> &'static [&'static str] {
+        match self {
+            Self::Ethereum => &[
+                "wss://ethereum-rpc.publicnode.com",
+                "wss://eth.drpc.org",
+            ],
+            Self::Arbitrum => &[
+                "wss://arbitrum-one-rpc.publicnode.com",
+                "wss://arbitrum.drpc.org",
+            ],
+            Self::Base => &[
+                "wss://base-rpc.publicnode.com",
+                "wss://base.drpc.org",
+            ],
+            Self::Optimism => &["wss://optimism-rpc.publicnode.com"],
+            Self::Polygon => &["wss://polygon-bor-rpc.publicnode.com"],
+            Self::HyperEVM => &["wss://hyperliquid.drpc.org"],
+            Self::WorldChain | Self::Katana | Self::Monad => &[],
         }
     }
 
@@ -213,17 +236,21 @@ impl MorphoChainPreset {
         }
     }
 
-    pub fn default_execution_rpc(self) -> Option<&'static str> {
+    pub fn default_execution_rpcs(self) -> &'static [&'static str] {
         match self {
-            // Mandatory MEV / zero-revert-gas protection on Ethereum Mainnet
-            Self::Ethereum => Some("https://rpc.flashbots.net/fast"),
-            _ => None,
+            // Mandatory MEV / zero-revert-gas protection across Ethereum private builders
+            Self::Ethereum => &[
+                "https://rpc.flashbots.net/fast",
+                "https://rpc.mevblocker.io",
+            ],
+            _ => &[],
         }
     }
 
     pub fn default_max_gas_price_gwei(self) -> f64 {
         match self {
             Self::Ethereum => 80.0,
+            Self::Monad => 250.0,
             Self::Polygon => 300.0,
             _ => 20.0,
         }
@@ -241,8 +268,8 @@ impl MorphoChainPreset {
 
     pub fn default_hot_scan_interval_ms(self) -> u64 {
         match self {
-            Self::Ethereum => 1_500,
-            _ => 500,
+            Self::Ethereum => 1_000,
+            _ => 400,
         }
     }
 }
@@ -295,7 +322,7 @@ impl LogFormat {
 #[derive(Debug, Clone)]
 pub struct MorphoBotConfig {
     pub chain: MorphoChainPreset,
-    pub rpc_wss_url: Option<String>,
+    pub rpc_wss_urls: Vec<String>,
     pub rpc_http_urls: Vec<String>,
     pub graphql_url: String,
     pub graphql_refresh_secs: u64,
@@ -322,7 +349,7 @@ pub struct MorphoBotConfig {
     pub liquidator_contract: Option<Address>,
     pub executor_private_key: Option<String>,
     pub executor_address_override: Option<Address>,
-    pub execution_rpc_url: Option<String>,
+    pub execution_rpc_urls: Vec<String>,
     pub allowed_routers: Vec<Address>,
     pub min_live_profit_usd: f64,
     pub max_gas_price_gwei: f64,
@@ -331,19 +358,36 @@ pub struct MorphoBotConfig {
     pub liq_cooldown_secs: u64,
     pub auto_gas_refill_enabled: bool,
     pub auto_gas_refill_trigger_native: f64,
+    pub discord_webhook_url: Option<String>,
+    pub discord_notify_dry_run: bool,
+    pub discord_notify_all: bool,
 }
 
 impl MorphoBotConfig {
     pub fn from_env() -> Result<Self> {
         let chain = MorphoChainPreset::from_env_str(&env_or_default("CHAIN", "base"))?;
 
-        let rpc_wss_url = env::var("RPC_WSS_URL")
-            .ok()
-            .map(|s| s.trim().to_string())
-            .filter(|s| !s.is_empty());
-        if let Some(ref wss_url) = rpc_wss_url {
+        let rpc_wss_raw = env_or_default("RPC_WSS_URL", "");
+        let rpc_wss_urls: Vec<String> = if rpc_wss_raw.eq_ignore_ascii_case("none")
+            || rpc_wss_raw.eq_ignore_ascii_case("off")
+        {
+            Vec::new()
+        } else if rpc_wss_raw.is_empty() {
+            chain
+                .default_wss_rpcs()
+                .iter()
+                .map(|s| (*s).to_string())
+                .collect()
+        } else {
+            rpc_wss_raw
+                .split(',')
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .collect()
+        };
+        for wss_url in &rpc_wss_urls {
             if !(wss_url.starts_with("wss://") || wss_url.starts_with("ws://")) {
-                bail!("RPC_WSS_URL must start with wss:// or ws://");
+                bail!("RPC_WSS_URL entry '{wss_url}' must start with wss:// or ws://");
             }
             if wss_url.contains("YOUR_API_KEY") {
                 bail!("RPC_WSS_URL still contains placeholder YOUR_API_KEY");
@@ -414,14 +458,25 @@ impl MorphoBotConfig {
             .map(|s| s.trim().to_string())
             .filter(|s| !s.is_empty() && !s.contains("YOUR_"));
         let executor_address_override = parse_optional_address("EXECUTOR_ADDRESS")?;
-        let execution_rpc_url = env::var("EXECUTION_RPC_URL")
-            .ok()
-            .map(|s| s.trim().to_string())
-            .filter(|s| !s.is_empty())
-            .or_else(|| chain.default_execution_rpc().map(|s| s.to_string()));
-        if let Some(ref exec_rpc) = execution_rpc_url {
+        let exec_rpc_raw = env_or_default("EXECUTION_RPC_URL", "");
+        let execution_rpc_urls: Vec<String> = if !exec_rpc_raw.is_empty() {
+            exec_rpc_raw
+                .split(',')
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .collect()
+        } else if !chain.default_execution_rpcs().is_empty() {
+            chain
+                .default_execution_rpcs()
+                .iter()
+                .map(|s| (*s).to_string())
+                .collect()
+        } else {
+            rpc_http_urls.clone()
+        };
+        for exec_rpc in &execution_rpc_urls {
             if !(exec_rpc.starts_with("https://") || exec_rpc.starts_with("http://")) {
-                bail!("EXECUTION_RPC_URL must start with https:// or http://");
+                bail!("EXECUTION_RPC_URL entry '{exec_rpc}' must start with https:// or http://");
             }
         }
 
@@ -456,6 +511,26 @@ impl MorphoBotConfig {
             chain.default_gas_refill_trigger_native(),
         )?;
 
+        let discord_webhook_url = env::var("DISCORD_WEBHOOK_URL")
+            .ok()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty() && !s.contains("YOUR_"))
+            .or_else(|| {
+                env::var("DISCORD_WEBHOOK_URL_GLOBAL")
+                    .ok()
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty() && !s.contains("YOUR_"))
+            });
+        if let Some(ref url) = discord_webhook_url {
+            if !url.starts_with("https://") {
+                bail!("DISCORD_WEBHOOK_URL must start with https://");
+            }
+        }
+        let discord_notify_dry_run =
+            parse_bool_with_global("DISCORD_NOTIFY_DRY_RUN", "DISCORD_NOTIFY_DRY_RUN_GLOBAL", false)?;
+        let discord_notify_all =
+            parse_bool_with_global("DISCORD_NOTIFY_ALL", "DISCORD_NOTIFY_ALL_GLOBAL", false)?;
+
         if execution_mode != ExecutionMode::DryRun && liquidator_contract.is_none() {
             bail!(
                 "LIQUIDATOR_CONTRACT_ADDRESS is required when EXECUTION_MODE={}",
@@ -472,7 +547,7 @@ impl MorphoBotConfig {
 
         Ok(Self {
             chain,
-            rpc_wss_url,
+            rpc_wss_urls,
             rpc_http_urls,
             graphql_url,
             graphql_refresh_secs,
@@ -498,7 +573,7 @@ impl MorphoBotConfig {
             liquidator_contract,
             executor_private_key,
             executor_address_override,
-            execution_rpc_url,
+            execution_rpc_urls,
             allowed_routers,
             min_live_profit_usd,
             max_gas_price_gwei,
@@ -507,11 +582,14 @@ impl MorphoBotConfig {
             liq_cooldown_secs,
             auto_gas_refill_enabled,
             auto_gas_refill_trigger_native,
+            discord_webhook_url,
+            discord_notify_dry_run,
+            discord_notify_all,
         })
     }
 
-    pub fn redacted_wss_url(&self) -> Option<String> {
-        self.rpc_wss_url.as_deref().map(redact_url)
+    pub fn redacted_wss_urls(&self) -> Vec<String> {
+        self.rpc_wss_urls.iter().map(|u| redact_url(u)).collect()
     }
 
     pub fn redacted_http_urls(&self) -> Vec<String> {
@@ -541,6 +619,17 @@ fn env_or_default(key: &str, default: &str) -> String {
         .map(|v| v.trim().to_string())
         .filter(|v| !v.is_empty())
         .unwrap_or_else(|| default.to_string())
+}
+
+fn parse_bool_with_global(key: &str, global_key: &str, default: bool) -> Result<bool> {
+    if env::var(key)
+        .ok()
+        .is_some_and(|v| !v.trim().is_empty())
+    {
+        parse_env(key, default)
+    } else {
+        parse_env(global_key, default)
+    }
 }
 
 fn parse_env<T: FromStr>(key: &str, default: T) -> Result<T>
