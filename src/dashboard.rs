@@ -3,9 +3,10 @@ use std::{sync::Arc, time::Duration};
 use alloy::primitives::Address;
 use anyhow::{Context, Result};
 use axum::{
-    extract::State,
+    extract::{Path, State},
+    http::StatusCode,
     response::{Html, IntoResponse},
-    routing::get,
+    routing::{get, post},
     Json, Router,
 };
 use futures_util::future::join_all;
@@ -128,6 +129,8 @@ pub async fn spawn_dashboard_server(
         .route("/", get(index_handler))
         .route("/api/status", get(status_handler))
         .route("/api/overview", get(overview_handler))
+        .route("/api/morpho/mode-all", post(morpho_mode_all_proxy_handler))
+        .route("/api/morpho/{peer}/mode", post(morpho_mode_proxy_handler))
         .route("/healthz", get(healthz_handler))
         .with_state(app_state);
 
@@ -217,6 +220,106 @@ async fn overview_handler(State(state): State<DashboardAppState>) -> impl IntoRe
 
 async fn healthz_handler() -> &'static str {
     "ok"
+}
+
+async fn morpho_mode_proxy_handler(
+    State(state): State<DashboardAppState>,
+    Path(peer_name): Path<String>,
+    Json(body): Json<serde_json::Value>,
+) -> impl IntoResponse {
+    let Some(peer) = state.morpho_peers.iter().find(|p| p.name == peer_name) else {
+        return (
+            StatusCode::NOT_FOUND,
+            Json(serde_json::json!({
+                "ok": false,
+                "error": format!("未知の Morpho Bot: {peer_name}")
+            })),
+        );
+    };
+
+    let url = format!("{}/api/mode", peer.url);
+    match state
+        .http_client
+        .post(&url)
+        .timeout(Duration::from_secs(6))
+        .json(&body)
+        .send()
+        .await
+    {
+        Ok(resp) => {
+            let status = StatusCode::from_u16(resp.status().as_u16())
+                .unwrap_or(StatusCode::BAD_GATEWAY);
+            match resp.json::<serde_json::Value>().await {
+                Ok(json_body) => (status, Json(json_body)),
+                Err(err) => (
+                    StatusCode::BAD_GATEWAY,
+                    Json(serde_json::json!({
+                        "ok": false,
+                        "error": format!("ピア応答の解析に失敗しました: {err}")
+                    })),
+                ),
+            }
+        }
+        Err(err) => (
+            StatusCode::BAD_GATEWAY,
+            Json(serde_json::json!({
+                "ok": false,
+                "error": format!("{} へ接続できません (停止中の可能性): {err}", peer.name)
+            })),
+        ),
+    }
+}
+
+async fn morpho_mode_all_proxy_handler(
+    State(state): State<DashboardAppState>,
+    Json(body): Json<serde_json::Value>,
+) -> impl IntoResponse {
+    let futs = state.morpho_peers.iter().map(|peer| {
+        let client = state.http_client.clone();
+        let name = peer.name.clone();
+        let url = format!("{}/api/mode", peer.url);
+        let payload = body.clone();
+        async move {
+            match client
+                .post(&url)
+                .timeout(Duration::from_secs(6))
+                .json(&payload)
+                .send()
+                .await
+            {
+                Ok(resp) => {
+                    let ok_http = resp.status().is_success();
+                    match resp.json::<serde_json::Value>().await {
+                        Ok(val) => serde_json::json!({
+                            "peer": name,
+                            "ok": ok_http && val.get("ok").and_then(|v| v.as_bool()).unwrap_or(ok_http),
+                            "error": val.get("error").cloned().unwrap_or(serde_json::Value::Null),
+                            "execution": val.get("execution").cloned().unwrap_or(serde_json::Value::Null),
+                        }),
+                        Err(err) => serde_json::json!({
+                            "peer": name,
+                            "ok": false,
+                            "error": format!("応答解析失敗: {err}"),
+                        }),
+                    }
+                }
+                Err(err) => serde_json::json!({
+                    "peer": name,
+                    "ok": false,
+                    "error": format!("未接続/オフライン: {err}"),
+                }),
+            }
+        }
+    });
+
+    let results = join_all(futs).await;
+    (
+        StatusCode::OK,
+        Json(serde_json::json!({
+            "ok": true,
+            "results": results,
+        })),
+    )
 }
 
 pub fn build_overview_snapshot(

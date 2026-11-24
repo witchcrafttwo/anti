@@ -28,6 +28,8 @@ use crate::{
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ExecutionTelemetry {
     pub mode: String,
+    pub can_simulate: bool,
+    pub can_go_live: bool,
     pub liquidator_contract: Option<String>,
     pub executor_address: Option<String>,
     pub executor_native_balance: Option<f64>,
@@ -51,8 +53,13 @@ pub struct ExecutionTelemetry {
 
 impl ExecutionTelemetry {
     pub fn from_config(config: &MorphoBotConfig, executor_address: Option<Address>) -> Self {
+        let can_simulate = config.liquidator_contract.is_some();
+        let can_go_live =
+            config.liquidator_contract.is_some() && config.executor_private_key.is_some();
         Self {
             mode: config.execution_mode.label().to_string(),
+            can_simulate,
+            can_go_live,
             liquidator_contract: config.liquidator_contract.map(|a| format!("{a:#x}")),
             executor_address: executor_address.map(|a| format!("{a:#x}")),
             executor_native_balance: None,
@@ -185,7 +192,7 @@ pub struct MorphoExecutor {
 }
 
 impl MorphoExecutor {
-    pub fn initialize(config: &MorphoBotConfig) -> Result<Self> {
+    pub fn initialize(config: &MorphoBotConfig, initial_mode: ExecutionMode) -> Result<Self> {
         let swap_client = build_swap_http_client()?;
         let mut executor_address = config.executor_address_override;
         let mut wallet_provider: Option<DynProvider> = None;
@@ -195,34 +202,43 @@ impl MorphoExecutor {
                 .context("Invalid EXECUTOR_PRIVATE_KEY format (expected 64-hex private key)")?;
             executor_address = Some(signer.address());
 
-            if config.execution_mode == ExecutionMode::Live {
-                let exec_url_str = config
-                    .execution_rpc_url
-                    .as_deref()
-                    .or_else(|| config.rpc_http_urls.first().map(|s| s.as_str()))
-                    .ok_or_else(|| anyhow!("No HTTP RPC available for live transaction signing"))?;
-                let parsed_url = exec_url_str
-                    .parse()
-                    .with_context(|| format!("Invalid EXECUTION_RPC_URL: {}", redact_url(exec_url_str)))?;
+            // Pre-initialize wallet provider whenever a private key is configured so the user
+            // can toggle DRY_RUN -> LIVE from the dashboard without restarting the container.
+            // Strictly zero transactions are ever sent unless `self.mode == ExecutionMode::Live`.
+            if let Some(exec_url_str) = config
+                .execution_rpc_url
+                .as_deref()
+                .or_else(|| config.rpc_http_urls.first().map(|s| s.as_str()))
+            {
+                let parsed_url = exec_url_str.parse().with_context(|| {
+                    format!("Invalid EXECUTION_RPC_URL: {}", redact_url(exec_url_str))
+                })?;
                 let wallet = EthereumWallet::from(signer);
                 let provider = ProviderBuilder::new().wallet(wallet).connect_http(parsed_url);
                 wallet_provider = Some(provider.erased());
             }
         }
 
-        let telemetry = ExecutionTelemetry::from_config(config, executor_address);
+        let mut telemetry = ExecutionTelemetry::from_config(config, executor_address);
+        telemetry.mode = initial_mode.label().to_string();
+        telemetry.can_simulate = config.liquidator_contract.is_some();
+        telemetry.can_go_live =
+            config.liquidator_contract.is_some() && wallet_provider.is_some();
+
         let breaker = CircuitBreaker::new(
             config.max_daily_gas_spend_usd,
             config.max_consecutive_reverts,
             config.liq_cooldown_secs,
         );
 
-        if config.execution_mode != ExecutionMode::DryRun {
+        if initial_mode != ExecutionMode::DryRun || telemetry.can_simulate {
             info!(
-                mode = config.execution_mode.label(),
+                mode = initial_mode.label(),
                 chain = config.chain.name(),
                 liquidator = ?config.liquidator_contract,
                 executor = ?executor_address,
+                can_simulate = telemetry.can_simulate,
+                can_go_live = telemetry.can_go_live,
                 exec_rpc = ?config.execution_rpc_url.as_deref().map(redact_url),
                 min_live_profit_usd = config.min_live_profit_usd,
                 max_daily_gas_usd = config.max_daily_gas_spend_usd,
@@ -232,7 +248,7 @@ impl MorphoExecutor {
         }
 
         Ok(Self {
-            mode: config.execution_mode,
+            mode: initial_mode,
             liquidator_contract: config.liquidator_contract,
             executor_address,
             wallet_provider,
@@ -243,6 +259,69 @@ impl MorphoExecutor {
             telemetry,
             last_gas_refill_check: Instant::now() - Duration::from_secs(120),
         })
+    }
+
+    pub fn current_mode(&self) -> ExecutionMode {
+        self.mode
+    }
+
+    /// Switches execution mode at runtime from the web dashboard with strict prerequisite checks.
+    pub fn set_mode(&mut self, new_mode: ExecutionMode) -> Result<(), String> {
+        match new_mode {
+            ExecutionMode::DryRun => {
+                self.mode = ExecutionMode::DryRun;
+                self.telemetry.last_status_message =
+                    Some("管理画面から DRY_RUN（実取引停止）へ切り替えました".to_string());
+                self.sync_breaker_telemetry();
+                warn!("Execution mode switched to DRY_RUN via dashboard");
+                Ok(())
+            }
+            ExecutionMode::SimulateContract => {
+                if self.liquidator_contract.is_none() {
+                    return Err(
+                        "LIQUIDATOR_CONTRACT_ADDRESS が未設定です。先にコントラクトをデプロイして .env に記入してください。"
+                            .to_string(),
+                    );
+                }
+                self.mode = ExecutionMode::SimulateContract;
+                self.telemetry.last_status_message = Some(
+                    "管理画面から SIMULATE_CONTRACT（eth_call検証・ガス$0）へ切り替えました"
+                        .to_string(),
+                );
+                self.sync_breaker_telemetry();
+                info!("Execution mode switched to SIMULATE_CONTRACT via dashboard");
+                Ok(())
+            }
+            ExecutionMode::Live => {
+                if self.liquidator_contract.is_none() {
+                    return Err(
+                        "LIQUIDATOR_CONTRACT_ADDRESS が未設定です。先にコントラクトをデプロイして .env に記入してください。"
+                            .to_string(),
+                    );
+                }
+                if self.wallet_provider.is_none() {
+                    return Err(
+                        "EXECUTOR_PRIVATE_KEY が未設定です。.env.morpho.<chain> にガス専用ウォレットの秘密鍵を設定して再起動してください。"
+                            .to_string(),
+                    );
+                }
+                self.mode = ExecutionMode::Live;
+                self.telemetry.last_status_message =
+                    Some("管理画面から LIVE（本番フラッシュ清算 ON）へ切り替えました".to_string());
+                self.sync_breaker_telemetry();
+                warn!("Execution mode switched to LIVE (real transactions ENABLED) via dashboard");
+                Ok(())
+            }
+        }
+    }
+
+    pub fn reset_circuit_breaker(&mut self) {
+        self.breaker.consecutive_reverts = 0;
+        self.breaker.tripped_reason = None;
+        self.telemetry.last_status_message =
+            Some("サーキットブレーカーを管理画面からリセットしました".to_string());
+        self.sync_breaker_telemetry();
+        warn!("Circuit breaker manually reset via dashboard");
     }
 
     pub fn is_enabled(&self) -> bool {
@@ -800,5 +879,93 @@ mod tests {
         let eth_raw = usd_to_token_raw(25.0, 2_500.0, 18);
         assert_eq!(eth_raw, U256::from(10_000_000_000_000_000u64));
         assert!((token_raw_to_usd(eth_raw, 2_500.0, 18) - 25.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn runtime_mode_switching_enforces_prerequisites() {
+        use crate::config::{LogFormat, MorphoChainPreset};
+        use alloy::primitives::address;
+        use std::path::PathBuf;
+
+        let base_cfg = MorphoBotConfig {
+            chain: MorphoChainPreset::Base,
+            rpc_wss_url: None,
+            rpc_http_urls: vec!["https://base-rpc.publicnode.com".to_string()],
+            graphql_url: "https://blue-api.morpho.org/graphql".to_string(),
+            graphql_refresh_secs: 30,
+            seed_hf_min: 0.8,
+            seed_hf_max: 1.12,
+            max_seed_fetch: 2000,
+            max_scan_positions: 350,
+            scan_interval_ms: 2000,
+            min_debt_usd: 10.0,
+            min_profit_usd: 0.3,
+            slippage_bps: 40,
+            estimated_gas: 350_000,
+            priority_fee_gwei: 0.01,
+            gas_buffer_bps: 1500,
+            max_zombie_blocks: 30,
+            stale_block_timeout_secs: 60,
+            history_path: PathBuf::from("data/morpho/test.json"),
+            dashboard_bind: "0.0.0.0:18080".to_string(),
+            log_format: LogFormat::Pretty,
+            execution_mode: ExecutionMode::DryRun,
+            liquidator_contract: None,
+            executor_private_key: None,
+            executor_address_override: None,
+            execution_rpc_url: None,
+            allowed_routers: Vec::new(),
+            min_live_profit_usd: 0.5,
+            max_gas_price_gwei: 20.0,
+            max_daily_gas_spend_usd: 5.0,
+            max_consecutive_reverts: 3,
+            liq_cooldown_secs: 30,
+            auto_gas_refill_enabled: true,
+            auto_gas_refill_trigger_native: 0.005,
+        };
+
+        // 1. Missing contract & key -> cannot simulate or go live
+        let mut exec_empty = MorphoExecutor::initialize(&base_cfg, ExecutionMode::DryRun).unwrap();
+        assert!(!exec_empty.telemetry.can_simulate);
+        assert!(!exec_empty.telemetry.can_go_live);
+        assert!(exec_empty.set_mode(ExecutionMode::SimulateContract).is_err());
+        assert!(exec_empty.set_mode(ExecutionMode::Live).is_err());
+        assert_eq!(exec_empty.current_mode(), ExecutionMode::DryRun);
+
+        // 2. Contract set without private key -> can simulate, cannot go live
+        let mut sim_cfg = base_cfg.clone();
+        sim_cfg.liquidator_contract = Some(address!("1111111111111111111111111111111111111111"));
+        let mut exec_sim = MorphoExecutor::initialize(&sim_cfg, ExecutionMode::DryRun).unwrap();
+        assert!(exec_sim.telemetry.can_simulate);
+        assert!(!exec_sim.telemetry.can_go_live);
+        assert!(exec_sim.set_mode(ExecutionMode::SimulateContract).is_ok());
+        assert_eq!(exec_sim.telemetry.mode, "SIMULATE_CONTRACT");
+        assert!(exec_sim.set_mode(ExecutionMode::Live).is_err());
+
+        // 3. Contract + private key -> can start DRY_RUN and toggle LIVE <-> DRY_RUN + reset breaker
+        let mut live_cfg = sim_cfg;
+        live_cfg.executor_private_key = Some(
+            "0x0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef".to_string(),
+        );
+        let mut exec_ready = MorphoExecutor::initialize(&live_cfg, ExecutionMode::DryRun).unwrap();
+        assert!(exec_ready.telemetry.can_simulate);
+        assert!(exec_ready.telemetry.can_go_live);
+        assert!(exec_ready.executor_address.is_some());
+        assert!(exec_ready.set_mode(ExecutionMode::Live).is_ok());
+        assert_eq!(exec_ready.current_mode(), ExecutionMode::Live);
+        assert_eq!(exec_ready.telemetry.mode, "LIVE");
+
+        exec_ready.breaker.record_tx_outcome(false, 1.0);
+        exec_ready.breaker.record_tx_outcome(false, 1.0);
+        exec_ready.breaker.record_tx_outcome(false, 1.0);
+        exec_ready.sync_breaker_telemetry();
+        assert!(exec_ready.telemetry.circuit_breaker_tripped);
+        assert_eq!(exec_ready.telemetry.mode, "CIRCUIT_BREAKER");
+
+        exec_ready.reset_circuit_breaker();
+        assert!(!exec_ready.telemetry.circuit_breaker_tripped);
+        assert_eq!(exec_ready.telemetry.mode, "LIVE");
+        assert!(exec_ready.set_mode(ExecutionMode::DryRun).is_ok());
+        assert_eq!(exec_ready.telemetry.mode, "DRY_RUN");
     }
 }

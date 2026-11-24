@@ -121,6 +121,56 @@
     }
     button.btn-ghost:hover { border-color: rgba(59, 130, 246, 0.65); }
 
+    button.btn-live {
+      background: rgba(16, 185, 129, 0.22);
+      color: #6ee7b7;
+      border: 1px solid rgba(16, 185, 129, 0.55);
+      border-radius: 8px;
+      padding: 6px 12px;
+      font-size: 0.8rem;
+      font-weight: 700;
+      cursor: pointer;
+    }
+    button.btn-live:hover:not(:disabled) { background: rgba(16, 185, 129, 0.34); }
+    button.btn-live:disabled { opacity: 0.4; cursor: not-allowed; }
+
+    button.btn-sim {
+      background: rgba(56, 189, 248, 0.16);
+      color: #7dd3fc;
+      border: 1px solid rgba(56, 189, 248, 0.45);
+      border-radius: 8px;
+      padding: 6px 12px;
+      font-size: 0.8rem;
+      font-weight: 700;
+      cursor: pointer;
+    }
+    button.btn-sim:hover:not(:disabled) { background: rgba(56, 189, 248, 0.28); }
+    button.btn-sim:disabled { opacity: 0.4; cursor: not-allowed; }
+
+    button.btn-stop {
+      background: rgba(239, 68, 68, 0.18);
+      color: #fca5a5;
+      border: 1px solid rgba(239, 68, 68, 0.5);
+      border-radius: 8px;
+      padding: 6px 12px;
+      font-size: 0.8rem;
+      font-weight: 700;
+      cursor: pointer;
+    }
+    button.btn-stop:hover:not(:disabled) { background: rgba(239, 68, 68, 0.3); }
+
+    button.btn-sm {
+      padding: 3px 9px;
+      font-size: 0.74rem;
+      border-radius: 6px;
+    }
+    .exec-toolbar {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 8px;
+    }
+
     /* Top-level Portal Navigation */
     .portal-nav {
       display: flex;
@@ -392,7 +442,7 @@
       <div class="title-group">
         <h1>DeFi Bot 統合管理ダッシュボード</h1>
         <span id="contextBadge" class="badge badge-chain">LOADING</span>
-        <span class="badge badge-dryrun">PHASE 1: DRY-RUN専用</span>
+        <span id="globalModeBadge" class="badge badge-dryrun">DRY-RUN 監視中</span>
         <span id="healthBadge" class="badge badge-init"><span class="dot"></span><span id="healthText">確認中</span></span>
       </div>
       <div class="controls">
@@ -443,8 +493,12 @@
 
       <div class="section">
         <div class="section-header">
-          <h2 class="section-title">Morpho Blue 清算監視 Bot（本命・クリックで詳細へ）</h2>
-          <button class="btn-ghost" onclick="openMorpho(null)">Morpho Blue 詳細画面を開く →</button>
+          <h2 class="section-title">Morpho Blue 清算監視 Bot（本命・各カードまたは一括ボタンで本番 ON/OFF 可能）</h2>
+          <div class="exec-toolbar">
+            <button class="btn-live" onclick="setAllMorphoMode('live')">準備済みを一斉 本番 ON</button>
+            <button class="btn-stop" onclick="setAllMorphoMode('dry_run')">全チェーン緊急停止 (DRY_RUN)</button>
+            <button class="btn-ghost" onclick="openMorpho(null)">Morpho Blue 詳細画面を開く →</button>
+          </div>
         </div>
         <div id="homeMorphoCards" class="chain-cards" style="margin-bottom: 0;"></div>
       </div>
@@ -538,8 +592,14 @@ docker compose --profile morpho up -d --build</div>
 
         <div class="section" id="morphoExecSection">
           <div class="section-header">
-            <h2 class="section-title">Phase 2 本番フラッシュ執行 &amp; 利益→ガス代自動補充ステータス</h2>
-            <span id="morphoExecModeBadge" class="pill pill-unknown">DRY_RUN</span>
+            <h2 class="section-title">Phase 2 本番フラッシュ執行 &amp; 利益→ガス代自動補充（ここから即 ON / OFF）</h2>
+            <div class="exec-toolbar">
+              <span id="morphoExecModeBadge" class="pill pill-unknown">DRY_RUN</span>
+              <button id="morphoBtnDryRun" class="btn-ghost" onclick="setSelectedMorphoMode('dry_run')">ドライラン (停止)</button>
+              <button id="morphoBtnSim" class="btn-sim" onclick="setSelectedMorphoMode('simulate_contract')">本番契約検証 (eth_call)</button>
+              <button id="morphoBtnLive" class="btn-live" onclick="setSelectedMorphoMode('live')">本番取引 ON (実弾)</button>
+              <button id="morphoBtnResetBreaker" class="btn-stop hidden" onclick="resetSelectedMorphoBreaker()">ブレーカー解除</button>
+            </div>
           </div>
           <div class="grid-4" style="margin-bottom: 10px;">
             <div class="tier-box">
@@ -1165,21 +1225,41 @@ docker compose --profile base --profile arb up -d --build</div>
       } else {
         homeMorphoEl.innerHTML = morphoBots.map(b => {
           const st = b.stats || {};
+          const ex = b.execution || {};
+          const exMode = String(ex.mode || "DRY_RUN");
+          const sym = b.native_token_symbol || "ETH";
           const liveCount = (b.active_opportunities || []).length;
           const lowHf = b.lowest_hf != null ? Number(b.lowest_hf).toFixed(4) : "N/A";
+          const modePill = exMode === "LIVE"
+            ? `<span class="badge badge-live">LIVE 本番</span>`
+            : exMode === "CIRCUIT_BREAKER"
+              ? `<span class="pill pill-rejected">BREAKER停止</span>`
+              : exMode === "SIMULATE_CONTRACT"
+                ? `<span class="pill pill-profit">契約検証</span>`
+                : `<span class="pill pill-unknown">DRY_RUN</span>`;
+          const quickBtn = exMode === "LIVE"
+            ? `<button class="btn-stop btn-sm" onclick="event.stopPropagation(); setMorphoMode('${escapeHtml(b.name)}', 'dry_run')">停止 (DRY_RUN)</button>`
+            : ex.can_go_live
+              ? `<button class="btn-live btn-sm" onclick="event.stopPropagation(); setMorphoMode('${escapeHtml(b.name)}', 'live')">本番 ON</button>`
+              : ex.can_simulate
+                ? `<button class="btn-sim btn-sm" onclick="event.stopPropagation(); setMorphoMode('${escapeHtml(b.name)}', 'simulate_contract')">検証 ON</button>`
+                : `<button class="btn-live btn-sm" disabled title=".env に契約アドレスと秘密鍵を設定すると本番 ON できます">未配備</button>`;
+          const gasStr = ex.executor_native_balance != null
+            ? `${Number(ex.executor_native_balance).toFixed(4)} ${sym}`
+            : "-";
           return `
             <div class="chain-card morpho-accent" onclick="openMorpho('${escapeHtml(b.name)}')">
               <div class="chain-card-top">
                 <strong>MORPHO: ${escapeHtml(String(b.chain || b.name).toUpperCase())} <span class="text-muted" style="font-size:0.78rem;">(${b.chain_id || "-"})</span></strong>
-                <span class="badge ${statusClass(b.status)}"><span class="dot"></span>${escapeHtml(b.status || "INIT")}</span>
+                <div class="exec-toolbar">${modePill}${quickBtn}</div>
               </div>
               <div class="chain-card-metrics">
                 <div><span class="text-muted">Block:</span> <span class="mono">${b.latest_block_number > 0 ? Number(b.latest_block_number).toLocaleString("en-US") : "-"}</span> <span class="text-muted">(${b.last_block_age_secs ?? 0}s前)</span></div>
                 <div><span class="text-muted">監視/Hot:</span> <strong>${b.tracked_positions || 0}</strong> <span class="text-orange">(Hot: ${b.hot_count || 0})</span></div>
                 <div><span class="text-muted">最小HF:</span> <strong class="text-orange">${lowHf}</strong></div>
-                <div><span class="text-muted">24h実清算:</span> <strong class="text-cyan">${Number(b.chain_24h_liquidations || 0).toLocaleString("en-US")}件</strong></div>
+                <div><span class="text-muted">ガス残高:</span> <strong class="mono">${gasStr}</strong></div>
                 <div><span class="text-muted">2blk残存:</span> <strong class="text-green">${st.multi_block_opportunities || 0} / ${st.total_opportunities || 0}</strong> ${liveCount > 0 ? `<span class="badge badge-live">LIVE ${liveCount}</span>` : ""}</div>
-                <div><span class="text-muted">累計予想利益:</span> <strong class="text-green">${fmtUsd(st.cumulative_peak_profit_usd || 0)}</strong></div>
+                <div><span class="text-muted">予想/実利益:</span> <strong class="text-green">${fmtUsd(st.cumulative_peak_profit_usd || 0)}</strong> / <strong class="text-cyan">${fmtUsd(ex.realized_profit_usd || 0)}</strong></div>
               </div>
             </div>
           `;
@@ -1786,9 +1866,32 @@ docker compose --profile base --profile arb up -d --build</div>
         if (exec.last_status_message) {
           parts.push(escapeHtml(exec.last_status_message));
         } else if (execMode === "DRY_RUN") {
-          parts.push("Phase 1 ドライラン中（コントラクト配備後に EXECUTION_MODE=simulate_contract → live へ段階移行可能）");
+          parts.push(exec.can_go_live
+            ? "準備完了：「本番取引 ON (実弾)」ボタンで即本番稼働に切り替えできます"
+            : "コントラクト配備＆EXECUTOR_PRIVATE_KEY設定後に上のボタンで即本番切替できます");
         }
         detailEl.innerHTML = parts.join(" &nbsp;|&nbsp; ");
+      }
+
+      const btnDry = document.getElementById("morphoBtnDryRun");
+      const btnSim = document.getElementById("morphoBtnSim");
+      const btnLive = document.getElementById("morphoBtnLive");
+      const btnReset = document.getElementById("morphoBtnResetBreaker");
+      if (btnDry) btnDry.disabled = (execMode === "DRY_RUN");
+      if (btnSim) {
+        btnSim.disabled = (!exec.can_simulate || execMode === "SIMULATE_CONTRACT");
+        btnSim.title = exec.can_simulate
+          ? "本番コントラクトで eth_call 検証のみ行う（ガス代$0）"
+          : "LIQUIDATOR_CONTRACT_ADDRESS を先に設定してください";
+      }
+      if (btnLive) {
+        btnLive.disabled = (!exec.can_go_live || execMode === "LIVE");
+        btnLive.title = exec.can_go_live
+          ? "利益が出る機会のみ実トランザクションを送信します"
+          : "LIQUIDATOR_CONTRACT_ADDRESS と EXECUTOR_PRIVATE_KEY を設定すると有効化できます";
+      }
+      if (btnReset) {
+        btnReset.classList.toggle("hidden", !exec.circuit_breaker_tripped);
       }
 
       // Top Risky Positions table
@@ -1895,11 +1998,114 @@ docker compose --profile base --profile arb up -d --build</div>
       }
     }
 
+    function renderGlobalModeBadge(overview) {
+      const badge = document.getElementById("globalModeBadge");
+      if (!badge) return;
+      const morphoBots = overview.morpho_bots || [];
+      const liveCount = morphoBots.filter(b => b.execution && b.execution.mode === "LIVE").length;
+      const breakerCount = morphoBots.filter(b => b.execution && b.execution.circuit_breaker_tripped).length;
+      if (liveCount > 0) {
+        badge.className = "badge badge-live";
+        badge.textContent = `LIVE 本番稼働中 (${liveCount}体)`;
+      } else if (breakerCount > 0) {
+        badge.className = "badge badge-stale";
+        badge.textContent = `BREAKER 停止中 (${breakerCount}体)`;
+      } else {
+        badge.className = "badge badge-dryrun";
+        badge.textContent = "DRY-RUN 監視中";
+      }
+    }
+
+    async function setMorphoMode(peerName, mode) {
+      const bots = latestOverview?.morpho_bots || [];
+      const bot = bots.find(b => b.name === peerName);
+      if (mode === "live") {
+        const chainLabel = (bot?.chain || peerName).toUpperCase();
+        const cap = bot?.execution?.max_daily_gas_spend_usd ?? 5.0;
+        if (!confirm(`${chainLabel} の本番フラッシュ清算 (LIVE) を ON にしますか？\n※ ガス代上限: $${Number(cap).toFixed(2)} / 日\n※ 赤字ならオンチェーンで自動リバートします`)) {
+          return;
+        }
+      }
+      try {
+        const res = await fetch(`/api/morpho/${encodeURIComponent(peerName)}/mode`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ mode })
+        });
+        const data = await res.json();
+        if (!res.ok || !data.ok) {
+          alert(`切替エラー: ${data.error || ("HTTP " + res.status)}`);
+        } else {
+          await fetchOverview(true);
+        }
+      } catch (err) {
+        alert(`通信エラー: ${err.message}`);
+      }
+    }
+
+    function setSelectedMorphoMode(mode) {
+      if (!selectedMorphoTab) return;
+      setMorphoMode(selectedMorphoTab, mode);
+    }
+
+    async function resetSelectedMorphoBreaker() {
+      if (!selectedMorphoTab) return;
+      try {
+        const res = await fetch(`/api/morpho/${encodeURIComponent(selectedMorphoTab)}/mode`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ reset_breaker: true })
+        });
+        const data = await res.json();
+        if (!res.ok || !data.ok) {
+          alert(`解除エラー: ${data.error || ("HTTP " + res.status)}`);
+        } else {
+          await fetchOverview(true);
+        }
+      } catch (err) {
+        alert(`通信エラー: ${err.message}`);
+      }
+    }
+
+    async function setAllMorphoMode(mode) {
+      const bots = latestOverview?.morpho_bots || [];
+      if (mode === "live") {
+        const ready = bots.filter(b => b.execution && b.execution.can_go_live);
+        if (ready.length === 0) {
+          alert("本番 ON にできるチェーンがありません。\n各チェーンの .env.morpho.<chain> に LIQUIDATOR_CONTRACT_ADDRESS と EXECUTOR_PRIVATE_KEY を設定してから再起動してください。");
+          return;
+        }
+        const names = ready.map(b => String(b.chain || b.name).toUpperCase()).join(", ");
+        if (!confirm(`準備済みの全 ${ready.length} チェーン (${names}) で本番取引 (LIVE) を一斉 ON にしますか？`)) {
+          return;
+        }
+      }
+      try {
+        const res = await fetch("/api/morpho/mode-all", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ mode })
+        });
+        const data = await res.json();
+        await fetchOverview(true);
+        if (mode === "live" && Array.isArray(data.results)) {
+          const okCount = data.results.filter(r => r.ok).length;
+          const failList = data.results.filter(r => !r.ok).map(r => `${r.peer}: ${r.error}`);
+          if (failList.length > 0 && okCount > 0) {
+            alert(`${okCount}チェーンを LIVE に切り替えました。\n未設定スキップ: ${failList.length}チェーン`);
+          }
+        }
+      } catch (err) {
+        alert(`一斉切替エラー: ${err.message}`);
+      }
+    }
+
     function renderAll(overview) {
       latestOverview = overview;
       document.getElementById("lastUpdatedText").textContent =
         new Date().toLocaleTimeString("ja-JP", { hour12: false });
 
+      renderGlobalModeBadge(overview);
       renderPortalNav(overview);
 
       document.getElementById("viewHome").classList.toggle("hidden", activePortal !== "HOME");

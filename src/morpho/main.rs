@@ -18,15 +18,17 @@ use alloy::{
 use anyhow::{bail, Context, Result};
 use futures_util::StreamExt;
 use tokio::{
-    sync::watch,
+    sync::{mpsc, watch},
     time::{interval, MissedTickBehavior},
 };
 use tracing::{error, info, warn};
 use tracing_subscriber::{fmt, EnvFilter};
 
 use crate::{
-    config::{redact_url, LogFormat, MorphoBotConfig},
-    dashboard::spawn_morpho_dashboard_server,
+    config::{redact_url, ExecutionMode, LogFormat, MorphoBotConfig},
+    dashboard::{
+        spawn_morpho_dashboard_server, ExecutionControlAction, ExecutionControlCommand,
+    },
     executor::{ExecutionTelemetry, MorphoExecutor},
     graphql::{build_graphql_client, fetch_morpho_graphql},
     scanner::{scan_morpho_positions_onchain, MorphoDashboardSnapshot, MorphoState},
@@ -62,14 +64,24 @@ async fn main() -> Result<()> {
         "Morpho GraphQL API および RPC へ接続中...",
     ));
     let (dash_tx, dash_rx) = watch::channel(initial_dash);
+    let (ctrl_tx, mut ctrl_rx) = mpsc::unbounded_channel::<ExecutionControlCommand>();
     let _dashboard_handle =
-        spawn_morpho_dashboard_server(config.dashboard_bind.clone(), dash_rx).await?;
+        spawn_morpho_dashboard_server(config.dashboard_bind.clone(), dash_rx, ctrl_tx).await?;
 
+    let mut runtime_mode = config.execution_mode;
     let mut backoff_secs = 1u64;
 
     loop {
         let session_started = Instant::now();
-        match run_session(&config, started_at, &dash_tx).await {
+        match run_session(
+            &config,
+            started_at,
+            &dash_tx,
+            &mut ctrl_rx,
+            &mut runtime_mode,
+        )
+        .await
+        {
             Ok(true) => {
                 info!("Shutdown signal handled cleanly. Exiting.");
                 break;
@@ -112,6 +124,8 @@ async fn run_session(
     config: &MorphoBotConfig,
     started_at: Instant,
     dash_tx: &watch::Sender<Arc<MorphoDashboardSnapshot>>,
+    ctrl_rx: &mut mpsc::UnboundedReceiver<ExecutionControlCommand>,
+    runtime_mode: &mut ExecutionMode,
 ) -> Result<bool> {
     let mut http_pool = HttpProviderPool::connect_all(&config.rpc_http_urls, config.chain.chain_id()).await?;
     let mut consecutive_rpc_errors = 0u32;
@@ -135,7 +149,7 @@ async fn run_session(
     };
 
     let gql_client = build_graphql_client()?;
-    let mut executor = MorphoExecutor::initialize(config)?;
+    let mut executor = MorphoExecutor::initialize(config, *runtime_mode)?;
     let mut state = MorphoState::new(config);
     if let Err(err) = state.load_history(&config.history_path) {
         warn!(error = %err, "Failed to load Morpho history; starting with clean stats");
@@ -212,6 +226,26 @@ async fn run_session(
                 }
                 drop(ws_provider_opt);
                 return Ok(true);
+            }
+
+            Some(cmd) = ctrl_rx.recv() => {
+                let res = match cmd.action {
+                    ExecutionControlAction::SetMode(new_mode) => {
+                        match executor.set_mode(new_mode) {
+                            Ok(()) => {
+                                *runtime_mode = executor.current_mode();
+                                Ok(executor.telemetry.clone())
+                            }
+                            Err(msg) => Err(msg),
+                        }
+                    }
+                    ExecutionControlAction::ResetCircuitBreaker => {
+                        executor.reset_circuit_breaker();
+                        Ok(executor.telemetry.clone())
+                    }
+                };
+                publish_dashboard(&state, &executor.telemetry, config, started_at, dash_tx, None);
+                let _ = cmd.reply_tx.send(res);
             }
 
             maybe_header = async {
