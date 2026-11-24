@@ -14,18 +14,16 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     ca-certificates \
     && rm -rf /var/lib/apt/lists/*
 
-# Cache dependency compilation using dummy entrypoints for all binaries
-COPY Cargo.toml Cargo.lock* ./
-RUN mkdir -p src/arb src/morpho && \
-    echo "fn main() { println!(\"placeholder\"); }" > src/main.rs && \
-    echo "fn main() { println!(\"placeholder\"); }" > src/arb/main.rs && \
-    echo "fn main() { println!(\"placeholder\"); }" > src/morpho/main.rs && \
-    cargo build --release --bins && \
-    rm -rf src
-
-# Copy actual source code and build all release binaries
+# Copy manifests and source, reusing BuildKit caches across rebuilds
+COPY Cargo.toml Cargo.lock ./
 COPY src ./src
-RUN touch src/main.rs src/arb/main.rs src/morpho/main.rs && cargo build --release --bins
+
+RUN --mount=type=cache,id=defi-bot-cargo-registry,target=/usr/local/cargo/registry \
+    --mount=type=cache,id=defi-bot-cargo-git,target=/usr/local/cargo/git \
+    --mount=type=cache,id=defi-bot-target,target=/app/target \
+    cargo build --release --locked --bins && \
+    mkdir -p /out && \
+    cp /app/target/release/aave-liq-bot /app/target/release/dex-arb-bot /app/target/release/morpho-liq-bot /out/
 
 # ==============================================================================
 # Stage 2: Minimal runtime image
@@ -41,9 +39,9 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     && mkdir -p /app/data \
     && chmod 0777 /app/data
 
-COPY --from=builder /app/target/release/aave-liq-bot /usr/local/bin/aave-liq-bot
-COPY --from=builder /app/target/release/dex-arb-bot /usr/local/bin/dex-arb-bot
-COPY --from=builder /app/target/release/morpho-liq-bot /usr/local/bin/morpho-liq-bot
+COPY --from=builder /out/aave-liq-bot /usr/local/bin/aave-liq-bot
+COPY --from=builder /out/dex-arb-bot /usr/local/bin/dex-arb-bot
+COPY --from=builder /out/morpho-liq-bot /usr/local/bin/morpho-liq-bot
 
 EXPOSE 18080
 

@@ -2,6 +2,8 @@
 setlocal enabledelayedexpansion
 chcp 65001 >nul
 cd /d "%~dp0"
+set "DOCKER_BUILDKIT=1"
+set "COMPOSE_DOCKER_CLI_BUILD=1"
 
 echo ==================================================
 echo  DeFi Bot All-in-One Launcher (All Public RPCs)
@@ -67,8 +69,18 @@ for %%C in (%MORPHO_CHAINS%) do (
 )
 
 echo.
-echo Running: docker compose %PROFILES% up -d --build
-docker compose %PROFILES% up -d --build
+echo Running: docker compose build aave-liq-bot
+docker compose build aave-liq-bot
+if errorlevel 1 (
+    echo.
+    echo [ERROR] Failed to build Docker image. Check Docker Desktop status.
+    pause
+    exit /b 1
+)
+
+echo.
+echo Running: docker compose %PROFILES% up -d --no-build
+docker compose %PROFILES% up -d --no-build
 if errorlevel 1 (
     echo.
     echo [ERROR] Failed to start containers. Check Docker Desktop status and .env files.

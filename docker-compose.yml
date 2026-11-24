@@ -68,9 +68,6 @@ services:
   # `.env.arb.base` を作成後、`docker compose --profile arb up -d --build` で起動
   dex-arb-bot-base:
     <<: *common-bot
-    build:
-      context: .
-      dockerfile: Dockerfile
     profiles: ["arb", "all"]
     entrypoint: ["dex-arb-bot"]
     container_name: dex-arb-bot-base
@@ -82,9 +79,6 @@ services:
   # Morpho Blue 清算 Phase 1 ドライラン監視（Base / 統合画面: http://localhost:18080）
   morpho-liq-bot-base:
     <<: *common-bot
-    build:
-      context: .
-      dockerfile: Dockerfile
     profiles: ["morpho", "morpho-base", "all"]
     entrypoint: ["morpho-liq-bot"]
     container_name: morpho-liq-bot-base
@@ -96,9 +90,6 @@ services:
   # Morpho Blue 清算 Phase 1 ドライラン監視（World Chain / 統合画面: http://localhost:18080）
   morpho-liq-bot-worldchain:
     <<: *common-bot
-    build:
-      context: .
-      dockerfile: Dockerfile
     profiles: ["morpho", "morpho-worldchain", "all"]
     entrypoint: ["morpho-liq-bot"]
     container_name: morpho-liq-bot-worldchain
@@ -110,9 +101,6 @@ services:
   # Morpho Blue 清算 Phase 1 ドライラン監視（HyperEVM / 統合画面: http://localhost:18080）
   morpho-liq-bot-hyperevm:
     <<: *common-bot
-    build:
-      context: .
-      dockerfile: Dockerfile
     profiles: ["morpho", "morpho-hyperevm", "all"]
     entrypoint: ["morpho-liq-bot"]
     container_name: morpho-liq-bot-hyperevm
@@ -124,9 +112,6 @@ services:
   # Morpho Blue 清算（Arbitrum One）
   morpho-liq-bot-arbitrum:
     <<: *common-bot
-    build:
-      context: .
-      dockerfile: Dockerfile
     profiles: ["morpho", "morpho-arbitrum", "all"]
     entrypoint: ["morpho-liq-bot"]
     container_name: morpho-liq-bot-arbitrum
@@ -138,9 +123,6 @@ services:
   # Morpho Blue 清算（Polygon）
   morpho-liq-bot-polygon:
     <<: *common-bot
-    build:
-      context: .
-      dockerfile: Dockerfile
     profiles: ["morpho", "morpho-polygon", "all"]
     entrypoint: ["morpho-liq-bot"]
     container_name: morpho-liq-bot-polygon
@@ -152,9 +134,6 @@ services:
   # Morpho Blue 清算（Katana）
   morpho-liq-bot-katana:
     <<: *common-bot
-    build:
-      context: .
-      dockerfile: Dockerfile
     profiles: ["morpho", "morpho-katana", "all"]
     entrypoint: ["morpho-liq-bot"]
     container_name: morpho-liq-bot-katana
@@ -166,9 +145,6 @@ services:
   # Morpho Blue 清算（Monad）
   morpho-liq-bot-monad:
     <<: *common-bot
-    build:
-      context: .
-      dockerfile: Dockerfile
     profiles: ["morpho", "morpho-monad", "all"]
     entrypoint: ["morpho-liq-bot"]
     container_name: morpho-liq-bot-monad
@@ -180,9 +156,6 @@ services:
   # Morpho Blue 清算（Optimism）
   morpho-liq-bot-optimism:
     <<: *common-bot
-    build:
-      context: .
-      dockerfile: Dockerfile
     profiles: ["morpho", "morpho-optimism", "all"]
     entrypoint: ["morpho-liq-bot"]
     container_name: morpho-liq-bot-optimism
@@ -194,9 +167,6 @@ services:
   # Morpho Blue 清算（Ethereum Mainnet）
   morpho-liq-bot-ethereum:
     <<: *common-bot
-    build:
-      context: .
-      dockerfile: Dockerfile
     profiles: ["morpho", "morpho-ethereum", "all"]
     entrypoint: ["morpho-liq-bot"]
     container_name: morpho-liq-bot-ethereum
