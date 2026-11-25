@@ -69,6 +69,8 @@ pub struct MorphoRiskyPositionView {
     pub collateral_usd: f64,
     pub debt_usd: f64,
     pub est_net_profit_usd: f64,
+    pub dex_gap_pct: Option<f64>,
+    pub dex_est_net_profit_usd: Option<f64>,
     pub oracle_status: String,
     pub is_live_opportunity: bool,
 }
@@ -191,7 +193,15 @@ impl MorphoState {
         }
     }
 
-    pub fn apply_graphql_refresh(&mut self, refresh: MorphoGraphqlRefresh) {
+    pub fn apply_graphql_refresh(&mut self, mut refresh: MorphoGraphqlRefresh) {
+        for (mkt_id, new_meta) in &mut refresh.markets {
+            if let Some(old_meta) = self.markets.get(mkt_id) {
+                if old_meta.dex_loan_per_coll.is_some() || old_meta.dex_route_missing {
+                    new_meta.dex_loan_per_coll = old_meta.dex_loan_per_coll;
+                    new_meta.dex_route_missing = old_meta.dex_route_missing;
+                }
+            }
+        }
         self.markets = refresh.markets;
         self.positions = refresh.positions;
         if let Some(px) = refresh.native_price_usd {
@@ -755,9 +765,15 @@ pub async fn scan_morpho_positions_onchain(
     near_candidates.sort_by(|a, b| b.est_net_profit_usd.total_cmp(&a.est_net_profit_usd));
     near_candidates.truncate(4);
 
+    let status_tier = |s: &str| match s {
+        "OK" => 0u8,
+        "DEX_DISCOUNT" | "DEX_NO_ROUTE" => 1u8,
+        _ => 2u8,
+    };
     evaluated.sort_by(|a, b| {
-        a.health_factor
-            .total_cmp(&b.health_factor)
+        status_tier(&a.oracle_status)
+            .cmp(&status_tier(&b.oracle_status))
+            .then_with(|| a.health_factor.total_cmp(&b.health_factor))
             .then_with(|| b.debt_usd.total_cmp(&a.debt_usd))
     });
     let mut ok_kept = 0usize;
@@ -770,7 +786,7 @@ pub async fn scan_morpho_positions_onchain(
             } else {
                 false
             }
-        } else if non_ok_kept < 15 {
+        } else if non_ok_kept < 20 {
             non_ok_kept += 1;
             true
         } else {
@@ -892,8 +908,36 @@ pub fn evaluate_morpho_position(
     let slippage_cost_usd = seized_spot_usd.max(0.0) * (slippage_bps as f64 / 10_000.0);
     let net_profit_usd = gross_profit_usd - slippage_cost_usd - gas_cost_usd;
 
-    let is_live_opportunity =
-        hf < 1.0 && !oracle_mismatch && repaid_usd >= min_debt_usd && net_profit_usd >= min_profit_usd;
+    let oracle_loan_per_coll = (oracle_price_f64 / 1e36) * (coll_scale / loan_scale);
+    let (dex_gap_pct, dex_est_net_profit_usd) = match meta.dex_loan_per_coll {
+        Some(dex_rate) if dex_rate > 0.0 && oracle_loan_per_coll > 0.0 => {
+            let gap = ((dex_rate / oracle_loan_per_coll) - 1.0) * 100.0;
+            let dex_seized_usd = (seized_coll_raw / coll_scale) * dex_rate * meta.loan_price_usd;
+            let dex_slip_usd = dex_seized_usd.max(0.0) * (slippage_bps as f64 / 10_000.0);
+            let dex_net = (dex_seized_usd - repaid_usd) - dex_slip_usd - gas_cost_usd;
+            (Some(gap), Some(dex_net))
+        }
+        _ => (None, None),
+    };
+
+    let dex_discount_trap = dex_gap_pct.is_some_and(|g| g < -1.0)
+        && dex_est_net_profit_usd.is_some_and(|p| p <= 0.0);
+
+    let oracle_status = if oracle_mismatch {
+        "ORACLE_MISMATCH".to_string()
+    } else if meta.dex_route_missing {
+        "DEX_NO_ROUTE".to_string()
+    } else if dex_discount_trap {
+        "DEX_DISCOUNT".to_string()
+    } else {
+        "OK".to_string()
+    };
+
+    let effective_net_profit_usd = dex_est_net_profit_usd.unwrap_or(net_profit_usd);
+    let is_live_opportunity = oracle_status == "OK"
+        && hf < 1.0
+        && repaid_usd >= min_debt_usd
+        && effective_net_profit_usd >= min_profit_usd;
 
     let lltv_pct = lltv_f64 * 100.0;
     let lif_bonus_pct = (lif - 1.0) * 100.0;
@@ -910,11 +954,9 @@ pub fn evaluate_morpho_position(
         collateral_usd: coll_spot_usd,
         debt_usd,
         est_net_profit_usd: net_profit_usd,
-        oracle_status: if oracle_mismatch {
-            "ORACLE_MISMATCH".to_string()
-        } else {
-            "OK".to_string()
-        },
+        dex_gap_pct,
+        dex_est_net_profit_usd,
+        oracle_status,
         is_live_opportunity,
     };
 
@@ -927,6 +969,9 @@ pub fn evaluate_morpho_position(
     };
 
     let live_opportunity = if is_live_opportunity {
+        let conservative_net_usd = dex_est_net_profit_usd
+            .map(|dnp| dnp.min(net_profit_usd))
+            .unwrap_or(net_profit_usd);
         Some(SimulatedMorphoLiquidation {
             market_id: meta.market_id,
             morpho_address: meta.morpho_address,
@@ -943,7 +988,7 @@ pub fn evaluate_morpho_position(
             gross_profit_usd,
             slippage_cost_usd,
             gas_cost_usd,
-            net_profit_usd,
+            net_profit_usd: conservative_net_usd,
         })
     } else {
         None
@@ -989,12 +1034,16 @@ mod tests {
             morpho_address: address!("BBBBBbbBBb9cC5e90e3b3Af64bdAF62C37EEFFCb"),
             oracle_address: address!("2222222222222222222222222222222222222222"),
             lltv_wad: U256::from(860_000_000_000_000_000u64), // 86%
+            loan_address: address!("A0b86991c6218b36c1d19D4a2e9Eb0cE3606eB48"),
             loan_symbol: "USDC".to_string(),
             loan_decimals: 6,
             loan_price_usd: 1.0,
+            coll_address: address!("C02aaA39b223FE8D0A0e5C4F27eAD9083C756Cc2"),
             coll_symbol: "WETH".to_string(),
             coll_decimals: 18,
             coll_price_usd,
+            dex_loan_per_coll: None,
+            dex_route_missing: false,
         }
     }
 
@@ -1118,12 +1167,16 @@ mod tests {
             morpho_address: address!("BBBBBbbBBb9cC5e90e3b3Af64bdAF62C37EEFFCb"),
             oracle_address: address!("2222222222222222222222222222222222222222"),
             lltv_wad: U256::from(915_000_000_000_000_000u64), // 91.5%
+            loan_address: address!("64351fC9810aDAd17A690E4e1717Df5e7e085160"),
             loan_symbol: "msETH".to_string(),
             loan_decimals: 18,
             loan_price_usd: 1475.0,
+            coll_address: address!("657d9ABA1DBb59e53f9F3eCAA878447dCfC96dCb"),
             coll_symbol: "ynETHx".to_string(),
             coll_decimals: 18,
             coll_price_usd: 1871.0,
+            dex_loan_per_coll: None,
+            dex_route_missing: false,
         };
         // On-chain oracle says 1 ynETHx = 1.10 msETH, whereas GraphQL spot implies 1871/1475 = 1.268x (>1.08x)
         let oracle_px = U256::from(11u128) * U256::from(10u128).pow(U256::from(35));
@@ -1283,5 +1336,53 @@ mod tests {
         // Cleared once absent on block 108
         assert!(!state.reconcile_opportunities(108, 5, Vec::new(), &empty_uw));
         assert!(!state.ignored_zombies.contains(&key));
+    }
+
+    #[test]
+    fn flags_dex_discount_trap_when_dex_price_is_below_oracle() {
+        let meta = MorphoMarketMeta {
+            market_id: FixedBytes::from([0x55; 32]),
+            morpho_address: address!("BBBBBbbBBb9cC5e90e3b3Af64bdAF62C37EEFFCb"),
+            oracle_address: address!("ba3D2Dc1670763c6729CC923A922C7513C0f9DD0"),
+            lltv_wad: U256::from(860_000_000_000_000_000u64), // 86%
+            loan_address: address!("A0b86991c6218b36c1d19D4a2e9Eb0cE3606eB48"),
+            loan_symbol: "USDC".to_string(),
+            loan_decimals: 6,
+            loan_price_usd: 1.0,
+            coll_address: address!("99CD4Ec3f88A45940936F469E4bB72A2A701EEB9"),
+            coll_symbol: "stUSDS".to_string(),
+            coll_decimals: 18,
+            coll_price_usd: 1.0927,
+            dex_loan_per_coll: Some(0.9871),
+            dex_route_missing: false,
+        };
+        // 1 stUSDS = 1.0927 USDC -> oracle = 1.0927e24
+        let oracle_px = U256::from(1_092_700u128) * U256::from(10u128).pow(U256::from(18));
+        let coll = 728_937u128 * 10u128.pow(18);
+        let borrow = 685_052_000_000u128;
+
+        let eval = evaluate_morpho_position(
+            &meta,
+            address!("2385233abb910357e2b97A16D40e0443e53d0769"),
+            borrow,
+            coll,
+            borrow,
+            borrow,
+            oracle_px,
+            0.50,
+            100.0,
+            0.50,
+            40,
+        )
+        .expect("should evaluate");
+
+        assert_eq!(eval.view.oracle_status, "DEX_DISCOUNT");
+        assert!(!eval.view.is_live_opportunity);
+        assert!(eval.live_opportunity.is_none());
+        let gap = eval.view.dex_gap_pct.expect("dex_gap_pct");
+        assert!((gap - (-9.664)).abs() < 0.05);
+        let dex_net = eval.view.dex_est_net_profit_usd.expect("dex_est_net_profit_usd");
+        assert!(dex_net < 0.0);
+        assert!(eval.view.est_net_profit_usd > 25_000.0);
     }
 }

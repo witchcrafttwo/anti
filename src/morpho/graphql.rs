@@ -17,12 +17,16 @@ pub struct MorphoMarketMeta {
     pub morpho_address: Address,
     pub oracle_address: Address,
     pub lltv_wad: U256,
+    pub loan_address: Address,
     pub loan_symbol: String,
     pub loan_decimals: u8,
     pub loan_price_usd: f64,
+    pub coll_address: Address,
     pub coll_symbol: String,
     pub coll_decimals: u8,
     pub coll_price_usd: f64,
+    pub dex_loan_per_coll: Option<f64>,
+    pub dex_route_missing: bool,
 }
 
 impl MorphoMarketMeta {
@@ -143,6 +147,7 @@ struct GqlMarket {
 #[derive(Debug, Deserialize)]
 struct GqlAsset {
     symbol: Option<String>,
+    address: Option<String>,
     decimals: Option<u8>,
     price: Option<GqlPrice>,
 }
@@ -257,8 +262,8 @@ query($cid: Int!, $hfMin: Float!, $hfMax: Float!, $skip: Int!) {
         lltv
         oracle { address }
         morphoBlue { address }
-        loanAsset { symbol decimals price { usd } }
-        collateralAsset { symbol decimals price { usd } }
+        loanAsset { symbol address decimals price { usd } }
+        collateralAsset { symbol address decimals price { usd } }
         warnings { type level }
       }
     }
@@ -398,17 +403,32 @@ query($cid: Int!, $hfMin: Float!, $hfMax: Float!, $skip: Int!) {
             }
             let coll_price_usd = coll.price.as_ref().and_then(|p| p.usd).unwrap_or(0.0);
 
+            let loan_address = loan
+                .address
+                .as_deref()
+                .and_then(|s| s.parse::<Address>().ok())
+                .unwrap_or(Address::ZERO);
+            let coll_address = coll
+                .address
+                .as_deref()
+                .and_then(|s| s.parse::<Address>().ok())
+                .unwrap_or(Address::ZERO);
+
             markets.entry(market_id).or_insert_with(|| MorphoMarketMeta {
                 market_id,
                 morpho_address,
                 oracle_address,
                 lltv_wad,
+                loan_address,
                 loan_symbol: loan.symbol.unwrap_or_else(|| "LOAN".to_string()),
                 loan_decimals: loan.decimals.unwrap_or(18),
                 loan_price_usd,
+                coll_address,
                 coll_symbol: coll.symbol.unwrap_or_else(|| "COLL".to_string()),
                 coll_decimals: coll.decimals.unwrap_or(18),
                 coll_price_usd,
+                dex_loan_per_coll: None,
+                dex_route_missing: false,
             });
 
             let lltv_f64 = u256_to_f64(lltv_wad) / 1e18;
@@ -528,8 +548,8 @@ query($cid: Int!, $since: Int!) {
       txHash
       timestamp
       market {
-        loanAsset { symbol decimals price { usd } }
-        collateralAsset { symbol decimals price { usd } }
+        loanAsset { symbol address decimals price { usd } }
+        collateralAsset { symbol address decimals price { usd } }
       }
       data {
         ... on MarketTransactionLiquidationData {

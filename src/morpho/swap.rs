@@ -16,6 +16,127 @@ pub struct SwapQuote {
     pub expected_amount_out: U256,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum DexSpotProbe {
+    /// Quoted exchange rate: human loan tokens received per 1 human collateral token.
+    Quoted(f64),
+    /// Aggregator explicitly confirmed there is no swap route / liquidity.
+    NoRoute,
+    /// Temporary HTTP / rate-limit / parse failure; keep existing state and retry later.
+    Unavailable,
+}
+
+/// Probes KyberSwap for a conservative ~$500 collateral -> loanToken quote so markets whose
+/// on-chain oracle overstates real DEX liquidity (e.g. discounted yield wrappers) can be flagged.
+pub async fn probe_dex_spot_price_in_loan(
+    client: &Client,
+    chain: MorphoChainPreset,
+    coll_token: Address,
+    coll_decimals: u8,
+    coll_price_usd: f64,
+    loan_token: Address,
+    loan_decimals: u8,
+) -> DexSpotProbe {
+    if coll_token.is_zero() || loan_token.is_zero() {
+        return DexSpotProbe::Unavailable;
+    }
+    if coll_token == loan_token {
+        return DexSpotProbe::Quoted(1.0);
+    }
+    let Some(slug) = chain.kyberswap_slug() else {
+        return DexSpotProbe::Unavailable;
+    };
+
+    let unit_usd = if coll_price_usd > 0.0 && coll_price_usd.is_finite() {
+        coll_price_usd
+    } else {
+        1.0
+    };
+    let human_in = (500.0 / unit_usd).clamp(1e-6, 1e6);
+    let scale_in = 10_f64.powi(coll_decimals as i32);
+    let amount_in = (human_in * scale_in).round().clamp(1.0, 1e34) as u128;
+    if amount_in == 0 {
+        return DexSpotProbe::Unavailable;
+    }
+
+    let url = format!(
+        "https://aggregator-api.kyberswap.com/{slug}/api/v1/routes?tokenIn={coll_token:#x}&tokenOut={loan_token:#x}&amountIn={amount_in}"
+    );
+    let resp = match client
+        .get(&url)
+        .header("x-client-id", "morpho-liq-bot")
+        .send()
+        .await
+    {
+        Ok(r) => r,
+        Err(_) => return DexSpotProbe::Unavailable,
+    };
+
+    let status_u16 = resp.status().as_u16();
+    let body = match resp.text().await {
+        Ok(b) => b,
+        Err(_) => return DexSpotProbe::Unavailable,
+    };
+
+    parse_kyberswap_probe_response(status_u16, &body, amount_in, coll_decimals, loan_decimals)
+}
+
+fn parse_kyberswap_probe_response(
+    status_u16: u16,
+    body: &str,
+    amount_in: u128,
+    coll_decimals: u8,
+    loan_decimals: u8,
+) -> DexSpotProbe {
+    if status_u16 == 429 || status_u16 >= 500 {
+        return DexSpotProbe::Unavailable;
+    }
+
+    if let Ok(val) = serde_json::from_str::<Value>(body) {
+        if let Some(out_str) = val
+            .pointer("/data/routeSummary/amountOut")
+            .and_then(|v| v.as_str().map(str::to_string).or_else(|| v.as_u64().map(|n| n.to_string())))
+        {
+            if let Ok(out_raw) = out_str.parse::<u128>() {
+                if out_raw > 0 && amount_in > 0 {
+                    let human_out = out_raw as f64 / 10_f64.powi(loan_decimals as i32);
+                    let human_in = amount_in as f64 / 10_f64.powi(coll_decimals as i32);
+                    let rate = human_out / human_in;
+                    if rate.is_finite() && rate > 0.0 {
+                        return DexSpotProbe::Quoted(rate);
+                    }
+                }
+            }
+        }
+
+        let code = val.get("code").and_then(|v| v.as_i64()).unwrap_or(0);
+        let msg = val
+            .get("message")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        if code != 0
+            && (msg.contains("route")
+                || msg.contains("not found")
+                || msg.contains("liquidity")
+                || msg.contains("insufficient"))
+        {
+            return DexSpotProbe::NoRoute;
+        }
+    }
+
+    if status_u16 == 404 {
+        return DexSpotProbe::NoRoute;
+    }
+
+    let lower = body.to_ascii_lowercase();
+    if lower.contains("route not found") || lower.contains("no route") {
+        return DexSpotProbe::NoRoute;
+    }
+
+    DexSpotProbe::Unavailable
+}
+
 pub fn build_swap_http_client() -> Result<Client> {
     Client::builder()
         .timeout(Duration::from_secs(4))
@@ -477,5 +598,30 @@ mod tests {
         .unwrap_err();
         assert!(err.contains("kyberswap: timeout"));
         assert!(err.contains("not in allowlist"));
+    }
+
+    #[test]
+    fn parses_kyberswap_probe_responses_for_quote_no_route_and_throttle() {
+        let ok_body = r#"{"code":0,"data":{"routeSummary":{"amountOut":"987116764"}}}"#;
+        // 1000 stUSDS (18 dec) -> 987.116764 USDC (6 dec)
+        let amt_in = 1_000u128 * 10u128.pow(18);
+        match parse_kyberswap_probe_response(200, ok_body, amt_in, 18, 6) {
+            DexSpotProbe::Quoted(rate) => assert!((rate - 0.987116764).abs() < 1e-6),
+            other => panic!("expected Quoted, got {other:?}"),
+        }
+
+        let no_route_body = r#"{"code":4222,"message":"Route not found"}"#;
+        assert_eq!(
+            parse_kyberswap_probe_response(200, no_route_body, amt_in, 18, 6),
+            DexSpotProbe::NoRoute
+        );
+        assert_eq!(
+            parse_kyberswap_probe_response(404, "not found", amt_in, 18, 6),
+            DexSpotProbe::NoRoute
+        );
+        assert_eq!(
+            parse_kyberswap_probe_response(429, "rate limited", amt_in, 18, 6),
+            DexSpotProbe::Unavailable
+        );
     }
 }

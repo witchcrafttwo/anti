@@ -11,7 +11,7 @@ use alloy::{
     providers::{DynProvider, Provider, ProviderBuilder},
     rpc::types::TransactionRequest,
     signers::local::PrivateKeySigner,
-    sol_types::SolCall,
+    sol_types::{SolCall, SolError},
 };
 use anyhow::{anyhow, Context, Result};
 use futures_util::future::join_all;
@@ -575,7 +575,7 @@ impl MorphoExecutor {
                         "{} 検証スキップ ({}秒待機): {}",
                         opp.pair_symbol,
                         backoff_secs,
-                        truncate_msg(&err.to_string(), 95)
+                        summarize_revert_error(&err.to_string())
                     ));
                 }
             }
@@ -1290,6 +1290,41 @@ fn current_utc_day() -> u64 {
         .unwrap_or(0)
 }
 
+fn selector_hex(sel: [u8; 4]) -> String {
+    format!("0x{:02x}{:02x}{:02x}{:02x}", sel[0], sel[1], sel[2], sel[3])
+}
+
+fn summarize_revert_error(raw: &str) -> String {
+    let lower = raw.to_ascii_lowercase();
+    if lower.contains(&selector_hex(IMorphoFlashLiquidator::InsufficientProfit::SELECTOR))
+        || lower.contains("insufficientprofit")
+    {
+        return "利益不足リバート (DEX実売赤字)".to_string();
+    }
+    if lower.contains(&selector_hex(IMorphoFlashLiquidator::OnlyExecutor::SELECTOR))
+        || lower.contains("onlyexecutor")
+    {
+        return "権限エラー (EXECUTOR_ADDRESS未設定)".to_string();
+    }
+    if lower.contains(&selector_hex(IMorphoFlashLiquidator::RouterNotAllowed::SELECTOR))
+        || lower.contains("routernotallowed")
+    {
+        return "未許可ルーター拒否".to_string();
+    }
+    if lower.contains(&selector_hex(IMorphoFlashLiquidator::SwapFailed::SELECTOR))
+        || lower.contains("swapfailed")
+    {
+        return "DEXスワップ失敗 (流動性/スリッページ不足)".to_string();
+    }
+    if lower.contains("failed to fetch dex swap route") {
+        return "DEX経路なし (流動性不足)".to_string();
+    }
+    if lower.contains("position is healthy") {
+        return "既に健康/清算済 (競合負け)".to_string();
+    }
+    truncate_msg(raw, 95)
+}
+
 fn truncate_msg(s: &str, max_chars: usize) -> String {
     let mut out: String = s.chars().take(max_chars).collect();
     if s.chars().count() > max_chars {
@@ -1502,5 +1537,21 @@ mod tests {
             lookup_cached_quote(&cache, mkt, U256::from(10_000u64), Duration::from_secs(10))
                 .is_none()
         );
+    }
+
+    #[test]
+    fn decodes_liquidator_custom_revert_selectors() {
+        let only_exec = selector_hex(IMorphoFlashLiquidator::OnlyExecutor::SELECTOR);
+        let insuff = selector_hex(IMorphoFlashLiquidator::InsufficientProfit::SELECTOR);
+        let swap_fail = selector_hex(IMorphoFlashLiquidator::SwapFailed::SELECTOR);
+
+        assert!(summarize_revert_error(&format!("execution reverted: custom error {only_exec}"))
+            .contains("EXECUTOR_ADDRESS"));
+        assert!(summarize_revert_error(&format!("server returned error 3: data: {insuff}0000"))
+            .contains("利益不足リバート"));
+        assert!(summarize_revert_error(&format!("execution reverted: {swap_fail}"))
+            .contains("スワップ失敗"));
+        assert!(summarize_revert_error("Failed to fetch DEX swap route: timeout")
+            .contains("DEX経路なし"));
     }
 }

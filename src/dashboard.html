@@ -705,8 +705,11 @@ docker compose --profile morpho up -d --build</div>
             <h2 class="section-title">危険ポジション一覧（オンチェーン実測 HF 低い上位 25 件）</h2>
             <label class="toggle" style="font-size:0.82rem; color:var(--muted);">
               <input type="checkbox" id="showMorphoExcluded" onchange="if(latestOverview) renderMorphoView(latestOverview)" />
-              <span>オラクル乖離・ゾンビ・赤字も表示 <span id="morphoHiddenCountText" class="text-muted"></span></span>
+              <span>オラクル乖離・ゾンビ・紙上赤字も表示 <span id="morphoHiddenCountText" class="text-muted"></span></span>
             </label>
+          </div>
+          <div class="text-muted" style="font-size:0.78rem; margin:-4px 0 8px;">
+            ※ 実際の DEX スワップ相場（KyberSwap 実測）とオラクル価格の乖離も自動検証し、DEX 即売りで赤字になる銘柄は「偽黒字」として表示・自動除外しています。
           </div>
           <div class="table-wrap">
             <table>
@@ -2217,15 +2220,17 @@ docker compose --profile lp up -d --build</div>
       // Top Risky Positions table
       const risky = Array.isArray(data.top_risky_positions) ? data.top_risky_positions : [];
       const showExcluded = document.getElementById("showMorphoExcluded")?.checked ?? false;
-      const healthyRisky = risky.filter(
-        p => p.oracle_status === "OK" && Number(p.est_net_profit_usd || 0) > 0
+      const defaultRisky = risky.filter(
+        p => (p.oracle_status === "OK" && Number(p.est_net_profit_usd || 0) > 0)
+          || p.oracle_status === "DEX_DISCOUNT"
+          || p.oracle_status === "DEX_NO_ROUTE"
       );
-      const hiddenCount = risky.length - healthyRisky.length;
+      const hiddenCount = risky.length - defaultRisky.length;
       const hiddenCountEl = document.getElementById("morphoHiddenCountText");
       if (hiddenCountEl) {
         hiddenCountEl.textContent = hiddenCount > 0 ? `(現在 ${hiddenCount}件を非表示中)` : "";
       }
-      const visibleRisky = (showExcluded ? risky : healthyRisky).slice(0, 25);
+      const visibleRisky = (showExcluded ? risky : defaultRisky).slice(0, 25);
 
       const riskyBody = document.getElementById("morphoRiskyTbody");
       if (visibleRisky.length === 0) {
@@ -2235,18 +2240,44 @@ docker compose --profile lp up -d --build</div>
         riskyBody.innerHTML = `<tr><td colspan="9" class="empty-msg">${escapeHtml(msg)}</td></tr>`;
       } else {
         riskyBody.innerHTML = visibleRisky.map((p, idx) => {
+          const isTrap = p.oracle_status === "DEX_DISCOUNT" || p.oracle_status === "DEX_NO_ROUTE";
           const hfCls = p.health_factor < 1.0 ? "text-red" : p.health_factor < 1.05 ? "text-orange" : "";
-          const profitCls = p.est_net_profit_usd >= (data.min_profit_usd || 0.5) ? "text-green" : "text-muted";
+          const paperProfit = Number(p.est_net_profit_usd || 0);
+          const hasDexProfit = p.dex_est_net_profit_usd !== null && p.dex_est_net_profit_usd !== undefined;
+          const dexProfit = hasDexProfit ? Number(p.dex_est_net_profit_usd) : null;
+          const hasGap = p.dex_gap_pct !== null && p.dex_gap_pct !== undefined;
+          const gapPct = hasGap ? Number(p.dex_gap_pct) : null;
+
+          let profitCellHtml;
+          if (p.oracle_status === "DEX_DISCOUNT" && dexProfit !== null) {
+            const gapStr = gapPct !== null ? `乖離 ${gapPct >= 0 ? "+" : ""}${gapPct.toFixed(1)}%` : "DEX割安";
+            profitCellHtml = `<span class="text-red"><strong>DEX実売 ${dexProfit >= 0 ? "+" : ""}${fmtUsd(dexProfit, 2)}</strong></span><span class="dex-sub">紙上 ${paperProfit >= 0 ? "+" : ""}${fmtUsd(paperProfit, 2)} (${gapStr})</span>`;
+          } else if (p.oracle_status === "DEX_NO_ROUTE") {
+            profitCellHtml = `<span class="text-red"><strong>DEX経路なし</strong></span><span class="dex-sub">紙上 ${paperProfit >= 0 ? "+" : ""}${fmtUsd(paperProfit, 2)}</span>`;
+          } else {
+            const profitCls = paperProfit >= (data.min_profit_usd || 0.5) ? "text-green" : "text-muted";
+            const gapSub = gapPct !== null
+              ? `<span class="dex-sub ${gapPct < -1.0 ? "text-orange" : "text-muted"}">DEX乖離 ${gapPct >= 0 ? "+" : ""}${gapPct.toFixed(2)}%</span>`
+              : "";
+            profitCellHtml = `<span class="${profitCls}">${paperProfit >= 0 ? "+" : ""}${fmtUsd(paperProfit, 2)}</span>${gapSub}`;
+          }
+
           let statusCell = `<span class="pill pill-unknown">監視中</span>`;
-          if (p.oracle_status === "ORACLE_MISMATCH") {
+          if (p.oracle_status === "DEX_DISCOUNT") {
+            const gapLabel = gapPct !== null ? `DEX ${gapPct.toFixed(1)}%` : "DEX割安";
+            statusCell = `<span class="pill pill-rejected">偽黒字 (${gapLabel})</span>`;
+          } else if (p.oracle_status === "DEX_NO_ROUTE") {
+            statusCell = `<span class="pill pill-rejected">偽黒字 (経路なし)</span>`;
+          } else if (p.oracle_status === "ORACLE_MISMATCH") {
             statusCell = `<span class="pill pill-rejected">オラクル乖離</span>`;
           } else if (p.oracle_status === "ZOMBIE") {
             statusCell = `<span class="pill pill-rejected">ゾンビ除外</span>`;
           } else if (p.is_live_opportunity) {
             statusCell = `<span class="badge badge-live">黒字発生中!</span>`;
           }
+
           return `
-            <tr class="${p.is_live_opportunity ? "row-live" : ""}">
+            <tr class="${p.is_live_opportunity ? "row-live" : ""}" style="${isTrap ? "opacity:0.76;" : ""}">
               <td>${idx + 1}</td>
               <td><strong>${escapeHtml(p.pair_symbol)}</strong></td>
               <td class="mono">${poolLink(explorer, p.borrower, shortAddr(p.borrower))}</td>
@@ -2254,7 +2285,7 @@ docker compose --profile lp up -d --build</div>
               <td class="num mono">${Number(p.lltv_pct).toFixed(1)}% <span class="text-muted">(+${Number(p.lif_bonus_pct).toFixed(2)}%)</span></td>
               <td class="num mono">${fmtUsd(p.collateral_usd, 1)}</td>
               <td class="num mono">${fmtUsd(p.debt_usd, 1)}</td>
-              <td class="num mono ${profitCls}">${p.est_net_profit_usd >= 0 ? "+" : ""}${fmtUsd(p.est_net_profit_usd, 2)}</td>
+              <td class="num mono">${profitCellHtml}</td>
               <td>${statusCell}</td>
             </tr>
           `;

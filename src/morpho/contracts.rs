@@ -72,6 +72,11 @@ sol! {
 
     #[sol(rpc)]
     interface IMorphoFlashLiquidator {
+        error OnlyExecutor();
+        error InsufficientProfit(uint256 actualProfit, uint256 minProfit);
+        error RouterNotAllowed(address router);
+        error SwapFailed(bytes reason);
+
         function executeLiquidation(
             MarketParams calldata marketParams,
             address borrower,

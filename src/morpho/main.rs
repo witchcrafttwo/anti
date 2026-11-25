@@ -44,6 +44,7 @@ use crate::{
     scanner::{
         scan_morpho_positions_onchain, MorphoDashboardSnapshot, MorphoState, OnchainScanSummary,
     },
+    swap::{build_swap_http_client, probe_dex_spot_price_in_loan, DexSpotProbe},
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -306,6 +307,8 @@ async fn run_session(
     let _wss_guard = AbortOnDrop(wss_handles);
 
     let gql_client = build_graphql_client()?;
+    let swap_probe_client = build_swap_http_client()?;
+    let mut dex_probe_at: HashMap<FixedBytes<32>, Instant> = HashMap::new();
     let mut executor = MorphoExecutor::initialize(config, *runtime_mode)?;
     let mut state = MorphoState::new(config);
     if let Err(err) = state.load_history(&config.history_path) {
@@ -316,6 +319,7 @@ async fn run_session(
         .await
         .context("Initial Morpho GraphQL seed failed")?;
     state.apply_graphql_refresh(initial_gql);
+    refresh_dex_market_probes(&swap_probe_client, config, &mut state, &mut dex_probe_at).await;
     executor
         .prewarm_market_params(http_pool.current(), config, &state.markets)
         .await;
@@ -370,6 +374,10 @@ async fn run_session(
     let mut gql_ticker = interval(Duration::from_secs(config.graphql_refresh_secs));
     gql_ticker.set_missed_tick_behavior(MissedTickBehavior::Skip);
     gql_ticker.tick().await; // consume immediate first tick
+
+    let mut dex_probe_ticker = interval(Duration::from_secs(180));
+    dex_probe_ticker.set_missed_tick_behavior(MissedTickBehavior::Skip);
+    dex_probe_ticker.tick().await; // consume immediate first tick
 
     let mut ui_ticker = interval(Duration::from_secs(5));
     ui_ticker.set_missed_tick_behavior(MissedTickBehavior::Skip);
@@ -551,6 +559,10 @@ async fn run_session(
                 }
             }
 
+            _ = dex_probe_ticker.tick() => {
+                refresh_dex_market_probes(&swap_probe_client, config, &mut state, &mut dex_probe_at).await;
+            }
+
             _ = ui_ticker.tick() => {
                 let stale_secs = state.last_block_received_at.elapsed().as_secs();
                 if stale_secs > config.stale_block_timeout_secs {
@@ -596,6 +608,95 @@ async fn run_session(
                 );
             }
         }
+    }
+}
+
+async fn refresh_dex_market_probes(
+    client: &reqwest::Client,
+    config: &MorphoBotConfig,
+    state: &mut MorphoState,
+    probed_at: &mut HashMap<FixedBytes<32>, Instant>,
+) {
+    let mut candidate_markets: Vec<FixedBytes<32>> = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+
+    for v in &state.top_risky_positions {
+        if seen.insert(v.market_id) {
+            candidate_markets.push(v.market_id);
+        }
+    }
+    if candidate_markets.is_empty() {
+        for pos in state.positions.iter().take(60) {
+            if seen.insert(pos.market_id) {
+                candidate_markets.push(pos.market_id);
+            }
+        }
+    }
+
+    let due_markets: Vec<MorphoMarketMeta> = candidate_markets
+        .into_iter()
+        .filter_map(|mkt_id| state.markets.get(&mkt_id).cloned())
+        .filter(|meta| {
+            !meta.coll_address.is_zero()
+                && !meta.loan_address.is_zero()
+                && meta.coll_address != meta.loan_address
+                && probed_at
+                    .get(&meta.market_id)
+                    .is_none_or(|ts| ts.elapsed() >= Duration::from_secs(300))
+        })
+        .take(15)
+        .collect();
+
+    if due_markets.is_empty() {
+        return;
+    }
+
+    let now = Instant::now();
+    for chunk in due_markets.chunks(4) {
+        let futs = chunk.iter().map(|meta| {
+            let mkt_id = meta.market_id;
+            let coll_addr = meta.coll_address;
+            let coll_dec = meta.coll_decimals;
+            let coll_px = meta.coll_price_usd;
+            let loan_addr = meta.loan_address;
+            let loan_dec = meta.loan_decimals;
+            async move {
+                let probe = probe_dex_spot_price_in_loan(
+                    client, config.chain, coll_addr, coll_dec, coll_px, loan_addr, loan_dec,
+                )
+                .await;
+                (mkt_id, probe)
+            }
+        });
+
+        for (mkt_id, probe) in join_all(futs).await {
+            match probe {
+                DexSpotProbe::Quoted(rate) => {
+                    if let Some(m) = state.markets.get_mut(&mkt_id) {
+                        m.dex_loan_per_coll = Some(rate);
+                        m.dex_route_missing = false;
+                    }
+                    probed_at.insert(mkt_id, now);
+                }
+                DexSpotProbe::NoRoute => {
+                    if let Some(m) = state.markets.get_mut(&mkt_id) {
+                        m.dex_loan_per_coll = None;
+                        m.dex_route_missing = true;
+                    }
+                    probed_at.insert(mkt_id, now);
+                }
+                DexSpotProbe::Unavailable => {
+                    // Retry in ~60s instead of full 300s cooldown
+                    if let Some(retry_at) = now.checked_sub(Duration::from_secs(240)) {
+                        probed_at.insert(mkt_id, retry_at);
+                    }
+                }
+            }
+        }
+    }
+
+    if probed_at.len() > 512 {
+        probed_at.retain(|k, _| state.markets.contains_key(k));
     }
 }
 
