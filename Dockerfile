@@ -23,7 +23,7 @@ RUN --mount=type=cache,id=defi-bot-cargo-registry,target=/usr/local/cargo/regist
     --mount=type=cache,id=defi-bot-target,target=/app/target \
     cargo build --release --locked --bins && \
     mkdir -p /out && \
-    cp /app/target/release/aave-liq-bot /app/target/release/dex-arb-bot /app/target/release/morpho-liq-bot /out/
+    cp /app/target/release/aave-liq-bot /app/target/release/dex-arb-bot /app/target/release/morpho-liq-bot /app/target/release/lp-bot /out/
 
 # ==============================================================================
 # Stage 2: Minimal runtime image
@@ -42,6 +42,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 COPY --from=builder /out/aave-liq-bot /usr/local/bin/aave-liq-bot
 COPY --from=builder /out/dex-arb-bot /usr/local/bin/dex-arb-bot
 COPY --from=builder /out/morpho-liq-bot /usr/local/bin/morpho-liq-bot
+COPY --from=builder /out/lp-bot /usr/local/bin/lp-bot
 
 EXPOSE 18080
 

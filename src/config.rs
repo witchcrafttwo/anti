@@ -170,6 +170,7 @@ pub struct BotConfig {
     pub dashboard_peers: Vec<DashboardPeer>,
     pub dashboard_arb_peers: Vec<DashboardPeer>,
     pub dashboard_morpho_peers: Vec<DashboardPeer>,
+    pub dashboard_lp_peers: Vec<DashboardPeer>,
     pub watch_addresses: Vec<Address>,
     pub log_format: LogFormat,
 }
@@ -258,6 +259,8 @@ impl BotConfig {
             parse_dashboard_peers(&env_or_default("DASHBOARD_ARB_PEERS", ""))?;
         let dashboard_morpho_peers =
             parse_dashboard_peers(&env_or_default("DASHBOARD_MORPHO_PEERS", ""))?;
+        let dashboard_lp_peers =
+            parse_dashboard_peers(&env_or_default("DASHBOARD_LP_PEERS", ""))?;
 
         let watch_addresses = parse_address_list("WATCH_ADDRESSES")?;
         let log_format = LogFormat::from_env_str(&env_or_default("LOG_FORMAT", "pretty"))?;
@@ -305,6 +308,7 @@ impl BotConfig {
             dashboard_peers,
             dashboard_arb_peers,
             dashboard_morpho_peers,
+            dashboard_lp_peers,
             watch_addresses,
             log_format,
         })

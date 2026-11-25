@@ -33,6 +33,7 @@ services:
       DASHBOARD_PEERS: "base=http://aave-liq-bot-base:18080,optimism=http://aave-liq-bot-optimism:18080,polygon=http://aave-liq-bot-polygon:18080"
       DASHBOARD_ARB_PEERS: "dex-arb-base=http://dex-arb-bot-base:18080"
       DASHBOARD_MORPHO_PEERS: "morpho-base=http://morpho-liq-bot-base:18080,morpho-worldchain=http://morpho-liq-bot-worldchain:18080,morpho-hyperevm=http://morpho-liq-bot-hyperevm:18080,morpho-arbitrum=http://morpho-liq-bot-arbitrum:18080,morpho-polygon=http://morpho-liq-bot-polygon:18080,morpho-katana=http://morpho-liq-bot-katana:18080,morpho-monad=http://morpho-liq-bot-monad:18080,morpho-optimism=http://morpho-liq-bot-optimism:18080,morpho-ethereum=http://morpho-liq-bot-ethereum:18080"
+      DASHBOARD_LP_PEERS: "lp-base=http://lp-bot-base:18080"
 
   # Base 用並列コンテナ（.env.base を作成後、`docker compose --profile base up -d` 等で起動）
   aave-liq-bot-base:
@@ -174,3 +175,14 @@ services:
       - "${MORPHO_ETHEREUM_DASHBOARD_PORT:-18093}:18080"
     env_file:
       - .env.morpho.ethereum
+
+  # Uniswap v3 集中流動性 LP 自動レンジ管理 Phase 1（Base Mainnet / 統合画面: http://localhost:18080）
+  lp-bot-base:
+    <<: *common-bot
+    profiles: ["lp", "all"]
+    entrypoint: ["lp-bot"]
+    container_name: lp-bot-base
+    ports:
+      - "${LP_BASE_DASHBOARD_PORT:-18094}:18080"
+    env_file:
+      - .env.lp.base

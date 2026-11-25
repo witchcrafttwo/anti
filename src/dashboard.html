@@ -333,6 +333,12 @@
     .chain-card.morpho-accent:hover {
       border-color: rgba(16, 185, 129, 0.9);
     }
+    .chain-card.lp-accent {
+      border-color: rgba(139, 92, 246, 0.42);
+    }
+    .chain-card.lp-accent:hover {
+      border-color: rgba(139, 92, 246, 0.9);
+    }
     .chain-card.is-paused {
       opacity: 0.62;
       border-style: dashed;
@@ -570,6 +576,18 @@
           </div>
         </div>
         <div id="homeArbCards" class="chain-cards" style="margin-bottom: 0;"></div>
+      </div>
+
+      <div class="section">
+        <div class="section-header">
+          <h2 class="section-title">LP 自動管理 Bot（Base Uniswap v3 集中流動性・追証ゼロ / クリックで比較画面へ）</h2>
+          <div class="exec-toolbar">
+            <button class="btn-power-off" onclick="setGroupPower('lp', false)">LP 監視OFF</button>
+            <button class="btn-power-on" onclick="setGroupPower('lp', true)">LP 監視ON</button>
+            <button class="btn-ghost" onclick="openLp(null)">LP レンジ比較画面を開く →</button>
+          </div>
+        </div>
+        <div id="homeLpCards" class="chain-cards" style="margin-bottom: 0;"></div>
       </div>
     </div>
 
@@ -1035,15 +1053,110 @@ docker compose --profile base --profile arb up -d --build</div>
         </div>
       </div>
     </div>
+
+    <!-- ========================================================= -->
+    <!-- VIEW 5: LP 自動管理 (Uniswap v3 Base)                     -->
+    <!-- ========================================================= -->
+    <div id="viewLp" class="hidden">
+      <div id="lpTabBar" class="tab-bar"></div>
+
+      <div id="lpEmptyState" class="section hidden">
+        <h2 class="section-title" style="margin-bottom:8px;">LP 自動管理 Bot がまだ起動していません</h2>
+        <p class="text-muted" style="margin:0 0 8px;">
+          Phase 1 は仮想元本（初期約 <span class="mono">5,000円 / $33</span>）を使い、Base の実オンチェーン <span class="mono">feeGrowthGlobal</span> と価格変動から <strong>獲得手数料・変動損失 (IL)・自動リバランス費用</strong> をリアルタイム比較検証します（<span class="mono">.\start-all.bat</span> で自動起動）。
+        </p>
+        <div class="code-box">Copy-Item .env.lp.base.example .env.lp.base
+docker compose --profile lp up -d --build</div>
+      </div>
+
+      <div id="lpContent" class="hidden">
+        <div class="grid-4">
+          <div class="card">
+            <div class="card-label">最新ブロック / ガス単価</div>
+            <div class="card-value mono" id="lpBlockValue">-</div>
+            <div class="card-sub" id="lpBlockSub">-</div>
+          </div>
+          <div class="card">
+            <div class="card-label">Base 実測価格 (WETH / cbBTC)</div>
+            <div class="card-value" id="lpPricesValue">-</div>
+            <div class="card-sub" id="lpGasSub">BaseFee: - gwei</div>
+          </div>
+          <div class="card">
+            <div class="card-label">仮想元本 / 最良戦略 純損益</div>
+            <div class="card-value text-green" id="lpBestPnlValue">-</div>
+            <div class="card-sub" id="lpBestPnlSub">-</div>
+          </div>
+          <div class="card">
+            <div class="card-label">最高 実測手数料 APR (年率換算)</div>
+            <div class="card-value text-cyan" id="lpBestAprValue">-</div>
+            <div class="card-sub" id="lpBestAprSub">-</div>
+          </div>
+        </div>
+
+        <div class="section">
+          <div class="section-header">
+            <h2 class="section-title">Uniswap v3 集中流動性 9戦略 リアルタイム損益比較（狭め / 標準 / 広め）</h2>
+            <span class="text-muted">※ レンジ外れ時は設定待機時間経過後にガス代＋スワップ手数料を控除して自動リバランス試算</span>
+          </div>
+          <div class="table-wrap">
+            <table>
+              <thead>
+                <tr>
+                  <th>プール / 戦略</th>
+                  <th>状態 / 滞在率</th>
+                  <th class="num">設定レンジ (下限 〜 上限)</th>
+                  <th class="num">現在価格</th>
+                  <th class="num">Fee APR</th>
+                  <th class="num">累計手数料</th>
+                  <th class="num">変動損失 (IL)</th>
+                  <th class="num">リバランス費 / 回数</th>
+                  <th class="num">純損益 (vs元本)</th>
+                  <th class="num">vs ガチホ</th>
+                </tr>
+              </thead>
+              <tbody id="lpStrategiesTbody">
+                <tr><td colspan="10" class="empty-msg">Base Uniswap v3 プールのデータを取得中...</td></tr>
+              </tbody>
+            </table>
+          </div>
+        </div>
+
+        <div class="section">
+          <div class="section-header">
+            <h2 class="section-title">自動リバランス・手数料複利化履歴（直近 100 件）</h2>
+            <span class="text-muted">レンジ外待機経過後の自動調整コストと新レンジ</span>
+          </div>
+          <div class="table-wrap">
+            <table>
+              <thead>
+                <tr>
+                  <th>実行時刻</th>
+                  <th>プール</th>
+                  <th>戦略</th>
+                  <th class="num">実行時価格</th>
+                  <th class="num">複利回収手数料</th>
+                  <th class="num">ガス＋スワップ費用</th>
+                  <th class="num">新レンジ</th>
+                </tr>
+              </thead>
+              <tbody id="lpRebalanceTbody">
+                <tr><td colspan="7" class="empty-msg">まだ自動リバランスは発生していません（レンジ内待機中）</td></tr>
+              </tbody>
+            </table>
+          </div>
+        </div>
+      </div>
+    </div>
   </div>
 
   <script>
     let countdown = 5;
     let loading = false;
-    let activePortal = "HOME"; // "HOME" | "MORPHO" | "AAVE" | "ARB"
+    let activePortal = "HOME"; // "HOME" | "MORPHO" | "AAVE" | "ARB" | "LP"
     let selectedMorphoTab = null; // morpho bot name
     let selectedAaveTab = null; // "ALL" or chain name
     let selectedArbTab = null;  // arb bot name
+    let selectedLpTab = null;   // lp bot name
     let latestOverview = null;
 
     function escapeHtml(str) {
@@ -1169,6 +1282,18 @@ docker compose --profile base --profile arb up -d --build</div>
       if (latestOverview) renderAll(latestOverview);
     }
 
+    function openLp(botName) {
+      activePortal = "LP";
+      if (botName) selectedLpTab = botName;
+      if (latestOverview) renderAll(latestOverview);
+    }
+
+    function fmtLpPrice(v, unit) {
+      if (v === null || v === undefined || !isFinite(v) || Number(v) <= 0) return "-";
+      if (unit === "USD") return fmtUsd(v, 2);
+      return `${Number(v).toFixed(5)} ${escapeHtml(unit || "")}`;
+    }
+
     function setHealthHeader(status, detail) {
       const badge = document.getElementById("healthBadge");
       const text = document.getElementById("healthText");
@@ -1183,11 +1308,15 @@ docker compose --profile base --profile arb up -d --build</div>
       const chains = overview.chains || [];
       const arbBots = overview.arb_bots || [];
       const morphoBots = overview.morpho_bots || [];
+      const lpBots = overview.lp_bots || [];
       const agg = overview.aggregate || {};
       const arbLiveCount = arbBots.reduce((acc, b) => acc + ((b.active_opportunities || []).length), 0);
       const morphoHot = morphoBots.reduce((acc, b) => acc + Number(b.hot_count || 0), 0);
       const morphoLive = morphoBots.reduce((acc, b) => acc + ((b.active_opportunities || []).length), 0);
-      const totalBots = chains.length + arbBots.length + morphoBots.length;
+      const totalBots = chains.length + arbBots.length + morphoBots.length + lpBots.length;
+
+      const lpStrats = lpBots.flatMap(b => Array.isArray(b.strategies) ? b.strategies : []);
+      const lpBestApr = lpStrats.reduce((m, s) => Math.max(m, Number(s.realized_fee_apr_pct || 0)), 0);
 
       const nav = document.getElementById("portalNav");
       nav.innerHTML = `
@@ -1198,6 +1327,10 @@ docker compose --profile base --profile arb up -d --build</div>
         <button class="portal-btn ${activePortal === "MORPHO" ? "active" : ""}" onclick="selectPortal('MORPHO')">
           <span>Morpho Blue 清算</span>
           <span class="tab-count">${morphoBots.length > 0 ? `${morphoBots.length} chains / Hot ${morphoHot}${morphoLive > 0 ? ` / LIVE ${morphoLive}` : ""}` : "未起動"}</span>
+        </button>
+        <button class="portal-btn ${activePortal === "LP" ? "active" : ""}" onclick="selectPortal('LP')">
+          <span>LP 自動管理 (UniV3)</span>
+          <span class="tab-count">${lpBots.length > 0 ? `${lpStrats.length}戦略 / 最大APR ${lpBestApr.toFixed(1)}%` : "未起動"}</span>
         </button>
         <button class="portal-btn ${activePortal === "AAVE" ? "active" : ""}" onclick="selectPortal('AAVE')">
           <span>Aave V3 清算監視</span>
@@ -1214,9 +1347,10 @@ docker compose --profile base --profile arb up -d --build</div>
       const chains = overview.chains || [];
       const arbBots = overview.arb_bots || [];
       const morphoBots = overview.morpho_bots || [];
+      const lpBots = overview.lp_bots || [];
       const agg = overview.aggregate || {};
 
-      const allBots = [...chains, ...morphoBots, ...arbBots];
+      const allBots = [...chains, ...morphoBots, ...arbBots, ...lpBots];
       const pausedCount = allBots.filter(b => b.status === "PAUSED").length;
       const totalBots = allBots.length;
       const activeCount = totalBots - pausedCount;
@@ -1234,12 +1368,13 @@ docker compose --profile base --profile arb up -d --build</div>
       const activeMorpho = morphoBots.filter(b => b.status !== "PAUSED").length;
       const activeAave = chains.filter(c => c.status !== "PAUSED").length;
       const activeArb = arbBots.filter(b => b.status !== "PAUSED").length;
+      const activeLp = lpBots.filter(b => b.status !== "PAUSED").length;
 
       document.getElementById("contextBadge").textContent = `ALL-IN-ONE (${activeCount}/${totalBots} 稼働)`;
       document.getElementById("uptimeText").textContent = fmtDuration(chains[0]?.uptime_secs);
       setHealthHeader(
         overallStatus,
-        `Morpho ${activeMorpho}/${morphoBots.length} + Aave ${activeAave}/${chains.length} + Arb ${activeArb}/${arbBots.length} を監視中（監視OFF: ${pausedCount}体）`
+        `Morpho ${activeMorpho}/${morphoBots.length} + LP ${activeLp}/${lpBots.length} + Aave ${activeAave}/${chains.length} + Arb ${activeArb}/${arbBots.length}（監視OFF: ${pausedCount}体）`
       );
       document.getElementById("bannerRightText").textContent =
         "各カードの「監視 OFF / ON」で RPC・WSS 通信を即時停止・再開できます";
@@ -1254,7 +1389,7 @@ docker compose --profile base --profile arb up -d --build</div>
 
       document.getElementById("homeActiveBots").textContent = `稼働 ${activeCount} / ${totalBots} 体`;
       document.getElementById("homeActiveBotsSub").textContent =
-        `Morpho: ${activeMorpho}/${morphoBots.length} | Aave: ${activeAave}/${chains.length} | Arb: ${activeArb}/${arbBots.length} (OFF ${pausedCount})`;
+        `Morpho ${activeMorpho}/${morphoBots.length} | LP ${activeLp}/${lpBots.length} | Aave ${activeAave}/${chains.length} | Arb ${activeArb}/${arbBots.length}`;
 
       document.getElementById("homeMorphoTracked").innerHTML = morphoBots.length > 0
         ? `${morphoPos.toLocaleString("en-US")} <span class="text-orange" style="font-size:0.95rem;">(Hot: ${morphoHot})</span>`
@@ -1409,6 +1544,52 @@ docker compose --profile base --profile arb up -d --build</div>
             </div>
           `;
         }).join("");
+      }
+
+      // Home LP Auto-Management Cards
+      const homeLpEl = document.getElementById("homeLpCards");
+      if (homeLpEl) {
+        if (lpBots.length === 0) {
+          homeLpEl.innerHTML = `
+            <div class="chain-card lp-accent" onclick="openLp(null)">
+              <div class="chain-card-top">
+                <strong>LP 自動管理: BASE UniV3 (未起動)</strong>
+                <span class="badge badge-init">OFFLINE</span>
+              </div>
+              <div class="text-muted" style="font-size:0.82rem;">
+                <span class="mono">.\\start-all.bat</span> で自動起動し、Base Uniswap v3 の9戦略をリアルタイム検証します（クリックで詳細確認）。
+              </div>
+            </div>
+          `;
+        } else {
+          homeLpEl.innerHTML = lpBots.map(b => {
+            const isPaused = b.status === "PAUSED";
+            const strats = Array.isArray(b.strategies) ? b.strategies : [];
+            const best = strats.slice().sort((x, y) => Number(y.net_pnl_usd || 0) - Number(x.net_pnl_usd || 0))[0] || null;
+            const totalFees = best ? Number(best.total_fees_usd || 0) : 0;
+            const bestPnl = best ? Number(best.net_pnl_usd || 0) : 0;
+            const bestApr = best ? Number(best.realized_fee_apr_pct || 0) : 0;
+            const powerBtn = isPaused
+              ? `<button class="btn-power-on btn-sm" onclick="event.stopPropagation(); setBotPower('lp', '${escapeHtml(b.name)}', true)">監視 ON</button>`
+              : `<button class="btn-power-off btn-sm" onclick="event.stopPropagation(); setBotPower('lp', '${escapeHtml(b.name)}', false)">監視 OFF</button>`;
+            return `
+              <div class="chain-card lp-accent ${isPaused ? "is-paused" : ""}" onclick="openLp('${escapeHtml(b.name)}')">
+                <div class="chain-card-top">
+                  <strong>LP UniV3: ${escapeHtml(String(b.chain || b.name).toUpperCase())} <span class="text-muted" style="font-size:0.78rem;">(${b.chain_id || 8453})</span></strong>
+                  <div class="exec-toolbar"><span class="badge ${statusClass(b.status)}"><span class="dot"></span>${escapeHtml(b.status || "INIT")}</span>${powerBtn}</div>
+                </div>
+                <div class="chain-card-metrics">
+                  <div><span class="text-muted">Block:</span> <span class="mono">${b.latest_block_number > 0 ? Number(b.latest_block_number).toLocaleString("en-US") : "-"}</span> <span class="text-muted">(${isPaused ? "通信停止中" : `${b.last_block_age_secs ?? 0}s前`})</span></div>
+                  <div><span class="text-muted">監視戦略:</span> <strong>${strats.length}本</strong> <span class="text-muted">(元本 ${fmtUsd(b.initial_capital_usd || 33, 0)})</span></div>
+                  <div><span class="text-muted">ETH / cbBTC:</span> <span class="mono">${b.eth_price_usd > 0 ? fmtUsd(b.eth_price_usd, 0) : "-"} / ${b.btc_price_usd > 0 ? fmtUsd(b.btc_price_usd, 0) : "-"}</span></div>
+                  <div><span class="text-muted">最良戦略:</span> <strong class="text-cyan">${best ? `${escapeHtml(best.pool_label.split(" ")[0])} ${escapeHtml(best.strategy_name)}` : "-"}</strong></div>
+                  <div><span class="text-muted">最良 APR / 手数料:</span> <strong class="text-green">${bestApr.toFixed(1)}%</strong> (${fmtUsd4(totalFees)})</div>
+                  <div><span class="text-muted">最良 純損益:</span> <strong class="${bestPnl >= 0 ? "text-green" : "text-red"}">${bestPnl >= 0 ? "+" : ""}${fmtUsd4(bestPnl)}</strong></div>
+                </div>
+              </div>
+            `;
+          }).join("");
+        }
       }
     }
 
@@ -2383,6 +2564,163 @@ docker compose --profile base --profile arb up -d --build</div>
       await setGroupPower("all", enabled);
     }
 
+    async function resetSelectedLpSim() {
+      if (!selectedLpTab) return;
+      if (!confirm("Base Uniswap v3 LP シミュレーション（獲得手数料・リバランス履歴）を初期状態にリセットしますか？")) {
+        return;
+      }
+      try {
+        const res = await fetch(`/api/lp/${encodeURIComponent(selectedLpTab)}/reset`, {
+          method: "POST"
+        });
+        const data = await res.json();
+        if (!res.ok || !data.ok) {
+          alert(`リセットエラー: ${data.error || ("HTTP " + res.status)}`);
+        } else {
+          await fetchOverview(true);
+        }
+      } catch (err) {
+        alert(`通信エラー: ${err.message}`);
+      }
+    }
+
+    function renderLpView(overview) {
+      const lpBots = overview.lp_bots || [];
+      const tabBar = document.getElementById("lpTabBar");
+
+      if (lpBots.length === 0) {
+        tabBar.innerHTML = (overview.inactive_lp_peers && overview.inactive_lp_peers.length > 0)
+          ? `<span class="inactive-note" style="margin-left:0;">未接続 LP Bot: ${escapeHtml(overview.inactive_lp_peers.join(", "))}</span>`
+          : "";
+        document.getElementById("lpEmptyState").classList.remove("hidden");
+        document.getElementById("lpContent").classList.add("hidden");
+        document.getElementById("contextBadge").textContent = "LP AUTO-RANGE (未起動)";
+        setHealthHeader("INITIALIZING", "LP 自動管理 Bot が起動していません（.\\start-all.bat で起動できます）");
+        document.getElementById("bannerRightText").textContent = "起動すると Base Uniswap v3 のリアルタイム比較が始まります";
+        return;
+      }
+
+      document.getElementById("lpEmptyState").classList.add("hidden");
+      document.getElementById("lpContent").classList.remove("hidden");
+
+      if (!selectedLpTab || !lpBots.some(b => b.name === selectedLpTab)) {
+        selectedLpTab = lpBots[0].name;
+      }
+
+      const data = lpBots.find(b => b.name === selectedLpTab) || lpBots[0];
+      const isPaused = data.status === "PAUSED";
+      const strats = Array.isArray(data.strategies) ? data.strategies : [];
+
+      let tabHtml = "";
+      for (const b of lpBots) {
+        const label = String(b.chain || b.name).toUpperCase();
+        tabHtml += `
+          <button class="tab-btn ${selectedLpTab === b.name ? "active" : ""}" onclick="openLp('${escapeHtml(b.name)}')">
+            <span class="dot" style="background:${statusColorDot(b.status)};"></span>
+            <span>LP UniV3: ${escapeHtml(label)}</span>
+            <span class="tab-count">${(b.strategies || []).length}戦略</span>
+          </button>
+        `;
+      }
+      tabHtml += `
+        <div class="exec-toolbar" style="margin-left:auto;">
+          <button class="${isPaused ? "btn-power-on" : "btn-power-off"}" onclick="setBotPower('lp', '${escapeHtml(data.name)}', ${isPaused ? "true" : "false"})">${isPaused ? "監視 ON (再開)" : "監視 OFF (帯域節約)"}</button>
+          <button class="btn-ghost" onclick="resetSelectedLpSim()">シミュレーションリセット</button>
+        </div>
+      `;
+      tabBar.innerHTML = tabHtml;
+
+      const explorer = data.explorer_url || "https://basescan.org";
+      document.getElementById("contextBadge").textContent =
+        `LP UniV3: ${String(data.chain || "-").toUpperCase()} (${data.chain_id || 8453})`;
+      document.getElementById("uptimeText").textContent = fmtDuration(data.uptime_secs);
+      setHealthHeader(data.status || "INITIALIZING", data.status_detail || "Base Uniswap v3 集中流動性シミュレーター");
+      document.getElementById("bannerRightText").textContent =
+        `仮想元本: ${fmtUsd(data.initial_capital_usd || 33, 2)} / 監視間隔: ${data.scan_interval_secs || 15}秒（自動リバランス遅延試算あり）`;
+
+      const blockNum = Number(data.latest_block_number || 0);
+      document.getElementById("lpBlockValue").innerHTML = blockNum > 0
+        ? `<a href="${escapeHtml(explorer)}/block/${blockNum}" target="_blank" rel="noopener noreferrer">#${blockNum.toLocaleString("en-US")}</a>`
+        : "-";
+      document.getElementById("lpBlockSub").textContent =
+        `最終更新: ${Number(data.last_block_age_secs || 0)}秒前 / 稼働: ${fmtDuration(data.uptime_secs)}`;
+
+      document.getElementById("lpPricesValue").textContent =
+        `${data.eth_price_usd > 0 ? fmtUsd(data.eth_price_usd, 2) : "-"} / ${data.btc_price_usd > 0 ? fmtUsd(data.btc_price_usd, 0) : "-"}`;
+      document.getElementById("lpGasSub").textContent =
+        `BaseFee: ${Number(data.base_fee_gwei || 0).toFixed(4)} gwei`;
+
+      const bestByPnl = strats.slice().sort((a, b) => Number(b.net_pnl_usd || 0) - Number(a.net_pnl_usd || 0))[0] || null;
+      const pnlEl = document.getElementById("lpBestPnlValue");
+      if (bestByPnl) {
+        const v = Number(bestByPnl.net_pnl_usd || 0);
+        pnlEl.textContent = `${v >= 0 ? "+" : ""}${fmtUsd4(v)}`;
+        pnlEl.className = "card-value " + (v >= 0 ? "text-green" : "text-red");
+        document.getElementById("lpBestPnlSub").textContent =
+          `${bestByPnl.pool_label} ${bestByPnl.strategy_name} (手数料 +${fmtUsd4(bestByPnl.total_fees_usd)} / vsガチホ ${bestByPnl.vs_hodl_usd >= 0 ? "+" : ""}${fmtUsd4(bestByPnl.vs_hodl_usd)})`;
+      } else {
+        pnlEl.textContent = "-";
+        document.getElementById("lpBestPnlSub").textContent = "初期スキャン待機中";
+      }
+
+      const bestByApr = strats.slice().sort((a, b) => Number(b.realized_fee_apr_pct || 0) - Number(a.realized_fee_apr_pct || 0))[0] || null;
+      document.getElementById("lpBestAprValue").textContent = bestByApr
+        ? `${Number(bestByApr.realized_fee_apr_pct || 0).toFixed(1)}%`
+        : "-";
+      document.getElementById("lpBestAprSub").textContent = bestByApr
+        ? `${bestByApr.pool_label} ${bestByApr.strategy_name} (検証 ${fmtDuration(bestByApr.elapsed_secs)})`
+        : "30秒以上計測後に年率算出";
+
+      const stratBody = document.getElementById("lpStrategiesTbody");
+      if (strats.length === 0) {
+        stratBody.innerHTML = `<tr><td colspan="10" class="empty-msg">Base Uniswap v3 プールの初期データを取得中...</td></tr>`;
+      } else {
+        stratBody.innerHTML = strats.map(s => {
+          const inRangePill = s.in_range
+            ? `<span class="badge badge-live">レンジ内</span>`
+            : `<span class="pill pill-rejected">レンジ外 (${fmtDuration(s.out_of_range_secs)}/${Math.round(Number(s.rebalance_delay_secs || 0) / 60)}分)</span>`;
+          const pnl = Number(s.net_pnl_usd || 0);
+          const vsHodl = Number(s.vs_hodl_usd || 0);
+          const il = Number(s.il_usd || 0);
+          return `
+            <tr class="${s.in_range ? "" : "row-live"}">
+              <td><strong>${escapeHtml(s.pool_label)}</strong><span class="dex-sub">${escapeHtml(s.strategy_name)}</span></td>
+              <td>${inRangePill}<span class="dex-sub mono">滞在率 ${Number(s.in_range_pct || 0).toFixed(1)}%</span></td>
+              <td class="num mono">${fmtLpPrice(s.price_lower, s.price_unit)} 〜 ${fmtLpPrice(s.price_upper, s.price_unit)}</td>
+              <td class="num mono"><strong>${fmtLpPrice(s.current_price, s.price_unit)}</strong></td>
+              <td class="num mono text-cyan"><strong>${Number(s.realized_fee_apr_pct || 0).toFixed(1)}%</strong></td>
+              <td class="num mono text-green"><strong>+${fmtUsd4(s.total_fees_usd)}</strong></td>
+              <td class="num mono ${il >= 0 ? "text-green" : "text-orange"}">${il >= 0 ? "+" : ""}${fmtUsd4(il)}</td>
+              <td class="num mono">${Number(s.rebalance_count || 0)}回 (${fmtUsd4(s.total_rebalance_cost_usd)})</td>
+              <td class="num mono ${pnl >= 0 ? "text-green" : "text-red"}"><strong>${pnl >= 0 ? "+" : ""}${fmtUsd4(pnl)}</strong> <span class="dex-sub">(${Number(s.net_pnl_pct || 0).toFixed(2)}%)</span></td>
+              <td class="num mono ${vsHodl >= 0 ? "text-green" : "text-orange"}"><strong>${vsHodl >= 0 ? "+" : ""}${fmtUsd4(vsHodl)}</strong></td>
+            </tr>
+          `;
+        }).join("");
+      }
+
+      const rebs = Array.isArray(data.recent_rebalances) ? data.recent_rebalances : [];
+      const rebBody = document.getElementById("lpRebalanceTbody");
+      if (rebs.length === 0) {
+        rebBody.innerHTML = `<tr><td colspan="7" class="empty-msg">まだ自動リバランスは発生していません（レンジ内待機中）</td></tr>`;
+      } else {
+        rebBody.innerHTML = rebs.map(r => {
+          const totalCost = Number(r.gas_cost_usd || 0) + Number(r.swap_fee_usd || 0);
+          return `
+            <tr>
+              <td class="mono">${fmtTime(r.timestamp_unix)}</td>
+              <td><strong>${escapeHtml(r.pool_label)}</strong></td>
+              <td>${escapeHtml(r.strategy_name)}</td>
+              <td class="num mono">${fmtLpPrice(r.price_display, r.price_unit)}</td>
+              <td class="num mono text-green">+${fmtUsd4(r.collected_fees_usd)}</td>
+              <td class="num mono">${fmtUsd4(totalCost)}</td>
+              <td class="num mono">${fmtLpPrice(r.new_price_lower, r.price_unit)} 〜 ${fmtLpPrice(r.new_price_upper, r.price_unit)}</td>
+            </tr>
+          `;
+        }).join("");
+      }
+    }
+
     function renderAll(overview) {
       latestOverview = overview;
       document.getElementById("lastUpdatedText").textContent =
@@ -2393,6 +2731,7 @@ docker compose --profile base --profile arb up -d --build</div>
 
       document.getElementById("viewHome").classList.toggle("hidden", activePortal !== "HOME");
       document.getElementById("viewMorpho").classList.toggle("hidden", activePortal !== "MORPHO");
+      document.getElementById("viewLp").classList.toggle("hidden", activePortal !== "LP");
       document.getElementById("viewAave").classList.toggle("hidden", activePortal !== "AAVE");
       document.getElementById("viewArb").classList.toggle("hidden", activePortal !== "ARB");
 
@@ -2400,6 +2739,8 @@ docker compose --profile base --profile arb up -d --build</div>
         renderHomeView(overview);
       } else if (activePortal === "MORPHO") {
         renderMorphoView(overview);
+      } else if (activePortal === "LP") {
+        renderLpView(overview);
       } else if (activePortal === "AAVE") {
         renderAaveView(overview);
       } else {

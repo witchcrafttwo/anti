@@ -21,7 +21,7 @@ if not exist ".env" (
     )
 )
 
-for %%F in (.env.base .env.optimism .env.polygon .env.arb.base) do (
+for %%F in (.env.base .env.optimism .env.polygon .env.arb.base .env.lp.base) do (
     if not exist "%%F" (
         if exist "%%F.example" (
             copy /Y "%%F.example" "%%F" >nul
@@ -59,6 +59,10 @@ if exist ".env.polygon" (
 if exist ".env.arb.base" (
     set "PROFILES=!PROFILES! --profile arb"
     echo [ON] dex-arb-bot-base ^(.env.arb.base^)
+)
+if exist ".env.lp.base" (
+    set "PROFILES=!PROFILES! --profile lp"
+    echo [ON] lp-bot-base ^(.env.lp.base^)
 )
 
 for %%C in (%MORPHO_CHAINS%) do (
