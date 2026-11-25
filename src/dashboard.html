@@ -1082,12 +1082,12 @@ docker compose --profile lp up -d --build</div>
             <div class="card-sub" id="lpGasSub">BaseFee: - gwei</div>
           </div>
           <div class="card">
-            <div class="card-label">仮想元本 / 最良戦略 純損益</div>
+            <div class="card-label">最良戦略 実質損益 (vs元本 / 円換算)</div>
             <div class="card-value text-green" id="lpBestPnlValue">-</div>
             <div class="card-sub" id="lpBestPnlSub">-</div>
           </div>
           <div class="card">
-            <div class="card-label">最高 実測手数料 APR (年率換算)</div>
+            <div class="card-label">最高 実測手数料 APR (1日 / 月換算)</div>
             <div class="card-value text-cyan" id="lpBestAprValue">-</div>
             <div class="card-sub" id="lpBestAprSub">-</div>
           </div>
@@ -1111,7 +1111,7 @@ docker compose --profile lp up -d --build</div>
                   <th class="num">変動損失 (IL)</th>
                   <th class="num">リバランス費 / 回数</th>
                   <th class="num">純損益 (vs元本)</th>
-                  <th class="num">vs ガチホ</th>
+                  <th class="num">vs ガチホ (LP増分)</th>
                 </tr>
               </thead>
               <tbody id="lpStrategiesTbody">
@@ -1189,6 +1189,23 @@ docker compose --profile lp up -d --build</div>
         minimumFractionDigits: 2,
         maximumFractionDigits: 4
       });
+    }
+
+    function fmtJpy(usd, rate, signed = false) {
+      if (usd === null || usd === undefined || !isFinite(usd)) return "-";
+      const jpy = Number(usd) * Number(rate > 0 ? rate : 155);
+      if (!isFinite(jpy)) return "-";
+      const abs = Math.abs(jpy);
+      const sign = jpy < 0 ? "-" : (signed && jpy > 0 ? "+" : "");
+      let formatted;
+      if (abs >= 100) {
+        formatted = Math.round(abs).toLocaleString("en-US");
+      } else if (abs >= 10) {
+        formatted = abs.toLocaleString("en-US", { minimumFractionDigits: 1, maximumFractionDigits: 1 });
+      } else {
+        formatted = abs.toLocaleString("en-US", { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+      }
+      return `${sign}${formatted}円`;
     }
 
     function fmtPrice(v) {
@@ -1564,10 +1581,13 @@ docker compose --profile lp up -d --build</div>
         } else {
           homeLpEl.innerHTML = lpBots.map(b => {
             const isPaused = b.status === "PAUSED";
+            const jpyRate = Number(b.usd_jpy_rate || 155);
+            const capUsd = Number(b.initial_capital_usd || 33);
             const strats = Array.isArray(b.strategies) ? b.strategies : [];
             const best = strats.slice().sort((x, y) => Number(y.net_pnl_usd || 0) - Number(x.net_pnl_usd || 0))[0] || null;
             const totalFees = best ? Number(best.total_fees_usd || 0) : 0;
             const bestPnl = best ? Number(best.net_pnl_usd || 0) : 0;
+            const bestVsHodl = best ? Number(best.vs_hodl_usd || 0) : 0;
             const bestApr = best ? Number(best.realized_fee_apr_pct || 0) : 0;
             const powerBtn = isPaused
               ? `<button class="btn-power-on btn-sm" onclick="event.stopPropagation(); setBotPower('lp', '${escapeHtml(b.name)}', true)">監視 ON</button>`
@@ -1580,11 +1600,11 @@ docker compose --profile lp up -d --build</div>
                 </div>
                 <div class="chain-card-metrics">
                   <div><span class="text-muted">Block:</span> <span class="mono">${b.latest_block_number > 0 ? Number(b.latest_block_number).toLocaleString("en-US") : "-"}</span> <span class="text-muted">(${isPaused ? "通信停止中" : `${b.last_block_age_secs ?? 0}s前`})</span></div>
-                  <div><span class="text-muted">監視戦略:</span> <strong>${strats.length}本</strong> <span class="text-muted">(元本 ${fmtUsd(b.initial_capital_usd || 33, 0)})</span></div>
+                  <div><span class="text-muted">監視戦略:</span> <strong>${strats.length}本</strong> <span class="text-muted">(元本 ${fmtJpy(capUsd, jpyRate, false)} / ${fmtUsd(capUsd, 0)})</span></div>
                   <div><span class="text-muted">ETH / cbBTC:</span> <span class="mono">${b.eth_price_usd > 0 ? fmtUsd(b.eth_price_usd, 0) : "-"} / ${b.btc_price_usd > 0 ? fmtUsd(b.btc_price_usd, 0) : "-"}</span></div>
                   <div><span class="text-muted">最良戦略:</span> <strong class="text-cyan">${best ? `${escapeHtml(best.pool_label.split(" ")[0])} ${escapeHtml(best.strategy_name)}` : "-"}</strong></div>
-                  <div><span class="text-muted">最良 APR / 手数料:</span> <strong class="text-green">${bestApr.toFixed(1)}%</strong> (${fmtUsd4(totalFees)})</div>
-                  <div><span class="text-muted">最良 純損益:</span> <strong class="${bestPnl >= 0 ? "text-green" : "text-red"}">${bestPnl >= 0 ? "+" : ""}${fmtUsd4(bestPnl)}</strong></div>
+                  <div><span class="text-muted">最良 APR / 手数料:</span> <strong class="text-green">${bestApr.toFixed(1)}%</strong> (${fmtJpy(totalFees, jpyRate, true)} / ${fmtUsd4(totalFees)})</div>
+                  <div><span class="text-muted">実質損益 / vsガチホ:</span> <strong class="${bestPnl >= 0 ? "text-green" : "text-red"}">${fmtJpy(bestPnl, jpyRate, true)}</strong> <span class="text-muted">(LP増分 <strong class="${bestVsHodl >= 0 ? "text-green" : "text-orange"}">${fmtJpy(bestVsHodl, jpyRate, true)}</strong>)</span></div>
                 </div>
               </div>
             `;
@@ -2631,12 +2651,14 @@ docker compose --profile lp up -d --build</div>
       tabBar.innerHTML = tabHtml;
 
       const explorer = data.explorer_url || "https://basescan.org";
+      const jpyRate = Number(data.usd_jpy_rate || 155);
+      const capUsd = Number(data.initial_capital_usd || 33);
       document.getElementById("contextBadge").textContent =
         `LP UniV3: ${String(data.chain || "-").toUpperCase()} (${data.chain_id || 8453})`;
       document.getElementById("uptimeText").textContent = fmtDuration(data.uptime_secs);
       setHealthHeader(data.status || "INITIALIZING", data.status_detail || "Base Uniswap v3 集中流動性シミュレーター");
       document.getElementById("bannerRightText").textContent =
-        `仮想元本: ${fmtUsd(data.initial_capital_usd || 33, 2)} / 監視間隔: ${data.scan_interval_secs || 15}秒（自動リバランス遅延試算あり）`;
+        `仮想元本: ${fmtJpy(capUsd, jpyRate, false)} (${fmtUsd(capUsd, 2)} / $1=${jpyRate.toFixed(1)}円) / 監視間隔: ${data.scan_interval_secs || 15}秒（自動リバランス遅延試算あり）`;
 
       const blockNum = Number(data.latest_block_number || 0);
       document.getElementById("lpBlockValue").innerHTML = blockNum > 0
@@ -2654,22 +2676,29 @@ docker compose --profile lp up -d --build</div>
       const pnlEl = document.getElementById("lpBestPnlValue");
       if (bestByPnl) {
         const v = Number(bestByPnl.net_pnl_usd || 0);
-        pnlEl.textContent = `${v >= 0 ? "+" : ""}${fmtUsd4(v)}`;
+        pnlEl.innerHTML = `${escapeHtml(fmtJpy(v, jpyRate, true))} <span style="font-size:0.88rem;color:var(--text-muted);font-weight:500;">(${v >= 0 ? "+" : ""}${escapeHtml(fmtUsd4(v))})</span>`;
         pnlEl.className = "card-value " + (v >= 0 ? "text-green" : "text-red");
         document.getElementById("lpBestPnlSub").textContent =
-          `${bestByPnl.pool_label} ${bestByPnl.strategy_name} (手数料 +${fmtUsd4(bestByPnl.total_fees_usd)} / vsガチホ ${bestByPnl.vs_hodl_usd >= 0 ? "+" : ""}${fmtUsd4(bestByPnl.vs_hodl_usd)})`;
+          `${bestByPnl.pool_label} ${bestByPnl.strategy_name} | 手数料 ${fmtJpy(bestByPnl.total_fees_usd, jpyRate, true)} / vsガチホ ${fmtJpy(bestByPnl.vs_hodl_usd, jpyRate, true)}`;
       } else {
         pnlEl.textContent = "-";
         document.getElementById("lpBestPnlSub").textContent = "初期スキャン待機中";
       }
 
       const bestByApr = strats.slice().sort((a, b) => Number(b.realized_fee_apr_pct || 0) - Number(a.realized_fee_apr_pct || 0))[0] || null;
+      const bestAprVal = bestByApr ? Number(bestByApr.realized_fee_apr_pct || 0) : 0;
       document.getElementById("lpBestAprValue").textContent = bestByApr
-        ? `${Number(bestByApr.realized_fee_apr_pct || 0).toFixed(1)}%`
+        ? `${bestAprVal.toFixed(1)}%`
         : "-";
-      document.getElementById("lpBestAprSub").textContent = bestByApr
-        ? `${bestByApr.pool_label} ${bestByApr.strategy_name} (検証 ${fmtDuration(bestByApr.elapsed_secs)})`
-        : "30秒以上計測後に年率算出";
+      if (bestByApr && Number(bestByApr.elapsed_secs || 0) >= 30) {
+        const dailyUsd = capUsd * (bestAprVal / 100) / 365;
+        document.getElementById("lpBestAprSub").textContent =
+          `${bestByApr.pool_label} ${bestByApr.strategy_name} | 約 ${fmtJpy(dailyUsd, jpyRate, true)}/日 (月 ${fmtJpy(dailyUsd * 30, jpyRate, true)}ペース)`;
+      } else {
+        document.getElementById("lpBestAprSub").textContent = bestByApr
+          ? `${bestByApr.pool_label} ${bestByApr.strategy_name} (検証 ${fmtDuration(bestByApr.elapsed_secs)})`
+          : "30秒以上計測後に年率算出";
+      }
 
       const stratBody = document.getElementById("lpStrategiesTbody");
       if (strats.length === 0) {
@@ -2679,21 +2708,26 @@ docker compose --profile lp up -d --build</div>
           const inRangePill = s.in_range
             ? `<span class="badge badge-live">レンジ内</span>`
             : `<span class="pill pill-rejected">レンジ外 (${fmtDuration(s.out_of_range_secs)}/${Math.round(Number(s.rebalance_delay_secs || 0) / 60)}分)</span>`;
+          const apr = Number(s.realized_fee_apr_pct || 0);
+          const dailyUsd = Number(s.elapsed_secs || 0) >= 30 ? (capUsd * (apr / 100) / 365) : 0;
+          const fees = Number(s.total_fees_usd || 0);
+          const il = Number(s.il_usd || 0);
+          const rebCount = Number(s.rebalance_count || 0);
+          const rebCost = Number(s.total_rebalance_cost_usd || 0);
           const pnl = Number(s.net_pnl_usd || 0);
           const vsHodl = Number(s.vs_hodl_usd || 0);
-          const il = Number(s.il_usd || 0);
           return `
             <tr class="${s.in_range ? "" : "row-live"}">
               <td><strong>${escapeHtml(s.pool_label)}</strong><span class="dex-sub">${escapeHtml(s.strategy_name)}</span></td>
               <td>${inRangePill}<span class="dex-sub mono">滞在率 ${Number(s.in_range_pct || 0).toFixed(1)}%</span></td>
               <td class="num mono">${fmtLpPrice(s.price_lower, s.price_unit)} 〜 ${fmtLpPrice(s.price_upper, s.price_unit)}</td>
               <td class="num mono"><strong>${fmtLpPrice(s.current_price, s.price_unit)}</strong></td>
-              <td class="num mono text-cyan"><strong>${Number(s.realized_fee_apr_pct || 0).toFixed(1)}%</strong></td>
-              <td class="num mono text-green"><strong>+${fmtUsd4(s.total_fees_usd)}</strong></td>
-              <td class="num mono ${il >= 0 ? "text-green" : "text-orange"}">${il >= 0 ? "+" : ""}${fmtUsd4(il)}</td>
-              <td class="num mono">${Number(s.rebalance_count || 0)}回 (${fmtUsd4(s.total_rebalance_cost_usd)})</td>
-              <td class="num mono ${pnl >= 0 ? "text-green" : "text-red"}"><strong>${pnl >= 0 ? "+" : ""}${fmtUsd4(pnl)}</strong> <span class="dex-sub">(${Number(s.net_pnl_pct || 0).toFixed(2)}%)</span></td>
-              <td class="num mono ${vsHodl >= 0 ? "text-green" : "text-orange"}"><strong>${vsHodl >= 0 ? "+" : ""}${fmtUsd4(vsHodl)}</strong></td>
+              <td class="num mono text-cyan"><strong>${apr.toFixed(1)}%</strong><span class="dex-sub">${dailyUsd > 0 ? `約${fmtJpy(dailyUsd, jpyRate, true)}/日` : "計測中"}</span></td>
+              <td class="num mono text-green"><strong>${fmtJpy(fees, jpyRate, true)}</strong><span class="dex-sub">+${fmtUsd4(fees)}</span></td>
+              <td class="num mono ${il >= 0 ? "text-green" : "text-orange"}">${fmtJpy(il, jpyRate, true)}<span class="dex-sub">${il >= 0 ? "+" : ""}${fmtUsd4(il)}</span></td>
+              <td class="num mono">${rebCount}回 (${fmtJpy(rebCost, jpyRate, false)})<span class="dex-sub">${fmtUsd4(rebCost)}</span></td>
+              <td class="num mono ${pnl >= 0 ? "text-green" : "text-red"}"><strong>${fmtJpy(pnl, jpyRate, true)}</strong> <span class="dex-sub">${pnl >= 0 ? "+" : ""}${fmtUsd4(pnl)} (${Number(s.net_pnl_pct || 0).toFixed(2)}%)</span></td>
+              <td class="num mono ${vsHodl >= 0 ? "text-green" : "text-orange"}"><strong>${fmtJpy(vsHodl, jpyRate, true)}</strong><span class="dex-sub">${vsHodl >= 0 ? "+" : ""}${fmtUsd4(vsHodl)}</span></td>
             </tr>
           `;
         }).join("");
@@ -2712,8 +2746,8 @@ docker compose --profile lp up -d --build</div>
               <td><strong>${escapeHtml(r.pool_label)}</strong></td>
               <td>${escapeHtml(r.strategy_name)}</td>
               <td class="num mono">${fmtLpPrice(r.price_display, r.price_unit)}</td>
-              <td class="num mono text-green">+${fmtUsd4(r.collected_fees_usd)}</td>
-              <td class="num mono">${fmtUsd4(totalCost)}</td>
+              <td class="num mono text-green"><strong>${fmtJpy(r.collected_fees_usd, jpyRate, true)}</strong><span class="dex-sub">+${fmtUsd4(r.collected_fees_usd)}</span></td>
+              <td class="num mono"><strong>${fmtJpy(totalCost, jpyRate, false)}</strong><span class="dex-sub">${fmtUsd4(totalCost)}</span></td>
               <td class="num mono">${fmtLpPrice(r.new_price_lower, r.price_unit)} 〜 ${fmtLpPrice(r.new_price_upper, r.price_unit)}</td>
             </tr>
           `;

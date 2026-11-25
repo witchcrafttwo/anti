@@ -83,6 +83,7 @@ pub struct LpState {
     pub latest_base_fee_wei: u128,
     pub eth_price_usd: f64,
     pub btc_price_usd: f64,
+    pub usd_jpy_rate: f64,
     pub last_block_received_at: Instant,
     pub pools: HashMap<String, PoolSimState>,
     pub recent_rebalances: Vec<RebalanceRecord>,
@@ -144,6 +145,7 @@ pub struct LpDashboardSnapshot {
     pub eth_price_usd: f64,
     pub btc_price_usd: f64,
     pub initial_capital_usd: f64,
+    pub usd_jpy_rate: f64,
     pub scan_interval_secs: u64,
     pub pools: Vec<LpPoolView>,
     pub strategies: Vec<LpStrategyView>,
@@ -167,6 +169,7 @@ impl LpDashboardSnapshot {
             eth_price_usd: 0.0,
             btc_price_usd: 0.0,
             initial_capital_usd: config.capital_usd,
+            usd_jpy_rate: config.usd_jpy_rate,
             scan_interval_secs: config.scan_interval_secs,
             pools: Vec::new(),
             strategies: Vec::new(),
@@ -191,6 +194,7 @@ impl LpState {
             latest_base_fee_wei: 10_000_000,
             eth_price_usd: 0.0,
             btc_price_usd: 0.0,
+            usd_jpy_rate: 155.0,
             last_block_received_at: Instant::now(),
             pools: HashMap::new(),
             recent_rebalances: Vec::new(),
@@ -680,6 +684,11 @@ impl LpState {
             eth_price_usd: self.eth_price_usd,
             btc_price_usd: self.btc_price_usd,
             initial_capital_usd: config.capital_usd,
+            usd_jpy_rate: if self.usd_jpy_rate > 0.0 {
+                self.usd_jpy_rate
+            } else {
+                config.usd_jpy_rate
+            },
             scan_interval_secs: config.scan_interval_secs,
             pools: pool_views,
             strategies: strat_views,
@@ -1143,5 +1152,19 @@ mod tests {
         assert!(!changed.load_from_disk(&tmp, 100.0).unwrap());
 
         let _ = fs::remove_file(&tmp);
+    }
+
+    #[test]
+    fn propagates_usd_jpy_rate_into_dashboard_snapshot() {
+        let mut cfg = LpBotConfig::from_env().unwrap();
+        cfg.usd_jpy_rate = 152.4;
+
+        let init_snap = LpDashboardSnapshot::initializing(&cfg, "init");
+        assert!((init_snap.usd_jpy_rate - 152.4).abs() < 1e-9);
+
+        let mut st = LpState::new();
+        st.usd_jpy_rate = 159.45;
+        let snap = st.build_dashboard_snapshot(&cfg, Instant::now(), None);
+        assert!((snap.usd_jpy_rate - 159.45).abs() < 1e-9);
     }
 }

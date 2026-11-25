@@ -184,7 +184,20 @@ async fn run_session(
     let mut provider_idx = 0usize;
     let mut consecutive_errors = 0u32;
 
+    let fx_client = reqwest::Client::builder()
+        .timeout(Duration::from_secs(5))
+        .user_agent("antigravity-lp-bot/0.1")
+        .build()
+        .context("Failed to initialize HTTP FX client")?;
+
     let mut state = LpState::new();
+    state.usd_jpy_rate = config.usd_jpy_rate;
+    if config.usd_jpy_auto_fetch {
+        if let Some(rate) = fetch_live_usd_jpy(&fx_client).await {
+            state.usd_jpy_rate = rate;
+            info!(usd_jpy_rate = format!("{rate:.2}"), "Fetched live USD/JPY rate");
+        }
+    }
     match state.load_from_disk(&config.state_path, config.capital_usd) {
         Ok(true) => info!(
             pools = state.pools.len(),
@@ -215,6 +228,10 @@ async fn run_session(
 
     let mut heartbeat_tick = interval(Duration::from_secs(60));
     heartbeat_tick.set_missed_tick_behavior(MissedTickBehavior::Skip);
+
+    let mut fx_tick = interval(Duration::from_secs(600));
+    fx_tick.set_missed_tick_behavior(MissedTickBehavior::Skip);
+    fx_tick.tick().await;
 
     let shutdown = shutdown_signal();
     tokio::pin!(shutdown);
@@ -280,6 +297,13 @@ async fn run_session(
                 }
             }
 
+            _ = fx_tick.tick(), if config.usd_jpy_auto_fetch => {
+                if let Some(rate) = fetch_live_usd_jpy(&fx_client).await {
+                    state.usd_jpy_rate = rate;
+                    publish_dashboard(&state, config, started_at, dash_tx, None);
+                }
+            }
+
             _ = heartbeat_tick.tick() => {
                 let snap = state.build_dashboard_snapshot(config, started_at, None);
                 let best = snap
@@ -321,6 +345,44 @@ async fn poll_once(
     }
 
     Ok(state.apply_samples(config, &samples, unix_now_secs()))
+}
+
+async fn fetch_live_usd_jpy(client: &reqwest::Client) -> Option<f64> {
+    if let Ok(resp) = client
+        .get("https://api.coinbase.com/v2/exchange-rates?currency=USD")
+        .send()
+        .await
+    {
+        if let Ok(json) = resp.json::<serde_json::Value>().await {
+            if let Some(rate) = json
+                .pointer("/data/rates/JPY")
+                .and_then(|v| v.as_str().and_then(|s| s.parse::<f64>().ok()).or_else(|| v.as_f64()))
+            {
+                if rate.is_finite() && (50.0..=500.0).contains(&rate) {
+                    return Some(rate);
+                }
+            }
+        }
+    }
+
+    if let Ok(resp) = client
+        .get("https://open.er-api.com/v6/latest/USD")
+        .send()
+        .await
+    {
+        if let Ok(json) = resp.json::<serde_json::Value>().await {
+            if let Some(rate) = json
+                .pointer("/rates/JPY")
+                .and_then(|v| v.as_f64().or_else(|| v.as_str().and_then(|s| s.parse::<f64>().ok())))
+            {
+                if rate.is_finite() && (50.0..=500.0).contains(&rate) {
+                    return Some(rate);
+                }
+            }
+        }
+    }
+
+    None
 }
 
 fn connect_http_providers(urls: &[String]) -> Result<Vec<DynProvider>> {

@@ -56,6 +56,8 @@ pub struct LpBotConfig {
     pub rpc_http_urls: Vec<String>,
     pub scan_interval_secs: u64,
     pub capital_usd: f64,
+    pub usd_jpy_rate: f64,
+    pub usd_jpy_auto_fetch: bool,
     pub rebalance_gas: u64,
     pub priority_fee_gwei: f64,
     pub stale_block_timeout_secs: u64,
@@ -97,6 +99,15 @@ impl LpBotConfig {
 
         let scan_interval_secs = parse_env("LP_SCAN_INTERVAL_SECS", 15u64)?.max(5);
         let capital_usd = parse_env("LP_CAPITAL_USD", 33.0f64)?.max(5.0);
+        let usd_jpy_raw = env_or_default("LP_USD_JPY_RATE", "");
+        let (usd_jpy_rate, usd_jpy_auto_fetch) = if usd_jpy_raw.is_empty() {
+            (155.0, true)
+        } else {
+            let parsed = usd_jpy_raw
+                .parse::<f64>()
+                .map_err(|e| anyhow::anyhow!("Invalid value for LP_USD_JPY_RATE ('{usd_jpy_raw}'): {e}"))?;
+            (parsed.max(50.0), false)
+        };
         let rebalance_gas = parse_env("LP_REBALANCE_GAS", 350_000u64)?.max(100_000);
         let priority_fee_gwei = parse_env("LP_PRIORITY_FEE_GWEI", 0.01f64)?.max(0.001);
         let stale_block_timeout_secs = parse_env("STALE_BLOCK_TIMEOUT_SECS", 90u64)?;
@@ -112,6 +123,8 @@ impl LpBotConfig {
             rpc_http_urls,
             scan_interval_secs,
             capital_usd,
+            usd_jpy_rate,
+            usd_jpy_auto_fetch,
             rebalance_gas,
             priority_fee_gwei,
             stale_block_timeout_secs,
