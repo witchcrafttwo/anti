@@ -81,6 +81,15 @@ sol! {
             uint256 deadline;
         }
 
+        struct IncreaseLiquidityParams {
+            uint256 tokenId;
+            uint256 amount0Desired;
+            uint256 amount1Desired;
+            uint256 amount0Min;
+            uint256 amount1Min;
+            uint256 deadline;
+        }
+
         struct DecreaseLiquidityParams {
             uint256 tokenId;
             uint128 liquidity;
@@ -120,6 +129,12 @@ sol! {
             uint256 amount1
         );
 
+        function increaseLiquidity(IncreaseLiquidityParams calldata params) external payable returns (
+            uint128 liquidity,
+            uint256 amount0,
+            uint256 amount1
+        );
+
         function decreaseLiquidity(DecreaseLiquidityParams calldata params) external payable returns (
             uint256 amount0,
             uint256 amount1
@@ -131,6 +146,8 @@ sol! {
         );
 
         function burn(uint256 tokenId) external payable;
+
+        function multicall(bytes[] calldata data) external payable returns (bytes[] memory results);
     }
 }
 

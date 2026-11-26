@@ -540,22 +540,9 @@ impl TradeLiveManager {
         }
 
         let effective_budget = self.budget_jpy.min(total_pair_avail_jpy * 0.98);
-        let coin_val_jpy = coin_free * mid;
-        // If holding almost no coin (< 35% of budget), acquire ~48% base coin so SELL rungs can be placed immediately
-        if coin_val_jpy < effective_budget * 0.35 && jpy_free > effective_budget * 0.50 {
-            let target_buy_jpy = (effective_budget * 0.48 - coin_val_jpy).min(jpy_free * 0.90);
-            let buy_qty = floor_4_decimals(target_buy_jpy / ask);
-            if buy_qty >= 0.0001 {
-                if let Some(ref client) = self.client {
-                    client
-                        .place_market_order(&self.selected_pair, "buy", buy_qty)
-                        .await?;
-                    self.daily_orders_placed += 1;
-                    tokio::time::sleep(Duration::from_millis(400)).await;
-                    self.sync_private_account().await?;
-                }
-            }
-        }
+        // Acquire ~48% base coin via Maker Post-Only limit first (-0.02% rebate), with quick fallback
+        self.acquire_initial_coin_maker_first(effective_budget, coin_sym, bid, ask)
+            .await?;
 
         let equity_now = self.compute_pair_equity(coin_sym, pair_mkt.last_jpy);
         if self.initial_live_equity_jpy.is_none() {
@@ -582,6 +569,83 @@ impl TradeLiveManager {
             "[本番グリッド稼働中] {} {} | レンジ {:.0}〜{:.0}円 | 買{}本・売{}本 (Maker -0.02%)",
             pair_label, preset_name, lower, upper, placed_buys, placed_sells
         ));
+        Ok(())
+    }
+
+    /// Acquires ~48% base coin using a Post-Only Maker limit order at best bid first (-0.02% rebate),
+    /// polling briefly up to 6s and falling back to market only for any unfilled remainder.
+    async fn acquire_initial_coin_maker_first(
+        &mut self,
+        effective_budget: f64,
+        coin_sym: &str,
+        bid: f64,
+        ask: f64,
+    ) -> Result<()> {
+        let mid = (bid + ask) * 0.5;
+        let jpy_free = self
+            .last_balances
+            .get("jpy")
+            .map(|b| b.free_amount)
+            .unwrap_or(0.0);
+        let coin_free = self
+            .last_balances
+            .get(&coin_sym.to_ascii_lowercase())
+            .map(|b| b.free_amount)
+            .unwrap_or(0.0);
+        let coin_val_jpy = coin_free * mid;
+        if coin_val_jpy >= effective_budget * 0.35 || jpy_free <= effective_budget * 0.50 {
+            return Ok(());
+        }
+        let target_buy_jpy = (effective_budget * 0.48 - coin_val_jpy).min(jpy_free * 0.90);
+        let buy_qty = floor_4_decimals(target_buy_jpy / bid.max(1.0));
+        if buy_qty < 0.0001 {
+            return Ok(());
+        }
+        let Some(client) = self.client.clone() else {
+            return Ok(());
+        };
+
+        let maker_px = compute_safe_post_only_price("buy", bid.floor().max(1.0) as u64, bid, ask);
+        let mut remaining_qty = buy_qty;
+
+        if let Ok(placed) = client
+            .place_limit_order(&self.selected_pair, "buy", maker_px, buy_qty, true)
+            .await
+        {
+            self.daily_orders_placed += 1;
+            let mut filled = false;
+            for _ in 0..3 {
+                tokio::time::sleep(Duration::from_secs(2)).await;
+                if let Ok(status) = client.fetch_order(&self.selected_pair, placed.order_id).await {
+                    remaining_qty = floor_4_decimals(status.remaining_amount);
+                    if status.status == "FULLY_FILLED" || remaining_qty < 0.0001 {
+                        filled = true;
+                        break;
+                    }
+                    if status.status == "CANCELED_UNFILLED"
+                        || status.status == "CANCELED_PARTIALLY_FILLED"
+                    {
+                        break;
+                    }
+                }
+            }
+            if !filled {
+                let _ = client.cancel_order(&self.selected_pair, placed.order_id).await;
+                tokio::time::sleep(Duration::from_millis(300)).await;
+                if let Ok(status) = client.fetch_order(&self.selected_pair, placed.order_id).await {
+                    remaining_qty = floor_4_decimals(status.remaining_amount);
+                }
+            }
+        }
+
+        if remaining_qty >= 0.0001 {
+            client
+                .place_market_order(&self.selected_pair, "buy", remaining_qty)
+                .await?;
+            self.daily_orders_placed += 1;
+            tokio::time::sleep(Duration::from_millis(400)).await;
+        }
+        self.sync_private_account().await?;
         Ok(())
     }
 
@@ -729,7 +793,16 @@ impl TradeLiveManager {
             let (counter_lvl, counter_side) = if old_ord.side == "buy" {
                 (lvl_idx + 1, "sell")
             } else if lvl_idx > 0 {
-                self.live_realized_pnl_jpy += step_jpy * old_ord.qty_coin;
+                let fill_px = if fetched.average_price > 0.0 {
+                    fetched.average_price
+                } else {
+                    old_ord.price_jpy as f64
+                };
+                let buy_ref_px = level_price_jpy(lo, hi, self.grid_count, lvl_idx - 1) as f64;
+                let spread_gain = (fill_px - buy_ref_px).max(step_jpy) * old_ord.qty_coin;
+                let maker_rebate =
+                    fill_px * old_ord.qty_coin * (-config.maker_fee_bps / 10_000.0).max(0.0);
+                self.live_realized_pnl_jpy += spread_gain + maker_rebate;
                 (lvl_idx - 1, "buy")
             } else {
                 continue;
@@ -739,17 +812,11 @@ impl TradeLiveManager {
                 continue;
             }
 
-            let target_px = level_price_jpy(lo, hi, self.grid_count, counter_lvl);
-            let safe_for_post_only = if counter_side == "sell" {
-                (target_px as f64) > bid
-            } else {
-                (target_px as f64) < ask
-            };
-            if !safe_for_post_only {
-                continue;
-            }
+            let raw_target_px = level_price_jpy(lo, hi, self.grid_count, counter_lvl);
+            let mut target_px =
+                compute_safe_post_only_price(counter_side, raw_target_px, bid, ask);
 
-            match client
+            let mut placed_res = client
                 .place_limit_order(
                     &self.selected_pair,
                     counter_side,
@@ -757,8 +824,30 @@ impl TradeLiveManager {
                     old_ord.qty_coin,
                     true,
                 )
-                .await
-            {
+                .await;
+
+            // If top-of-book moved during HTTP transit (bitbank 70009), shift 0.05% away and retry once
+            if let Err(ref err) = placed_res {
+                if err.to_string().contains("70009") {
+                    let bump = ((target_px as f64) * 0.0005).ceil().max(1.0) as u64;
+                    target_px = if counter_side == "sell" {
+                        target_px.saturating_add(bump)
+                    } else {
+                        target_px.saturating_sub(bump).max(1)
+                    };
+                    placed_res = client
+                        .place_limit_order(
+                            &self.selected_pair,
+                            counter_side,
+                            target_px,
+                            old_ord.qty_coin,
+                            true,
+                        )
+                        .await;
+                }
+            }
+
+            match placed_res {
                 Ok(new_ord) => {
                     self.daily_orders_placed += 1;
                     self.tracked_orders.insert(
@@ -785,6 +874,7 @@ impl TradeLiveManager {
                         filled_px = old_ord.price_jpy,
                         counter_side,
                         counter_px = target_px,
+                        slid = target_px != raw_target_px,
                         "bitbank live grid counter-order placed"
                     );
                 }
@@ -792,28 +882,65 @@ impl TradeLiveManager {
             }
         }
 
-        // Gentle auto-recenter if price broke outside range & >= 30m since last recenter
+        // Smart Auto-Recenter:
+        // - Upward breakout (> upper * 1.005 after >= 30m): sells already took profit -> rebalance & rebuild grid
+        // - Downward breakout (< lower * 0.995): HOLD open sell rungs to avoid selling low / whipsaw loss!
         if config.live_auto_recenter && self.daily_orders_placed + 4 < config.live_max_daily_orders {
             if let Some((lo, hi)) = self.grid_lower_jpy.zip(self.grid_upper_jpy) {
                 let now_unix = unix_now_secs();
-                let broken = (last_px < lo * 0.995 || last_px > hi * 1.005)
-                    && now_unix.saturating_sub(self.last_recenter_unix) >= 1800;
-                if broken {
-                    info!(last_px, lo, hi, "Auto-recentering live bitbank grid range");
+                let cooldown_ok = now_unix.saturating_sub(self.last_recenter_unix) >= 1800;
+                if last_px > hi * 1.005 && cooldown_ok {
+                    info!(last_px, lo, hi, "Upward breakout: auto-recentering & rebalancing live bitbank grid");
                     self.stop_existing_tracked_orders().await;
                     self.sync_private_account().await?;
                     let (half_pct, grid_count, _) = preset_spec(&self.selected_preset_id);
                     let mid = (bid + ask) * 0.5;
-                    let new_lo = (mid * (1.0 - half_pct / 100.0)).round();
-                    let new_hi = (mid * (1.0 + half_pct / 100.0)).round();
-                    self.grid_lower_jpy = Some(new_lo);
-                    self.grid_upper_jpy = Some(new_hi);
-                    self.grid_count = grid_count;
+                    let (coin_sym, pair_label) = pair_symbol_and_label(&self.selected_pair);
+                    if let Ok(new_qty) = validate_grid_feasibility(
+                        &self.selected_pair,
+                        self.budget_jpy,
+                        grid_count,
+                        mid,
+                    ) {
+                        let avail_jpy = self
+                            .last_balances
+                            .get("jpy")
+                            .map(|b| b.free_amount)
+                            .unwrap_or(0.0);
+                        let avail_coin = self
+                            .last_balances
+                            .get(&coin_sym.to_ascii_lowercase())
+                            .map(|b| b.free_amount)
+                            .unwrap_or(0.0);
+                        let eff_budget = self.budget_jpy.min((avail_jpy + avail_coin * mid) * 0.98);
+                        let _ = self
+                            .acquire_initial_coin_maker_first(eff_budget, coin_sym, bid, ask)
+                            .await;
+                        let new_lo = (mid * (1.0 - half_pct / 100.0)).round();
+                        let new_hi = (mid * (1.0 + half_pct / 100.0)).round();
+                        self.grid_lower_jpy = Some(new_lo);
+                        self.grid_upper_jpy = Some(new_hi);
+                        self.grid_count = grid_count;
+                        self.order_qty_coin = new_qty;
+                        self.last_recenter_unix = now_unix;
+                        if let Ok((b_cnt, s_cnt)) = self
+                            .populate_grid_orders(config, new_lo, new_hi, grid_count, new_qty, bid, ask)
+                            .await
+                        {
+                            self.last_status_message = Some(format!(
+                                "[上抜け自動再配置] {} 利確完了→新レンジ {:.0}〜{:.0}円 (買{}本・売{}本)",
+                                pair_label, new_lo, new_hi, b_cnt, s_cnt
+                            ));
+                        }
+                        changed = true;
+                    }
+                } else if last_px < lo * 0.995 && cooldown_ok {
+                    // Preserve open sell rungs above current price; do not realize bottom loss
                     self.last_recenter_unix = now_unix;
-                    let qty = self.order_qty_coin.max(0.0001);
-                    let _ = self
-                        .populate_grid_orders(config, new_lo, new_hi, grid_count, qty, bid, ask)
-                        .await;
+                    self.last_status_message = Some(format!(
+                        "[下抜け戻り待機] 現在 {:.0}円 < 下限 {:.0}円（安値売りを回避し保有現物の戻り利確を待機中）",
+                        last_px, lo
+                    ));
                     changed = true;
                 }
             }
@@ -1001,6 +1128,18 @@ pub fn validate_grid_feasibility(
     Ok(qty)
 }
 
+/// Slides a counter-order price favorably when market moved past the nominal grid level
+/// so `post_only: true` never crosses the book and no grid rung is ever dropped.
+pub fn compute_safe_post_only_price(side: &str, target_px: u64, bid: f64, ask: f64) -> u64 {
+    if side.eq_ignore_ascii_case("sell") {
+        let min_safe = ask.ceil().max(bid.floor() + 1.0).max(1.0) as u64;
+        target_px.max(min_safe)
+    } else {
+        let max_safe = bid.floor().min((ask.ceil() - 1.0).max(1.0)).max(1.0) as u64;
+        target_px.min(max_safe).max(1)
+    }
+}
+
 pub fn level_price_jpy(lower: f64, upper: f64, grid_count: usize, lvl: usize) -> u64 {
     let step = (upper - lower) / grid_count.max(1) as f64;
     (lower + step * (lvl as f64)).round().max(1.0) as u64
@@ -1064,6 +1203,39 @@ mod tests {
         for w in levels.windows(2) {
             assert!(w[1].1 > w[0].1);
         }
+    }
+
+    #[test]
+    fn slides_post_only_counter_order_prices_favorably_on_fast_moves() {
+        // Normal placement (doesn't cross book) -> unchanged
+        assert_eq!(
+            compute_safe_post_only_price("sell", 275_000, 270_000.0, 270_100.0),
+            275_000
+        );
+        assert_eq!(
+            compute_safe_post_only_price("buy", 265_000, 270_000.0, 270_100.0),
+            265_000
+        );
+
+        // Price surged above nominal sell target -> slides UP to best ask (extra profit + Maker safe)
+        assert_eq!(
+            compute_safe_post_only_price("sell", 272_000, 275_000.0, 275_100.0),
+            275_100
+        );
+        // Price dipped below nominal buy target -> slides DOWN to best bid (cheaper buy + Maker safe)
+        assert_eq!(
+            compute_safe_post_only_price("buy", 268_000, 264_900.0, 265_000.0),
+            264_900
+        );
+        // Tight 1-JPY spread stays strictly on passive side
+        assert_eq!(
+            compute_safe_post_only_price("sell", 20_000, 20_000.0, 20_001.0),
+            20_001
+        );
+        assert_eq!(
+            compute_safe_post_only_price("buy", 20_001, 20_000.0, 20_001.0),
+            20_000
+        );
     }
 
     #[test]

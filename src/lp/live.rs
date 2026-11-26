@@ -146,6 +146,8 @@ struct LpLiveDiskState {
     daily_rebalances: u32,
     daily_gas_spent_usd: f64,
     out_of_range_since_unix: Option<u64>,
+    #[serde(default)]
+    last_compound_unix: u64,
     last_tx_hash: Option<String>,
 }
 
@@ -204,6 +206,7 @@ pub struct LpLiveManager {
     circuit_breaker_tripped: bool,
     circuit_breaker_reason: Option<String>,
     out_of_range_since_unix: Option<u64>,
+    last_compound_unix: u64,
     last_tx_hash: Option<String>,
     last_status_message: Option<String>,
     last_sync_at: Instant,
@@ -241,6 +244,7 @@ impl LpLiveManager {
             circuit_breaker_tripped: false,
             circuit_breaker_reason: None,
             out_of_range_since_unix: None,
+            last_compound_unix: 0,
             last_tx_hash: None,
             last_status_message: None,
             last_sync_at: Instant::now() - Duration::from_secs(120),
@@ -593,6 +597,36 @@ impl LpLiveManager {
                 self.out_of_range_since_unix = None;
                 let _ = self.save_to_disk(&config.live_state_path);
             }
+            // In-range atomic auto-compound (collect + increaseLiquidity in 1 multicall TX)
+            let (p0_usd, p1_usd) =
+                pool_token_usd_prices(spec.id, sim.eth_price_usd, sim.btc_price_usd);
+            let fee0 = raw_to_f64(U256::from(pos.tokens_owed0), spec.token0_decimals);
+            let fee1 = raw_to_f64(U256::from(pos.tokens_owed1), spec.token1_decimals);
+            let fees_usd = fee0 * p0_usd + fee1 * p1_usd;
+            let est_gas_usd = (((sim.latest_base_fee_wei as f64
+                + config.priority_fee_gwei.max(0.001) * 1e9)
+                * 250_000.0)
+                / 1e18)
+                * sim.eth_price_usd.max(1500.0);
+            if should_auto_compound(
+                fees_usd,
+                est_gas_usd,
+                now_unix.saturating_sub(self.last_compound_unix),
+            ) {
+                match self
+                    .compound_position_fees(provider, config, sim, &pos, spec, fees_usd)
+                    .await
+                {
+                    Ok(()) => {
+                        self.last_compound_unix = now_unix;
+                        self.consecutive_failures = 0;
+                        let _ = self.save_to_disk(&config.live_state_path);
+                    }
+                    Err(err) => {
+                        warn!(error = %err, token_id = pos.token_id, "In-range LP auto-compound skipped");
+                    }
+                }
+            }
             return;
         }
 
@@ -718,14 +752,32 @@ impl LpLiveManager {
             }) else {
                 continue;
             };
+            // Query live uncheckpointed accrued fees via zero-gas static collect() eth_call
+            let (owed0, owed1) = match npm
+                .collect(INonfungiblePositionManager::CollectParams {
+                    tokenId: token_id_u256,
+                    recipient: wallet_addr,
+                    amount0Max: u128::MAX,
+                    amount1Max: u128::MAX,
+                })
+                .from(wallet_addr)
+                .call()
+                .await
+            {
+                Ok(res) => (
+                    u128::try_from(res.amount0).unwrap_or(pos.tokensOwed0),
+                    u128::try_from(res.amount1).unwrap_or(pos.tokensOwed1),
+                ),
+                Err(_) => (pos.tokensOwed0, pos.tokensOwed1),
+            };
             found.push(OnchainPositionInfo {
                 token_id: token_id_u256.to::<u64>(),
                 pool_id: spec.id.to_string(),
                 tick_lower: pos.tickLower.as_i32(),
                 tick_upper: pos.tickUpper.as_i32(),
                 liquidity: pos.liquidity,
-                tokens_owed0: pos.tokensOwed0,
-                tokens_owed1: pos.tokensOwed1,
+                tokens_owed0: owed0,
+                tokens_owed1: owed1,
             });
         }
 
@@ -748,10 +800,42 @@ impl LpLiveManager {
         sim: &LpState,
         pos: &OnchainPositionInfo,
     ) -> Result<()> {
+        let current_tick = sim
+            .pools
+            .get(&pos.pool_id)
+            .map(|p| p.current_tick)
+            .ok_or_else(|| anyhow!("Pool {} state unavailable for rebalance", pos.pool_id))?;
+        let broke_below = current_tick < pos.tick_lower;
+        let broke_above = current_tick >= pos.tick_upper;
+
+        // 1. Atomically close old LP NFT in 1 multicall TX (decreaseLiquidity + collect + burn)
         self.close_position(provider, config, sim, pos).await?;
         self.sync_wallet_and_positions(provider, config, sim).await?;
         self.selected_pool_id = pos.pool_id.clone();
-        self.mint_selected_position(provider, config, sim).await?;
+
+        // 2. Prefer zero-swap single-sided reposition to avoid swap fees & bottom-selling IL realization
+        let single_sided_dir = if let (Some(spec), Some(bal)) = (
+            config.pools.iter().find(|p| p.id == self.selected_pool_id),
+            self.cached_balances.as_ref(),
+        ) {
+            let (p0_usd, p1_usd) =
+                pool_token_usd_prices(spec.id, sim.eth_price_usd, sim.btc_price_usd);
+            let (avail0, avail1) = pool_token_amounts(spec, bal);
+            if broke_below && avail0 * p0_usd >= 5.0 {
+                // Holding ~100% token0 after downward breakout -> place range strictly ABOVE current price (0 swap)
+                Some(true)
+            } else if broke_above && avail1 * p1_usd >= 5.0 {
+                // Holding ~100% token1 after upward breakout -> place range strictly BELOW current price (0 swap)
+                Some(false)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+
+        self.mint_position_inner(provider, config, sim, single_sided_dir)
+            .await?;
         Ok(())
     }
 
@@ -791,6 +875,7 @@ impl LpLiveManager {
         let deadline = U256::from(unix_now_secs() + 600);
         let token_id = U256::from(pos.token_id);
 
+        let mut calls: Vec<Bytes> = Vec::with_capacity(3);
         if pos.liquidity > 0 {
             let dec_call = INonfungiblePositionManager::decreaseLiquidityCall {
                 params: INonfungiblePositionManager::DecreaseLiquidityParams {
@@ -801,18 +886,7 @@ impl LpLiveManager {
                     deadline,
                 },
             };
-            self.send_tx(
-                provider,
-                &signer,
-                config.chain_id,
-                config.npm_address,
-                dec_call.abi_encode(),
-                U256::ZERO,
-                sim,
-                config.priority_fee_gwei,
-            )
-            .await
-            .context("decreaseLiquidity failed")?;
+            calls.push(Bytes::from(dec_call.abi_encode()));
         }
 
         let col_call = INonfungiblePositionManager::collectCall {
@@ -823,36 +897,129 @@ impl LpLiveManager {
                 amount1Max: u128::MAX,
             },
         };
-        self.send_tx(
-            provider,
-            &signer,
-            config.chain_id,
-            config.npm_address,
-            col_call.abi_encode(),
-            U256::ZERO,
-            sim,
-            config.priority_fee_gwei,
-        )
-        .await
-        .context("collect failed")?;
+        calls.push(Bytes::from(col_call.abi_encode()));
 
         let burn_call = INonfungiblePositionManager::burnCall { tokenId: token_id };
+        calls.push(Bytes::from(burn_call.abi_encode()));
+
+        let multi_call = INonfungiblePositionManager::multicallCall { data: calls };
         let tx_hash = self
             .send_tx(
                 provider,
                 &signer,
                 config.chain_id,
                 config.npm_address,
-                burn_call.abi_encode(),
+                multi_call.abi_encode(),
                 U256::ZERO,
                 sim,
                 config.priority_fee_gwei,
             )
             .await
-            .context("burn failed")?;
+            .context("Atomic multicall close (decreaseLiquidity + collect + burn) failed")?;
 
         self.cached_position = None;
         self.last_tx_hash = Some(tx_hash);
+        Ok(())
+    }
+
+    async fn compound_position_fees(
+        &mut self,
+        provider: &DynProvider,
+        config: &LpBotConfig,
+        sim: &LpState,
+        pos: &OnchainPositionInfo,
+        spec: &LpPoolSpec,
+        fees_usd: f64,
+    ) -> Result<()> {
+        let signer = self
+            .signer
+            .clone()
+            .ok_or_else(|| anyhow!("No signer configured"))?;
+        let wallet_addr = signer.address();
+        let fee0_u256 = U256::from(pos.tokens_owed0);
+        let fee1_u256 = U256::from(pos.tokens_owed1);
+        if fee0_u256 == U256::ZERO && fee1_u256 == U256::ZERO {
+            return Ok(());
+        }
+
+        if fee0_u256 > U256::ZERO {
+            self.ensure_allowance(
+                provider,
+                &signer,
+                config,
+                sim,
+                spec.token0,
+                config.npm_address,
+                fee0_u256,
+            )
+            .await?;
+        }
+        if fee1_u256 > U256::ZERO {
+            self.ensure_allowance(
+                provider,
+                &signer,
+                config,
+                sim,
+                spec.token1,
+                config.npm_address,
+                fee1_u256,
+            )
+            .await?;
+        }
+
+        let token_id = U256::from(pos.token_id);
+        let col_call = INonfungiblePositionManager::collectCall {
+            params: INonfungiblePositionManager::CollectParams {
+                tokenId: token_id,
+                recipient: wallet_addr,
+                amount0Max: u128::MAX,
+                amount1Max: u128::MAX,
+            },
+        };
+        let inc_call = INonfungiblePositionManager::increaseLiquidityCall {
+            params: INonfungiblePositionManager::IncreaseLiquidityParams {
+                tokenId: token_id,
+                amount0Desired: fee0_u256,
+                amount1Desired: fee1_u256,
+                amount0Min: U256::ZERO,
+                amount1Min: U256::ZERO,
+                deadline: U256::from(unix_now_secs() + 600),
+            },
+        };
+        let multi_call = INonfungiblePositionManager::multicallCall {
+            data: vec![
+                Bytes::from(col_call.abi_encode()),
+                Bytes::from(inc_call.abi_encode()),
+            ],
+        };
+
+        let tx_hash = self
+            .send_tx(
+                provider,
+                &signer,
+                config.chain_id,
+                config.npm_address,
+                multi_call.abi_encode(),
+                U256::ZERO,
+                sim,
+                config.priority_fee_gwei,
+            )
+            .await
+            .context("Atomic multicall auto-compound (collect + increaseLiquidity) failed")?;
+
+        self.live_collects += 1;
+        self.last_tx_hash = Some(tx_hash.clone());
+        let _ = self.sync_wallet_and_positions(provider, config, sim).await;
+        self.last_status_message = Some(format!(
+            "[自動複利完了] NFT #{} の未回収手数料 ${:.2} を 1TX で元本へ再投資しました (TX: {tx_hash})",
+            pos.token_id, fees_usd
+        ));
+        info!(
+            token_id = pos.token_id,
+            fees_usd = format!("{fees_usd:.2}"),
+            tx_hash = %tx_hash,
+            "Auto-compounded Base UniV3 LP fees atomically"
+        );
         Ok(())
     }
 
@@ -902,6 +1069,16 @@ impl LpLiveManager {
         config: &LpBotConfig,
         sim: &LpState,
     ) -> Result<()> {
+        self.mint_position_inner(provider, config, sim, None).await
+    }
+
+    async fn mint_position_inner(
+        &mut self,
+        provider: &DynProvider,
+        config: &LpBotConfig,
+        sim: &LpState,
+        single_sided_above: Option<bool>,
+    ) -> Result<()> {
         let signer = self
             .signer
             .clone()
@@ -923,16 +1100,29 @@ impl LpLiveManager {
             .ok_or_else(|| anyhow!("Pool {} state not synced yet", spec.id))?;
         let (p0_usd, p1_usd) = pool_token_usd_prices(spec.id, sim.eth_price_usd, sim.btc_price_usd);
 
-        let (tick_lower, tick_upper) =
-            aligned_range_ticks(pool_sim.current_tick, preset.half_width_pct, spec.tick_spacing);
+        let (tick_lower, tick_upper) = match single_sided_above {
+            Some(place_above) => aligned_single_sided_ticks(
+                pool_sim.current_tick,
+                preset.half_width_pct,
+                spec.tick_spacing,
+                place_above,
+            ),
+            None => aligned_range_ticks(
+                pool_sim.current_tick,
+                preset.half_width_pct,
+                spec.tick_spacing,
+            ),
+        };
         let sqrt_pa = tick_to_sqrt_price_raw(tick_lower);
         let sqrt_pb = tick_to_sqrt_price_raw(tick_upper);
 
-        // 1. If pool uses WETH and excess native ETH above gas reserve is available, wrap needed amount
-        self.maybe_wrap_excess_eth(provider, &signer, config, sim, spec)
-            .await?;
+        // 1. If centered mint uses WETH and excess native ETH above gas reserve is available, wrap needed amount
+        if single_sided_above.is_none() {
+            self.maybe_wrap_excess_eth(provider, &signer, config, sim, spec)
+                .await?;
+        }
 
-        // 2. Compute optimal token0 vs token1 ratio and swap excess if > 8% imbalanced
+        // 2. For centered mint, rebalance swap to target ratio; for single-sided rebalance, ZERO swap!
         self.sync_wallet_and_positions(provider, config, sim).await?;
         let bal = self
             .cached_balances
@@ -952,80 +1142,82 @@ impl LpLiveManager {
         );
         let target_share0 = (unit0 * p0_usd).clamp(0.0, 1.0);
 
-        if let Some((swap_token0_to_1, swap_amount_human)) = compute_rebalance_swap(
-            avail0,
-            avail1,
-            p0_usd,
-            p1_usd,
-            config.live_max_capital_usd,
-            target_share0,
-        ) {
-            let (token_in, token_out, dec_in, dec_out, px_in, px_out) = if swap_token0_to_1 {
-                (
-                    spec.token0,
-                    spec.token1,
-                    spec.token0_decimals,
-                    spec.token1_decimals,
-                    p0_usd,
-                    p1_usd,
-                )
-            } else {
-                (
-                    spec.token1,
-                    spec.token0,
-                    spec.token1_decimals,
-                    spec.token0_decimals,
-                    p1_usd,
-                    p0_usd,
-                )
-            };
-            let amount_in_u256 = f64_to_u256_floor(swap_amount_human, dec_in);
-            if amount_in_u256 > U256::ZERO {
-                self.ensure_allowance(
-                    provider,
-                    &signer,
-                    config,
-                    sim,
-                    token_in,
-                    config.swap_router,
-                    amount_in_u256,
-                )
-                .await?;
-
-                let expected_out_human = (swap_amount_human * px_in / px_out)
-                    * (1.0 - spec.fee_tier_ppm as f64 / 1_000_000.0)
-                    * (1.0 - config.max_slippage_bps as f64 / 10_000.0);
-                let amount_out_min = f64_to_u256_floor(expected_out_human.max(0.0), dec_out);
-
-                let swap_call = ISwapRouter02::exactInputSingleCall {
-                    params: ISwapRouter02::ExactInputSingleParams {
-                        tokenIn: token_in,
-                        tokenOut: token_out,
-                        fee: U24::from(spec.fee_tier_ppm),
-                        recipient: wallet_addr,
-                        amountIn: amount_in_u256,
-                        amountOutMinimum: amount_out_min,
-                        sqrtPriceLimitX96: U160::ZERO,
-                    },
+        if single_sided_above.is_none() {
+            if let Some((swap_token0_to_1, swap_amount_human)) = compute_rebalance_swap(
+                avail0,
+                avail1,
+                p0_usd,
+                p1_usd,
+                config.live_max_capital_usd,
+                target_share0,
+            ) {
+                let (token_in, token_out, dec_in, dec_out, px_in, px_out) = if swap_token0_to_1 {
+                    (
+                        spec.token0,
+                        spec.token1,
+                        spec.token0_decimals,
+                        spec.token1_decimals,
+                        p0_usd,
+                        p1_usd,
+                    )
+                } else {
+                    (
+                        spec.token1,
+                        spec.token0,
+                        spec.token1_decimals,
+                        spec.token0_decimals,
+                        p1_usd,
+                        p0_usd,
+                    )
                 };
-                self.send_tx(
-                    provider,
-                    &signer,
-                    config.chain_id,
-                    config.swap_router,
-                    swap_call.abi_encode(),
-                    U256::ZERO,
-                    sim,
-                    config.priority_fee_gwei,
-                )
-                .await
-                .context("SwapRouter02 exactInputSingle rebalance failed")?;
+                let amount_in_u256 = f64_to_u256_floor(swap_amount_human, dec_in);
+                if amount_in_u256 > U256::ZERO {
+                    self.ensure_allowance(
+                        provider,
+                        &signer,
+                        config,
+                        sim,
+                        token_in,
+                        config.swap_router,
+                        amount_in_u256,
+                    )
+                    .await?;
 
-                self.sync_wallet_and_positions(provider, config, sim).await?;
-                if let Some(ref b2) = self.cached_balances {
-                    let (a0, a1) = pool_token_amounts(spec, b2);
-                    avail0 = a0;
-                    avail1 = a1;
+                    let expected_out_human = (swap_amount_human * px_in / px_out)
+                        * (1.0 - spec.fee_tier_ppm as f64 / 1_000_000.0)
+                        * (1.0 - config.max_slippage_bps as f64 / 10_000.0);
+                    let amount_out_min = f64_to_u256_floor(expected_out_human.max(0.0), dec_out);
+
+                    let swap_call = ISwapRouter02::exactInputSingleCall {
+                        params: ISwapRouter02::ExactInputSingleParams {
+                            tokenIn: token_in,
+                            tokenOut: token_out,
+                            fee: U24::from(spec.fee_tier_ppm),
+                            recipient: wallet_addr,
+                            amountIn: amount_in_u256,
+                            amountOutMinimum: amount_out_min,
+                            sqrtPriceLimitX96: U160::ZERO,
+                        },
+                    };
+                    self.send_tx(
+                        provider,
+                        &signer,
+                        config.chain_id,
+                        config.swap_router,
+                        swap_call.abi_encode(),
+                        U256::ZERO,
+                        sim,
+                        config.priority_fee_gwei,
+                    )
+                    .await
+                    .context("SwapRouter02 exactInputSingle rebalance failed")?;
+
+                    self.sync_wallet_and_positions(provider, config, sim).await?;
+                    if let Some(ref b2) = self.cached_balances {
+                        let (a0, a1) = pool_token_amounts(spec, b2);
+                        avail0 = a0;
+                        avail1 = a1;
+                    }
                 }
             }
         }
@@ -1111,8 +1303,13 @@ impl LpLiveManager {
             .as_ref()
             .map(|p| format!("NFT #{}", p.token_id))
             .unwrap_or_else(|| "新規NFT".to_string());
+        let mode_note = match single_sided_above {
+            Some(true) => "片側リバランス(スワップ0・上側配置)",
+            Some(false) => "片側リバランス(スワップ0・下側配置)",
+            None => "中心レンジ作成",
+        };
         self.last_status_message = Some(format!(
-            "[本番 LP 稼働中] {} {} を自動作成・監視開始 ({nft_str}, TX: {tx_hash})",
+            "[本番 LP 稼働中] {} {} {mode_note} ({nft_str}, TX: {tx_hash})",
             spec.label, preset.name
         ));
         Ok(())
@@ -1336,6 +1533,7 @@ impl LpLiveManager {
             self.daily_gas_spent_usd = d.daily_gas_spent_usd;
         }
         self.out_of_range_since_unix = d.out_of_range_since_unix;
+        self.last_compound_unix = d.last_compound_unix;
         self.last_tx_hash = d.last_tx_hash;
         Ok(true)
     }
@@ -1356,6 +1554,7 @@ impl LpLiveManager {
             daily_rebalances: self.daily_rebalances,
             daily_gas_spent_usd: self.daily_gas_spent_usd,
             out_of_range_since_unix: self.out_of_range_since_unix,
+            last_compound_unix: self.last_compound_unix,
             last_tx_hash: self.last_tx_hash.clone(),
         };
         let json = serde_json::to_string_pretty(&payload)?;
@@ -1516,9 +1715,109 @@ pub fn compute_mint_desired_and_min(
     Some((desired0, desired1, min0, min1))
 }
 
+/// Computes a strictly single-sided tick range `[tick_lower, tick_upper]` aligned to `tick_spacing`
+/// with a 2-spacing buffer from `current_tick` so Mint requires 100% of one token and 0% of the other
+/// (zero swap fee & avoids realizing IL by selling at the bottom).
+pub fn aligned_single_sided_ticks(
+    current_tick: i32,
+    width_pct: f64,
+    tick_spacing: i32,
+    place_above: bool,
+) -> (i32, i32) {
+    let spacing = tick_spacing.max(1);
+    let factor = 1.0 + (width_pct.abs() / 100.0);
+    let width_ticks = (factor.ln() / 1.0001_f64.ln()).round() as i32;
+    let width_steps = ((width_ticks as f64 / spacing as f64).round() as i32).max(2);
+
+    if place_above {
+        // Strictly ABOVE current_tick (100% token0, 0% token1) with >= 2*spacing safety buffer
+        let lower = (current_tick.div_euclid(spacing) + 2) * spacing;
+        let upper = lower + width_steps * spacing;
+        (lower, upper)
+    } else {
+        // Strictly BELOW current_tick (0% token0, 100% token1) with >= 2*spacing safety buffer
+        let upper = (current_tick.div_euclid(spacing) - 2) * spacing;
+        let lower = upper - width_steps * spacing;
+        (lower, upper)
+    }
+}
+
+/// Returns true when accrued uncollected LP fees are large enough to justify atomic auto-compounding
+/// (at least $1.50, >= 50x estimated Base gas cost, and at least 1 hour since last compound).
+pub fn should_auto_compound(fees_usd: f64, est_gas_usd: f64, secs_since_last: u64) -> bool {
+    fees_usd.is_finite()
+        && est_gas_usd.is_finite()
+        && fees_usd >= 1.50
+        && fees_usd >= est_gas_usd.max(0.0001) * 50.0
+        && secs_since_last >= 3600
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn computes_aligned_single_sided_ranges_with_zero_inactive_token() {
+        let current_tick = -200_311; // ~$2,000 WETH/USDC
+        let spacing = 10;
+        let sqrt_p = tick_to_sqrt_price_raw(current_tick);
+
+        // 1. Place strictly ABOVE current_tick (100% WETH, 0% USDC)
+        let (lo_a, hi_a) = aligned_single_sided_ticks(current_tick, 8.0, spacing, true);
+        assert_eq!(lo_a.rem_euclid(spacing), 0);
+        assert_eq!(hi_a.rem_euclid(spacing), 0);
+        assert!(lo_a >= current_tick + spacing);
+        assert!(hi_a > lo_a);
+        let (d0_a, d1_a, m0_a, m1_a) = compute_mint_desired_and_min(
+            0.025,
+            0.0, // 0 USDC!
+            50.0,
+            sqrt_p,
+            tick_to_sqrt_price_raw(lo_a),
+            tick_to_sqrt_price_raw(hi_a),
+            18,
+            6,
+            2_000.0,
+            1.0,
+            100,
+        )
+        .expect("single-sided token0 mint must succeed with 0 token1");
+        assert!(d0_a > U256::ZERO && m0_a > U256::ZERO);
+        assert_eq!(d1_a, U256::ZERO);
+        assert_eq!(m1_a, U256::ZERO);
+
+        // 2. Place strictly BELOW current_tick (0% WETH, 100% USDC)
+        let (lo_b, hi_b) = aligned_single_sided_ticks(current_tick, 8.0, spacing, false);
+        assert_eq!(lo_b.rem_euclid(spacing), 0);
+        assert_eq!(hi_b.rem_euclid(spacing), 0);
+        assert!(hi_b <= current_tick - spacing);
+        assert!(lo_b < hi_b);
+        let (d0_b, d1_b, m0_b, m1_b) = compute_mint_desired_and_min(
+            0.0, // 0 WETH!
+            50.0,
+            50.0,
+            sqrt_p,
+            tick_to_sqrt_price_raw(lo_b),
+            tick_to_sqrt_price_raw(hi_b),
+            18,
+            6,
+            2_000.0,
+            1.0,
+            100,
+        )
+        .expect("single-sided token1 mint must succeed with 0 token0");
+        assert_eq!(d0_b, U256::ZERO);
+        assert_eq!(m0_b, U256::ZERO);
+        assert!(d1_b > U256::ZERO && m1_b > U256::ZERO);
+    }
+
+    #[test]
+    fn evaluates_auto_compound_thresholds_and_cooldown() {
+        assert!(!should_auto_compound(1.49, 0.005, 7200)); // below $1.50 floor
+        assert!(!should_auto_compound(2.00, 0.05, 7200)); // < 50x gas ($2.50)
+        assert!(!should_auto_compound(3.00, 0.005, 1800)); // cooldown < 3600s
+        assert!(should_auto_compound(1.50, 0.005, 3600)); // passes cleanly
+    }
 
     #[test]
     fn preserves_eth_gas_reserve_when_computing_wrappable_eth() {
