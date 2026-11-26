@@ -250,14 +250,14 @@ impl BitbankPrivateClient {
         &self,
         pair: &str,
         side: &str,
-        price_jpy: u64,
+        price_str: &str,
         amount: f64,
         post_only: bool,
     ) -> Result<BitbankOrder> {
         let body = serde_json::json!({
             "pair": pair,
             "amount": format!("{amount:.4}"),
-            "price": price_jpy.to_string(),
+            "price": price_str,
             "side": side,
             "type": "limit",
             "post_only": post_only,

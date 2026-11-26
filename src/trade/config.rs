@@ -112,6 +112,7 @@ impl TradeBotConfig {
         };
         let live_preset_raw = env_or_default("TRADE_LIVE_PRESET", "grid_std").to_ascii_lowercase();
         let live_preset_id = match live_preset_raw.as_str() {
+            "grid_tight" => "grid_tight".to_string(),
             "grid_wide" => "grid_wide".to_string(),
             _ => "grid_std".to_string(),
         };
@@ -179,6 +180,26 @@ pub fn default_bitbank_pairs() -> Vec<TradePairSpec> {
             pair: "sol_jpy",
             symbol: "SOL",
             label: "SOL/JPY",
+        },
+        TradePairSpec {
+            pair: "doge_jpy",
+            symbol: "DOGE",
+            label: "DOGE/JPY",
+        },
+        TradePairSpec {
+            pair: "xrp_jpy",
+            symbol: "XRP",
+            label: "XRP/JPY",
+        },
+        TradePairSpec {
+            pair: "sui_jpy",
+            symbol: "SUI",
+            label: "SUI/JPY",
+        },
+        TradePairSpec {
+            pair: "avax_jpy",
+            symbol: "AVAX",
+            label: "AVAX/JPY",
         },
     ]
 }

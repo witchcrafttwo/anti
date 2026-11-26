@@ -27,6 +27,7 @@ services:
     environment:
       DASHBOARD_LP_PEERS: "lp-base=http://lp-bot-base:18080"
       DASHBOARD_TRADE_PEERS: "trade-bitbank=http://trade-bot-bitbank:18080"
+      DASHBOARD_HL_PEERS: "hl-mainnet=http://hl-bot:18080"
 
   # Uniswap v3 集中流動性 LP 自動管理（Base Mainnet / 統合画面: http://localhost:18080）
   lp-bot-base:
@@ -49,3 +50,14 @@ services:
       - "${TRADE_BITBANK_DASHBOARD_PORT:-18095}:18080"
     env_file:
       - .env.trade.bitbank
+
+  # Hyperliquid 無期限先物（低レバ 2〜3倍グリッド & FR 金利獲得 / 統合画面: http://localhost:18080）
+  hl-bot:
+    <<: *common-bot
+    profiles: ["hl", "all"]
+    entrypoint: ["hl-bot"]
+    container_name: hl-bot
+    ports:
+      - "${HL_DASHBOARD_PORT:-18096}:18080"
+    env_file:
+      - .env.hl

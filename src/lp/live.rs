@@ -25,7 +25,7 @@ use crate::{
     contracts::{INonfungiblePositionManager, ISwapRouter02, IERC20, IWETH},
     simulator::{
         aligned_range_ticks, calc_liquidity_for_usd, calc_position_amounts, display_price_range,
-        pool_token_usd_prices, tick_to_sqrt_price_raw, unix_now_secs, LpState,
+        pool_token_usd_prices_for_spec, tick_to_sqrt_price_raw, unix_now_secs, LpState,
     },
 };
 
@@ -44,6 +44,8 @@ pub struct LpLiveTelemetry {
     pub weth_balance: f64,
     pub usdc_balance: f64,
     pub cbbtc_balance: f64,
+    pub aero_balance: f64,
+    pub virtual_balance: f64,
     pub wallet_total_usd: f64,
     pub active_token_id: Option<u64>,
     pub position_pool_id: Option<String>,
@@ -103,6 +105,8 @@ impl LpLiveTelemetry {
             weth_balance: 0.0,
             usdc_balance: 0.0,
             cbbtc_balance: 0.0,
+            aero_balance: 0.0,
+            virtual_balance: 0.0,
             wallet_total_usd: 0.0,
             active_token_id: None,
             position_pool_id: None,
@@ -189,6 +193,8 @@ struct WalletRawBalances {
     weth: U256,
     usdc: U256,
     cbbtc: U256,
+    aero: U256,
+    virtual_tok: U256,
 }
 
 pub struct LpLiveManager {
@@ -294,9 +300,31 @@ impl LpLiveManager {
             t.weth_balance = raw_to_f64(bal.weth, 18);
             t.usdc_balance = raw_to_f64(bal.usdc, 6);
             t.cbbtc_balance = raw_to_f64(bal.cbbtc, 8);
+            t.aero_balance = raw_to_f64(bal.aero, 18);
+            t.virtual_balance = raw_to_f64(bal.virtual_tok, 18);
+            let aero_usd = config
+                .pools
+                .iter()
+                .find(|p| p.id == "aero-weth-3000")
+                .and_then(|spec| sim.pools.get(spec.id).map(|ps| (spec, ps)))
+                .map(|(spec, ps)| {
+                    pool_token_usd_prices_for_spec(spec, ps.sqrt_p_raw, sim.eth_price_usd, sim.btc_price_usd).1
+                })
+                .unwrap_or(0.0);
+            let virtual_usd = config
+                .pools
+                .iter()
+                .find(|p| p.id == "virtual-weth-3000")
+                .and_then(|spec| sim.pools.get(spec.id).map(|ps| (spec, ps)))
+                .map(|(spec, ps)| {
+                    pool_token_usd_prices_for_spec(spec, ps.sqrt_p_raw, sim.eth_price_usd, sim.btc_price_usd).0
+                })
+                .unwrap_or(0.0);
             t.wallet_total_usd = (t.eth_balance + t.weth_balance) * sim.eth_price_usd
                 + t.usdc_balance
-                + t.cbbtc_balance * sim.btc_price_usd;
+                + t.cbbtc_balance * sim.btc_price_usd
+                + t.aero_balance * aero_usd
+                + t.virtual_balance * virtual_usd;
         }
 
         if let Some(ref pos) = self.cached_position {
@@ -339,8 +367,12 @@ impl LpLiveManager {
                     spec.token0_decimals,
                     spec.token1_decimals,
                 );
-                let (p0_usd, p1_usd) =
-                    pool_token_usd_prices(spec.id, sim.eth_price_usd, sim.btc_price_usd);
+                let (p0_usd, p1_usd) = pool_token_usd_prices_for_spec(
+                    spec,
+                    pool_sim.sqrt_p_raw,
+                    sim.eth_price_usd,
+                    sim.btc_price_usd,
+                );
                 let fee0 = raw_to_f64(U256::from(pos.tokens_owed0), spec.token0_decimals);
                 let fee1 = raw_to_f64(U256::from(pos.tokens_owed1), spec.token1_decimals);
                 t.uncollected_fee0 = fee0;
@@ -598,8 +630,12 @@ impl LpLiveManager {
                 let _ = self.save_to_disk(&config.live_state_path);
             }
             // In-range atomic auto-compound (collect + increaseLiquidity in 1 multicall TX)
-            let (p0_usd, p1_usd) =
-                pool_token_usd_prices(spec.id, sim.eth_price_usd, sim.btc_price_usd);
+            let (p0_usd, p1_usd) = pool_token_usd_prices_for_spec(
+                spec,
+                pool_sim.sqrt_p_raw,
+                sim.eth_price_usd,
+                sim.btc_price_usd,
+            );
             let fee0 = raw_to_f64(U256::from(pos.tokens_owed0), spec.token0_decimals);
             let fee1 = raw_to_f64(U256::from(pos.tokens_owed1), spec.token1_decimals);
             let fees_usd = fee0 * p0_usd + fee1 * p1_usd;
@@ -705,18 +741,24 @@ impl LpLiveManager {
         let weth_c = IERC20::new(crate::config::BASE_WETH, provider);
         let usdc_c = IERC20::new(crate::config::BASE_USDC, provider);
         let cbbtc_c = IERC20::new(crate::config::BASE_CBBTC, provider);
+        let aero_c = IERC20::new(crate::config::BASE_AERO, provider);
+        let virtual_c = IERC20::new(crate::config::BASE_VIRTUAL, provider);
         let npm = INonfungiblePositionManager::new(config.npm_address, provider);
 
         let c_weth = weth_c.balanceOf(wallet_addr);
         let c_usdc = usdc_c.balanceOf(wallet_addr);
         let c_cbbtc = cbbtc_c.balanceOf(wallet_addr);
+        let c_aero = aero_c.balanceOf(wallet_addr);
+        let c_virtual = virtual_c.balanceOf(wallet_addr);
         let c_nft = npm.balanceOf(wallet_addr);
 
-        let (eth_res, weth_res, usdc_res, cbbtc_res, nft_cnt_res) = tokio::join!(
+        let (eth_res, weth_res, usdc_res, cbbtc_res, aero_res, virtual_res, nft_cnt_res) = tokio::join!(
             provider.get_balance(wallet_addr),
             c_weth.call(),
             c_usdc.call(),
             c_cbbtc.call(),
+            c_aero.call(),
+            c_virtual.call(),
             c_nft.call()
         );
 
@@ -725,6 +767,8 @@ impl LpLiveManager {
             weth: weth_res.unwrap_or(U256::ZERO),
             usdc: usdc_res.unwrap_or(U256::ZERO),
             cbbtc: cbbtc_res.unwrap_or(U256::ZERO),
+            aero: aero_res.unwrap_or(U256::ZERO),
+            virtual_tok: virtual_res.unwrap_or(U256::ZERO),
         };
         self.cached_balances = Some(balances);
 
@@ -814,12 +858,17 @@ impl LpLiveManager {
         self.selected_pool_id = pos.pool_id.clone();
 
         // 2. Prefer zero-swap single-sided reposition to avoid swap fees & bottom-selling IL realization
-        let single_sided_dir = if let (Some(spec), Some(bal)) = (
+        let single_sided_dir = if let (Some(spec), Some(bal), Some(pool_sim)) = (
             config.pools.iter().find(|p| p.id == self.selected_pool_id),
             self.cached_balances.as_ref(),
+            sim.pools.get(&self.selected_pool_id),
         ) {
-            let (p0_usd, p1_usd) =
-                pool_token_usd_prices(spec.id, sim.eth_price_usd, sim.btc_price_usd);
+            let (p0_usd, p1_usd) = pool_token_usd_prices_for_spec(
+                spec,
+                pool_sim.sqrt_p_raw,
+                sim.eth_price_usd,
+                sim.btc_price_usd,
+            );
             let (avail0, avail1) = pool_token_amounts(spec, bal);
             if broke_below && avail0 * p0_usd >= 5.0 {
                 // Holding ~100% token0 after downward breakout -> place range strictly ABOVE current price (0 swap)
@@ -1098,7 +1147,12 @@ impl LpLiveManager {
             .pools
             .get(spec.id)
             .ok_or_else(|| anyhow!("Pool {} state not synced yet", spec.id))?;
-        let (p0_usd, p1_usd) = pool_token_usd_prices(spec.id, sim.eth_price_usd, sim.btc_price_usd);
+        let (p0_usd, p1_usd) = pool_token_usd_prices_for_spec(
+            spec,
+            pool_sim.sqrt_p_raw,
+            sim.eth_price_usd,
+            sim.btc_price_usd,
+        );
 
         let (tick_lower, tick_upper) = match single_sided_above {
             Some(place_above) => aligned_single_sided_ticks(
@@ -1330,7 +1384,17 @@ impl LpLiveManager {
             return Ok(());
         };
         let eth_bal = raw_to_f64(bal.eth_wei, 18);
-        let (p0_usd, p1_usd) = pool_token_usd_prices(spec.id, sim.eth_price_usd, sim.btc_price_usd);
+        let sqrt_p_raw = sim
+            .pools
+            .get(spec.id)
+            .map(|ps| ps.sqrt_p_raw)
+            .unwrap_or(1.0);
+        let (p0_usd, p1_usd) = pool_token_usd_prices_for_spec(
+            spec,
+            sqrt_p_raw,
+            sim.eth_price_usd,
+            sim.btc_price_usd,
+        );
         let (a0, a1) = pool_token_amounts(spec, bal);
         let paired_erc20_usd = a0 * p0_usd + a1 * p1_usd;
         // Keep an extra 0.0003 ETH cushion above min_eth_gas_reserve when wrapping so subsequent
@@ -1582,6 +1646,10 @@ fn pool_token_amounts(spec: &LpPoolSpec, bal: &WalletRawBalances) -> (f64, f64) 
             raw_to_f64(bal.usdc, dec)
         } else if addr == crate::config::BASE_CBBTC {
             raw_to_f64(bal.cbbtc, dec)
+        } else if addr == crate::config::BASE_AERO {
+            raw_to_f64(bal.aero, dec)
+        } else if addr == crate::config::BASE_VIRTUAL {
+            raw_to_f64(bal.virtual_tok, dec)
         } else {
             0.0
         }

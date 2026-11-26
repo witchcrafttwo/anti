@@ -1,0 +1,245 @@
+use std::{
+    fs,
+    path::{Path, PathBuf},
+    sync::Arc,
+    time::Instant,
+};
+
+use anyhow::{Context, Result};
+use axum::{
+    extract::State,
+    http::StatusCode,
+    response::IntoResponse,
+    routing::{get, post},
+    Json, Router,
+};
+use serde::Deserialize;
+use tokio::sync::{mpsc, oneshot, watch};
+use tracing::{error, info, warn};
+
+use crate::{
+    config::HlExecutionMode,
+    live::{HlControlAction, HlDashboardSnapshot, HlModeCommand},
+};
+
+pub const PAUSED_STATUS_DETAIL: &str =
+    "監視 OFF（帯域節約のため Hyperliquid API 通信を停止中 / 管理画面からいつでも再開可能）";
+
+#[derive(Debug, Deserialize)]
+struct PowerRequest {
+    enabled: bool,
+}
+
+#[derive(Debug, Deserialize)]
+struct HlModeRequest {
+    #[serde(default)]
+    mode: Option<String>,
+    #[serde(default)]
+    action: Option<String>,
+    #[serde(default)]
+    strategy_mode: Option<String>,
+    #[serde(default)]
+    symbol: Option<String>,
+    #[serde(default)]
+    leverage: Option<u32>,
+    #[serde(default)]
+    budget_usd: Option<f64>,
+    #[serde(default)]
+    preset_id: Option<String>,
+}
+
+#[derive(Clone)]
+struct HlDashboardState {
+    dash_tx: watch::Sender<Arc<HlDashboardSnapshot>>,
+    power_tx: watch::Sender<bool>,
+    mode_tx: mpsc::UnboundedSender<HlModeCommand>,
+    pause_marker: PathBuf,
+    started_at: Instant,
+}
+
+pub fn pause_marker_path() -> PathBuf {
+    PathBuf::from("data/hl/hyperliquid_paused.flag")
+}
+
+pub fn load_initial_monitoring_enabled(marker: &Path) -> bool {
+    !marker.exists()
+}
+
+fn persist_monitoring_enabled(marker: &Path, enabled: bool) {
+    if enabled {
+        let _ = fs::remove_file(marker);
+    } else {
+        if let Some(parent) = marker.parent() {
+            let _ = fs::create_dir_all(parent);
+        }
+        if let Err(err) = fs::write(marker, "paused\n") {
+            warn!(error = %err, path = %marker.display(), "Failed writing HL pause marker");
+        }
+    }
+}
+
+pub async fn spawn_hl_dashboard_server(
+    bind_addr: String,
+    dash_tx: watch::Sender<Arc<HlDashboardSnapshot>>,
+    power_tx: watch::Sender<bool>,
+    mode_tx: mpsc::UnboundedSender<HlModeCommand>,
+    pause_marker: PathBuf,
+    started_at: Instant,
+) -> Result<tokio::task::JoinHandle<()>> {
+    let listener = tokio::net::TcpListener::bind(&bind_addr)
+        .await
+        .with_context(|| format!("Failed to bind Hyperliquid bot dashboard on {bind_addr}"))?;
+
+    info!(
+        bind = %bind_addr,
+        "Hyperliquid Perp Bot status API listening"
+    );
+
+    let state = HlDashboardState {
+        dash_tx,
+        power_tx,
+        mode_tx,
+        pause_marker,
+        started_at,
+    };
+
+    let app = Router::new()
+        .route("/api/status", get(status_handler))
+        .route("/api/power", post(power_handler))
+        .route("/api/mode", post(mode_handler))
+        .route("/healthz", get(healthz_handler))
+        .with_state(state);
+
+    let handle = tokio::spawn(async move {
+        if let Err(err) = axum::serve(listener, app).await {
+            error!(error = %err, "Hyperliquid dashboard server stopped unexpectedly");
+        }
+    });
+
+    Ok(handle)
+}
+
+async fn status_handler(State(state): State<HlDashboardState>) -> impl IntoResponse {
+    let snap = state.dash_tx.borrow().clone();
+    Json((*snap).clone())
+}
+
+async fn healthz_handler() -> &'static str {
+    "ok"
+}
+
+async fn power_handler(
+    State(state): State<HlDashboardState>,
+    Json(req): Json<PowerRequest>,
+) -> impl IntoResponse {
+    persist_monitoring_enabled(&state.pause_marker, req.enabled);
+    let _ = state.power_tx.send(req.enabled);
+
+    let mut snap = (*state.dash_tx.borrow()).as_ref().clone();
+    snap.uptime_secs = state.started_at.elapsed().as_secs();
+    if req.enabled {
+        if snap.status == "PAUSED" {
+            snap.status = "INITIALIZING".to_string();
+            snap.status_detail = "監視 ON: Hyperliquid マーケットへ再接続中...".to_string();
+        }
+    } else {
+        snap.status = "PAUSED".to_string();
+        snap.status_detail = PAUSED_STATUS_DETAIL.to_string();
+    }
+    let status_out = snap.status.clone();
+    let _ = state.dash_tx.send(Arc::new(snap));
+
+    (
+        StatusCode::OK,
+        Json(serde_json::json!({
+            "ok": true,
+            "enabled": req.enabled,
+            "status": status_out,
+        })),
+    )
+}
+
+async fn mode_handler(
+    State(state): State<HlDashboardState>,
+    Json(req): Json<HlModeRequest>,
+) -> impl IntoResponse {
+    let action = if let Some(act) = req.action.as_deref() {
+        match act.trim().to_ascii_lowercase().as_str() {
+            "verify" => HlControlAction::Verify,
+            "close_all" => HlControlAction::CloseAll,
+            "reset_breaker" => HlControlAction::ResetBreaker,
+            other => {
+                return (
+                    StatusCode::BAD_REQUEST,
+                    Json(serde_json::json!({
+                        "ok": false,
+                        "error": format!("未知の Hyperliquid 操作: {other}"),
+                    })),
+                );
+            }
+        }
+    } else if let Some(mode_str) = req.mode.as_deref() {
+        match HlExecutionMode::from_env_str(mode_str) {
+            Ok(m) => HlControlAction::SetMode(m),
+            Err(err) => {
+                return (
+                    StatusCode::BAD_REQUEST,
+                    Json(serde_json::json!({
+                        "ok": false,
+                        "error": err.to_string(),
+                    })),
+                );
+            }
+        }
+    } else if req.strategy_mode.is_some()
+        || req.symbol.is_some()
+        || req.leverage.is_some()
+        || req.budget_usd.is_some()
+        || req.preset_id.is_some()
+    {
+        HlControlAction::SelectConfig {
+            strategy_mode: req.strategy_mode,
+            symbol: req.symbol,
+            leverage: req.leverage,
+            budget_usd: req.budget_usd,
+            preset_id: req.preset_id,
+        }
+    } else {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({
+                "ok": false,
+                "error": "mode / action / 設定のいずれかを指定してください",
+            })),
+        );
+    };
+
+    let (reply_tx, reply_rx) = oneshot::channel();
+    if state.mode_tx.send(HlModeCommand { action, reply_tx }).is_err() {
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(serde_json::json!({
+                "ok": false,
+                "error": "Hyperliquid Bot 制御チャネルが停止しています",
+            })),
+        );
+    }
+
+    match tokio::time::timeout(std::time::Duration::from_secs(25), reply_rx).await {
+        Ok(Ok(Ok(live))) => (
+            StatusCode::OK,
+            Json(serde_json::json!({ "ok": true, "live": live })),
+        ),
+        Ok(Ok(Err(err))) => (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "ok": false, "error": err })),
+        ),
+        _ => (
+            StatusCode::GATEWAY_TIMEOUT,
+            Json(serde_json::json!({
+                "ok": false,
+                "error": "Hyperliquid 応答がタイムアウトしました",
+            })),
+        ),
+    }
+}

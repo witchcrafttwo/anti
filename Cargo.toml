@@ -3,7 +3,7 @@ name = "aave-liq-bot"
 version = "0.1.0"
 edition = "2021"
 default-run = "dashboard-hub"
-description = "Crypto Auto-Trading Suite: Dashboard Hub, Base UniV3 LP, bitbank Spot Grid"
+description = "Crypto Auto-Trading Suite: Dashboard Hub, Base UniV3 LP, bitbank Spot Grid, Hyperliquid Perp"
 
 [[bin]]
 name = "dashboard-hub"
@@ -16,6 +16,10 @@ path = "src/lp/main.rs"
 [[bin]]
 name = "trade-bot"
 path = "src/trade/main.rs"
+
+[[bin]]
+name = "hl-bot"
+path = "src/hl/main.rs"
 
 [dependencies]
 alloy = { version = "2.5", default-features = false, features = [

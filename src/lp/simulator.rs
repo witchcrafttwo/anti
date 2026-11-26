@@ -796,11 +796,66 @@ pub async fn fetch_all_pool_samples(
 
 pub fn pool_token_usd_prices(pool_id: &str, eth_usd: f64, btc_usd: f64) -> (f64, f64) {
     match pool_id {
-        "weth-usdc-500" => (eth_usd, 1.0),
+        "weth-usdc-500" | "weth-usdc-3000" => (eth_usd, 1.0),
         "cbbtc-usdc-500" => (1.0, btc_usd),
         "weth-cbbtc-500" => (eth_usd, btc_usd),
-        _ => (1.0, 1.0),
+        _ => (eth_usd.max(1.0), 1.0),
     }
+}
+
+/// Derives live USD prices `(token0_usd, token1_usd)` for any Base Uniswap v3 pool from
+/// `eth_usd`, `btc_usd`, and the pool's on-chain `sqrt_p_raw`.
+pub fn pool_token_usd_prices_for_spec(
+    spec: &crate::config::LpPoolSpec,
+    sqrt_p_raw: f64,
+    eth_usd: f64,
+    btc_usd: f64,
+) -> (f64, f64) {
+    use crate::config::{BASE_CBBTC, BASE_USDC, BASE_WETH};
+    let human_t1_per_t0 =
+        (sqrt_p_raw * sqrt_p_raw) * 10_f64.powi(spec.token0_decimals as i32 - spec.token1_decimals as i32);
+    if spec.token0 == BASE_WETH && spec.token1 == BASE_USDC {
+        return (eth_usd, 1.0);
+    }
+    if spec.token0 == BASE_USDC && spec.token1 == BASE_CBBTC {
+        return (1.0, btc_usd);
+    }
+    if spec.token0 == BASE_WETH && spec.token1 == BASE_CBBTC {
+        return (eth_usd, btc_usd);
+    }
+    if spec.token0 == BASE_WETH {
+        let p1 = if human_t1_per_t0 > 0.0 && human_t1_per_t0.is_finite() {
+            eth_usd / human_t1_per_t0
+        } else {
+            0.0
+        };
+        return (eth_usd, p1);
+    }
+    if spec.token1 == BASE_WETH {
+        let p0 = if human_t1_per_t0 > 0.0 && human_t1_per_t0.is_finite() {
+            eth_usd * human_t1_per_t0
+        } else {
+            0.0
+        };
+        return (p0, eth_usd);
+    }
+    if spec.token0 == BASE_USDC {
+        let p1 = if human_t1_per_t0 > 0.0 && human_t1_per_t0.is_finite() {
+            1.0 / human_t1_per_t0
+        } else {
+            0.0
+        };
+        return (1.0, p1);
+    }
+    if spec.token1 == BASE_USDC {
+        let p0 = if human_t1_per_t0 > 0.0 && human_t1_per_t0.is_finite() {
+            human_t1_per_t0
+        } else {
+            0.0
+        };
+        return (p0, 1.0);
+    }
+    pool_token_usd_prices(spec.id, eth_usd, btc_usd)
 }
 
 pub fn sqrt_price_x96_to_raw(sqrt_price_x96: U256) -> f64 {

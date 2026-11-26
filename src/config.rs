@@ -30,6 +30,7 @@ pub struct HubConfig {
     pub log_format: LogFormat,
     pub lp_peers: Vec<DashboardPeer>,
     pub trade_peers: Vec<DashboardPeer>,
+    pub hl_peers: Vec<DashboardPeer>,
 }
 
 impl HubConfig {
@@ -38,12 +39,14 @@ impl HubConfig {
         let log_format = LogFormat::from_env_str(&env_or_default("LOG_FORMAT", "pretty"))?;
         let lp_peers = parse_dashboard_peers(&env_or_default("DASHBOARD_LP_PEERS", ""));
         let trade_peers = parse_dashboard_peers(&env_or_default("DASHBOARD_TRADE_PEERS", ""));
+        let hl_peers = parse_dashboard_peers(&env_or_default("DASHBOARD_HL_PEERS", ""));
 
         Ok(Self {
             dashboard_bind,
             log_format,
             lp_peers,
             trade_peers,
+            hl_peers,
         })
     }
 }

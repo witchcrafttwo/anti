@@ -5,9 +5,9 @@ cd /d "%~dp0"
 set "DOCKER_BUILDKIT=1"
 set "COMPOSE_DOCKER_CLI_BUILD=1"
 
-echo ==================================================
-echo  Crypto Bot All-in-One Launcher (LP + Spot Grid)
-echo ==================================================
+echo ============================================================
+echo  Crypto Bot All-in-One Launcher (LP + Spot Grid + Hyperliquid)
+echo ============================================================
 
 if not exist ".env" (
     if exist ".env.example" (
@@ -20,7 +20,7 @@ if not exist ".env" (
     )
 )
 
-for %%F in (.env.lp.base .env.trade.bitbank) do (
+for %%F in (.env.lp.base .env.trade.bitbank .env.hl) do (
     if not exist "%%F" (
         if exist "%%F.example" (
             copy /Y "%%F.example" "%%F" >nul
@@ -38,6 +38,10 @@ if exist ".env.lp.base" (
 if exist ".env.trade.bitbank" (
     set "PROFILES=!PROFILES! --profile trade"
     echo [ON] trade-bot-bitbank ^(.env.trade.bitbank^)
+)
+if exist ".env.hl" (
+    set "PROFILES=!PROFILES! --profile hl"
+    echo [ON] hl-bot ^(.env.hl^)
 )
 
 echo.

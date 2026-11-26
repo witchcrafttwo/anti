@@ -100,7 +100,7 @@ pub struct TrackedGridOrder {
     pub order_id: u64,
     pub level_idx: usize,
     pub side: String, // "buy" | "sell"
-    pub price_jpy: u64,
+    pub price_jpy: f64,
     pub qty_coin: f64,
 }
 
@@ -327,6 +327,7 @@ impl TradeLiveManager {
                 }
                 if let Some(pid) = preset_id {
                     self.selected_preset_id = match pid.trim().to_ascii_lowercase().as_str() {
+                        "grid_tight" => "grid_tight".to_string(),
                         "grid_wide" => "grid_wide".to_string(),
                         _ => "grid_std".to_string(),
                     };
@@ -552,8 +553,9 @@ impl TradeLiveManager {
             self.peak_live_equity_jpy = equity_now;
         }
 
-        let lower = (mid * (1.0 - half_pct / 100.0)).round();
-        let upper = (mid * (1.0 + half_pct / 100.0)).round();
+        let digits = pair_price_digits(&self.selected_pair);
+        let lower = round_to_digits(mid * (1.0 - half_pct / 100.0), digits);
+        let upper = round_to_digits(mid * (1.0 + half_pct / 100.0), digits);
         self.grid_lower_jpy = Some(lower);
         self.grid_upper_jpy = Some(upper);
         self.grid_count = grid_count;
@@ -566,8 +568,13 @@ impl TradeLiveManager {
 
         self.mode = TradeExecutionMode::Live;
         self.last_status_message = Some(format!(
-            "[本番グリッド稼働中] {} {} | レンジ {:.0}〜{:.0}円 | 買{}本・売{}本 (Maker -0.02%)",
-            pair_label, preset_name, lower, upper, placed_buys, placed_sells
+            "[本番グリッド稼働中] {} {} | レンジ {}〜{}円 | 買{}本・売{}本 (Maker -0.02%)",
+            pair_label,
+            preset_name,
+            format_pair_price(lower, &self.selected_pair),
+            format_pair_price(upper, &self.selected_pair),
+            placed_buys,
+            placed_sells
         ));
         Ok(())
     }
@@ -597,7 +604,7 @@ impl TradeLiveManager {
             return Ok(());
         }
         let target_buy_jpy = (effective_budget * 0.48 - coin_val_jpy).min(jpy_free * 0.90);
-        let buy_qty = floor_4_decimals(target_buy_jpy / bid.max(1.0));
+        let buy_qty = floor_4_decimals(target_buy_jpy / bid.max(0.001));
         if buy_qty < 0.0001 {
             return Ok(());
         }
@@ -605,11 +612,13 @@ impl TradeLiveManager {
             return Ok(());
         };
 
-        let maker_px = compute_safe_post_only_price("buy", bid.floor().max(1.0) as u64, bid, ask);
+        let digits = pair_price_digits(&self.selected_pair);
+        let maker_px = compute_safe_post_only_price("buy", bid, bid, ask, digits);
+        let maker_px_str = format_pair_price(maker_px, &self.selected_pair);
         let mut remaining_qty = buy_qty;
 
         if let Ok(placed) = client
-            .place_limit_order(&self.selected_pair, "buy", maker_px, buy_qty, true)
+            .place_limit_order(&self.selected_pair, "buy", &maker_px_str, buy_qty, true)
             .await
         {
             self.daily_orders_placed += 1;
@@ -678,7 +687,8 @@ impl TradeLiveManager {
             .unwrap_or(0.0)
             .min(self.budget_jpy / ask.max(1.0));
 
-        let levels = build_grid_levels(lower, upper, grid_count, (bid + ask) * 0.5);
+        let digits = pair_price_digits(&self.selected_pair);
+        let levels = build_grid_levels(lower, upper, grid_count, (bid + ask) * 0.5, digits);
         let mut buys = 0usize;
         let mut sells = 0usize;
 
@@ -686,13 +696,14 @@ impl TradeLiveManager {
             if self.daily_orders_placed >= config.live_max_daily_orders {
                 break;
             }
-            let px = price_jpy as f64;
+            let px = price_jpy;
+            let px_str = format_pair_price(px, &self.selected_pair);
             // Strict Post-Only margin from current top of book
             if px <= bid * 0.999 {
                 let cost = px * qty_per_rung;
                 if avail_jpy >= cost * 1.005 {
                     match client
-                        .place_limit_order(&self.selected_pair, "buy", price_jpy, qty_per_rung, true)
+                        .place_limit_order(&self.selected_pair, "buy", &px_str, qty_per_rung, true)
                         .await
                     {
                         Ok(ord) => {
@@ -710,12 +721,12 @@ impl TradeLiveManager {
                                 },
                             );
                         }
-                        Err(err) => warn!(level = lvl_idx, price = price_jpy, error = %err, "Failed placing live BUY rung"),
+                        Err(err) => warn!(level = lvl_idx, price = %px_str, error = %err, "Failed placing live BUY rung"),
                     }
                 }
             } else if px >= ask * 1.001 && avail_coin >= qty_per_rung {
                 match client
-                    .place_limit_order(&self.selected_pair, "sell", price_jpy, qty_per_rung, true)
+                    .place_limit_order(&self.selected_pair, "sell", &px_str, qty_per_rung, true)
                     .await
                 {
                     Ok(ord) => {
@@ -733,7 +744,7 @@ impl TradeLiveManager {
                             },
                         );
                     }
-                    Err(err) => warn!(level = lvl_idx, price = price_jpy, error = %err, "Failed placing live SELL rung"),
+                    Err(err) => warn!(level = lvl_idx, price = %px_str, error = %err, "Failed placing live SELL rung"),
                 }
             }
         }
@@ -787,6 +798,8 @@ impl TradeLiveManager {
                 continue;
             }
 
+            let digits = pair_price_digits(&self.selected_pair);
+            let tick = 10_f64.powi(-(digits as i32));
             let Some((lo, hi)) = self.grid_lower_jpy.zip(self.grid_upper_jpy) else {
                 continue;
             };
@@ -796,9 +809,9 @@ impl TradeLiveManager {
                 let fill_px = if fetched.average_price > 0.0 {
                     fetched.average_price
                 } else {
-                    old_ord.price_jpy as f64
+                    old_ord.price_jpy
                 };
-                let buy_ref_px = level_price_jpy(lo, hi, self.grid_count, lvl_idx - 1) as f64;
+                let buy_ref_px = level_price_jpy(lo, hi, self.grid_count, lvl_idx - 1, digits);
                 let spread_gain = (fill_px - buy_ref_px).max(step_jpy) * old_ord.qty_coin;
                 let maker_rebate =
                     fill_px * old_ord.qty_coin * (-config.maker_fee_bps / 10_000.0).max(0.0);
@@ -812,15 +825,16 @@ impl TradeLiveManager {
                 continue;
             }
 
-            let raw_target_px = level_price_jpy(lo, hi, self.grid_count, counter_lvl);
+            let raw_target_px = level_price_jpy(lo, hi, self.grid_count, counter_lvl, digits);
             let mut target_px =
-                compute_safe_post_only_price(counter_side, raw_target_px, bid, ask);
+                compute_safe_post_only_price(counter_side, raw_target_px, bid, ask, digits);
+            let target_px_str = format_pair_price(target_px, &self.selected_pair);
 
             let mut placed_res = client
                 .place_limit_order(
                     &self.selected_pair,
                     counter_side,
-                    target_px,
+                    &target_px_str,
                     old_ord.qty_coin,
                     true,
                 )
@@ -829,17 +843,18 @@ impl TradeLiveManager {
             // If top-of-book moved during HTTP transit (bitbank 70009), shift 0.05% away and retry once
             if let Err(ref err) = placed_res {
                 if err.to_string().contains("70009") {
-                    let bump = ((target_px as f64) * 0.0005).ceil().max(1.0) as u64;
+                    let bump = round_to_digits((target_px * 0.0005).max(tick), digits).max(tick);
                     target_px = if counter_side == "sell" {
-                        target_px.saturating_add(bump)
+                        round_to_digits(target_px + bump, digits)
                     } else {
-                        target_px.saturating_sub(bump).max(1)
+                        round_to_digits((target_px - bump).max(tick), digits)
                     };
+                    let retry_str = format_pair_price(target_px, &self.selected_pair);
                     placed_res = client
                         .place_limit_order(
                             &self.selected_pair,
                             counter_side,
-                            target_px,
+                            &retry_str,
                             old_ord.qty_coin,
                             true,
                         )
@@ -864,9 +879,9 @@ impl TradeLiveManager {
                         "[約定＆反対注文完了] {} {} @ {}円 約定 → {} @ {}円 配置 (確定損益累計 {:+.1}円)",
                         old_ord.side.to_uppercase(),
                         old_ord.qty_coin,
-                        old_ord.price_jpy,
+                        format_pair_price(old_ord.price_jpy, &self.selected_pair),
                         counter_side.to_uppercase(),
-                        target_px,
+                        format_pair_price(target_px, &self.selected_pair),
                         self.live_realized_pnl_jpy
                     ));
                     info!(
@@ -874,7 +889,7 @@ impl TradeLiveManager {
                         filled_px = old_ord.price_jpy,
                         counter_side,
                         counter_px = target_px,
-                        slid = target_px != raw_target_px,
+                        slid = (target_px - raw_target_px).abs() > tick * 0.5,
                         "bitbank live grid counter-order placed"
                     );
                 }
@@ -887,6 +902,7 @@ impl TradeLiveManager {
         // - Downward breakout (< lower * 0.995): HOLD open sell rungs to avoid selling low / whipsaw loss!
         if config.live_auto_recenter && self.daily_orders_placed + 4 < config.live_max_daily_orders {
             if let Some((lo, hi)) = self.grid_lower_jpy.zip(self.grid_upper_jpy) {
+                let digits = pair_price_digits(&self.selected_pair);
                 let now_unix = unix_now_secs();
                 let cooldown_ok = now_unix.saturating_sub(self.last_recenter_unix) >= 1800;
                 if last_px > hi * 1.005 && cooldown_ok {
@@ -916,8 +932,8 @@ impl TradeLiveManager {
                         let _ = self
                             .acquire_initial_coin_maker_first(eff_budget, coin_sym, bid, ask)
                             .await;
-                        let new_lo = (mid * (1.0 - half_pct / 100.0)).round();
-                        let new_hi = (mid * (1.0 + half_pct / 100.0)).round();
+                        let new_lo = round_to_digits(mid * (1.0 - half_pct / 100.0), digits);
+                        let new_hi = round_to_digits(mid * (1.0 + half_pct / 100.0), digits);
                         self.grid_lower_jpy = Some(new_lo);
                         self.grid_upper_jpy = Some(new_hi);
                         self.grid_count = grid_count;
@@ -928,8 +944,12 @@ impl TradeLiveManager {
                             .await
                         {
                             self.last_status_message = Some(format!(
-                                "[上抜け自動再配置] {} 利確完了→新レンジ {:.0}〜{:.0}円 (買{}本・売{}本)",
-                                pair_label, new_lo, new_hi, b_cnt, s_cnt
+                                "[上抜け自動再配置] {} 利確完了→新レンジ {}〜{}円 (買{}本・売{}本)",
+                                pair_label,
+                                format_pair_price(new_lo, &self.selected_pair),
+                                format_pair_price(new_hi, &self.selected_pair),
+                                b_cnt,
+                                s_cnt
                             ));
                         }
                         changed = true;
@@ -938,8 +958,9 @@ impl TradeLiveManager {
                     // Preserve open sell rungs above current price; do not realize bottom loss
                     self.last_recenter_unix = now_unix;
                     self.last_status_message = Some(format!(
-                        "[下抜け戻り待機] 現在 {:.0}円 < 下限 {:.0}円（安値売りを回避し保有現物の戻り利確を待機中）",
-                        last_px, lo
+                        "[下抜け戻り待機] 現在 {}円 < 下限 {}円（安値売りを回避し保有現物の戻り利確を待機中）",
+                        format_pair_price(last_px, &self.selected_pair),
+                        format_pair_price(lo, &self.selected_pair)
                     ));
                     changed = true;
                 }
@@ -1084,14 +1105,43 @@ pub fn pair_symbol_and_label(pair: &str) -> (&'static str, &'static str) {
     match pair {
         "btc_jpy" => ("BTC", "BTC/JPY"),
         "sol_jpy" => ("SOL", "SOL/JPY"),
+        "doge_jpy" => ("DOGE", "DOGE/JPY"),
+        "xrp_jpy" => ("XRP", "XRP/JPY"),
+        "sui_jpy" => ("SUI", "SUI/JPY"),
+        "avax_jpy" => ("AVAX", "AVAX/JPY"),
         _ => ("ETH", "ETH/JPY"),
     }
 }
 
+/// Official bitbank `/v1/spot/pairs` `price_digits` precision per JPY pair.
+pub fn pair_price_digits(pair: &str) -> u8 {
+    match pair {
+        "btc_jpy" | "eth_jpy" => 0,
+        "sol_jpy" => 1,
+        "doge_jpy" | "xrp_jpy" | "sui_jpy" | "avax_jpy" => 3,
+        _ => 0,
+    }
+}
+
+pub fn round_to_digits(val: f64, digits: u8) -> f64 {
+    if !val.is_finite() {
+        return 0.0;
+    }
+    let scale = 10_f64.powi(digits as i32);
+    (val * scale).round() / scale
+}
+
+pub fn format_pair_price(val: f64, pair: &str) -> String {
+    let digits = pair_price_digits(pair);
+    let rounded = round_to_digits(val, digits);
+    format!("{rounded:.prec$}", prec = digits as usize)
+}
+
 pub fn preset_spec(id: &str) -> (f64, usize, &'static str) {
     match id {
-        "grid_wide" => (12.0, 12, "#4 グリッド 広め (±12% / 12本)"),
-        _ => (8.0, 10, "#4 グリッド 標準 (±8% / 10本)"),
+        "grid_tight" => (4.5, 10, "#4 攻め・狭め (±4.5% / 10本)"),
+        "grid_wide" => (12.0, 12, "#4 広め (±12% / 12本)"),
+        _ => (8.0, 10, "#4 標準 (±8% / 10本)"),
     }
 }
 
@@ -1130,19 +1180,37 @@ pub fn validate_grid_feasibility(
 
 /// Slides a counter-order price favorably when market moved past the nominal grid level
 /// so `post_only: true` never crosses the book and no grid rung is ever dropped.
-pub fn compute_safe_post_only_price(side: &str, target_px: u64, bid: f64, ask: f64) -> u64 {
+pub fn compute_safe_post_only_price(
+    side: &str,
+    target_px: f64,
+    bid: f64,
+    ask: f64,
+    digits: u8,
+) -> f64 {
+    let scale = 10_f64.powi(digits as i32);
+    let tick = 1.0 / scale;
+    let bid_tick = (bid * scale).floor() / scale;
+    let ask_tick = (ask * scale).ceil() / scale;
+    let tgt = round_to_digits(target_px, digits);
     if side.eq_ignore_ascii_case("sell") {
-        let min_safe = ask.ceil().max(bid.floor() + 1.0).max(1.0) as u64;
-        target_px.max(min_safe)
+        let min_safe = ask_tick.max(bid_tick + tick).max(tick);
+        round_to_digits(tgt.max(min_safe), digits)
     } else {
-        let max_safe = bid.floor().min((ask.ceil() - 1.0).max(1.0)).max(1.0) as u64;
-        target_px.min(max_safe).max(1)
+        let max_safe = bid_tick.min((ask_tick - tick).max(tick)).max(tick);
+        round_to_digits(tgt.min(max_safe).max(tick), digits)
     }
 }
 
-pub fn level_price_jpy(lower: f64, upper: f64, grid_count: usize, lvl: usize) -> u64 {
+pub fn level_price_jpy(
+    lower: f64,
+    upper: f64,
+    grid_count: usize,
+    lvl: usize,
+    digits: u8,
+) -> f64 {
+    let tick = 10_f64.powi(-(digits as i32));
     let step = (upper - lower) / grid_count.max(1) as f64;
-    (lower + step * (lvl as f64)).round().max(1.0) as u64
+    round_to_digits((lower + step * (lvl as f64)).max(tick), digits)
 }
 
 /// Builds `(level_idx, price_jpy)` rungs skipping the single level closest to `mid_price`.
@@ -1151,12 +1219,13 @@ pub fn build_grid_levels(
     upper: f64,
     grid_count: usize,
     mid_price: f64,
-) -> Vec<(usize, u64)> {
+    digits: u8,
+) -> Vec<(usize, f64)> {
     let step = (upper - lower) / grid_count.max(1) as f64;
     let anchor = ((mid_price - lower) / step).round().clamp(0.0, grid_count as f64) as usize;
     (0..=grid_count)
         .filter(|&lvl| lvl != anchor)
-        .map(|lvl| (lvl, level_price_jpy(lower, upper, grid_count, lvl)))
+        .map(|lvl| (lvl, level_price_jpy(lower, upper, grid_count, lvl, digits)))
         .collect()
 }
 
@@ -1197,45 +1266,49 @@ mod tests {
 
     #[test]
     fn builds_strictly_increasing_grid_levels_skipping_mid() {
-        let levels = build_grid_levels(248_400.0, 291_600.0, 10, 270_000.0);
+        let levels = build_grid_levels(248_400.0, 291_600.0, 10, 270_000.0, 0);
         assert_eq!(levels.len(), 10); // 11 minus mid anchor level 5
         assert!(!levels.iter().any(|(idx, _)| *idx == 5));
         for w in levels.windows(2) {
             assert!(w[1].1 > w[0].1);
         }
+
+        // High-vol decimal pair DOGE/JPY (~9.0 JPY, price_digits = 3, tight ±4.5%)
+        let doge_lvls = build_grid_levels(8.595, 9.405, 10, 9.0, 3);
+        assert_eq!(doge_lvls.len(), 10);
+        for w in doge_lvls.windows(2) {
+            assert!(w[1].1 > w[0].1);
+        }
+        assert_eq!(format_pair_price(9.1256, "doge_jpy"), "9.126");
+        assert_eq!(format_pair_price(20_150.54, "sol_jpy"), "20150.5");
+        assert_eq!(format_pair_price(270_000.4, "eth_jpy"), "270000");
     }
 
     #[test]
     fn slides_post_only_counter_order_prices_favorably_on_fast_moves() {
         // Normal placement (doesn't cross book) -> unchanged
         assert_eq!(
-            compute_safe_post_only_price("sell", 275_000, 270_000.0, 270_100.0),
-            275_000
+            compute_safe_post_only_price("sell", 275_000.0, 270_000.0, 270_100.0, 0),
+            275_000.0
         );
         assert_eq!(
-            compute_safe_post_only_price("buy", 265_000, 270_000.0, 270_100.0),
-            265_000
+            compute_safe_post_only_price("buy", 265_000.0, 270_000.0, 270_100.0, 0),
+            265_000.0
         );
 
         // Price surged above nominal sell target -> slides UP to best ask (extra profit + Maker safe)
         assert_eq!(
-            compute_safe_post_only_price("sell", 272_000, 275_000.0, 275_100.0),
-            275_100
+            compute_safe_post_only_price("sell", 272_000.0, 275_000.0, 275_100.0, 0),
+            275_100.0
         );
         // Price dipped below nominal buy target -> slides DOWN to best bid (cheaper buy + Maker safe)
         assert_eq!(
-            compute_safe_post_only_price("buy", 268_000, 264_900.0, 265_000.0),
-            264_900
+            compute_safe_post_only_price("buy", 268_000.0, 264_900.0, 265_000.0, 0),
+            264_900.0
         );
-        // Tight 1-JPY spread stays strictly on passive side
-        assert_eq!(
-            compute_safe_post_only_price("sell", 20_000, 20_000.0, 20_001.0),
-            20_001
-        );
-        assert_eq!(
-            compute_safe_post_only_price("buy", 20_001, 20_000.0, 20_001.0),
-            20_000
-        );
+        // Tight 3-decimal DOGE/JPY spread stays strictly on passive side
+        assert!((compute_safe_post_only_price("sell", 9.000, 9.000, 9.001, 3) - 9.001).abs() < 1e-9);
+        assert!((compute_safe_post_only_price("buy", 9.001, 9.000, 9.001, 3) - 9.000).abs() < 1e-9);
     }
 
     #[test]

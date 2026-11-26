@@ -1,0 +1,197 @@
+use std::{env, path::PathBuf, str::FromStr};
+
+use alloy::{primitives::Address, signers::local::PrivateKeySigner};
+use anyhow::{bail, Context, Result};
+
+pub const MONITORED_HL_COINS: &[&str] = &["SOL", "ETH", "BTC", "DOGE", "XRP", "SUI", "HYPE"];
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LogFormat {
+    Pretty,
+    Json,
+}
+
+impl LogFormat {
+    fn from_env_str(value: &str) -> Result<Self> {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "pretty" | "text" | "" => Ok(Self::Pretty),
+            "json" => Ok(Self::Json),
+            other => bail!("Unsupported LOG_FORMAT '{other}'. Expected 'pretty' or 'json'"),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HlExecutionMode {
+    DryRun,
+    Live,
+}
+
+impl HlExecutionMode {
+    pub fn from_env_str(value: &str) -> Result<Self> {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "" | "dry_run" | "dry-run" | "dryrun" | "off" => Ok(Self::DryRun),
+            "live" | "on" | "prod" => Ok(Self::Live),
+            other => bail!("Unsupported HL_EXECUTION_MODE '{other}'. Expected 'dry_run' or 'live'"),
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::DryRun => "DRY_RUN",
+            Self::Live => "LIVE",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HlStrategyMode {
+    Grid,
+    Funding,
+}
+
+impl HlStrategyMode {
+    pub fn from_str_loose(value: &str) -> Self {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "funding" | "fr" => Self::Funding,
+            _ => Self::Grid,
+        }
+    }
+
+    pub fn id(self) -> &'static str {
+        match self {
+            Self::Grid => "grid",
+            Self::Funding => "funding",
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Grid => "低レバ Perp グリッド",
+            Self::Funding => "FR 金利獲得ショート",
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct HlBotConfig {
+    pub scan_interval_secs: u64,
+    pub stale_timeout_secs: u64,
+    pub live_state_path: PathBuf,
+    pub dashboard_bind: String,
+    pub log_format: LogFormat,
+    pub execution_mode: HlExecutionMode,
+    pub strategy_mode: HlStrategyMode,
+    pub private_key: Option<String>,
+    pub account_address: Option<Address>,
+    pub symbol: String,
+    pub leverage: u32,
+    pub budget_usd: f64,
+    pub preset_id: String,
+    pub stop_loss_pct: f64,
+    pub fr_min_apr_pct: f64,
+    pub max_daily_orders: u32,
+}
+
+impl HlBotConfig {
+    pub fn from_env() -> Result<Self> {
+        let scan_interval_secs = parse_env("HL_SCAN_INTERVAL_SECS", 15u64)?.max(5);
+        let stale_timeout_secs = parse_env("STALE_TIMEOUT_SECS", 90u64)?;
+        let live_state_path = PathBuf::from(env_or_default(
+            "HL_LIVE_STATE_PATH",
+            "data/hl/hyperliquid_live_state.json",
+        ));
+        let dashboard_bind = env_or_default("DASHBOARD_BIND", "0.0.0.0:18080");
+        let log_format = LogFormat::from_env_str(&env_or_default("LOG_FORMAT", "pretty"))?;
+
+        let execution_mode =
+            HlExecutionMode::from_env_str(&env_or_default("HL_EXECUTION_MODE", "dry_run"))?;
+        let strategy_mode =
+            HlStrategyMode::from_str_loose(&env_or_default("HL_STRATEGY_MODE", "grid"));
+
+        let private_key = parse_optional_private_key("HL_PRIVATE_KEY")?;
+        let account_address = parse_optional_address("HL_ACCOUNT_ADDRESS")?;
+
+        let sym_raw = env_or_default("HL_SYMBOL", "SOL").to_ascii_uppercase();
+        let symbol = if MONITORED_HL_COINS.contains(&sym_raw.as_str()) {
+            sym_raw
+        } else {
+            "SOL".to_string()
+        };
+        let leverage = parse_env("HL_LEVERAGE", 2u32)?.clamp(1, 3);
+        let budget_usd = parse_env("HL_BUDGET_USD", 30.0f64)?.max(10.0);
+        let preset_raw = env_or_default("HL_PRESET", "grid_std").to_ascii_lowercase();
+        let preset_id = match preset_raw.as_str() {
+            "grid_tight" => "grid_tight".to_string(),
+            _ => "grid_std".to_string(),
+        };
+        let stop_loss_pct = parse_env("HL_STOP_LOSS_PCT", 12.0f64)?.clamp(3.0, 35.0);
+        let fr_min_apr_pct = parse_env("HL_FR_MIN_APR_PCT", 25.0f64)?.clamp(5.0, 200.0);
+        let max_daily_orders = parse_env("HL_MAX_DAILY_ORDERS", 80u32)?.max(10);
+
+        Ok(Self {
+            scan_interval_secs,
+            stale_timeout_secs,
+            live_state_path,
+            dashboard_bind,
+            log_format,
+            execution_mode,
+            strategy_mode,
+            private_key,
+            account_address,
+            symbol,
+            leverage,
+            budget_usd,
+            preset_id,
+            stop_loss_pct,
+            fr_min_apr_pct,
+            max_daily_orders,
+        })
+    }
+}
+
+fn parse_optional_private_key(key: &str) -> Result<Option<String>> {
+    let raw = env_or_default(key, "");
+    if raw.is_empty() || raw.contains("YOUR_") || raw == "0x..." {
+        return Ok(None);
+    }
+    PrivateKeySigner::from_str(&raw)
+        .with_context(|| format!("Invalid {key} private key format"))?;
+    Ok(Some(raw))
+}
+
+fn parse_optional_address(key: &str) -> Result<Option<Address>> {
+    let raw = env_or_default(key, "");
+    if raw.is_empty() || raw.contains("YOUR_") || raw == "0x..." {
+        return Ok(None);
+    }
+    let addr = Address::from_str(&raw)
+        .with_context(|| format!("Invalid {key} EVM address format"))?;
+    Ok(Some(addr))
+}
+
+fn env_or_default(key: &str, default: &str) -> String {
+    env::var(key)
+        .ok()
+        .map(|v| v.trim().to_string())
+        .filter(|v| !v.is_empty())
+        .unwrap_or_else(|| default.to_string())
+}
+
+fn parse_env<T: FromStr>(key: &str, default: T) -> Result<T>
+where
+    <T as FromStr>::Err: std::fmt::Display,
+{
+    match env::var(key) {
+        Ok(raw) => {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                return Ok(default);
+            }
+            trimmed
+                .parse::<T>()
+                .map_err(|e| anyhow::anyhow!("Invalid value for {key} ('{trimmed}'): {e}"))
+        }
+        Err(_) => Ok(default),
+    }
+}

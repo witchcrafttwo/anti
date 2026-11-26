@@ -1,0 +1,702 @@
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use alloy::{
+    primitives::{keccak256, Address, B256, U256},
+    signers::{local::PrivateKeySigner, SignerSync},
+};
+use anyhow::{anyhow, Context, Result};
+use reqwest::Client;
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+
+const HL_INFO_URL: &str = "https://api.hyperliquid.xyz/info";
+const HL_EXCHANGE_URL: &str = "https://api.hyperliquid.xyz/exchange";
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct HlAssetMarket {
+    pub coin: String,
+    pub asset_index: u32,
+    pub sz_decimals: u32,
+    pub max_leverage: u32,
+    pub mark_px: f64,
+    pub mid_px: f64,
+    pub funding_1h: f64,
+    pub funding_apr_pct: f64,
+    pub day_ntl_vlm: f64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct HlPosition {
+    pub coin: String,
+    pub szi: f64, // positive = long, negative = short
+    pub entry_px: f64,
+    pub position_value_usd: f64,
+    pub unrealized_pnl_usd: f64,
+    pub liquidation_px: Option<f64>,
+    pub leverage_value: u32,
+    pub cum_funding_since_open: f64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct HlAccountState {
+    pub account_value_usd: f64,
+    pub withdrawable_usd: f64,
+    pub total_margin_used_usd: f64,
+    pub positions: Vec<HlPosition>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct HlOpenOrder {
+    pub coin: String,
+    pub oid: u64,
+    pub side: String, // "B" | "A"
+    pub limit_px: f64,
+    pub sz: f64,
+}
+
+#[derive(Debug, Clone)]
+pub struct HlOrderWire {
+    pub asset: u32,
+    pub is_buy: bool,
+    pub price: String,
+    pub size: String,
+    pub reduce_only: bool,
+    pub tif: &'static str, // "Alo" (Post-Only) | "Gtc" | "Ioc"
+}
+
+#[derive(Debug, Clone)]
+pub enum HlOrderResult {
+    Resting { oid: u64 },
+    Filled {
+        #[allow(dead_code)]
+        total_sz: f64,
+        #[allow(dead_code)]
+        avg_px: f64,
+    },
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct HlSignature {
+    pub r: String,
+    pub s: String,
+    pub v: u8,
+}
+
+#[derive(Clone)]
+pub struct HyperliquidClient {
+    http: Client,
+}
+
+impl HyperliquidClient {
+    pub fn new(http: Client) -> Self {
+        Self { http }
+    }
+
+    pub async fn fetch_meta_and_ctxs(&self) -> Result<Vec<HlAssetMarket>> {
+        let val: Value = self
+            .http
+            .post(HL_INFO_URL)
+            .json(&json!({ "type": "metaAndAssetCtxs" }))
+            .send()
+            .await
+            .context("Hyperliquid metaAndAssetCtxs request failed")?
+            .error_for_status()
+            .context("Hyperliquid metaAndAssetCtxs HTTP error")?
+            .json()
+            .await
+            .context("Hyperliquid metaAndAssetCtxs JSON parse failed")?;
+
+        let arr = val
+            .as_array()
+            .ok_or_else(|| anyhow!("metaAndAssetCtxs expected 2-element array"))?;
+        if arr.len() < 2 {
+            return Err(anyhow!("metaAndAssetCtxs array too short"));
+        }
+        let universe = arr[0]
+            .get("universe")
+            .and_then(|v| v.as_array())
+            .ok_or_else(|| anyhow!("metaAndAssetCtxs missing universe"))?;
+        let ctxs = arr[1]
+            .as_array()
+            .ok_or_else(|| anyhow!("metaAndAssetCtxs missing assetCtxs"))?;
+
+        let mut out = Vec::with_capacity(universe.len());
+        for (idx, (meta, ctx)) in universe.iter().zip(ctxs.iter()).enumerate() {
+            let Some(coin) = meta.get("name").and_then(|v| v.as_str()) else {
+                continue;
+            };
+            let sz_decimals = meta
+                .get("szDecimals")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(2) as u32;
+            let max_leverage = meta
+                .get("maxLeverage")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(10) as u32;
+            let mark_px = parse_f64(ctx.get("markPx"));
+            let mid_px = {
+                let m = parse_f64(ctx.get("midPx"));
+                if m > 0.0 {
+                    m
+                } else {
+                    mark_px
+                }
+            };
+            let funding_1h = parse_f64(ctx.get("funding"));
+            let funding_apr_pct = funding_1h * 24.0 * 365.0 * 100.0;
+            let day_ntl_vlm = parse_f64(ctx.get("dayNtlVlm"));
+            if mark_px > 0.0 {
+                out.push(HlAssetMarket {
+                    coin: coin.to_string(),
+                    asset_index: idx as u32,
+                    sz_decimals,
+                    max_leverage,
+                    mark_px,
+                    mid_px,
+                    funding_1h,
+                    funding_apr_pct,
+                    day_ntl_vlm,
+                });
+            }
+        }
+        Ok(out)
+    }
+
+    pub async fn fetch_clearinghouse_state(&self, user: Address) -> Result<HlAccountState> {
+        let user_str = format!("{user:#x}");
+        let val: Value = self
+            .http
+            .post(HL_INFO_URL)
+            .json(&json!({ "type": "clearinghouseState", "user": user_str }))
+            .send()
+            .await
+            .context("Hyperliquid clearinghouseState request failed")?
+            .error_for_status()
+            .context("Hyperliquid clearinghouseState HTTP error")?
+            .json()
+            .await
+            .context("Hyperliquid clearinghouseState invalid JSON")?;
+
+        let summary = val
+            .get("marginSummary")
+            .or_else(|| val.get("crossMarginSummary"));
+        let account_value_usd = summary
+            .map(|s| parse_f64(s.get("accountValue")))
+            .unwrap_or(0.0);
+        let total_margin_used_usd = summary
+            .map(|s| parse_f64(s.get("totalMarginUsed")))
+            .unwrap_or(0.0);
+        let withdrawable_usd = parse_f64(val.get("withdrawable"));
+
+        let mut positions = Vec::new();
+        if let Some(arr) = val.get("assetPositions").and_then(|v| v.as_array()) {
+            for item in arr {
+                let Some(pos) = item.get("position") else {
+                    continue;
+                };
+                let szi = parse_f64(pos.get("szi"));
+                if szi.abs() < 1e-12 {
+                    continue;
+                }
+                let coin = pos
+                    .get("coin")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or_default()
+                    .to_string();
+                let entry_px = parse_f64(pos.get("entryPx"));
+                let position_value_usd = parse_f64(pos.get("positionValue"));
+                let unrealized_pnl_usd = parse_f64(pos.get("unrealizedPnl"));
+                let liquidation_px = pos
+                    .get("liquidationPx")
+                    .and_then(|v| v.as_str().and_then(|s| s.parse::<f64>().ok()).or_else(|| v.as_f64()))
+                    .filter(|x| x.is_finite() && *x > 0.0);
+                let leverage_value = pos
+                    .pointer("/leverage/value")
+                    .and_then(|v| v.as_u64())
+                    .unwrap_or(1) as u32;
+                let cum_funding_since_open = pos
+                    .pointer("/cumFunding/sinceOpen")
+                    .map(|v| parse_f64(Some(v)))
+                    .unwrap_or(0.0);
+                positions.push(HlPosition {
+                    coin,
+                    szi,
+                    entry_px,
+                    position_value_usd,
+                    unrealized_pnl_usd,
+                    liquidation_px,
+                    leverage_value,
+                    cum_funding_since_open,
+                });
+            }
+        }
+
+        Ok(HlAccountState {
+            account_value_usd,
+            withdrawable_usd,
+            total_margin_used_usd,
+            positions,
+        })
+    }
+
+    pub async fn fetch_open_orders(&self, user: Address) -> Result<Vec<HlOpenOrder>> {
+        let user_str = format!("{user:#x}");
+        let val: Value = self
+            .http
+            .post(HL_INFO_URL)
+            .json(&json!({ "type": "openOrders", "user": user_str }))
+            .send()
+            .await
+            .context("Hyperliquid openOrders request failed")?
+            .error_for_status()
+            .context("Hyperliquid openOrders HTTP error")?
+            .json()
+            .await
+            .context("Hyperliquid openOrders invalid JSON")?;
+
+        let mut out = Vec::new();
+        if let Some(arr) = val.as_array() {
+            for item in arr {
+                let Some(oid) = item.get("oid").and_then(|v| v.as_u64()) else {
+                    continue;
+                };
+                out.push(HlOpenOrder {
+                    coin: item
+                        .get("coin")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or_default()
+                        .to_string(),
+                    oid,
+                    side: item
+                        .get("side")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("B")
+                        .to_string(),
+                    limit_px: parse_f64(item.get("limitPx")),
+                    sz: parse_f64(item.get("sz")),
+                });
+            }
+        }
+        Ok(out)
+    }
+
+    pub async fn update_leverage(
+        &self,
+        signer: &PrivateKeySigner,
+        asset: u32,
+        is_cross: bool,
+        leverage: u32,
+    ) -> Result<()> {
+        let nonce = unix_now_ms();
+        let mp = encode_msgpack_update_leverage(asset, is_cross, leverage);
+        let hash = compute_action_hash(&mp, nonce, None);
+        let sig = sign_l1_action(signer, hash, true)?;
+        let action = json!({
+            "type": "updateLeverage",
+            "asset": asset,
+            "isCross": is_cross,
+            "leverage": leverage,
+        });
+        let resp = self.post_exchange(action, nonce, sig).await?;
+        if resp.get("status").and_then(|v| v.as_str()) != Some("ok") {
+            return Err(anyhow!("Hyperliquid updateLeverage rejected: {resp}"));
+        }
+        Ok(())
+    }
+
+    pub async fn place_order(
+        &self,
+        signer: &PrivateKeySigner,
+        order: &HlOrderWire,
+    ) -> Result<HlOrderResult> {
+        let nonce = unix_now_ms();
+        let mp = encode_msgpack_order(order);
+        let hash = compute_action_hash(&mp, nonce, None);
+        let sig = sign_l1_action(signer, hash, true)?;
+        let action = json!({
+            "type": "order",
+            "orders": [{
+                "a": order.asset,
+                "b": order.is_buy,
+                "p": order.price,
+                "s": order.size,
+                "r": order.reduce_only,
+                "t": { "limit": { "tif": order.tif } }
+            }],
+            "grouping": "na",
+        });
+        let resp = self.post_exchange(action, nonce, sig).await?;
+        if resp.get("status").and_then(|v| v.as_str()) != Some("ok") {
+            return Err(anyhow!("Hyperliquid order rejected: {resp}"));
+        }
+        let status = resp
+            .pointer("/response/data/statuses/0")
+            .ok_or_else(|| anyhow!("Hyperliquid order missing status: {resp}"))?;
+        if let Some(err_str) = status.get("error").and_then(|v| v.as_str()) {
+            return Err(anyhow!("Hyperliquid order error: {err_str}"));
+        }
+        if let Some(oid) = status.pointer("/resting/oid").and_then(|v| v.as_u64()) {
+            return Ok(HlOrderResult::Resting { oid });
+        }
+        if let Some(filled) = status.get("filled") {
+            return Ok(HlOrderResult::Filled {
+                total_sz: parse_f64(filled.get("totalSz")),
+                avg_px: parse_f64(filled.get("avgPx")),
+            });
+        }
+        Err(anyhow!("Unexpected Hyperliquid order status: {status}"))
+    }
+
+    pub async fn cancel_order(
+        &self,
+        signer: &PrivateKeySigner,
+        asset: u32,
+        oid: u64,
+    ) -> Result<()> {
+        let nonce = unix_now_ms();
+        let mp = encode_msgpack_cancel(asset, oid);
+        let hash = compute_action_hash(&mp, nonce, None);
+        let sig = sign_l1_action(signer, hash, true)?;
+        let action = json!({
+            "type": "cancel",
+            "cancels": [{
+                "a": asset,
+                "oid": oid,
+            }],
+        });
+        let resp = self.post_exchange(action, nonce, sig).await?;
+        if resp.get("status").and_then(|v| v.as_str()) != Some("ok") {
+            return Err(anyhow!("Hyperliquid cancel rejected: {resp}"));
+        }
+        Ok(())
+    }
+
+    async fn post_exchange(
+        &self,
+        action: Value,
+        nonce: u64,
+        signature: HlSignature,
+    ) -> Result<Value> {
+        let body = json!({
+            "action": action,
+            "nonce": nonce,
+            "signature": signature,
+            "vaultAddress": Value::Null,
+        });
+        let val: Value = self
+            .http
+            .post(HL_EXCHANGE_URL)
+            .json(&body)
+            .send()
+            .await
+            .context("Hyperliquid /exchange POST failed")?
+            .error_for_status()
+            .context("Hyperliquid /exchange HTTP error")?
+            .json()
+            .await
+            .context("Hyperliquid /exchange invalid JSON")?;
+        Ok(val)
+    }
+}
+
+/// Minimal deterministic MessagePack writer matching Python `msgpack.packb` for Hyperliquid L1 actions.
+struct MpBuf(Vec<u8>);
+
+impl MpBuf {
+    fn new() -> Self {
+        Self(Vec::with_capacity(128))
+    }
+
+    fn write_map_len(&mut self, len: usize) {
+        if len <= 15 {
+            self.0.push(0x80 | (len as u8));
+        } else {
+            self.0.push(0xde);
+            self.0.extend_from_slice(&(len as u16).to_be_bytes());
+        }
+    }
+
+    fn write_array_len(&mut self, len: usize) {
+        if len <= 15 {
+            self.0.push(0x90 | (len as u8));
+        } else {
+            self.0.push(0xdc);
+            self.0.extend_from_slice(&(len as u16).to_be_bytes());
+        }
+    }
+
+    fn write_str(&mut self, s: &str) {
+        let bytes = s.as_bytes();
+        let len = bytes.len();
+        if len <= 31 {
+            self.0.push(0xa0 | (len as u8));
+        } else if len <= 255 {
+            self.0.push(0xd9);
+            self.0.push(len as u8);
+        } else {
+            self.0.push(0xda);
+            self.0.extend_from_slice(&(len as u16).to_be_bytes());
+        }
+        self.0.extend_from_slice(bytes);
+    }
+
+    fn write_bool(&mut self, b: bool) {
+        self.0.push(if b { 0xc3 } else { 0xc2 });
+    }
+
+    fn write_u64(&mut self, v: u64) {
+        if v <= 0x7f {
+            self.0.push(v as u8);
+        } else if v <= u8::MAX as u64 {
+            self.0.push(0xcc);
+            self.0.push(v as u8);
+        } else if v <= u16::MAX as u64 {
+            self.0.push(0xcd);
+            self.0.extend_from_slice(&(v as u16).to_be_bytes());
+        } else if v <= u32::MAX as u64 {
+            self.0.push(0xce);
+            self.0.extend_from_slice(&(v as u32).to_be_bytes());
+        } else {
+            self.0.push(0xcf);
+            self.0.extend_from_slice(&v.to_be_bytes());
+        }
+    }
+
+    fn into_bytes(self) -> Vec<u8> {
+        self.0
+    }
+}
+
+pub fn encode_msgpack_order(order: &HlOrderWire) -> Vec<u8> {
+    let mut mp = MpBuf::new();
+    mp.write_map_len(3);
+    mp.write_str("type");
+    mp.write_str("order");
+    mp.write_str("orders");
+    mp.write_array_len(1);
+    mp.write_map_len(6);
+    mp.write_str("a");
+    mp.write_u64(order.asset as u64);
+    mp.write_str("b");
+    mp.write_bool(order.is_buy);
+    mp.write_str("p");
+    mp.write_str(&order.price);
+    mp.write_str("s");
+    mp.write_str(&order.size);
+    mp.write_str("r");
+    mp.write_bool(order.reduce_only);
+    mp.write_str("t");
+    mp.write_map_len(1);
+    mp.write_str("limit");
+    mp.write_map_len(1);
+    mp.write_str("tif");
+    mp.write_str(order.tif);
+    mp.write_str("grouping");
+    mp.write_str("na");
+    mp.into_bytes()
+}
+
+pub fn encode_msgpack_cancel(asset: u32, oid: u64) -> Vec<u8> {
+    let mut mp = MpBuf::new();
+    mp.write_map_len(2);
+    mp.write_str("type");
+    mp.write_str("cancel");
+    mp.write_str("cancels");
+    mp.write_array_len(1);
+    mp.write_map_len(2);
+    mp.write_str("a");
+    mp.write_u64(asset as u64);
+    mp.write_str("oid");
+    mp.write_u64(oid);
+    mp.into_bytes()
+}
+
+pub fn encode_msgpack_update_leverage(asset: u32, is_cross: bool, leverage: u32) -> Vec<u8> {
+    let mut mp = MpBuf::new();
+    mp.write_map_len(4);
+    mp.write_str("type");
+    mp.write_str("updateLeverage");
+    mp.write_str("asset");
+    mp.write_u64(asset as u64);
+    mp.write_str("isCross");
+    mp.write_bool(is_cross);
+    mp.write_str("leverage");
+    mp.write_u64(leverage as u64);
+    mp.into_bytes()
+}
+
+pub fn compute_action_hash(
+    msgpack_bytes: &[u8],
+    nonce: u64,
+    vault_address: Option<Address>,
+) -> B256 {
+    let mut data = Vec::with_capacity(msgpack_bytes.len() + 30);
+    data.extend_from_slice(msgpack_bytes);
+    data.extend_from_slice(&nonce.to_be_bytes());
+    match vault_address {
+        None => data.push(0x00),
+        Some(addr) => {
+            data.push(0x01);
+            data.extend_from_slice(addr.as_slice());
+        }
+    }
+    keccak256(&data)
+}
+
+pub fn phantom_agent_eip712_digest(action_hash: B256, is_mainnet: bool) -> B256 {
+    let domain_typehash = keccak256(
+        b"EIP712Domain(string name,string version,uint256 chainId,address verifyingContract)",
+    );
+    let name_hash = keccak256(b"Exchange");
+    let version_hash = keccak256(b"1");
+    let mut domain_buf = [0u8; 160];
+    domain_buf[0..32].copy_from_slice(domain_typehash.as_slice());
+    domain_buf[32..64].copy_from_slice(name_hash.as_slice());
+    domain_buf[64..96].copy_from_slice(version_hash.as_slice());
+    domain_buf[96..128].copy_from_slice(&U256::from(1337u64).to_be_bytes::<32>());
+    // verifyingContract = Address::ZERO (bytes 128..160 already 0)
+    let domain_sep = keccak256(domain_buf);
+
+    let agent_typehash = keccak256(b"Agent(string source,bytes32 connectionId)");
+    let source_hash = keccak256(if is_mainnet { b"a" } else { b"b" });
+    let mut struct_buf = [0u8; 96];
+    struct_buf[0..32].copy_from_slice(agent_typehash.as_slice());
+    struct_buf[32..64].copy_from_slice(source_hash.as_slice());
+    struct_buf[64..96].copy_from_slice(action_hash.as_slice());
+    let struct_hash = keccak256(struct_buf);
+
+    let mut digest_input = [0u8; 66];
+    digest_input[0] = 0x19;
+    digest_input[1] = 0x01;
+    digest_input[2..34].copy_from_slice(domain_sep.as_slice());
+    digest_input[34..66].copy_from_slice(struct_hash.as_slice());
+    keccak256(digest_input)
+}
+
+pub fn sign_l1_action(
+    signer: &PrivateKeySigner,
+    action_hash: B256,
+    is_mainnet: bool,
+) -> Result<HlSignature> {
+    let digest = phantom_agent_eip712_digest(action_hash, is_mainnet);
+    let sig = signer
+        .sign_hash_sync(&digest)
+        .context("Failed EIP-712 signing Hyperliquid L1 action")?;
+    let v = if sig.v() { 28u8 } else { 27u8 };
+    Ok(HlSignature {
+        r: format!("0x{:064x}", sig.r()),
+        s: format!("0x{:064x}", sig.s()),
+        v,
+    })
+}
+
+/// Formats a Hyperliquid perp price obeying official rules:
+/// max 5 significant figures, max `6 - sz_decimals` decimal places, trailing zeros stripped.
+pub fn format_hl_price(px: f64, sz_decimals: u32) -> String {
+    if !px.is_finite() || px <= 0.0 {
+        return "0".to_string();
+    }
+    let max_dec = 6u32.saturating_sub(sz_decimals) as i32;
+    let mag = px.log10().floor() as i32;
+    let sig_dec = (4 - mag).max(0);
+    let dec = sig_dec.min(max_dec).max(0) as usize;
+    let scale = 10_f64.powi(dec as i32);
+    let rounded = (px * scale).round() / scale;
+    strip_trailing_zeros(format!("{rounded:.dec$}"))
+}
+
+/// Formats a Hyperliquid order size floored to `sz_decimals` with trailing zeros stripped.
+pub fn format_hl_size(sz: f64, sz_decimals: u32) -> String {
+    if !sz.is_finite() || sz <= 0.0 {
+        return "0".to_string();
+    }
+    let dec = sz_decimals as usize;
+    let scale = 10_f64.powi(dec as i32);
+    let floored = (sz * scale).floor() / scale;
+    strip_trailing_zeros(format!("{floored:.dec$}"))
+}
+
+fn strip_trailing_zeros(mut s: String) -> String {
+    if s.contains('.') {
+        while s.ends_with('0') {
+            s.pop();
+        }
+        if s.ends_with('.') {
+            s.pop();
+        }
+    }
+    if s == "-0" || s.is_empty() {
+        "0".to_string()
+    } else {
+        s
+    }
+}
+
+fn parse_f64(val: Option<&Value>) -> f64 {
+    let Some(v) = val else {
+        return 0.0;
+    };
+    v.as_f64()
+        .or_else(|| v.as_str().and_then(|s| s.parse::<f64>().ok()))
+        .filter(|x| x.is_finite())
+        .unwrap_or(0.0)
+}
+
+pub fn unix_now_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::str::FromStr;
+
+    use alloy::primitives::Signature;
+
+    use super::*;
+
+    #[test]
+    fn encodes_hyperliquid_msgpack_and_recovers_eip712_phantom_agent() {
+        let signer = PrivateKeySigner::from_str(
+            "0x0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+        )
+        .unwrap();
+        let order = HlOrderWire {
+            asset: 5,
+            is_buy: true,
+            price: "70.5".to_string(),
+            size: "0.2".to_string(),
+            reduce_only: false,
+            tif: "Alo",
+        };
+        let mp = encode_msgpack_order(&order);
+        assert_eq!(mp[0], 0x83); // fixmap(3): type, orders, grouping
+        let hash = compute_action_hash(&mp, 1_700_000_000_000, None);
+        let sig = sign_l1_action(&signer, hash, true).unwrap();
+        assert!(sig.v == 27 || sig.v == 28);
+
+        let r = U256::from_str_radix(sig.r.trim_start_matches("0x"), 16).unwrap();
+        let s = U256::from_str_radix(sig.s.trim_start_matches("0x"), 16).unwrap();
+        let parity = sig.v == 28;
+        let alloy_sig = Signature::new(r, s, parity);
+        let digest = phantom_agent_eip712_digest(hash, true);
+        let recovered = alloy_sig.recover_address_from_prehash(&digest).unwrap();
+        assert_eq!(recovered, signer.address());
+    }
+
+    #[test]
+    fn formats_hyperliquid_prices_and_sizes_per_tick_rules() {
+        // BTC: szDecimals=5 -> max_dec = 1, 5 sig figs -> integer at 60447
+        assert_eq!(format_hl_price(60447.34, 5), "60447");
+        assert_eq!(format_hl_size(0.001239, 5), "0.00123");
+        // SOL: szDecimals=2 -> max_dec = 4, 5 sig figs at 70.695 -> 70.695
+        assert_eq!(format_hl_price(70.6954, 2), "70.695");
+        assert_eq!(format_hl_size(0.259, 2), "0.25");
+        // DOGE: szDecimals=0 -> max_dec = 6, 5 sig figs: 0.0564656 -> 0.056466
+        assert_eq!(format_hl_price(0.056465, 0), "0.056465");
+        assert_eq!(format_hl_price(0.0564656, 0), "0.056466");
+        assert_eq!(format_hl_size(199.9, 0), "199");
+    }
+}

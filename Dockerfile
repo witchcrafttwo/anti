@@ -23,7 +23,7 @@ RUN --mount=type=cache,id=defi-bot-cargo-registry,target=/usr/local/cargo/regist
     --mount=type=cache,id=defi-bot-target,target=/app/target \
     cargo build --release --locked --bins && \
     mkdir -p /out && \
-    cp /app/target/release/dashboard-hub /app/target/release/lp-bot /app/target/release/trade-bot /out/
+    cp /app/target/release/dashboard-hub /app/target/release/lp-bot /app/target/release/trade-bot /app/target/release/hl-bot /out/
 
 # ==============================================================================
 # Stage 2: Minimal runtime image
@@ -42,6 +42,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 COPY --from=builder /out/dashboard-hub /usr/local/bin/dashboard-hub
 COPY --from=builder /out/lp-bot /usr/local/bin/lp-bot
 COPY --from=builder /out/trade-bot /usr/local/bin/trade-bot
+COPY --from=builder /out/hl-bot /usr/local/bin/hl-bot
 
 EXPOSE 18080
 

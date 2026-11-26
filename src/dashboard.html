@@ -347,6 +347,12 @@
     .chain-card.trade-accent:hover {
       border-color: rgba(245, 158, 11, 0.9);
     }
+    .chain-card.hl-accent {
+      border-color: rgba(6, 182, 212, 0.45);
+    }
+    .chain-card.hl-accent:hover {
+      border-color: rgba(6, 182, 212, 0.92);
+    }
     .chain-card.is-paused {
       opacity: 0.62;
       border-style: dashed;
@@ -515,7 +521,7 @@
         <div class="card">
           <div class="card-label">稼働中 Bot 総数</div>
           <div class="card-value" id="homeActiveBots">-</div>
-          <div class="card-sub" id="homeActiveBotsSub">LP / 現物グリッド</div>
+          <div class="card-sub" id="homeActiveBotsSub">LP / 現物 / 先物</div>
         </div>
         <div class="card">
           <div class="card-label">LIVE 本番稼働</div>
@@ -570,6 +576,18 @@
         </div>
         <div id="homeTradeCards" class="chain-cards" style="margin-bottom: 0;"></div>
       </div>
+
+      <div class="section">
+        <div class="section-header">
+          <h2 class="section-title">Hyperliquid 先物 Bot（低レバ 1〜3倍グリッド &amp; FR 金利獲得 / クリックで本番操作へ）</h2>
+          <div class="exec-toolbar">
+            <button class="btn-power-off" onclick="setGroupPower('hl', false)">先物Bot 監視OFF</button>
+            <button class="btn-power-on" onclick="setGroupPower('hl', true)">先物Bot 監視ON</button>
+            <button class="btn-ghost" onclick="openHl(null)">Hyperliquid 画面を開く →</button>
+          </div>
+        </div>
+        <div id="homeHlCards" class="chain-cards" style="margin-bottom: 0;"></div>
+      </div>
     </div>
 
     <!-- ========================================================= -->
@@ -617,9 +635,13 @@ docker compose --profile lp up -d --build</div>
             <div class="exec-toolbar">
               <span id="lpLiveModeBadge" class="pill pill-unknown">DRY_RUN</span>
               <select id="lpLivePoolSelect" class="form-select" onchange="setLpConfig()">
-                <option value="weth-usdc-500">WETH/USDC (0.05%)</option>
+                <option value="weth-usdc-500">WETH/USDC (0.05% 標準)</option>
+                <option value="weth-usdc-3000">WETH/USDC (0.30% 高手数料)</option>
                 <option value="cbbtc-usdc-500">cbBTC/USDC (0.05%)</option>
                 <option value="weth-cbbtc-500">WETH/cbBTC (0.05%)</option>
+                <option value="aero-weth-3000">AERO/WETH (0.30% 攻め)</option>
+                <option value="virtual-weth-3000">VIRTUAL/WETH (0.30% 攻め)</option>
+                <option value="virtual-weth-10000">VIRTUAL/WETH (1.00% 超攻め)</option>
               </select>
               <select id="lpLivePresetSelect" class="form-select" onchange="setLpConfig()">
                 <option value="0">狭め (±4% / ±2.5%)</option>
@@ -679,7 +701,7 @@ docker compose --profile trade up -d --build</div>
       <div id="tradeContent" class="hidden">
         <div class="grid-4">
           <div class="card">
-            <div class="card-label">bitbank 実測価格 (ETH / BTC / SOL)</div>
+            <div class="card-label">bitbank 実測価格 (SOL / DOGE / XRP / ETH)</div>
             <div class="card-value" id="tradePricesValue">-</div>
             <div class="card-sub" id="tradePricesSub">-</div>
           </div>
@@ -707,10 +729,15 @@ docker compose --profile trade up -d --build</div>
               <span id="tradeLiveModeBadge" class="pill pill-unknown">DRY_RUN</span>
               <select id="tradeLivePairSelect" class="form-select" onchange="setTradeConfig()">
                 <option value="sol_jpy">SOL/JPY (1,000円〜推奨)</option>
+                <option value="doge_jpy">DOGE/JPY (1,000円〜高ボラ)</option>
+                <option value="xrp_jpy">XRP/JPY (1,000円〜高ボラ)</option>
+                <option value="sui_jpy">SUI/JPY (1,000円〜高ボラ)</option>
+                <option value="avax_jpy">AVAX/JPY (1,000円〜高ボラ)</option>
                 <option value="eth_jpy">ETH/JPY (1,000円〜)</option>
                 <option value="btc_jpy">BTC/JPY (15,000円〜)</option>
               </select>
               <select id="tradeLivePresetSelect" class="form-select" onchange="setTradeConfig()">
+                <option value="grid_tight">#4 攻め・狭め (±4.5% / 10本)</option>
                 <option value="grid_std">#4 標準 (±8% / 10本)</option>
                 <option value="grid_wide">#4 広め (±12% / 12本)</option>
               </select>
@@ -756,14 +783,147 @@ docker compose --profile trade up -d --build</div>
         </div>
       </div>
     </div>
+
+    <!-- ========================================================= -->
+    <!-- VIEW 7: 先物レバ / FR 金利 (Hyperliquid)                  -->
+    <!-- ========================================================= -->
+    <div id="viewHl" class="hidden">
+      <div id="hlTabBar" class="tab-bar"></div>
+
+      <div id="hlEmptyState" class="section hidden">
+        <h2 class="section-title" style="margin-bottom:8px;">Hyperliquid 先物 Bot がまだ起動していません</h2>
+        <p class="text-muted" style="margin:0 0 8px;">
+          Hyperliquid 永久先物で「低レバ 1〜3倍グリッド」および「FR (Funding Rate) 金利ショート獲得」を自動運用します（取引専用 API Wallet 対応 / 自動損切りブレーカー内蔵 / <span class="mono">.\start-all.bat</span> で自動起動）。
+        </p>
+        <div class="code-box">Copy-Item .env.hl.example .env.hl
+docker compose --profile hl up -d --build</div>
+      </div>
+
+      <div id="hlContent" class="hidden">
+        <div class="grid-4">
+          <div class="card">
+            <div class="card-label">最高 FR 年利 (監視 7銘柄)</div>
+            <div class="card-value text-green" id="hlTopFrValue">-</div>
+            <div class="card-sub" id="hlTopFrSub">-</div>
+          </div>
+          <div class="card">
+            <div class="card-label">Hyperliquid 口座評価額 / 余力</div>
+            <div class="card-value text-cyan" id="hlEquityKpiValue">-</div>
+            <div class="card-sub" id="hlEquityKpiSub">-</div>
+          </div>
+          <div class="card">
+            <div class="card-label">建玉ポジション / 未実現損益</div>
+            <div class="card-value" id="hlPosKpiValue">-</div>
+            <div class="card-sub" id="hlPosKpiSub">-</div>
+          </div>
+          <div class="card">
+            <div class="card-label">本番約定 / 確定利益</div>
+            <div class="card-value text-green mono" id="hlFillsKpiValue">0回 / +$0.00</div>
+            <div class="card-sub" id="hlFillsKpiSub">-</div>
+          </div>
+        </div>
+
+        <div class="section" id="hlLiveSection">
+          <div class="section-header">
+            <h2 class="section-title">Hyperliquid 本番自動運用（低レバ 1〜3倍 / FR 獲得 / ボタン 1 つで即 ON / OFF）</h2>
+            <div class="exec-toolbar">
+              <span id="hlLiveModeBadge" class="pill pill-unknown">DRY_RUN</span>
+              <select id="hlStrategySelect" class="form-select" onchange="setHlConfig()">
+                <option value="grid">低レバ Perp グリッド (Maker)</option>
+                <option value="funding">FR 金利獲得ショート (Funding)</option>
+              </select>
+              <select id="hlSymbolSelect" class="form-select" onchange="setHlConfig()">
+                <option value="SOL">SOL-PERP</option>
+                <option value="ETH">ETH-PERP</option>
+                <option value="BTC">BTC-PERP</option>
+                <option value="DOGE">DOGE-PERP</option>
+                <option value="XRP">XRP-PERP</option>
+                <option value="SUI">SUI-PERP</option>
+                <option value="HYPE">HYPE-PERP</option>
+              </select>
+              <select id="hlLeverageSelect" class="form-select" onchange="setHlConfig()">
+                <option value="1">1x (安全)</option>
+                <option value="2" selected>2x (推奨)</option>
+                <option value="3">3x (上限)</option>
+              </select>
+              <select id="hlBudgetSelect" class="form-select" onchange="setHlConfig()">
+                <option value="20">証拠金 $20</option>
+                <option value="30">証拠金 $30</option>
+                <option value="50" selected>証拠金 $50</option>
+                <option value="100">証拠金 $100</option>
+                <option value="200">証拠金 $200</option>
+                <option value="500">証拠金 $500</option>
+              </select>
+              <select id="hlPresetSelect" class="form-select" onchange="setHlConfig()">
+                <option value="grid_tight">狭め (±4% / 8本)</option>
+                <option value="grid_std" selected>標準 (±7% / 10本)</option>
+              </select>
+              <button id="hlBtnDryRun" class="btn-ghost" onclick="setHlMode('dry_run')">ドライラン (停止＆取消)</button>
+              <button id="hlBtnVerify" class="btn-sim" onclick="hlAction('verify')">残高＆FR確認</button>
+              <button id="hlBtnLive" class="btn-live" onclick="setHlMode('live')">本番運用開始 (LIVE)</button>
+              <button id="hlBtnCloseAll" class="btn-stop" onclick="hlAction('close_all')">全決済＆全取消</button>
+              <button id="hlBtnResetBreaker" class="btn-stop hidden" onclick="hlAction('reset_breaker')">ブレーカー解除</button>
+            </div>
+          </div>
+          <div class="grid-4" style="margin-bottom: 10px;">
+            <div class="tier-box">
+              <div class="tier-name">口座評価額 / 出金可能 USDC</div>
+              <div class="tier-count mono" id="hlLiveEquityValue">$0.00</div>
+              <div class="card-sub mono" id="hlLiveEquitySub">使用証拠金 $0.00</div>
+            </div>
+            <div class="tier-box">
+              <div class="tier-name">建玉 / オープン指値網</div>
+              <div class="tier-count text-cyan mono" id="hlLivePosValue">建玉 0 / 指値 0</div>
+              <div class="card-sub mono" id="hlLivePosSub">レンジ: 未配置</div>
+            </div>
+            <div class="tier-box">
+              <div class="tier-name" style="color:#6ee7b7;">実約定回数 / 本番確定利益</div>
+              <div class="tier-count text-green mono" id="hlLiveFillsValue">0回 / +$0.00</div>
+              <div class="card-sub" id="hlLiveFillsSub">開始後に損益・DD を自動計測</div>
+            </div>
+            <div class="tier-box">
+              <div class="tier-name">安全装置 (強制損切り / 発注上限)</div>
+              <div class="tier-count mono" id="hlLiveSafetyValue">-</div>
+              <div class="card-sub" id="hlLiveSafetySub">サーキットブレーカー: 正常</div>
+            </div>
+          </div>
+          <div class="card-sub mono" id="hlLiveDetailLine">DRY_RUN 待機中（.env.hl に HL_PRIVATE_KEY (取引専用 API Wallet 推奨) を設定すると即本番切替できます）</div>
+        </div>
+
+        <div class="section">
+          <div class="section-header">
+            <h2 class="section-title">Hyperliquid リアルタイム価格 &amp; Funding Rate (FR) 一覧</h2>
+            <div class="text-muted" style="font-size:0.78rem;">FR 年利がプラスのときショート保有で 1時間ごとに金利受取（緑表示 = FR 獲得チャンス）</div>
+          </div>
+          <div class="table-wrap">
+            <table>
+              <thead>
+                <tr>
+                  <th>銘柄</th>
+                  <th class="num">マーク価格</th>
+                  <th class="num">1時間 FR</th>
+                  <th class="num">年利換算 (FR APR)</th>
+                  <th class="num">24h 出来高</th>
+                  <th class="num">最大レバ (取引所)</th>
+                </tr>
+              </thead>
+              <tbody id="hlMarketsTbody">
+                <tr><td colspan="6" class="empty-msg">マーケットデータ取得中...</td></tr>
+              </tbody>
+            </table>
+          </div>
+        </div>
+      </div>
+    </div>
   </div>
 
   <script>
     let countdown = 5;
     let loading = false;
-    let activePortal = "HOME"; // "HOME" | "LP" | "TRADE"
+    let activePortal = "HOME"; // "HOME" | "LP" | "TRADE" | "HL"
     let selectedLpTab = null;   // lp bot name
     let selectedTradeTab = null; // trade bot name
+    let selectedHlTab = null;   // hl bot name
     let latestOverview = null;
 
     function escapeHtml(str) {
@@ -877,6 +1037,20 @@ docker compose --profile trade up -d --build</div>
       if (latestOverview) renderAll(latestOverview);
     }
 
+    function openHl(botName) {
+      activePortal = "HL";
+      if (botName) selectedHlTab = botName;
+      if (latestOverview) renderAll(latestOverview);
+    }
+
+    function fmtHlPrice(v) {
+      if (v === null || v === undefined || !isFinite(v) || Number(v) <= 0) return "-";
+      const n = Number(v);
+      if (n >= 1000) return fmtUsd(n, 2);
+      if (n >= 10) return fmtUsd(n, 3);
+      return "$" + n.toFixed(4);
+    }
+
     function fmtYen(v, signed = false) {
       if (v === null || v === undefined || !isFinite(v)) return "-";
       const n = Number(v);
@@ -912,7 +1086,8 @@ docker compose --profile trade up -d --build</div>
     function renderPortalNav(overview) {
       const lpBots = overview.lp_bots || [];
       const tradeBots = overview.trade_bots || [];
-      const totalBots = lpBots.length + tradeBots.length;
+      const hlBots = overview.hl_bots || [];
+      const totalBots = lpBots.length + tradeBots.length + hlBots.length;
 
       const lpSummary = (() => {
         if (lpBots.length === 0) return "未起動";
@@ -936,6 +1111,17 @@ docker compose --profile trade up -d --build</div>
         if (live.mode === "CIRCUIT_BREAKER") return "BREAKER停止";
         return "待機中 (DRY_RUN)";
       })();
+      const hlSummary = (() => {
+        if (hlBots.length === 0) return "未起動";
+        const b = hlBots[0];
+        if (b.status === "PAUSED") return "監視OFF";
+        const live = b.live || {};
+        if (live.mode === "LIVE") {
+          return `LIVE / ${live.selected_symbol || "SOL"} ${live.leverage || 2}x`;
+        }
+        if (live.mode === "CIRCUIT_BREAKER") return "BREAKER停止";
+        return "待機中 (DRY_RUN)";
+      })();
 
       const nav = document.getElementById("portalNav");
       nav.innerHTML = `
@@ -951,14 +1137,19 @@ docker compose --profile trade up -d --build</div>
           <span>現物グリッド (bitbank)</span>
           <span class="tab-count">${escapeHtml(tradeSummary)}</span>
         </button>
+        <button class="portal-btn ${activePortal === "HL" ? "active" : ""}" onclick="selectPortal('HL')">
+          <span>先物レバ / FR (Hyperliquid)</span>
+          <span class="tab-count">${escapeHtml(hlSummary)}</span>
+        </button>
       `;
     }
 
     function renderHomeView(overview) {
       const lpBots = overview.lp_bots || [];
       const tradeBots = overview.trade_bots || [];
+      const hlBots = overview.hl_bots || [];
 
-      const allBots = [...lpBots, ...tradeBots];
+      const allBots = [...lpBots, ...tradeBots, ...hlBots];
       const pausedCount = allBots.filter(b => b.status === "PAUSED").length;
       const totalBots = allBots.length;
       const activeCount = totalBots - pausedCount;
@@ -975,19 +1166,20 @@ docker compose --profile trade up -d --build</div>
 
       const activeLp = lpBots.filter(b => b.status !== "PAUSED").length;
       const activeTrade = tradeBots.filter(b => b.status !== "PAUSED").length;
+      const activeHl = hlBots.filter(b => b.status !== "PAUSED").length;
 
       document.getElementById("contextBadge").textContent = `ALL-IN-ONE (${activeCount}/${totalBots} 稼働)`;
       document.getElementById("uptimeText").textContent = fmtDuration(overview.hub_uptime_secs ?? 0);
       setHealthHeader(
         overallStatus,
-        `LP ${activeLp}/${lpBots.length} + 現物 ${activeTrade}/${tradeBots.length}（監視OFF: ${pausedCount}体）`
+        `LP ${activeLp}/${lpBots.length} + 現物 ${activeTrade}/${tradeBots.length} + 先物 ${activeHl}/${hlBots.length}（監視OFF: ${pausedCount}体）`
       );
       document.getElementById("bannerRightText").textContent =
         "各カードの「監視 OFF / ON」および本番ボタンから運用を即時操作できます";
 
       document.getElementById("homeActiveBots").textContent = `稼働 ${activeCount} / ${totalBots} 体`;
       document.getElementById("homeActiveBotsSub").textContent =
-        `LP ${activeLp}/${lpBots.length} | 現物 ${activeTrade}/${tradeBots.length}`;
+        `LP ${activeLp}/${lpBots.length} | 現物 ${activeTrade}/${tradeBots.length} | 先物 ${activeHl}/${hlBots.length}`;
 
       const liveNames = [];
       for (const b of lpBots) {
@@ -995,6 +1187,9 @@ docker compose --profile trade up -d --build</div>
       }
       for (const b of tradeBots) {
         if (b.status !== "PAUSED" && b.live?.mode === "LIVE") liveNames.push("bitbank 現物");
+      }
+      for (const b of hlBots) {
+        if (b.status !== "PAUSED" && b.live?.mode === "LIVE") liveNames.push("Hyperliquid 先物");
       }
       document.getElementById("homeLiveBots").textContent = `${liveNames.length} / ${totalBots} LIVE`;
       document.getElementById("homeLiveBotsSub").textContent =
@@ -1105,8 +1300,9 @@ docker compose --profile trade up -d --build</div>
             const isPaused = b.status === "PAUSED";
             const pairs = Array.isArray(b.pairs) ? b.pairs : [];
             const ethPx = pairs.find(p => p.pair === "eth_jpy")?.last_jpy || 0;
-            const btcPx = pairs.find(p => p.pair === "btc_jpy")?.last_jpy || 0;
             const solPx = pairs.find(p => p.pair === "sol_jpy")?.last_jpy || 0;
+            const dogePx = pairs.find(p => p.pair === "doge_jpy")?.last_jpy || 0;
+            const xrpPx = pairs.find(p => p.pair === "xrp_jpy")?.last_jpy || 0;
             const live = b.live || {};
             const liveMode = String(live.mode || "DRY_RUN");
             const modePill = isPaused
@@ -1126,12 +1322,66 @@ docker compose --profile trade up -d --build</div>
                   <div class="exec-toolbar">${modePill}<span class="badge ${statusClass(b.status)}"><span class="dot"></span>${escapeHtml(b.status || "INIT")}</span>${powerBtn}</div>
                 </div>
                 <div class="chain-card-metrics">
-                  <div><span class="text-muted">更新 / 対象:</span> <span class="mono">${isPaused ? "通信停止中" : `${b.last_poll_age_secs ?? 0}秒前`}</span> / <strong class="text-cyan">${escapeHtml(live.selected_pair_label || "ETH/JPY")}</strong></div>
+                  <div><span class="text-muted">更新 / 対象:</span> <span class="mono">${isPaused ? "通信停止中" : `${b.last_poll_age_secs ?? 0}秒前`}</span> / <strong class="text-cyan">${escapeHtml(live.selected_pair_label || "SOL/JPY")}</strong></div>
                   <div><span class="text-muted">予算 / 幅:</span> <strong>${fmtYen(live.budget_jpy || 5000, false)}</strong> <span class="text-muted">(${escapeHtml(live.selected_preset_name || "#4 標準")})</span></div>
-                  <div><span class="text-muted">ETH / SOL:</span> <span class="mono">${ethPx > 0 ? fmtYen(ethPx, false) : "-"} / ${solPx > 0 ? fmtYen(solPx, false) : "-"}</span></div>
-                  <div><span class="text-muted">BTC / 口座評価:</span> <span class="mono">${btcPx > 0 ? fmtYen(btcPx, false) : "-"}</span> / <strong>${fmtYen(live.account_pair_equity_jpy || 0, false)}</strong></div>
+                  <div><span class="text-muted">SOL / DOGE:</span> <span class="mono">${solPx > 0 ? fmtJpyPrice(solPx) : "-"} / ${dogePx > 0 ? fmtJpyPrice(dogePx) : "-"}</span></div>
+                  <div><span class="text-muted">XRP / ETH:</span> <span class="mono">${xrpPx > 0 ? fmtJpyPrice(xrpPx) : "-"} / ${ethPx > 0 ? fmtJpyPrice(ethPx) : "-"}</span></div>
                   <div><span class="text-muted">本番注文網:</span> <strong class="text-cyan">買 ${Number(live.open_buy_orders || 0)}本 / 売 ${Number(live.open_sell_orders || 0)}本</strong></div>
                   <div><span class="text-muted">本番確定利益:</span> <strong class="text-green">${fmtYen(live.live_realized_pnl_jpy || 0, true)}</strong> <span class="text-muted">(${Number(live.live_fills_count || 0)}回約定)</span></div>
+                </div>
+              </div>
+            `;
+          }).join("");
+        }
+      }
+
+      // Home Hyperliquid Perp Cards
+      const homeHlEl = document.getElementById("homeHlCards");
+      if (homeHlEl) {
+        if (hlBots.length === 0) {
+          homeHlEl.innerHTML = `
+            <div class="chain-card hl-accent" onclick="openHl(null)">
+              <div class="chain-card-top">
+                <strong>先物 Bot: HYPERLIQUID (未起動)</strong>
+                <span class="badge badge-init">OFFLINE</span>
+              </div>
+              <div class="text-muted" style="font-size:0.82rem;">
+                <span class="mono">.\\start-all.bat</span> で起動し、低レバ 1〜3倍グリッド &amp; FR 金利獲得ショートを管理画面から 1クリック ON/OFF できます。
+              </div>
+            </div>
+          `;
+        } else {
+          homeHlEl.innerHTML = hlBots.map(b => {
+            const isPaused = b.status === "PAUSED";
+            const live = b.live || {};
+            const liveMode = String(live.mode || "DRY_RUN");
+            const modePill = isPaused
+              ? `<span class="badge badge-paused">監視 OFF</span>`
+              : liveMode === "LIVE"
+                ? `<span class="badge badge-live">LIVE 本番</span>`
+                : liveMode === "CIRCUIT_BREAKER"
+                  ? `<span class="pill pill-rejected">BREAKER停止</span>`
+                  : `<span class="pill pill-unknown">DRY_RUN</span>`;
+            const powerBtn = isPaused
+              ? `<button class="btn-power-on btn-sm" onclick="event.stopPropagation(); setBotPower('hl', '${escapeHtml(b.name)}', true)">監視 ON</button>`
+              : `<button class="btn-power-off btn-sm" onclick="event.stopPropagation(); setBotPower('hl', '${escapeHtml(b.name)}', false)">監視 OFF</button>`;
+            const markets = Array.isArray(b.markets) ? b.markets : [];
+            const topFr = markets.slice().sort((a, c) => Number(c.funding_apr_pct || 0) - Number(a.funding_apr_pct || 0))[0];
+            const posList = Array.isArray(live.open_positions) ? live.open_positions : [];
+            const unrealized = posList.reduce((acc, p) => acc + Number(p.unrealized_pnl_usd || 0), 0);
+            return `
+              <div class="chain-card hl-accent ${isPaused ? "is-paused" : ""}" onclick="openHl('${escapeHtml(b.name)}')">
+                <div class="chain-card-top">
+                  <strong>Hyperliquid 先物: ${escapeHtml(String(b.exchange || b.name).toUpperCase())}</strong>
+                  <div class="exec-toolbar">${modePill}<span class="badge ${statusClass(b.status)}"><span class="dot"></span>${escapeHtml(b.status || "INIT")}</span>${powerBtn}</div>
+                </div>
+                <div class="chain-card-metrics">
+                  <div><span class="text-muted">戦略 / 対象:</span> <strong class="text-cyan">${escapeHtml(live.strategy_label || "低レバ Perp グリッド")}</strong> (${escapeHtml(live.selected_symbol || "SOL")} ${Number(live.leverage || 2)}x)</div>
+                  <div><span class="text-muted">最高 FR 年利:</span> <strong class="text-green">${topFr ? `${escapeHtml(topFr.coin)} ${Number(topFr.funding_apr_pct || 0).toFixed(1)}%` : "-"}</strong></div>
+                  <div><span class="text-muted">口座評価 / 証拠金上限:</span> <strong>${fmtUsd(live.account_value_usd || 0, 2)}</strong> / ${fmtUsd(live.budget_usd || 50, 0)}</div>
+                  <div><span class="text-muted">建玉 / 指値:</span> <strong class="text-cyan">${posList.length}件 / ${Number(live.active_open_orders_count || 0)}本</strong> <span class="text-muted">(含み ${fmtUsd(unrealized, 2)})</span></div>
+                  <div><span class="text-muted">損切り設定:</span> <span class="mono">DD -${Number(live.stop_loss_pct || 12).toFixed(0)}%</span> <span class="text-muted">(現在 -${Number(live.current_drawdown_pct || 0).toFixed(1)}%)</span></div>
+                  <div><span class="text-muted">本番確定利益:</span> <strong class="text-green">${fmtUsd(live.live_realized_pnl_usd || 0, 2)}</strong> <span class="text-muted">(${Number(live.live_fills_count || 0)}回約定)</span></div>
                 </div>
               </div>
             `;
@@ -1145,12 +1395,15 @@ docker compose --profile trade up -d --build</div>
       if (!badge) return;
       const lpBots = overview.lp_bots || [];
       const tradeBots = overview.trade_bots || [];
+      const hlBots = overview.hl_bots || [];
       const liveCount =
         lpBots.filter(b => b.status !== "PAUSED" && b.live && b.live.mode === "LIVE").length +
-        tradeBots.filter(b => b.status !== "PAUSED" && b.live && b.live.mode === "LIVE").length;
+        tradeBots.filter(b => b.status !== "PAUSED" && b.live && b.live.mode === "LIVE").length +
+        hlBots.filter(b => b.status !== "PAUSED" && b.live && b.live.mode === "LIVE").length;
       const breakerCount =
         lpBots.filter(b => b.live && b.live.circuit_breaker_tripped).length +
-        tradeBots.filter(b => b.live && b.live.circuit_breaker_tripped).length;
+        tradeBots.filter(b => b.live && b.live.circuit_breaker_tripped).length +
+        hlBots.filter(b => b.live && b.live.circuit_breaker_tripped).length;
       if (liveCount > 0) {
         badge.className = "badge badge-live";
         badge.textContent = `LIVE 本番稼働中 (${liveCount}体)`;
@@ -1206,6 +1459,7 @@ docker compose --profile trade up -d --build</div>
 
     let lpLiveConfigSynced = false;
     let tradeLiveConfigSynced = false;
+    let hlLiveConfigSynced = false;
 
     async function postLpModePayload(payload) {
       if (!selectedLpTab) return null;
@@ -1297,8 +1551,19 @@ docker compose --profile trade up -d --build</div>
       const walletUsd = Number(live.wallet_total_usd || 0);
       document.getElementById("lpLiveWalletUsd").textContent =
         `${fmtUsd(walletUsd, 2)} (${fmtJpy(walletUsd, jpyRate, false)})`;
-      document.getElementById("lpLiveWalletSub").textContent =
-        `ETH ${Number(live.eth_balance || 0).toFixed(4)} | WETH ${Number(live.weth_balance || 0).toFixed(4)} | USDC ${Number(live.usdc_balance || 0).toFixed(2)} | cbBTC ${Number(live.cbbtc_balance || 0).toFixed(5)}`;
+      let lpWalletParts = [
+        `ETH ${Number(live.eth_balance || 0).toFixed(4)}`,
+        `WETH ${Number(live.weth_balance || 0).toFixed(4)}`,
+        `USDC ${Number(live.usdc_balance || 0).toFixed(2)}`,
+        `cbBTC ${Number(live.cbbtc_balance || 0).toFixed(5)}`
+      ];
+      if (Number(live.aero_balance || 0) > 0.0001) {
+        lpWalletParts.push(`AERO ${Number(live.aero_balance).toFixed(2)}`);
+      }
+      if (Number(live.virtual_balance || 0) > 0.0001) {
+        lpWalletParts.push(`VIRTUAL ${Number(live.virtual_balance).toFixed(2)}`);
+      }
+      document.getElementById("lpLiveWalletSub").textContent = lpWalletParts.join(" | ");
 
       const nftValEl = document.getElementById("lpLiveNftValue");
       const nftSubEl = document.getElementById("lpLiveNftSub");
@@ -1432,6 +1697,15 @@ docker compose --profile trade up -d --build</div>
     function fmtJpyPrice(v) {
       if (v === null || v === undefined || !isFinite(v) || Number(v) <= 0) return "-";
       const n = Number(v);
+      if (n < 100) {
+        return n.toLocaleString("en-US", { minimumFractionDigits: 3, maximumFractionDigits: 3 }) + "円";
+      }
+      if (n < 1000) {
+        return n.toLocaleString("en-US", { minimumFractionDigits: 2, maximumFractionDigits: 2 }) + "円";
+      }
+      if (n < 10000) {
+        return n.toLocaleString("en-US", { minimumFractionDigits: 1, maximumFractionDigits: 1 }) + "円";
+      }
       return Math.round(n).toLocaleString("en-US") + "円";
     }
 
@@ -1630,13 +1904,14 @@ docker compose --profile trade up -d --build</div>
         `予算上限: ${fmtYen(live.budget_jpy || 5000, false)} (追証ゼロ) / 更新間隔: ${data.scan_interval_secs || 15}秒 / 最終更新: ${Number(data.last_poll_age_secs || 0)}秒前`;
 
       const eth = pairs.find(p => p.pair === "eth_jpy");
-      const btc = pairs.find(p => p.pair === "btc_jpy");
       const sol = pairs.find(p => p.pair === "sol_jpy");
+      const doge = pairs.find(p => p.pair === "doge_jpy");
+      const xrp = pairs.find(p => p.pair === "xrp_jpy");
       const activePairSpec = pairs.find(p => p.pair === live.selected_pair) || sol || eth;
       document.getElementById("tradePricesValue").textContent =
-        `${eth ? fmtJpyPrice(eth.last_jpy) : "-"} / ${btc ? fmtJpyPrice(btc.last_jpy) : "-"} / ${sol ? fmtJpyPrice(sol.last_jpy) : "-"}`;
+        `${sol ? fmtJpyPrice(sol.last_jpy) : "-"} / ${doge ? fmtJpyPrice(doge.last_jpy) : "-"} / ${xrp ? fmtJpyPrice(xrp.last_jpy) : "-"}`;
       document.getElementById("tradePricesSub").textContent = activePairSpec
-        ? `${activePairSpec.label}: Bid ${fmtJpyPrice(activePairSpec.bid_jpy)} / Ask ${fmtJpyPrice(activePairSpec.ask_jpy)}`
+        ? `${activePairSpec.label}: Bid ${fmtJpyPrice(activePairSpec.bid_jpy)} / Ask ${fmtJpyPrice(activePairSpec.ask_jpy)}${eth ? ` | ETH ${fmtJpyPrice(eth.last_jpy)}` : ""}`
         : "bitbank 公開相場を取得中";
 
       const sym = live.coin_symbol || "ETH";
@@ -1663,6 +1938,275 @@ docker compose --profile trade up -d --build</div>
       renderTradeLivePanel(data);
     }
 
+    async function postHlModePayload(payload) {
+      if (!selectedHlTab) return null;
+      const res = await fetch(`/api/hl/${encodeURIComponent(selectedHlTab)}/mode`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(payload)
+      });
+      const data = await res.json();
+      if (!res.ok || !data.ok) {
+        alert(`Hyperliquid 操作エラー: ${data.error || ("HTTP " + res.status)}`);
+        return null;
+      }
+      await fetchOverview(true);
+      return data;
+    }
+
+    async function setHlConfig() {
+      const strategy_mode = document.getElementById("hlStrategySelect")?.value;
+      const symbol = document.getElementById("hlSymbolSelect")?.value;
+      const leverage = Number(document.getElementById("hlLeverageSelect")?.value ?? 2);
+      const budget_usd = Number(document.getElementById("hlBudgetSelect")?.value ?? 50);
+      const preset_id = document.getElementById("hlPresetSelect")?.value;
+      await postHlModePayload({ strategy_mode, symbol, leverage, budget_usd, preset_id });
+    }
+
+    async function setHlMode(mode) {
+      if (mode === "live") {
+        const stratText = document.getElementById("hlStrategySelect")?.selectedOptions?.[0]?.textContent || "低レバ Perp グリッド";
+        const symText = document.getElementById("hlSymbolSelect")?.value || "SOL";
+        const levVal = Number(document.getElementById("hlLeverageSelect")?.value ?? 2);
+        const budVal = Number(document.getElementById("hlBudgetSelect")?.value ?? 50);
+        if (!confirm(`Hyperliquid で本番先物自動運用 (LIVE) を開始しますか？\n戦略: ${stratText}\n対象: ${symText}-PERP / レバレッジ ${levVal}x / 証拠金上限 $${budVal}\n※ 自動損切りサーキットブレーカーが有効です。`)) {
+          return;
+        }
+      }
+      const btn = document.getElementById(mode === "live" ? "hlBtnLive" : "hlBtnDryRun");
+      if (btn) btn.disabled = true;
+      try {
+        await postHlModePayload({ mode });
+      } finally {
+        if (btn) btn.disabled = false;
+      }
+    }
+
+    async function hlAction(action) {
+      if (action === "close_all") {
+        if (!confirm("Hyperliquid のすべてのオープン注文をキャンセルし、保有中の建玉をすべて成行決済して DRY_RUN へ停止しますか？")) {
+          return;
+        }
+      }
+      const btnId = action === "verify"
+        ? "hlBtnVerify"
+        : action === "close_all"
+          ? "hlBtnCloseAll"
+          : "hlBtnResetBreaker";
+      const btn = document.getElementById(btnId);
+      if (btn) btn.disabled = true;
+      try {
+        await postHlModePayload({ action });
+      } finally {
+        if (btn) btn.disabled = false;
+      }
+    }
+
+    function renderHlLivePanel(data) {
+      const live = data.live || {};
+      const modeStr = String(live.mode || "DRY_RUN");
+
+      const badge = document.getElementById("hlLiveModeBadge");
+      if (badge) {
+        badge.textContent = modeStr;
+        badge.className = modeStr === "LIVE"
+          ? "badge badge-live"
+          : modeStr === "CIRCUIT_BREAKER"
+            ? "pill pill-rejected"
+            : "pill pill-unknown";
+      }
+
+      const stratSel = document.getElementById("hlStrategySelect");
+      const symSel = document.getElementById("hlSymbolSelect");
+      const levSel = document.getElementById("hlLeverageSelect");
+      const budSel = document.getElementById("hlBudgetSelect");
+      const preSel = document.getElementById("hlPresetSelect");
+      const isLive = modeStr === "LIVE";
+
+      if (stratSel && live.strategy_mode && (!hlLiveConfigSynced || isLive || document.activeElement !== stratSel)) {
+        stratSel.value = live.strategy_mode;
+      }
+      if (symSel && live.selected_symbol && (!hlLiveConfigSynced || isLive || document.activeElement !== symSel)) {
+        symSel.value = live.selected_symbol;
+      }
+      if (levSel && live.leverage && (!hlLiveConfigSynced || isLive || document.activeElement !== levSel)) {
+        levSel.value = String(live.leverage);
+      }
+      if (budSel && live.budget_usd && (!hlLiveConfigSynced || isLive || document.activeElement !== budSel)) {
+        const bStr = String(Math.round(Number(live.budget_usd)));
+        if (![...budSel.options].some(o => o.value === bStr)) {
+          const opt = document.createElement("option");
+          opt.value = bStr;
+          opt.textContent = `証拠金 $${Math.round(Number(live.budget_usd))}`;
+          budSel.appendChild(opt);
+        }
+        budSel.value = bStr;
+      }
+      if (preSel && live.preset_id && (!hlLiveConfigSynced || isLive || document.activeElement !== preSel)) {
+        preSel.value = live.preset_id;
+      }
+      hlLiveConfigSynced = true;
+
+      document.getElementById("hlLiveEquityValue").textContent =
+        `${fmtUsd(live.account_value_usd || 0, 2)} / ${fmtUsd(live.withdrawable_usd || 0, 2)}`;
+      document.getElementById("hlLiveEquitySub").textContent =
+        `使用証拠金 ${fmtUsd(live.total_margin_used_usd || 0, 2)}${live.account_address ? ` | ${shortAddr(live.account_address)}` : " | ウォレット未設定"}`;
+
+      const posList = Array.isArray(live.open_positions) ? live.open_positions : [];
+      const posSummary = posList.length > 0
+        ? posList.map(p => `${p.coin} ${Number(p.szi) >= 0 ? "L" : "S"} ${Math.abs(Number(p.szi)).toFixed(3)} (${fmtUsd(p.unrealized_pnl_usd, 2)})`).join(" / ")
+        : "建玉なし";
+      document.getElementById("hlLivePosValue").textContent =
+        `建玉 ${posList.length}件 / 買${Number(live.open_buy_orders || 0)}・売${Number(live.open_sell_orders || 0)}`;
+      document.getElementById("hlLivePosSub").textContent = live.grid_lower_usd && live.grid_upper_usd
+        ? `レンジ ${fmtHlPrice(live.grid_lower_usd)}〜${fmtHlPrice(live.grid_upper_usd)} | ${posSummary}`
+        : `${posSummary} (FR閾値 ≥ ${Number(live.fr_min_apr_pct || 25).toFixed(0)}%)`;
+
+      document.getElementById("hlLiveFillsValue").textContent =
+        `${Number(live.live_fills_count || 0)}回 / ${Number(live.live_realized_pnl_usd || 0) >= 0 ? "+" : ""}${fmtUsd(live.live_realized_pnl_usd || 0, 2)}`;
+      document.getElementById("hlLiveFillsSub").textContent = live.initial_equity_usd
+        ? `開始時 ${fmtUsd(live.initial_equity_usd, 2)} → 現在 ${fmtUsd(live.account_value_usd || 0, 2)} (DD -${Number(live.current_drawdown_pct || 0).toFixed(1)}%)`
+        : "開始後に損益・ドローダウンを自動計測";
+
+      document.getElementById("hlLiveSafetyValue").textContent =
+        `損切 -${Number(live.stop_loss_pct || 12).toFixed(0)}% | 発注 ${Number(live.daily_orders_placed || 0)}/${Number(live.max_daily_orders || 120)}`;
+      document.getElementById("hlLiveSafetySub").textContent = live.circuit_breaker_tripped
+        ? `停止: ${live.circuit_breaker_reason || "自動損切り発動"}`
+        : `レバ上限 ${Number(live.leverage || 2)}x | 証拠金上限 ${fmtUsd(live.budget_usd || 50, 0)} | 正常`;
+
+      document.getElementById("hlLiveDetailLine").textContent =
+        live.last_status_message || "DRY_RUN 待機中";
+
+      if (stratSel) stratSel.disabled = isLive;
+      if (symSel) symSel.disabled = isLive;
+      if (levSel) levSel.disabled = isLive;
+      if (budSel) budSel.disabled = isLive;
+      if (preSel) preSel.disabled = isLive || (live.strategy_mode === "funding");
+
+      const btnDry = document.getElementById("hlBtnDryRun");
+      const btnVer = document.getElementById("hlBtnVerify");
+      const btnLive = document.getElementById("hlBtnLive");
+      const btnCls = document.getElementById("hlBtnCloseAll");
+      const btnRst = document.getElementById("hlBtnResetBreaker");
+      if (btnDry) btnDry.disabled = (modeStr === "DRY_RUN");
+      if (btnVer) btnVer.disabled = !live.can_go_live;
+      if (btnLive) btnLive.disabled = (!live.can_go_live || isLive);
+      if (btnCls) btnCls.disabled = !live.can_go_live;
+      if (btnRst) btnRst.classList.toggle("hidden", !live.circuit_breaker_tripped);
+    }
+
+    function renderHlView(overview) {
+      const hlBots = overview.hl_bots || [];
+      const tabBar = document.getElementById("hlTabBar");
+
+      if (hlBots.length === 0) {
+        tabBar.innerHTML = (overview.inactive_hl_peers && overview.inactive_hl_peers.length > 0)
+          ? `<span class="inactive-note" style="margin-left:0;">未接続 Hyperliquid Bot: ${escapeHtml(overview.inactive_hl_peers.join(", "))}</span>`
+          : "";
+        document.getElementById("hlEmptyState").classList.remove("hidden");
+        document.getElementById("hlContent").classList.add("hidden");
+        document.getElementById("contextBadge").textContent = "HYPERLIQUID 先物 (未起動)";
+        setHealthHeader("INITIALIZING", "Hyperliquid 先物 Bot が起動していません（.\\start-all.bat で起動できます）");
+        document.getElementById("bannerRightText").textContent = "起動すると Hyperliquid のリアルタイム FR・価格と本番切替が有効になります";
+        return;
+      }
+
+      document.getElementById("hlEmptyState").classList.add("hidden");
+      document.getElementById("hlContent").classList.remove("hidden");
+
+      if (!selectedHlTab || !hlBots.some(b => b.name === selectedHlTab)) {
+        selectedHlTab = hlBots[0].name;
+      }
+
+      const data = hlBots.find(b => b.name === selectedHlTab) || hlBots[0];
+      const isPaused = data.status === "PAUSED";
+      const live = data.live || {};
+      const markets = Array.isArray(data.markets) ? data.markets : [];
+
+      let tabHtml = "";
+      for (const b of hlBots) {
+        const label = String(b.exchange || b.name).toUpperCase();
+        const bMode = b.status === "PAUSED" ? "OFF" : String(b.live?.mode || "DRY_RUN");
+        tabHtml += `
+          <button class="tab-btn ${selectedHlTab === b.name ? "active" : ""}" onclick="openHl('${escapeHtml(b.name)}')">
+            <span class="dot" style="background:${statusColorDot(b.status)};"></span>
+            <span>先物: ${escapeHtml(label)}</span>
+            <span class="tab-count">${escapeHtml(bMode)}</span>
+          </button>
+        `;
+      }
+      tabHtml += `
+        <div class="exec-toolbar" style="margin-left:auto;">
+          <button class="${isPaused ? "btn-power-on" : "btn-power-off"}" onclick="setBotPower('hl', '${escapeHtml(data.name)}', ${isPaused ? "true" : "false"})">${isPaused ? "監視 ON (再開)" : "監視 OFF (帯域節約)"}</button>
+        </div>
+      `;
+      tabBar.innerHTML = tabHtml;
+
+      document.getElementById("contextBadge").textContent =
+        `先物: ${String(data.exchange || "HYPERLIQUID").toUpperCase()} (${live.selected_symbol || "SOL"} ${live.leverage || 2}x)`;
+      document.getElementById("uptimeText").textContent = fmtDuration(data.uptime_secs);
+      setHealthHeader(data.status || "INITIALIZING", data.status_detail || "Hyperliquid 低レバ / FR 自動運用");
+      document.getElementById("bannerRightText").textContent =
+        `証拠金上限: ${fmtUsd(live.budget_usd || 50, 0)} / 損切: -${Number(live.stop_loss_pct || 12).toFixed(0)}% / 更新間隔: ${data.scan_interval_secs || 15}秒 (${Number(data.last_poll_age_secs || 0)}秒前)`;
+
+      const sortedMarkets = markets.slice().sort((a, b) => Number(b.funding_apr_pct || 0) - Number(a.funding_apr_pct || 0));
+      const topFr = sortedMarkets[0];
+      document.getElementById("hlTopFrValue").textContent = topFr
+        ? `${topFr.coin} ${Number(topFr.funding_apr_pct || 0) >= 0 ? "+" : ""}${Number(topFr.funding_apr_pct || 0).toFixed(1)}%`
+        : "-";
+      document.getElementById("hlTopFrSub").textContent = topFr
+        ? `1h FR ${(Number(topFr.funding_1h || 0) * 100).toFixed(4)}% | 現在 ${fmtHlPrice(topFr.mark_px)}`
+        : "マーケット取得中";
+
+      document.getElementById("hlEquityKpiValue").textContent = fmtUsd(live.account_value_usd || 0, 2);
+      document.getElementById("hlEquityKpiSub").textContent =
+        `出金余力 ${fmtUsd(live.withdrawable_usd || 0, 2)} | 証拠金使用 ${fmtUsd(live.total_margin_used_usd || 0, 2)}`;
+
+      const posList = Array.isArray(live.open_positions) ? live.open_positions : [];
+      const totalUpnl = posList.reduce((acc, p) => acc + Number(p.unrealized_pnl_usd || 0), 0);
+      const posEl = document.getElementById("hlPosKpiValue");
+      posEl.textContent = `${posList.length}件 / ${totalUpnl >= 0 ? "+" : ""}${fmtUsd(totalUpnl, 2)}`;
+      posEl.className = "card-value " + (totalUpnl >= 0 ? "text-green" : "text-red");
+      document.getElementById("hlPosKpiSub").textContent = posList.length > 0
+        ? posList.map(p => `${p.coin} ${Number(p.szi) >= 0 ? "LONG" : "SHORT"} ${Math.abs(Number(p.szi)).toFixed(3)} (清算 ${p.liquidation_px ? fmtHlPrice(p.liquidation_px) : "-"})`).join(" | ")
+        : `${live.strategy_label || "低レバ Perp グリッド"} / 指値 ${Number(live.active_open_orders_count || 0)}本`;
+
+      const fillsCount = Number(live.live_fills_count || 0);
+      const realized = Number(live.live_realized_pnl_usd || 0);
+      const fillsEl = document.getElementById("hlFillsKpiValue");
+      fillsEl.textContent = `${fillsCount}回 / ${realized >= 0 ? "+" : ""}${fmtUsd(realized, 2)}`;
+      fillsEl.className = "card-value mono " + (realized >= 0 ? "text-green" : "text-red");
+      document.getElementById("hlFillsKpiSub").textContent =
+        `DD -${Number(live.current_drawdown_pct || 0).toFixed(1)}% / 損切 -${Number(live.stop_loss_pct || 12).toFixed(0)}% | 発注 ${Number(live.daily_orders_placed || 0)}/${Number(live.max_daily_orders || 120)}`;
+
+      renderHlLivePanel(data);
+
+      const tbody = document.getElementById("hlMarketsTbody");
+      if (tbody) {
+        if (sortedMarkets.length === 0) {
+          tbody.innerHTML = `<tr><td colspan="6" class="empty-msg">マーケットデータ取得中...</td></tr>`;
+        } else {
+          const minApr = Number(live.fr_min_apr_pct || 25);
+          tbody.innerHTML = sortedMarkets.map(m => {
+            const apr = Number(m.funding_apr_pct || 0);
+            const isSelected = m.coin === live.selected_symbol;
+            const aprClass = apr >= minApr ? "text-green" : (apr < 0 ? "text-red" : "text-muted");
+            const volM = Number(m.day_ntl_vlm || 0) / 1e6;
+            return `
+              <tr class="${isSelected ? "row-live" : ""}">
+                <td><strong>${escapeHtml(m.coin)}-PERP</strong> ${isSelected ? `<span class="pill pill-chain">選択中</span>` : ""}</td>
+                <td class="num mono">${fmtHlPrice(m.mark_px)}</td>
+                <td class="num mono">${(Number(m.funding_1h || 0) * 100).toFixed(4)}%</td>
+                <td class="num mono ${aprClass}"><strong>${apr >= 0 ? "+" : ""}${apr.toFixed(1)}%</strong></td>
+                <td class="num mono">$${volM.toFixed(1)}M</td>
+                <td class="num mono">${Number(m.max_leverage || 0)}x</td>
+              </tr>
+            `;
+          }).join("");
+        }
+      }
+    }
+
     function renderAll(overview) {
       latestOverview = overview;
       document.getElementById("lastUpdatedText").textContent =
@@ -1674,13 +2218,16 @@ docker compose --profile trade up -d --build</div>
       document.getElementById("viewHome").classList.toggle("hidden", activePortal !== "HOME");
       document.getElementById("viewLp").classList.toggle("hidden", activePortal !== "LP");
       document.getElementById("viewTrade").classList.toggle("hidden", activePortal !== "TRADE");
+      document.getElementById("viewHl").classList.toggle("hidden", activePortal !== "HL");
 
       if (activePortal === "HOME") {
         renderHomeView(overview);
       } else if (activePortal === "LP") {
         renderLpView(overview);
-      } else {
+      } else if (activePortal === "TRADE") {
         renderTradeView(overview);
+      } else {
+        renderHlView(overview);
       }
     }
 

@@ -23,6 +23,7 @@ async fn main() -> Result<()> {
         dashboard_bind = %config.dashboard_bind,
         lp_peers = config.lp_peers.len(),
         trade_peers = config.trade_peers.len(),
+        hl_peers = config.hl_peers.len(),
         "Starting Crypto Bot Unified Dashboard Hub (Zero-RPC Aggregator)"
     );
 
@@ -31,6 +32,7 @@ async fn main() -> Result<()> {
         config.dashboard_bind.clone(),
         config.lp_peers.clone(),
         config.trade_peers.clone(),
+        config.hl_peers.clone(),
         started_at,
     )
     .await?;

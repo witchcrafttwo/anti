@@ -10,6 +10,8 @@ pub const BASE_MULTICALL3: Address = address!("cA11bde05977b3631167028862bE2a173
 pub const BASE_WETH: Address = address!("4200000000000000000000000000000000000006");
 pub const BASE_USDC: Address = address!("833589fCD6eDb6E08f4c7C32D4f71b54bdA02913");
 pub const BASE_CBBTC: Address = address!("cbB7C0000aB88B473b1f5aFd9ef808440eed33Bf");
+pub const BASE_AERO: Address = address!("940181a94A35A4569E4529A3CDfB74e38FD98631");
+pub const BASE_VIRTUAL: Address = address!("0b3e328455c4059EEb9e3f84b5543F74E24e7E1b");
 pub const BASE_NPM: Address = address!("03a520b32C04BF3bEEf7BEb72E919cf822Ed34f1");
 pub const BASE_SWAP_ROUTER02: Address = address!("2626664c2603336E57B271c5C0b26F421741e481");
 
@@ -283,6 +285,78 @@ pub fn default_base_univ3_pools() -> Vec<LpPoolSpec> {
                 StrategyPreset { name: "狭め (±2.5%)", half_width_pct: 2.5, rebalance_delay_secs: 900 },
                 StrategyPreset { name: "標準 (±5%)", half_width_pct: 5.0, rebalance_delay_secs: 1800 },
                 StrategyPreset { name: "広め (±10%)", half_width_pct: 10.0, rebalance_delay_secs: 3600 },
+            ],
+        },
+        LpPoolSpec {
+            id: "weth-usdc-3000",
+            label: "WETH/USDC (0.30% 高手数料)",
+            pool_address: address!("6c561b446416e1a00e8e93e221854d6ea4171372"),
+            token0: BASE_WETH,
+            token1: BASE_USDC,
+            fee_tier_ppm: 3000,
+            tick_spacing: 60,
+            token0_decimals: 18,
+            token1_decimals: 6,
+            invert_display_price: false,
+            display_price_unit: "USD",
+            presets: [
+                StrategyPreset { name: "狭め (±4%)", half_width_pct: 4.0, rebalance_delay_secs: 900 },
+                StrategyPreset { name: "標準 (±8%)", half_width_pct: 8.0, rebalance_delay_secs: 1800 },
+                StrategyPreset { name: "広め (±15%)", half_width_pct: 15.0, rebalance_delay_secs: 3600 },
+            ],
+        },
+        LpPoolSpec {
+            id: "aero-weth-3000",
+            label: "AERO/WETH (0.30% 攻め)",
+            pool_address: address!("3d5d143381916280ff91407febeb52f2b60f33cf"),
+            token0: BASE_WETH,
+            token1: BASE_AERO,
+            fee_tier_ppm: 3000,
+            tick_spacing: 60,
+            token0_decimals: 18,
+            token1_decimals: 18,
+            invert_display_price: true,
+            display_price_unit: "WETH",
+            presets: [
+                StrategyPreset { name: "狭め (±6%)", half_width_pct: 6.0, rebalance_delay_secs: 900 },
+                StrategyPreset { name: "標準 (±12%)", half_width_pct: 12.0, rebalance_delay_secs: 1800 },
+                StrategyPreset { name: "広め (±20%)", half_width_pct: 20.0, rebalance_delay_secs: 3600 },
+            ],
+        },
+        LpPoolSpec {
+            id: "virtual-weth-3000",
+            label: "VIRTUAL/WETH (0.30% 攻め)",
+            pool_address: address!("1d4dab3f27c7f656b6323c1d6ef713b48a8f72f1"),
+            token0: BASE_VIRTUAL,
+            token1: BASE_WETH,
+            fee_tier_ppm: 3000,
+            tick_spacing: 60,
+            token0_decimals: 18,
+            token1_decimals: 18,
+            invert_display_price: false,
+            display_price_unit: "WETH",
+            presets: [
+                StrategyPreset { name: "狭め (±8%)", half_width_pct: 8.0, rebalance_delay_secs: 900 },
+                StrategyPreset { name: "標準 (±15%)", half_width_pct: 15.0, rebalance_delay_secs: 1800 },
+                StrategyPreset { name: "広め (±25%)", half_width_pct: 25.0, rebalance_delay_secs: 3600 },
+            ],
+        },
+        LpPoolSpec {
+            id: "virtual-weth-10000",
+            label: "VIRTUAL/WETH (1.00% 超攻め)",
+            pool_address: address!("8e0a7d4018fb2674346d5742055174f899fe1826"),
+            token0: BASE_VIRTUAL,
+            token1: BASE_WETH,
+            fee_tier_ppm: 10000,
+            tick_spacing: 200,
+            token0_decimals: 18,
+            token1_decimals: 18,
+            invert_display_price: false,
+            display_price_unit: "WETH",
+            presets: [
+                StrategyPreset { name: "狭め (±10%)", half_width_pct: 10.0, rebalance_delay_secs: 900 },
+                StrategyPreset { name: "標準 (±18%)", half_width_pct: 18.0, rebalance_delay_secs: 1800 },
+                StrategyPreset { name: "広め (±30%)", half_width_pct: 30.0, rebalance_delay_secs: 3600 },
             ],
         },
     ]

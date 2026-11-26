@@ -33,6 +33,7 @@ struct DashboardAppState {
     started_at: Instant,
     lp_peers: Vec<DashboardPeer>,
     trade_peers: Vec<DashboardPeer>,
+    hl_peers: Vec<DashboardPeer>,
     http_client: reqwest::Client,
 }
 
@@ -50,13 +51,16 @@ pub struct OverviewSnapshot {
     pub inactive_lp_peers: Vec<String>,
     pub trade_bots: Vec<BotEntry>,
     pub inactive_trade_peers: Vec<String>,
+    pub hl_bots: Vec<BotEntry>,
+    pub inactive_hl_peers: Vec<String>,
 }
 
-/// Starts the zero-RPC Axum dashboard hub aggregating Base LP and bitbank Spot Grid bots.
+/// Starts the zero-RPC Axum dashboard hub aggregating Base LP, bitbank Spot Grid, and Hyperliquid Perp bots.
 pub async fn spawn_dashboard_server(
     bind_addr: String,
     lp_peers: Vec<DashboardPeer>,
     trade_peers: Vec<DashboardPeer>,
+    hl_peers: Vec<DashboardPeer>,
     started_at: Instant,
 ) -> Result<tokio::task::JoinHandle<()>> {
     let listener = tokio::net::TcpListener::bind(&bind_addr)
@@ -70,11 +74,13 @@ pub async fn spawn_dashboard_server(
 
     let lp_names: Vec<&str> = lp_peers.iter().map(|p| p.name.as_str()).collect();
     let trade_names: Vec<&str> = trade_peers.iter().map(|p| p.name.as_str()).collect();
+    let hl_names: Vec<&str> = hl_peers.iter().map(|p| p.name.as_str()).collect();
     info!(
         bind = %bind_addr,
         url = %format!("http://{bind_addr}"),
         lp_peers = ?lp_names,
         trade_peers = ?trade_names,
+        hl_peers = ?hl_names,
         "Unified Dashboard Hub listening"
     );
 
@@ -82,6 +88,7 @@ pub async fn spawn_dashboard_server(
         started_at,
         lp_peers,
         trade_peers,
+        hl_peers,
         http_client,
     };
 
@@ -94,6 +101,7 @@ pub async fn spawn_dashboard_server(
         .route("/api/lp/{peer}/mode", post(lp_mode_proxy_handler))
         .route("/api/trade/{peer}/reset", post(trade_reset_proxy_handler))
         .route("/api/trade/{peer}/mode", post(trade_mode_proxy_handler))
+        .route("/api/hl/{peer}/mode", post(hl_mode_proxy_handler))
         .route("/healthz", get(healthz_handler))
         .with_state(app_state);
 
@@ -136,14 +144,16 @@ async fn fetch_json_peers(
 }
 
 async fn overview_handler(State(state): State<DashboardAppState>) -> impl IntoResponse {
-    let (lp_results, trade_results) = tokio::join!(
+    let (lp_results, trade_results, hl_results) = tokio::join!(
         fetch_json_peers(&state.lp_peers, &state.http_client),
-        fetch_json_peers(&state.trade_peers, &state.http_client)
+        fetch_json_peers(&state.trade_peers, &state.http_client),
+        fetch_json_peers(&state.hl_peers, &state.http_client)
     );
     Json(build_overview_snapshot(
         state.started_at.elapsed().as_secs(),
         lp_results,
         trade_results,
+        hl_results,
     ))
 }
 
@@ -193,6 +203,7 @@ async fn bot_power_proxy_handler(
     let peer_list = match kind_lc.as_str() {
         "lp" => &state.lp_peers,
         "trade" => &state.trade_peers,
+        "hl" => &state.hl_peers,
         _ => {
             return (
                 StatusCode::BAD_REQUEST,
@@ -234,7 +245,7 @@ async fn bot_power_all_proxy_handler(
     Json(req): Json<BulkPowerRequest>,
 ) -> impl IntoResponse {
     let kind_lc = kind.trim().to_ascii_lowercase();
-    if !matches!(kind_lc.as_str(), "lp" | "trade" | "all") {
+    if !matches!(kind_lc.as_str(), "lp" | "trade" | "hl" | "all") {
         return (
             StatusCode::BAD_REQUEST,
             Json(serde_json::json!({
@@ -255,6 +266,13 @@ async fn bot_power_all_proxy_handler(
     }
     if kind_lc == "trade" || kind_lc == "all" {
         for p in &state.trade_peers {
+            if target_in_filter(&p.name, &req.targets) {
+                remote_targets.push((p.name.clone(), p.url.clone()));
+            }
+        }
+    }
+    if kind_lc == "hl" || kind_lc == "all" {
+        for p in &state.hl_peers {
             if target_in_filter(&p.name, &req.targets) {
                 remote_targets.push((p.name.clone(), p.url.clone()));
             }
@@ -405,10 +423,28 @@ async fn trade_mode_proxy_handler(
     .await
 }
 
+async fn hl_mode_proxy_handler(
+    State(state): State<DashboardAppState>,
+    AxumPath(peer_name): AxumPath<String>,
+    Json(body): Json<serde_json::Value>,
+) -> impl IntoResponse {
+    proxy_bot_post(
+        &state.hl_peers,
+        &peer_name,
+        &state.http_client,
+        "Hyperliquid 先物",
+        "/api/mode",
+        Duration::from_secs(30),
+        Some(&body),
+    )
+    .await
+}
+
 pub fn build_overview_snapshot(
     hub_uptime_secs: u64,
     lp_results: Vec<(String, Option<serde_json::Value>)>,
     trade_results: Vec<(String, Option<serde_json::Value>)>,
+    hl_results: Vec<(String, Option<serde_json::Value>)>,
 ) -> OverviewSnapshot {
     let split_peers = |results: Vec<(String, Option<serde_json::Value>)>| {
         let mut active = Vec::new();
@@ -424,6 +460,7 @@ pub fn build_overview_snapshot(
 
     let (lp_bots, inactive_lp_peers) = split_peers(lp_results);
     let (trade_bots, inactive_trade_peers) = split_peers(trade_results);
+    let (hl_bots, inactive_hl_peers) = split_peers(hl_results);
 
     OverviewSnapshot {
         hub_uptime_secs,
@@ -431,6 +468,8 @@ pub fn build_overview_snapshot(
         inactive_lp_peers,
         trade_bots,
         inactive_trade_peers,
+        hl_bots,
+        inactive_hl_peers,
     }
 }
 
@@ -439,10 +478,14 @@ mod tests {
     use super::*;
 
     #[test]
-    fn merges_hub_overview_snapshot_for_lp_and_trade() {
+    fn merges_hub_overview_snapshot_for_lp_trade_and_hl() {
         let lp_sample = serde_json::json!({
             "chain": "base",
             "chain_id": 8453,
+            "status": "HEALTHY"
+        });
+        let hl_sample = serde_json::json!({
+            "exchange": "hyperliquid",
             "status": "HEALTHY"
         });
 
@@ -450,6 +493,7 @@ mod tests {
             125,
             vec![("lp-base".to_string(), Some(lp_sample))],
             vec![("trade-bitbank".to_string(), None)],
+            vec![("hl-mainnet".to_string(), Some(hl_sample))],
         );
 
         assert_eq!(overview.hub_uptime_secs, 125);
@@ -461,5 +505,8 @@ mod tests {
             overview.inactive_trade_peers,
             vec!["trade-bitbank".to_string()]
         );
+        assert_eq!(overview.hl_bots.len(), 1);
+        assert_eq!(overview.hl_bots[0].name, "hl-mainnet");
+        assert!(overview.inactive_hl_peers.is_empty());
     }
 }
