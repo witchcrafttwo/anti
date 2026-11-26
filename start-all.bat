@@ -6,10 +6,9 @@ set "DOCKER_BUILDKIT=1"
 set "COMPOSE_DOCKER_CLI_BUILD=1"
 
 echo ==================================================
-echo  DeFi Bot All-in-One Launcher (All Public RPCs)
+echo  DeFi Bot All-in-One Launcher (Morpho + LP + Grid)
 echo ==================================================
 
-rem Auto-create Aave & DEX Arb env files from .example if missing (all use free public RPCs)
 if not exist ".env" (
     if exist ".env.example" (
         copy /Y ".env.example" ".env" >nul
@@ -21,7 +20,7 @@ if not exist ".env" (
     )
 )
 
-for %%F in (.env.base .env.optimism .env.polygon .env.arb.base .env.lp.base .env.trade.bitbank) do (
+for %%F in (.env.lp.base .env.trade.bitbank) do (
     if not exist "%%F" (
         if exist "%%F.example" (
             copy /Y "%%F.example" "%%F" >nul
@@ -32,7 +31,6 @@ for %%F in (.env.base .env.optimism .env.polygon .env.arb.base .env.lp.base .env
 
 set "MORPHO_CHAINS=base worldchain hyperevm arbitrum polygon katana monad optimism ethereum"
 
-rem Auto-create all 9 Morpho env files from .example if missing (all use free public RPCs)
 for %%C in (%MORPHO_CHAINS%) do (
     if not exist ".env.morpho.%%C" (
         if exist ".env.morpho.%%C.example" (
@@ -44,22 +42,6 @@ for %%C in (%MORPHO_CHAINS%) do (
 
 set "PROFILES="
 
-if exist ".env.base" (
-    set "PROFILES=!PROFILES! --profile base"
-    echo [ON] aave-liq-bot-base ^(.env.base^)
-)
-if exist ".env.optimism" (
-    set "PROFILES=!PROFILES! --profile optimism"
-    echo [ON] aave-liq-bot-optimism ^(.env.optimism^)
-)
-if exist ".env.polygon" (
-    set "PROFILES=!PROFILES! --profile polygon"
-    echo [ON] aave-liq-bot-polygon ^(.env.polygon^)
-)
-if exist ".env.arb.base" (
-    set "PROFILES=!PROFILES! --profile arb"
-    echo [ON] dex-arb-bot-base ^(.env.arb.base^)
-)
 if exist ".env.lp.base" (
     set "PROFILES=!PROFILES! --profile lp"
     echo [ON] lp-bot-base ^(.env.lp.base^)
@@ -77,8 +59,14 @@ for %%C in (%MORPHO_CHAINS%) do (
 )
 
 echo.
-echo Running: docker compose build aave-liq-bot
-docker compose build aave-liq-bot
+echo Stopping legacy Aave/DEX Arb containers if present...
+for %%C in (aave-liq-bot aave-liq-bot-base aave-liq-bot-optimism aave-liq-bot-polygon dex-arb-bot-base) do (
+    docker rm -f %%C >nul 2>&1
+)
+
+echo.
+echo Running: docker compose build dashboard-hub
+docker compose build dashboard-hub
 if errorlevel 1 (
     echo.
     echo [ERROR] Failed to build Docker image. Check Docker Desktop status.
@@ -87,8 +75,8 @@ if errorlevel 1 (
 )
 
 echo.
-echo Running: docker compose %PROFILES% up -d --no-build
-docker compose %PROFILES% up -d --no-build
+echo Running: docker compose %PROFILES% up -d --no-build --remove-orphans
+docker compose %PROFILES% up -d --no-build --remove-orphans
 if errorlevel 1 (
     echo.
     echo [ERROR] Failed to start containers. Check Docker Desktop status and .env files.

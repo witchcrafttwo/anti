@@ -2,16 +2,12 @@
 name = "aave-liq-bot"
 version = "0.1.0"
 edition = "2021"
-default-run = "aave-liq-bot"
-description = "High-speed async DeFi Aave V3 liquidation & DEX arbitrage detector (Phase 1 dry-run prototype)"
+default-run = "dashboard-hub"
+description = "DeFi Bot Suite: Dashboard Hub, Morpho Blue Flash Liquidation, Base UniV3 LP, bitbank Spot Grid"
 
 [[bin]]
-name = "aave-liq-bot"
+name = "dashboard-hub"
 path = "src/main.rs"
-
-[[bin]]
-name = "dex-arb-bot"
-path = "src/arb/main.rs"
 
 [[bin]]
 name = "morpho-liq-bot"

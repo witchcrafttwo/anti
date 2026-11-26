@@ -17,68 +17,24 @@ x-common-bot: &common-bot
       max-file: "5"
 
 services:
-  # デフォルト稼働：Arbitrum One（ダッシュボード: http://localhost:18080）
-  aave-liq-bot:
+  # 統合管理ダッシュボードハブ（RPC通信ゼロの超軽量集約サーバー / http://localhost:18080）
+  dashboard-hub:
     <<: *common-bot
     build:
       context: .
       dockerfile: Dockerfile
-    container_name: aave-liq-bot
+    entrypoint: ["dashboard-hub"]
+    container_name: defi-dashboard-hub
     ports:
       - "${DASHBOARD_PORT:-18080}:18080"
     env_file:
       - .env
     environment:
-      # 他チェーンAaveコンテナ・DEXアービトラージ・Morphoコンテナを http://localhost:18080 へ自動集約
-      DASHBOARD_PEERS: "base=http://aave-liq-bot-base:18080,optimism=http://aave-liq-bot-optimism:18080,polygon=http://aave-liq-bot-polygon:18080"
-      DASHBOARD_ARB_PEERS: "dex-arb-base=http://dex-arb-bot-base:18080"
       DASHBOARD_MORPHO_PEERS: "morpho-base=http://morpho-liq-bot-base:18080,morpho-worldchain=http://morpho-liq-bot-worldchain:18080,morpho-hyperevm=http://morpho-liq-bot-hyperevm:18080,morpho-arbitrum=http://morpho-liq-bot-arbitrum:18080,morpho-polygon=http://morpho-liq-bot-polygon:18080,morpho-katana=http://morpho-liq-bot-katana:18080,morpho-monad=http://morpho-liq-bot-monad:18080,morpho-optimism=http://morpho-liq-bot-optimism:18080,morpho-ethereum=http://morpho-liq-bot-ethereum:18080"
       DASHBOARD_LP_PEERS: "lp-base=http://lp-bot-base:18080"
       DASHBOARD_TRADE_PEERS: "trade-bitbank=http://trade-bot-bitbank:18080"
 
-  # Base 用並列コンテナ（.env.base を作成後、`docker compose --profile base up -d` 等で起動）
-  aave-liq-bot-base:
-    <<: *common-bot
-    profiles: ["base", "multi"]
-    container_name: aave-liq-bot-base
-    ports:
-      - "${BASE_DASHBOARD_PORT:-18081}:18080"
-    env_file:
-      - .env.base
-
-  # Optimism 用並列コンテナ（.env.optimism を作成後、`docker compose --profile optimism up -d` 等で起動）
-  aave-liq-bot-optimism:
-    <<: *common-bot
-    profiles: ["optimism", "multi"]
-    container_name: aave-liq-bot-optimism
-    ports:
-      - "${OPTIMISM_DASHBOARD_PORT:-18082}:18080"
-    env_file:
-      - .env.optimism
-
-  # Polygon 用並列コンテナ（.env.polygon を作成後、`docker compose --profile polygon up -d` 等で起動）
-  aave-liq-bot-polygon:
-    <<: *common-bot
-    profiles: ["polygon", "multi"]
-    container_name: aave-liq-bot-polygon
-    ports:
-      - "${POLYGON_DASHBOARD_PORT:-18083}:18080"
-    env_file:
-      - .env.polygon
-
-  # DEX アービトラージ Phase 1 ドライラン監視（Base Mainnet / http://localhost:18084）
-  # `.env.arb.base` を作成後、`docker compose --profile arb up -d --build` で起動
-  dex-arb-bot-base:
-    <<: *common-bot
-    profiles: ["arb", "all"]
-    entrypoint: ["dex-arb-bot"]
-    container_name: dex-arb-bot-base
-    ports:
-      - "${ARB_BASE_DASHBOARD_PORT:-18084}:18080"
-    env_file:
-      - .env.arb.base
-
-  # Morpho Blue 清算 Phase 1 ドライラン監視（Base / 統合画面: http://localhost:18080）
+  # Morpho Blue 清算監視＆フラッシュ執行（Base / 統合画面: http://localhost:18080）
   morpho-liq-bot-base:
     <<: *common-bot
     profiles: ["morpho", "morpho-base", "all"]
@@ -89,7 +45,7 @@ services:
     env_file:
       - .env.morpho.base
 
-  # Morpho Blue 清算 Phase 1 ドライラン監視（World Chain / 統合画面: http://localhost:18080）
+  # Morpho Blue 清算監視＆フラッシュ執行（World Chain）
   morpho-liq-bot-worldchain:
     <<: *common-bot
     profiles: ["morpho", "morpho-worldchain", "all"]
@@ -100,7 +56,7 @@ services:
     env_file:
       - .env.morpho.worldchain
 
-  # Morpho Blue 清算 Phase 1 ドライラン監視（HyperEVM / 統合画面: http://localhost:18080）
+  # Morpho Blue 清算監視＆フラッシュ執行（HyperEVM）
   morpho-liq-bot-hyperevm:
     <<: *common-bot
     profiles: ["morpho", "morpho-hyperevm", "all"]
@@ -111,7 +67,7 @@ services:
     env_file:
       - .env.morpho.hyperevm
 
-  # Morpho Blue 清算（Arbitrum One）
+  # Morpho Blue 清算監視＆フラッシュ執行（Arbitrum One）
   morpho-liq-bot-arbitrum:
     <<: *common-bot
     profiles: ["morpho", "morpho-arbitrum", "all"]
@@ -122,7 +78,7 @@ services:
     env_file:
       - .env.morpho.arbitrum
 
-  # Morpho Blue 清算（Polygon）
+  # Morpho Blue 清算監視＆フラッシュ執行（Polygon）
   morpho-liq-bot-polygon:
     <<: *common-bot
     profiles: ["morpho", "morpho-polygon", "all"]
@@ -133,7 +89,7 @@ services:
     env_file:
       - .env.morpho.polygon
 
-  # Morpho Blue 清算（Katana）
+  # Morpho Blue 清算監視＆フラッシュ執行（Katana）
   morpho-liq-bot-katana:
     <<: *common-bot
     profiles: ["morpho", "morpho-katana", "all"]
@@ -144,7 +100,7 @@ services:
     env_file:
       - .env.morpho.katana
 
-  # Morpho Blue 清算（Monad）
+  # Morpho Blue 清算監視＆フラッシュ執行（Monad）
   morpho-liq-bot-monad:
     <<: *common-bot
     profiles: ["morpho", "morpho-monad", "all"]
@@ -155,7 +111,7 @@ services:
     env_file:
       - .env.morpho.monad
 
-  # Morpho Blue 清算（Optimism）
+  # Morpho Blue 清算監視＆フラッシュ執行（Optimism）
   morpho-liq-bot-optimism:
     <<: *common-bot
     profiles: ["morpho", "morpho-optimism", "all"]
@@ -166,7 +122,7 @@ services:
     env_file:
       - .env.morpho.optimism
 
-  # Morpho Blue 清算（Ethereum Mainnet）
+  # Morpho Blue 清算監視＆フラッシュ執行（Ethereum Mainnet）
   morpho-liq-bot-ethereum:
     <<: *common-bot
     profiles: ["morpho", "morpho-ethereum", "all"]
@@ -177,7 +133,7 @@ services:
     env_file:
       - .env.morpho.ethereum
 
-  # Uniswap v3 集中流動性 LP 自動レンジ管理 Phase 1（Base Mainnet / 統合画面: http://localhost:18080）
+  # Uniswap v3 集中流動性 LP 自動管理（Base Mainnet / 統合画面: http://localhost:18080）
   lp-bot-base:
     <<: *common-bot
     profiles: ["lp", "all"]
@@ -188,7 +144,7 @@ services:
     env_file:
       - .env.lp.base
 
-  # bitbank 現物グリッド (#4) & トレンド/テクニカル (#5) 自動売買 Phase 1（統合画面: http://localhost:18080）
+  # bitbank 現物グリッド (#4) & トレンド/テクニカル (#5) 自動売買（統合画面: http://localhost:18080）
   trade-bot-bitbank:
     <<: *common-bot
     profiles: ["trade", "all"]

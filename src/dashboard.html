@@ -3,7 +3,7 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>DeFi Bot 統合管理ダッシュボード (Phase 1 Dry-Run)</title>
+    <title>DeFi Bot 統合管理ダッシュボード</title>
   <style>
     :root {
       --bg: #0b101b;
@@ -527,7 +527,7 @@
         <div class="card">
           <div class="card-label">稼働中 Bot 総数</div>
           <div class="card-value" id="homeActiveBots">-</div>
-          <div class="card-sub" id="homeActiveBotsSub">Morpho / Aave / DEX Arb</div>
+          <div class="card-sub" id="homeActiveBotsSub">Morpho / LP / 現物</div>
         </div>
         <div class="card">
           <div class="card-label">Morpho Blue 監視 / Hot</div>
@@ -535,14 +535,14 @@
           <div class="card-sub" id="homeMorphoSub">24h実清算 / 2blk残存</div>
         </div>
         <div class="card">
-          <div class="card-label">Aave 監視中借り手 / Hot</div>
-          <div class="card-value" id="homeAaveTracked">-</div>
-          <div class="card-sub" id="homeAaveLowestHf">最小観測 HF: -</div>
+          <div class="card-label">LP 自動管理 最良 APR / 損益</div>
+          <div class="card-value text-cyan" id="homeLpBestValue">-</div>
+          <div class="card-sub" id="homeLpBestSub">Base Uniswap v3</div>
         </div>
         <div class="card">
-          <div class="card-label">全Bot 累計予想純利益（試算）</div>
-          <div class="card-value text-green" id="homeTotalProfit">$0.00</div>
-          <div class="card-sub" id="homeProfitSub">Morpho + Aave + DEX Arb 合算</div>
+          <div class="card-label">現物売買 最良損益 (Live / 30日BT)</div>
+          <div class="card-value text-green" id="homeTradeBestValue">-</div>
+          <div class="card-sub" id="homeTradeBestSub">bitbank 現物グリッド / トレンド</div>
         </div>
       </div>
 
@@ -553,7 +553,7 @@
             <div class="text-muted" style="font-size:0.78rem; margin-top:2px;">監視 OFF にした Bot は RPC / WebSocket / GraphQL 通信を完全停止します（管理画面からいつでも即再開）</div>
           </div>
           <div class="exec-toolbar">
-            <button class="btn-power-off" onclick="pauseNonLiveMonitoringBots()">帯域節約: 監視専用Botを一括 監視OFF（LIVE本番のみ維持）</button>
+            <button class="btn-power-off" onclick="pauseNonLiveMonitoringBots()">帯域節約: 非LIVE Morpho Bot を一括 監視OFF（本番のみ維持）</button>
             <button class="btn-power-on" onclick="setAllBotsPower(true)">全 Bot 一括 監視ON</button>
           </div>
         </div>
@@ -576,35 +576,11 @@
 
       <div class="section">
         <div class="section-header">
-          <h2 class="section-title">Aave V3 清算監視 Bot（クリックで詳細へ）</h2>
-          <div class="exec-toolbar">
-            <button class="btn-power-off" onclick="setGroupPower('aave', false)">Aave 全監視OFF</button>
-            <button class="btn-power-on" onclick="setGroupPower('aave', true)">Aave 全監視ON</button>
-            <button class="btn-ghost" onclick="openAave('ALL')">Aave 全チェーン統合画面を開く →</button>
-          </div>
-        </div>
-        <div id="homeAaveCards" class="chain-cards" style="margin-bottom: 0;"></div>
-      </div>
-
-      <div class="section">
-        <div class="section-header">
-          <h2 class="section-title">DEX アービトラージ監視 Bot（クリックで詳細へ）</h2>
-          <div class="exec-toolbar">
-            <button class="btn-power-off" onclick="setGroupPower('arb', false)">Arb 監視OFF</button>
-            <button class="btn-power-on" onclick="setGroupPower('arb', true)">Arb 監視ON</button>
-            <button class="btn-ghost" onclick="openArb(null)">DEX アービトラージ詳細画面を開く →</button>
-          </div>
-        </div>
-        <div id="homeArbCards" class="chain-cards" style="margin-bottom: 0;"></div>
-      </div>
-
-      <div class="section">
-        <div class="section-header">
-          <h2 class="section-title">LP 自動管理 Bot（Base Uniswap v3 集中流動性・追証ゼロ / クリックで比較画面へ）</h2>
+          <h2 class="section-title">LP 自動管理 Bot（Base Uniswap v3 集中流動性・追証ゼロ / クリックで比較・本番切替へ）</h2>
           <div class="exec-toolbar">
             <button class="btn-power-off" onclick="setGroupPower('lp', false)">LP 監視OFF</button>
             <button class="btn-power-on" onclick="setGroupPower('lp', true)">LP 監視ON</button>
-            <button class="btn-ghost" onclick="openLp(null)">LP レンジ比較画面を開く →</button>
+            <button class="btn-ghost" onclick="openLp(null)">LP レンジ比較・本番画面を開く →</button>
           </div>
         </div>
         <div id="homeLpCards" class="chain-cards" style="margin-bottom: 0;"></div>
@@ -612,7 +588,7 @@
 
       <div class="section">
         <div class="section-header">
-          <h2 class="section-title">現物グリッド (#4) / トレンド売買 (#5) Bot（bitbank 公開API・追証ゼロ / クリックで比較画面へ）</h2>
+          <h2 class="section-title">現物グリッド (#4) / トレンド売買 (#5) Bot（bitbank・追証ゼロ / クリックで比較・本番切替へ）</h2>
           <div class="exec-toolbar">
             <button class="btn-power-off" onclick="setGroupPower('trade', false)">現物Bot 監視OFF</button>
             <button class="btn-power-on" onclick="setGroupPower('trade', true)">現物Bot 監視ON</button>
@@ -821,276 +797,7 @@ docker compose --profile morpho up -d --build</div>
     </div>
 
     <!-- ========================================================= -->
-    <!-- VIEW 2: Aave V3 清算監視 (AAVE)                           -->
-    <!-- ========================================================= -->
-    <div id="viewAave" class="hidden">
-      <div id="aaveTabBar" class="tab-bar"></div>
-
-      <!-- ALLモード用: 各チェーン稼働カード一覧 -->
-      <div id="allChainsSection" class="chain-cards hidden"></div>
-
-      <!-- 単一チェーンモード用: ステータス概要 -->
-      <div id="singleStatusCards" class="grid-4">
-        <div class="card">
-          <div class="card-label">稼働状態 / ブロック遅延</div>
-          <div class="card-value" id="cardStatus">-</div>
-          <div class="card-sub" id="cardBlockAge">最終ブロック: -</div>
-        </div>
-        <div class="card">
-          <div class="card-label">現在ブロック</div>
-          <div class="card-value mono" id="cardBlockNumber">-</div>
-          <div class="card-sub" id="cardBlockLink">Explorer: -</div>
-        </div>
-        <div class="card">
-          <div class="card-label">ガス代 (Base Fee)</div>
-          <div class="card-value" id="cardGasGwei">-</div>
-          <div class="card-sub">ネットワーク基本手数料</div>
-        </div>
-        <div class="card">
-          <div class="card-label" id="cardNativePriceLabel">ETH 価格 (Aave Oracle)</div>
-          <div class="card-value" id="cardEthPrice">-</div>
-          <div class="card-sub">ガスコスト USD 換算基準</div>
-        </div>
-      </div>
-
-      <!-- 監視サマリー -->
-      <div class="section">
-        <div class="section-header">
-          <h2 class="section-title" id="summaryTitle">監視サマリー</h2>
-          <div class="text-muted">
-            <span id="crawlerStatusText" style="margin-right:16px;">過去探索: -</span>
-            最小観測 HF: <strong id="lowestHfText" class="text-orange">-</strong>
-          </div>
-        </div>
-        <div class="tier-grid">
-          <div class="tier-box">
-            <div class="tier-name">監視中総数 (tracked)</div>
-            <div class="tier-count" id="tierTotal">0</div>
-          </div>
-          <div class="tier-box">
-            <div class="tier-name" style="color:#fca5a5;">Hot (HF &lt; 1.05)</div>
-            <div class="tier-count text-red" id="tierHot">0</div>
-          </div>
-          <div class="tier-box">
-            <div class="tier-name" style="color:#fdba74;">Warm (1.05 ～ 1.25)</div>
-            <div class="tier-count text-orange" id="tierWarm">0</div>
-          </div>
-          <div class="tier-box">
-            <div class="tier-name" style="color:#6ee7b7;">Cold (HF ≥ 1.25)</div>
-            <div class="tier-count text-green" id="tierCold">0</div>
-          </div>
-          <div class="tier-box">
-            <div class="tier-name">Unknown (未スキャン)</div>
-            <div class="tier-count text-muted" id="tierUnknown">0</div>
-          </div>
-        </div>
-      </div>
-
-      <!-- 危険ポジション一覧 -->
-      <div class="section">
-        <div class="section-header">
-          <h2 class="section-title" id="riskyTitle">危険ポジション一覧（Health Factor が低い上位20件）</h2>
-          <span class="text-muted">HF &lt; 1.00 で清算対象</span>
-        </div>
-        <div class="table-wrap">
-          <table>
-            <thead>
-              <tr>
-                <th>#</th>
-                <th class="col-chain hidden">チェーン</th>
-                <th>借り手アドレス</th>
-                <th>ティア</th>
-                <th>Health Factor</th>
-                <th>担保額 (目安)</th>
-                <th>借入額 (目安)</th>
-                <th>最終チェック</th>
-              </tr>
-            </thead>
-            <tbody id="riskyTbody">
-              <tr><td colspan="8" class="empty-msg">データを読み込み中...</td></tr>
-            </tbody>
-          </table>
-        </div>
-      </div>
-
-      <!-- ドライラン履歴 & 累計予想利益 -->
-      <div class="section">
-        <div class="section-header">
-          <h2 class="section-title" id="historyTitle">ドライラン履歴 &amp; 予想利益（ガス代差し引き後）</h2>
-          <span class="text-muted">※ 実取引は行わないシミュレーション結果</span>
-        </div>
-
-        <div class="grid-4" style="margin-bottom: 14px;">
-          <div class="tier-box">
-            <div class="tier-name">累計予想純利益（黒字合計）</div>
-            <div class="tier-count text-green" id="cumNetProfit">$0.00</div>
-          </div>
-          <div class="tier-box">
-            <div class="tier-name">黒字チャンス検知数 (PROFITABLE)</div>
-            <div class="tier-count text-green" id="profitableCount">0</div>
-          </div>
-          <div class="tier-box">
-            <div class="tier-name">清算可能検知数 (HF &lt; 1.0 / eth_call通過)</div>
-            <div class="tier-count" id="liquidatableCount">0</div>
-          </div>
-          <div class="tier-box">
-            <div class="tier-name">ドライラン実行総数</div>
-            <div class="tier-count text-muted" id="totalSimulations">0</div>
-          </div>
-        </div>
-
-        <div class="table-wrap">
-          <table>
-            <thead>
-              <tr>
-                <th>検知時刻</th>
-                <th class="col-chain hidden">チェーン</th>
-                <th>Block</th>
-                <th>借り手</th>
-                <th>HF</th>
-                <th>ペア (返済→担保)</th>
-                <th>清算額</th>
-                <th>粗利</th>
-                <th>ガス代</th>
-                <th>予想純利益</th>
-                <th>判定 / eth_call 検証</th>
-              </tr>
-            </thead>
-            <tbody id="historyTbody">
-              <tr><td colspan="11" class="empty-msg">まだドライラン履歴はありません。</td></tr>
-            </tbody>
-          </table>
-        </div>
-      </div>
-    </div>
-
-    <!-- ========================================================= -->
-    <!-- VIEW 3: DEX アービトラージ監視 (ARB)                      -->
-    <!-- ========================================================= -->
-    <div id="viewArb" class="hidden">
-      <div id="arbTabBar" class="tab-bar"></div>
-
-      <div id="arbEmptyState" class="section hidden">
-        <h2 class="section-title" style="margin-bottom:8px;">DEX アービトラージ監視 Bot がまだ起動していません</h2>
-        <p class="text-muted" style="margin:0 0 8px;">
-          `.env.arb.base` を作成して以下のコマンドで起動すると、この統合管理画面に自動で接続・表示されます。
-        </p>
-        <div class="code-box">Copy-Item .env.arb.base.example .env.arb.base
-# .env.arb.base に Base 用 RPC_WSS_URL / RPC_HTTP_URL を入力して保存後:
-docker compose --profile base --profile arb up -d --build</div>
-      </div>
-
-      <div id="arbContent" class="hidden">
-        <div class="grid-4">
-          <div class="card">
-            <div class="card-label">最新ブロック / 遅延</div>
-            <div class="card-value mono" id="arbBlockValue">-</div>
-            <div class="card-sub" id="arbBlockSub">-</div>
-          </div>
-          <div class="card">
-            <div class="card-label">ETH 価格 / ガス単価</div>
-            <div class="card-value" id="arbEthValue">-</div>
-            <div class="card-sub" id="arbGasSub">BaseFee: - gwei</div>
-          </div>
-          <div class="card">
-            <div class="card-label">監視ペア / プール数</div>
-            <div class="card-value" id="arbPoolValue">-</div>
-            <div class="card-sub">Uniswap V3 / Aerodrome / Pancake / Sushi</div>
-          </div>
-          <div class="card">
-            <div class="card-label">現在発生中の黒字チャンス</div>
-            <div class="card-value" id="arbLiveOppValue">0</div>
-            <div class="card-sub" id="arbThresholdSub">リアルタイム検知数</div>
-          </div>
-        </div>
-
-        <div class="section">
-          <div class="section-header">
-            <h2 class="section-title">実運用可否の判断指標（累計ドライラン統計）</h2>
-            <span class="text-muted">※ 「2ブロック以上残存」が多いほど、外部RPC経由でも実戦で獲れる確率が高い目安になります</span>
-          </div>
-          <div class="grid-4" style="margin-bottom: 0;">
-            <div class="tier-box">
-              <div class="tier-name">黒字チャンス検知総数</div>
-              <div class="tier-count" id="arbStatTotal">0</div>
-              <div class="card-sub">終了済みチャンス累計</div>
-            </div>
-            <div class="tier-box">
-              <div class="tier-name" style="color:#6ee7b7;">2ブロック以上残存回数</div>
-              <div class="tier-count text-green" id="arbStatMulti">0</div>
-              <div class="card-sub" id="arbStatMultiRate">残存率: -</div>
-            </div>
-            <div class="tier-box">
-              <div class="tier-name">平均 / 最大 残存時間</div>
-              <div class="tier-count" id="arbStatDuration">-</div>
-              <div class="card-sub" id="arbStatMaxDuration">最大: -</div>
-            </div>
-            <div class="tier-box">
-              <div class="tier-name">累計予想純利益（ピーク合算）</div>
-              <div class="tier-count text-green" id="arbStatProfit">$0.00</div>
-              <div class="card-sub">※ シミュレーション上の参考合計</div>
-            </div>
-          </div>
-        </div>
-
-        <div class="section">
-          <div class="section-header">
-            <h2 class="section-title">リアルタイム ペア別DEX価格差（手数料控除後の降順）</h2>
-            <span class="text-muted">生スプレッドから両DEXのスワップ手数料を差し引いた正味スプレッド</span>
-          </div>
-          <div class="table-wrap">
-            <table>
-              <thead>
-                <tr>
-                  <th>ペア</th>
-                  <th class="num">プール数</th>
-                  <th>買いDEX（最安）</th>
-                  <th>売りDEX（最高）</th>
-                  <th class="num">生スプレッド</th>
-                  <th class="num">手数料後</th>
-                  <th class="num">最小流動性目安</th>
-                  <th>状態</th>
-                </tr>
-              </thead>
-              <tbody id="arbSpreadsTbody">
-                <tr><td colspan="8" class="empty-msg">初回スキャン結果を待機中...</td></tr>
-              </tbody>
-            </table>
-          </div>
-        </div>
-
-        <div class="section">
-          <div class="section-header">
-            <h2 class="section-title">黒字チャンス検知履歴 &amp; 残存時間ログ（直近100件）</h2>
-            <span class="text-muted">実オンチェーンQuoter試算でガス代・フラッシュローン手数料控除後に黒字だった機会</span>
-          </div>
-          <div class="table-wrap">
-            <table>
-              <thead>
-                <tr>
-                  <th>状態</th>
-                  <th>検知時刻</th>
-                  <th class="num">残存</th>
-                  <th>ペア</th>
-                  <th>ルート（買い → 売り）</th>
-                  <th class="num">最適投入額</th>
-                  <th class="num">粗利</th>
-                  <th class="num">FL+ガス代</th>
-                  <th class="num">最大純利益</th>
-                  <th>試算方式</th>
-                </tr>
-              </thead>
-              <tbody id="arbHistoryTbody">
-                <tr><td colspan="10" class="empty-msg">まだ黒字チャンスは検知されていません（監視継続中）</td></tr>
-              </tbody>
-            </table>
-          </div>
-        </div>
-      </div>
-    </div>
-
-    <!-- ========================================================= -->
-    <!-- VIEW 5: LP 自動管理 (Uniswap v3 Base)                     -->
+    <!-- VIEW 3: LP 自動管理 (Uniswap v3 Base)                     -->
     <!-- ========================================================= -->
     <div id="viewLp" class="hidden">
       <div id="lpTabBar" class="tab-bar"></div>
@@ -1383,10 +1090,8 @@ docker compose --profile trade up -d --build</div>
   <script>
     let countdown = 5;
     let loading = false;
-    let activePortal = "HOME"; // "HOME" | "MORPHO" | "LP" | "TRADE" | "AAVE" | "ARB"
+    let activePortal = "HOME"; // "HOME" | "MORPHO" | "LP" | "TRADE"
     let selectedMorphoTab = null; // morpho bot name
-    let selectedAaveTab = null; // "ALL" or chain name
-    let selectedArbTab = null;  // arb bot name
     let selectedLpTab = null;   // lp bot name
     let selectedTradeTab = null; // trade bot name
     let latestOverview = null;
@@ -1519,18 +1224,6 @@ docker compose --profile trade up -d --build</div>
       if (latestOverview) renderAll(latestOverview);
     }
 
-    function openAave(tab) {
-      activePortal = "AAVE";
-      if (tab) selectedAaveTab = tab;
-      if (latestOverview) renderAll(latestOverview);
-    }
-
-    function openArb(botName) {
-      activePortal = "ARB";
-      if (botName) selectedArbTab = botName;
-      if (latestOverview) renderAll(latestOverview);
-    }
-
     function openLp(botName) {
       activePortal = "LP";
       if (botName) selectedLpTab = botName;
@@ -1576,16 +1269,12 @@ docker compose --profile trade up -d --build</div>
     }
 
     function renderPortalNav(overview) {
-      const chains = overview.chains || [];
-      const arbBots = overview.arb_bots || [];
       const morphoBots = overview.morpho_bots || [];
       const lpBots = overview.lp_bots || [];
       const tradeBots = overview.trade_bots || [];
-      const agg = overview.aggregate || {};
-      const arbLiveCount = arbBots.reduce((acc, b) => acc + ((b.active_opportunities || []).length), 0);
       const morphoHot = morphoBots.reduce((acc, b) => acc + Number(b.hot_count || 0), 0);
       const morphoLive = morphoBots.reduce((acc, b) => acc + ((b.active_opportunities || []).length), 0);
-      const totalBots = chains.length + arbBots.length + morphoBots.length + lpBots.length + tradeBots.length;
+      const totalBots = morphoBots.length + lpBots.length + tradeBots.length;
 
       const lpStrats = lpBots.flatMap(b => Array.isArray(b.strategies) ? b.strategies : []);
       const lpBestApr = lpStrats.reduce((m, s) => Math.max(m, Number(s.realized_fee_apr_pct || 0)), 0);
@@ -1610,26 +1299,15 @@ docker compose --profile trade up -d --build</div>
           <span>現物グリッド / トレンド</span>
           <span class="tab-count">${tradeBots.length > 0 ? `${tradeStrats.length}戦略 / 約定 ${tradeFills}回` : "未起動"}</span>
         </button>
-        <button class="portal-btn ${activePortal === "AAVE" ? "active" : ""}" onclick="selectPortal('AAVE')">
-          <span>Aave V3 清算監視</span>
-          <span class="tab-count">${chains.length} chains / Hot ${agg.hot ?? 0}</span>
-        </button>
-        <button class="portal-btn ${activePortal === "ARB" ? "active" : ""}" onclick="selectPortal('ARB')">
-          <span>DEX アービトラージ</span>
-          <span class="tab-count">${arbBots.length > 0 ? `${arbBots.length} bot / LIVE ${arbLiveCount}` : "未起動"}</span>
-        </button>
       `;
     }
 
     function renderHomeView(overview) {
-      const chains = overview.chains || [];
-      const arbBots = overview.arb_bots || [];
       const morphoBots = overview.morpho_bots || [];
       const lpBots = overview.lp_bots || [];
       const tradeBots = overview.trade_bots || [];
-      const agg = overview.aggregate || {};
 
-      const allBots = [...chains, ...morphoBots, ...arbBots, ...lpBots, ...tradeBots];
+      const allBots = [...morphoBots, ...lpBots, ...tradeBots];
       const pausedCount = allBots.filter(b => b.status === "PAUSED").length;
       const totalBots = allBots.length;
       const activeCount = totalBots - pausedCount;
@@ -1645,30 +1323,26 @@ docker compose --profile trade up -d --build</div>
               : "INITIALIZING";
 
       const activeMorpho = morphoBots.filter(b => b.status !== "PAUSED").length;
-      const activeAave = chains.filter(c => c.status !== "PAUSED").length;
-      const activeArb = arbBots.filter(b => b.status !== "PAUSED").length;
       const activeLp = lpBots.filter(b => b.status !== "PAUSED").length;
+      const activeTrade = tradeBots.filter(b => b.status !== "PAUSED").length;
 
       document.getElementById("contextBadge").textContent = `ALL-IN-ONE (${activeCount}/${totalBots} 稼働)`;
-      document.getElementById("uptimeText").textContent = fmtDuration(chains[0]?.uptime_secs);
+      document.getElementById("uptimeText").textContent = fmtDuration(overview.hub_uptime_secs ?? 0);
       setHealthHeader(
         overallStatus,
-        `Morpho ${activeMorpho}/${morphoBots.length} + LP ${activeLp}/${lpBots.length} + Aave ${activeAave}/${chains.length} + Arb ${activeArb}/${arbBots.length}（監視OFF: ${pausedCount}体）`
+        `Morpho ${activeMorpho}/${morphoBots.length} + LP ${activeLp}/${lpBots.length} + 現物 ${activeTrade}/${tradeBots.length}（監視OFF: ${pausedCount}体）`
       );
       document.getElementById("bannerRightText").textContent =
-        "各カードの「監視 OFF / ON」で RPC・WSS 通信を即時停止・再開できます";
+        "各カードの「監視 OFF / ON」および本番ボタンから運用を即時操作できます";
 
       const morphoPos = morphoBots.reduce((s, b) => s + Number(b.tracked_positions || 0), 0);
       const morphoHot = morphoBots.reduce((s, b) => s + Number(b.hot_count || 0), 0);
       const morpho24h = morphoBots.reduce((s, b) => s + Number(b.chain_24h_liquidations || 0), 0);
       const morphoMulti = morphoBots.reduce((s, b) => s + Number(b.stats?.multi_block_opportunities || 0), 0);
-      const morphoProfit = morphoBots.reduce((s, b) => s + Number(b.stats?.cumulative_peak_profit_usd || 0), 0);
-      const arbProfit = arbBots.reduce((s, b) => s + Number(b.stats?.cumulative_peak_profit_usd || 0), 0);
-      const aaveProfit = Number(agg.cumulative_net_profit_usd || 0);
 
       document.getElementById("homeActiveBots").textContent = `稼働 ${activeCount} / ${totalBots} 体`;
       document.getElementById("homeActiveBotsSub").textContent =
-        `Morpho ${activeMorpho}/${morphoBots.length} | LP ${activeLp}/${lpBots.length} | Aave ${activeAave}/${chains.length} | Arb ${activeArb}/${arbBots.length}`;
+        `Morpho ${activeMorpho}/${morphoBots.length} | LP ${activeLp}/${lpBots.length} | 現物 ${activeTrade}/${tradeBots.length}`;
 
       document.getElementById("homeMorphoTracked").innerHTML = morphoBots.length > 0
         ? `${morphoPos.toLocaleString("en-US")} <span class="text-orange" style="font-size:0.95rem;">(Hot: ${morphoHot})</span>`
@@ -1677,14 +1351,29 @@ docker compose --profile trade up -d --build</div>
         ? `24h実清算: ${morpho24h.toLocaleString("en-US")}件 / 2blk残存: ${morphoMulti}回`
         : "docker compose --profile morpho で起動";
 
-      document.getElementById("homeAaveTracked").innerHTML =
-        `${(agg.total_tracked ?? 0).toLocaleString("en-US")} <span class="text-red" style="font-size:0.95rem;">(Hot: ${agg.hot ?? 0})</span>`;
-      document.getElementById("homeAaveLowestHf").textContent =
-        `最小観測 HF: ${agg.lowest_hf != null ? Number(agg.lowest_hf).toFixed(4) : "N/A"}`;
+      const lpStrats = lpBots.flatMap(b => Array.isArray(b.strategies) ? b.strategies : []);
+      const lpBestPnl = lpStrats.slice().sort((a, b) => Number(b.net_pnl_usd || 0) - Number(a.net_pnl_usd || 0))[0] || null;
+      const lpBestApr = lpStrats.slice().sort((a, b) => Number(b.realized_fee_apr_pct || 0) - Number(a.realized_fee_apr_pct || 0))[0] || null;
+      const lpRate = Number(lpBots[0]?.usd_jpy_rate || 155);
+      document.getElementById("homeLpBestValue").textContent = lpBestApr
+        ? `APR ${Number(lpBestApr.realized_fee_apr_pct || 0).toFixed(1)}%`
+        : (lpBots.length > 0 ? "計測中" : "未起動");
+      document.getElementById("homeLpBestSub").textContent = lpBestPnl
+        ? `最良損益 ${fmtJpy(lpBestPnl.net_pnl_usd, lpRate, true)} (${lpBestPnl.pool_label} ${lpBestPnl.strategy_name})`
+        : "Base Uniswap v3 (9戦略)";
 
-      document.getElementById("homeTotalProfit").textContent = fmtUsd(morphoProfit + aaveProfit + arbProfit, 2);
-      document.getElementById("homeProfitSub").textContent =
-        `Morpho: ${fmtUsd(morphoProfit, 2)} / Aave: ${fmtUsd(aaveProfit, 2)} / Arb: ${fmtUsd(arbProfit, 2)}`;
+      const tradeStrats = tradeBots.flatMap(b => Array.isArray(b.strategies) ? b.strategies : []);
+      const tradeBestLive = tradeStrats.slice().sort((a, b) => Number(b.net_pnl_jpy || 0) - Number(a.net_pnl_jpy || 0))[0] || null;
+      const tradeBestBt = tradeStrats.slice().sort((a, b) => Number(b.bt_30d_pnl_jpy ?? -1e9) - Number(a.bt_30d_pnl_jpy ?? -1e9))[0] || null;
+      const tradeLiveVal = tradeBestLive ? Number(tradeBestLive.net_pnl_jpy || 0) : 0;
+      const tradeValEl = document.getElementById("homeTradeBestValue");
+      tradeValEl.textContent = tradeBestLive
+        ? fmtYen(tradeLiveVal, true)
+        : (tradeBots.length > 0 ? "計測中" : "未起動");
+      tradeValEl.className = "card-value " + (tradeLiveVal >= 0 ? "text-green" : "text-red");
+      document.getElementById("homeTradeBestSub").textContent = tradeBestBt && tradeBestBt.bt_30d_pnl_jpy != null
+        ? `30日BT最良: ${fmtYen(tradeBestBt.bt_30d_pnl_jpy, true)} (${tradeBestBt.pair_label} ${tradeBestBt.name})`
+        : "bitbank 現物グリッド / トレンド";
 
       // Home Morpho Cards
       const homeMorphoEl = document.getElementById("homeMorphoCards");
@@ -1746,79 +1435,6 @@ docker compose --profile trade up -d --build</div>
                 <div><span class="text-muted">ガス残高:</span> <strong class="mono">${gasStr}</strong></div>
                 <div><span class="text-muted">2blk残存:</span> <strong class="text-green">${st.multi_block_opportunities || 0} / ${st.total_opportunities || 0}</strong> ${liveCount > 0 ? `<span class="badge badge-live">LIVE ${liveCount}</span>` : ""}</div>
                 <div><span class="text-muted">予想/実利益:</span> <strong class="text-green">${fmtUsd(st.cumulative_peak_profit_usd || 0)}</strong> / <strong class="text-cyan">${fmtUsd(ex.realized_profit_usd || 0)}</strong></div>
-              </div>
-            </div>
-          `;
-        }).join("");
-      }
-
-      // Home Aave Cards
-      document.getElementById("homeAaveCards").innerHTML = chains.map(c => {
-        const sym = c.native_token_symbol || "ETH";
-        const isPaused = c.status === "PAUSED";
-        const hfStr = c.summary?.lowest_hf != null ? Number(c.summary.lowest_hf).toFixed(4) : "N/A";
-        const crawlStr = !c.crawler_enabled
-          ? "無効"
-          : c.oldest_crawled_block > 0
-            ? `${Number(c.crawler_progress_pct || 0).toFixed(1)}%`
-            : "準備中";
-        const powerBtn = isPaused
-          ? `<button class="btn-power-on btn-sm" onclick="event.stopPropagation(); setBotPower('aave', '${escapeHtml(c.chain)}', true)">監視 ON</button>`
-          : `<button class="btn-power-off btn-sm" onclick="event.stopPropagation(); setBotPower('aave', '${escapeHtml(c.chain)}', false)">監視 OFF</button>`;
-        return `
-          <div class="chain-card ${isPaused ? "is-paused" : ""}" onclick="openAave('${escapeHtml(c.chain)}')">
-            <div class="chain-card-top">
-              <strong>AAVE: ${escapeHtml(c.chain.toUpperCase())} <span class="text-muted" style="font-size:0.78rem;">(${c.chain_id})</span></strong>
-              <div class="exec-toolbar"><span class="badge ${statusClass(c.status)}"><span class="dot"></span>${escapeHtml(c.status)}</span>${powerBtn}</div>
-            </div>
-            <div class="chain-card-metrics">
-              <div><span class="text-muted">Block:</span> <span class="mono">${c.latest_block_number > 0 ? c.latest_block_number.toLocaleString("en-US") : "-"}</span> <span class="text-muted">(${isPaused ? "通信停止中" : `${c.last_block_age_secs}s前`})</span></div>
-              <div><span class="text-muted">Tracked:</span> <strong>${(c.summary?.total_tracked ?? 0).toLocaleString("en-US")}</strong> <span class="text-red">(Hot: ${c.summary?.hot ?? 0})</span></div>
-              <div><span class="text-muted">最小HF:</span> <strong class="text-orange">${hfStr}</strong></div>
-              <div><span class="text-muted">${escapeHtml(sym)}:</span> ${c.eth_price_usd > 0 ? fmtUsd(c.eth_price_usd) : "-"}</div>
-              <div><span class="text-muted">過去探索:</span> ${crawlStr}</div>
-              <div><span class="text-muted">予想利益:</span> <span class="text-green">${fmtUsd(c.dry_run_stats?.cumulative_net_profit_usd || 0)}</span></div>
-            </div>
-          </div>
-        `;
-      }).join("");
-
-      // Home DEX Arb Cards
-      const homeArbEl = document.getElementById("homeArbCards");
-      if (arbBots.length === 0) {
-        homeArbEl.innerHTML = `
-          <div class="chain-card arb-accent" onclick="openArb(null)">
-            <div class="chain-card-top">
-              <strong>DEX ARB: BASE (未起動)</strong>
-              <span class="badge badge-init">OFFLINE</span>
-            </div>
-            <div class="text-muted" style="font-size:0.82rem;">
-              .env.arb.base を作成し <span class="mono">docker compose --profile base --profile arb up -d --build</span> で起動すると自動でここに表示されます（クリックで手順確認）。
-            </div>
-          </div>
-        `;
-      } else {
-        homeArbEl.innerHTML = arbBots.map(b => {
-          const bestSpread = (b.pair_spreads && b.pair_spreads.length > 0) ? b.pair_spreads[0] : null;
-          const liveCount = (b.active_opportunities || []).length;
-          const st = b.stats || {};
-          const isPaused = b.status === "PAUSED";
-          const powerBtn = isPaused
-            ? `<button class="btn-power-on btn-sm" onclick="event.stopPropagation(); setBotPower('arb', '${escapeHtml(b.name)}', true)">監視 ON</button>`
-            : `<button class="btn-power-off btn-sm" onclick="event.stopPropagation(); setBotPower('arb', '${escapeHtml(b.name)}', false)">監視 OFF</button>`;
-          return `
-            <div class="chain-card arb-accent ${isPaused ? "is-paused" : ""}" onclick="openArb('${escapeHtml(b.name)}')">
-              <div class="chain-card-top">
-                <strong>DEX ARB: ${escapeHtml(String(b.chain || b.name).toUpperCase())} <span class="text-muted" style="font-size:0.78rem;">(${b.chain_id || "-"})</span></strong>
-                <div class="exec-toolbar"><span class="badge ${statusClass(b.status)}"><span class="dot"></span>${escapeHtml(b.status || "INIT")}</span>${powerBtn}</div>
-              </div>
-              <div class="chain-card-metrics">
-                <div><span class="text-muted">Block:</span> <span class="mono">${b.latest_block_number > 0 ? Number(b.latest_block_number).toLocaleString("en-US") : "-"}</span> <span class="text-muted">(${isPaused ? "通信停止中" : `${b.last_block_age_secs ?? 0}s前`})</span></div>
-                <div><span class="text-muted">監視:</span> <strong>${b.monitored_pairs || 0}ペア / ${b.monitored_pools || 0}プール</strong></div>
-                <div><span class="text-muted">最大正味差:</span> <strong class="text-cyan">${bestSpread ? `${escapeHtml(bestSpread.pair_symbol)} (${bestSpread.net_spread_bps >= 0 ? "+" : ""}${Number(bestSpread.net_spread_bps).toFixed(1)}bps)` : "-"}</strong></div>
-                <div><span class="text-muted">LIVE黒字:</span> <strong class="${liveCount > 0 ? "text-green" : ""}">${liveCount}件</strong></div>
-                <div><span class="text-muted">2blk以上残存:</span> <strong class="text-green">${st.multi_block_opportunities || 0} / ${st.total_opportunities || 0}</strong></div>
-                <div><span class="text-muted">累計予想利益:</span> <strong class="text-green">${fmtUsd(st.cumulative_peak_profit_usd || 0)}</strong></div>
               </div>
             </div>
           `;
@@ -1940,409 +1556,6 @@ docker compose --profile trade up -d --build</div>
             `;
           }).join("");
         }
-      }
-    }
-
-    function renderAaveSummary(summary, lowestHf, cumProfit, profitableCount, liquidatableCount, totalSims) {
-      document.getElementById("tierTotal").textContent = (summary.total_tracked ?? 0).toLocaleString("en-US");
-      document.getElementById("tierHot").textContent = (summary.hot ?? 0).toLocaleString("en-US");
-      document.getElementById("tierWarm").textContent = (summary.warm ?? 0).toLocaleString("en-US");
-      document.getElementById("tierCold").textContent = (summary.cold ?? 0).toLocaleString("en-US");
-      document.getElementById("tierUnknown").textContent = (summary.unknown ?? 0).toLocaleString("en-US");
-      document.getElementById("lowestHfText").textContent =
-        lowestHf !== null && lowestHf !== undefined ? Number(lowestHf).toFixed(4) : "N/A";
-
-      const cumEl = document.getElementById("cumNetProfit");
-      cumEl.textContent = fmtUsd4(cumProfit);
-      cumEl.className = "tier-count " + (cumProfit >= 0 ? "text-green" : "text-red");
-      document.getElementById("profitableCount").textContent = (profitableCount ?? 0).toLocaleString("en-US");
-      document.getElementById("liquidatableCount").textContent = (liquidatableCount ?? 0).toLocaleString("en-US");
-      document.getElementById("totalSimulations").textContent = (totalSims ?? 0).toLocaleString("en-US");
-    }
-
-    function renderRiskyTable(positions, showChainCol, defaultExplorer) {
-      document.querySelectorAll(".col-chain").forEach(el => {
-        el.classList.toggle("hidden", !showChainCol);
-      });
-      const tbody = document.getElementById("riskyTbody");
-      if (!positions || positions.length === 0) {
-        tbody.innerHTML = `<tr><td colspan="${showChainCol ? 8 : 7}" class="empty-msg">現在、監視中のアクティブ借り手ポジションはありません。</td></tr>`;
-        return;
-      }
-      tbody.innerHTML = positions.map(p => {
-        const tierClass = p.tier === "HOT" ? "pill-hot" : p.tier === "WARM" ? "pill-warm" : p.tier === "COLD" ? "pill-cold" : "pill-unknown";
-        const hfClass = p.health_factor < 1.0 ? "text-red" : p.health_factor < 1.05 ? "text-orange" : "";
-        const age = p.last_checked_age_secs !== null && p.last_checked_age_secs !== undefined ? `${p.last_checked_age_secs}秒前` : "-";
-        const explorer = p.explorer_url || defaultExplorer;
-        const chainCell = showChainCol ? `<td><span class="pill pill-chain">${escapeHtml((p.chain || "").toUpperCase())}</span></td>` : "";
-        return `
-          <tr>
-            <td>${p.rank}</td>
-            ${chainCell}
-            <td class="mono"><a href="${escapeHtml(explorer)}/address/${escapeHtml(p.address)}" target="_blank" rel="noopener" title="${escapeHtml(p.address)}">${escapeHtml(shortAddr(p.address))}</a></td>
-            <td><span class="pill ${tierClass}">${escapeHtml(p.tier)}</span></td>
-            <td class="mono ${hfClass}"><strong>${Number(p.health_factor).toFixed(4)}</strong></td>
-            <td>${fmtUsd(p.collateral_usd)}</td>
-            <td>${fmtUsd(p.debt_usd)}</td>
-            <td class="text-muted">${age}</td>
-          </tr>
-        `;
-      }).join("");
-    }
-
-    function renderHistoryTable(history, showChainCol, defaultExplorer) {
-      const tbody = document.getElementById("historyTbody");
-      if (!history || history.length === 0) {
-        tbody.innerHTML = `<tr><td colspan="${showChainCol ? 11 : 10}" class="empty-msg">まだ清算候補（HF ≤ 閾値）のドライラン履歴はありません。</td></tr>`;
-        return;
-      }
-      tbody.innerHTML = history.map(h => {
-        let resultBadge = '<span class="pill pill-rejected">AAVE 対象外</span>';
-        if (h.aave_checks_passed) {
-          resultBadge = h.is_profitable
-            ? '<span class="pill pill-profit">黒字チャンス</span>'
-            : '<span class="pill pill-loss">赤字見送り</span>';
-        }
-        const profitClass = h.net_profit_usd >= 0 ? "text-green" : "text-red";
-        const explorer = h.explorer_url || defaultExplorer;
-        const chainCell = showChainCol ? `<td><span class="pill pill-chain">${escapeHtml((h.chain || "").toUpperCase())}</span></td>` : "";
-        return `
-          <tr>
-            <td class="text-muted">${escapeHtml(fmtUnix(h.timestamp_unix))}</td>
-            ${chainCell}
-            <td class="mono">${h.block_number}</td>
-            <td class="mono"><a href="${escapeHtml(explorer)}/address/${escapeHtml(h.borrower)}" target="_blank" rel="noopener" title="${escapeHtml(h.borrower)}">${escapeHtml(shortAddr(h.borrower))}</a></td>
-            <td class="mono">${Number(h.health_factor).toFixed(4)}</td>
-            <td>${escapeHtml(h.debt_symbol)} → ${escapeHtml(h.collateral_symbol)}</td>
-            <td>${fmtUsd(h.debt_to_cover_usd)}</td>
-            <td>${fmtUsd4(h.gross_bonus_usd)}</td>
-            <td>${fmtUsd4(h.gas_cost_usd)}</td>
-            <td class="mono ${profitClass}"><strong>${fmtUsd4(h.net_profit_usd)}</strong></td>
-            <td>${resultBadge} <span class="text-muted" style="font-size:0.75rem;">${escapeHtml(h.verification_status)}</span></td>
-          </tr>
-        `;
-      }).join("");
-    }
-
-    function renderAaveView(overview) {
-      const chains = overview.chains || [];
-      if (chains.length === 0) return;
-
-      if (selectedAaveTab === null) {
-        selectedAaveTab = chains.length > 1 ? "ALL" : chains[0].chain;
-      }
-      if (selectedAaveTab !== "ALL" && !chains.some(c => c.chain === selectedAaveTab)) {
-        selectedAaveTab = chains[0].chain;
-      }
-
-      // Render Aave sub-tabs
-      const agg = overview.aggregate || {};
-      let tabHtml = `
-        <button class="tab-btn ${selectedAaveTab === "ALL" ? "active" : ""}" onclick="openAave('ALL')">
-          <span>全チェーン統合</span>
-          <span class="tab-count">${chains.length} chains / ${(agg.total_tracked ?? 0).toLocaleString("en-US")}</span>
-        </button>
-      `;
-      for (const c of chains) {
-        tabHtml += `
-          <button class="tab-btn ${selectedAaveTab === c.chain ? "active" : ""}" onclick="openAave('${escapeHtml(c.chain)}')">
-            <span class="dot" style="background:${statusColorDot(c.status)};"></span>
-            <span>${escapeHtml(c.chain.toUpperCase())}</span>
-            <span class="tab-count">${(c.summary?.total_tracked ?? 0).toLocaleString("en-US")}</span>
-          </button>
-        `;
-      }
-      if (overview.inactive_peers && overview.inactive_peers.length > 0) {
-        tabHtml += `<span class="inactive-note">未起動Aaveチェーン: ${escapeHtml(overview.inactive_peers.join(", "))}</span>`;
-      }
-      if (selectedAaveTab !== "ALL") {
-        const sel = chains.find(c => c.chain === selectedAaveTab);
-        if (sel) {
-          const isPaused = sel.status === "PAUSED";
-          tabHtml += `<button class="${isPaused ? "btn-power-on" : "btn-power-off"}" style="margin-left:${overview.inactive_peers?.length ? "8px" : "auto"};" onclick="setBotPower('aave', '${escapeHtml(sel.chain)}', ${isPaused ? "true" : "false"})">${isPaused ? "監視 ON (再開)" : "監視 OFF (帯域節約)"}</button>`;
-        }
-      }
-      document.getElementById("aaveTabBar").innerHTML = tabHtml;
-
-      if (selectedAaveTab === "ALL") {
-        const activeChains = chains.filter(c => c.status !== "PAUSED");
-        const activeStatuses = activeChains.map(c => c.status);
-        const anyStale = activeStatuses.includes("STALE");
-        const anyReconn = activeStatuses.includes("RECONNECTING");
-        const allHealthy = activeStatuses.length > 0 && activeStatuses.every(s => s === "HEALTHY");
-        const overallStatus = activeStatuses.length === 0 ? "PAUSED" : anyStale ? "STALE" : anyReconn ? "RECONNECTING" : allHealthy ? "HEALTHY" : "INITIALIZING";
-        const detailMsg = activeStatuses.length === 0
-          ? "全 Aave チェーンの監視が OFF です（帯域消費 0）"
-          : anyStale
-            ? "ブロック受信が遅延しているチェーンがあります（下の各チェーンカードを確認してください）"
-            : `稼働中 ${activeChains.length}/${chains.length} チェーンのリアルタイム統合ビュー（カードクリックで個別詳細へ）`;
-
-        document.getElementById("contextBadge").textContent = `AAVE MULTI-CHAIN (${activeChains.length}/${chains.length})`;
-        document.getElementById("uptimeText").textContent = fmtDuration(chains[0].uptime_secs);
-        setHealthHeader(overallStatus, detailMsg);
-        document.getElementById("bannerRightText").textContent = `総監視アドレス: ${(agg.total_tracked ?? 0).toLocaleString("en-US")} / 累計純利益: ${fmtUsd4(agg.cumulative_net_profit_usd || 0)}`;
-
-        document.getElementById("singleStatusCards").classList.add("hidden");
-        const cardsEl = document.getElementById("allChainsSection");
-        cardsEl.classList.remove("hidden");
-        cardsEl.innerHTML = chains.map(c => {
-          const sym = c.native_token_symbol || "ETH";
-          const isPaused = c.status === "PAUSED";
-          const hfStr = c.summary?.lowest_hf != null ? Number(c.summary.lowest_hf).toFixed(4) : "N/A";
-          const crawlStr = !c.crawler_enabled
-            ? "無効"
-            : c.oldest_crawled_block > 0
-              ? `${Number(c.crawler_progress_pct || 0).toFixed(1)}%`
-              : "準備中";
-          const powerBtn = isPaused
-            ? `<button class="btn-power-on btn-sm" onclick="event.stopPropagation(); setBotPower('aave', '${escapeHtml(c.chain)}', true)">監視 ON</button>`
-            : `<button class="btn-power-off btn-sm" onclick="event.stopPropagation(); setBotPower('aave', '${escapeHtml(c.chain)}', false)">監視 OFF</button>`;
-          return `
-            <div class="chain-card ${isPaused ? "is-paused" : ""}" onclick="openAave('${escapeHtml(c.chain)}')">
-              <div class="chain-card-top">
-                <strong style="font-size:1rem;">${escapeHtml(c.chain.toUpperCase())} <span class="text-muted" style="font-size:0.78rem;">(${c.chain_id})</span></strong>
-                <div class="exec-toolbar"><span class="badge ${statusClass(c.status)}"><span class="dot"></span>${escapeHtml(c.status)}</span>${powerBtn}</div>
-              </div>
-              <div class="chain-card-metrics">
-                <div><span class="text-muted">Block:</span> <span class="mono">${c.latest_block_number > 0 ? c.latest_block_number.toLocaleString("en-US") : "-"}</span> <span class="text-muted">(${isPaused ? "通信停止中" : `${c.last_block_age_secs}s前`})</span></div>
-                <div><span class="text-muted">Tracked:</span> <strong>${(c.summary?.total_tracked ?? 0).toLocaleString("en-US")}</strong> <span class="text-red">(Hot: ${c.summary?.hot ?? 0})</span></div>
-                <div><span class="text-muted">Gas:</span> ${Number(c.base_fee_gwei).toFixed(4)} gwei</div>
-                <div><span class="text-muted">${escapeHtml(sym)}:</span> ${c.eth_price_usd > 0 ? fmtUsd(c.eth_price_usd) : "-"}</div>
-                <div><span class="text-muted">最小HF:</span> <strong class="text-orange">${hfStr}</strong></div>
-                <div><span class="text-muted">過去探索:</span> ${crawlStr}</div>
-              </div>
-            </div>
-          `;
-        }).join("");
-
-        document.getElementById("summaryTitle").textContent = "統合監視サマリー（全稼働チェーン合算）";
-        document.getElementById("crawlerStatusText").textContent = `稼働チェーン数: ${chains.length}`;
-        renderAaveSummary(
-          agg,
-          agg.lowest_hf,
-          agg.cumulative_net_profit_usd || 0,
-          agg.profitable_count || 0,
-          agg.liquidatable_count || 0,
-          agg.total_simulations || 0
-        );
-
-        document.getElementById("riskyTitle").textContent = "全チェーン横断 危険ポジション一覧（HF が低い上位20件）";
-        renderRiskyTable(overview.top_risky_positions || [], true, chains[0].explorer_url);
-
-        document.getElementById("historyTitle").textContent = "全チェーン統合 ドライラン履歴 & 累計予想利益";
-        renderHistoryTable(overview.recent_simulations || [], true, chains[0].explorer_url);
-      } else {
-        const data = chains.find(c => c.chain === selectedAaveTab) || chains[0];
-        document.getElementById("allChainsSection").classList.add("hidden");
-        document.getElementById("singleStatusCards").classList.remove("hidden");
-
-        document.getElementById("contextBadge").textContent = `AAVE: ${data.chain.toUpperCase()} (${data.chain_id})`;
-        document.getElementById("uptimeText").textContent = fmtDuration(data.uptime_secs);
-        setHealthHeader(data.status, data.status_detail);
-        document.getElementById("bannerRightText").textContent =
-          `シミュレーション閾値: HF ≤ ${Number(data.simulate_hf_threshold).toFixed(2)} / 最小利益: $${Number(data.min_profit_usd).toFixed(2)} / リザーブ数: ${data.reserve_count}`;
-
-        const statusEl = document.getElementById("cardStatus");
-        statusEl.textContent = data.status;
-        statusEl.className = "card-value " + (data.status === "HEALTHY" ? "text-green" : data.status === "STALE" ? "text-red" : "text-orange");
-        document.getElementById("cardBlockAge").textContent =
-          `最終ブロック更新: ${data.last_block_age_secs}秒前 (異常閾値: ${data.stale_block_timeout_secs}秒)`;
-        document.getElementById("cardBlockNumber").textContent =
-          data.latest_block_number > 0 ? data.latest_block_number.toLocaleString("en-US") : "-";
-        document.getElementById("cardBlockLink").innerHTML = data.latest_block_number > 0
-          ? `<a href="${escapeHtml(data.explorer_url)}/block/${data.latest_block_number}" target="_blank" rel="noopener">Explorer で確認 ↗</a>`
-          : "ブロック待機中";
-
-        const nativeSym = data.native_token_symbol || "ETH";
-        document.getElementById("cardNativePriceLabel").textContent = `${nativeSym} 価格 (Aave Oracle)`;
-        document.getElementById("cardGasGwei").textContent = `${Number(data.base_fee_gwei).toFixed(4)} gwei`;
-        document.getElementById("cardEthPrice").textContent = data.eth_price_usd > 0 ? fmtUsd(data.eth_price_usd) : "-";
-
-        const crawlerEl = document.getElementById("crawlerStatusText");
-        if (!data.crawler_enabled) {
-          crawlerEl.textContent = "過去ブロック自動探索: 無効";
-        } else if (data.oldest_crawled_block > 0) {
-          const pct = Number(data.crawler_progress_pct || 0).toFixed(1);
-          const reached = Number(data.oldest_crawled_block).toLocaleString("en-US");
-          crawlerEl.textContent = data.crawler_progress_pct >= 99.9
-            ? `過去ブロック自動探索: 完了 (100% / Block ${reached})`
-            : `過去ブロック自動探索: ${pct}% (Block ${reached} まで到達)`;
-        } else {
-          crawlerEl.textContent = "過去ブロック自動探索: 準備中";
-        }
-
-        const s = data.summary || {};
-        const stats = data.dry_run_stats || {};
-        document.getElementById("summaryTitle").textContent = `監視サマリー (${data.chain.toUpperCase()})`;
-        renderAaveSummary(
-          s,
-          s.lowest_hf,
-          Number(stats.cumulative_net_profit_usd || 0),
-          stats.profitable_count || 0,
-          stats.liquidatable_count || 0,
-          stats.total_simulations || 0
-        );
-
-        document.getElementById("riskyTitle").textContent = `危険ポジション一覧（${data.chain.toUpperCase()} 上位20件）`;
-        renderRiskyTable(data.top_risky_positions || [], false, data.explorer_url);
-
-        document.getElementById("historyTitle").textContent = `ドライラン履歴 & 予想利益（${data.chain.toUpperCase()}）`;
-        renderHistoryTable(data.recent_simulations || [], false, data.explorer_url);
-      }
-    }
-
-    function renderArbView(overview) {
-      const arbBots = overview.arb_bots || [];
-      const tabBar = document.getElementById("arbTabBar");
-
-      if (arbBots.length === 0) {
-        tabBar.innerHTML = (overview.inactive_arb_peers && overview.inactive_arb_peers.length > 0)
-          ? `<span class="inactive-note" style="margin-left:0;">未接続 DEX Arb Bot: ${escapeHtml(overview.inactive_arb_peers.join(", "))}</span>`
-          : "";
-        document.getElementById("arbEmptyState").classList.remove("hidden");
-        document.getElementById("arbContent").classList.add("hidden");
-        document.getElementById("contextBadge").textContent = "DEX ARB (未起動)";
-        setHealthHeader("INITIALIZING", "DEX アービトラージ Bot が起動していません（下記コマンドで起動できます）");
-        document.getElementById("bannerRightText").textContent = "起動すると自動でこの画面に接続されます";
-        return;
-      }
-
-      document.getElementById("arbEmptyState").classList.add("hidden");
-      document.getElementById("arbContent").classList.remove("hidden");
-
-      if (!selectedArbTab || !arbBots.some(b => b.name === selectedArbTab)) {
-        selectedArbTab = arbBots[0].name;
-      }
-
-      let tabHtml = "";
-      for (const b of arbBots) {
-        const label = String(b.chain || b.name).toUpperCase();
-        tabHtml += `
-          <button class="tab-btn ${selectedArbTab === b.name ? "active" : ""}" onclick="openArb('${escapeHtml(b.name)}')">
-            <span class="dot" style="background:${statusColorDot(b.status)};"></span>
-            <span>DEX ARB: ${escapeHtml(label)}</span>
-            <span class="tab-count">${b.monitored_pairs || 0} pairs / ${b.monitored_pools || 0} pools</span>
-          </button>
-        `;
-      }
-      if (overview.inactive_arb_peers && overview.inactive_arb_peers.length > 0) {
-        tabHtml += `<span class="inactive-note">未起動DEX Arb: ${escapeHtml(overview.inactive_arb_peers.join(", "))}</span>`;
-      }
-      const data = arbBots.find(b => b.name === selectedArbTab) || arbBots[0];
-      const arbPaused = data.status === "PAUSED";
-      tabHtml += `<button class="${arbPaused ? "btn-power-on" : "btn-power-off"}" style="margin-left:${overview.inactive_arb_peers?.length ? "8px" : "auto"};" onclick="setBotPower('arb', '${escapeHtml(data.name)}', ${arbPaused ? "true" : "false"})">${arbPaused ? "監視 ON (再開)" : "監視 OFF (帯域節約)"}</button>`;
-      tabBar.innerHTML = tabHtml;
-
-      const explorer = data.explorer_url || "https://basescan.org";
-
-      document.getElementById("contextBadge").textContent =
-        `DEX ARB: ${String(data.chain || "-").toUpperCase()} (${data.chain_id || "-"})`;
-      document.getElementById("uptimeText").textContent = fmtDuration(data.uptime_secs);
-      setHealthHeader(data.status || "INITIALIZING", data.status_detail || "複数DEXプール価格をリアルタイム監視中");
-      document.getElementById("bannerRightText").textContent =
-        `検知閾値: 正味スプレッド ≥ ${Number(data.min_net_spread_bps || 0).toFixed(1)} bps / 純利益 ≥ ${fmtUsd(data.min_profit_usd || 0, 2)}`;
-
-      const blockNum = Number(data.latest_block_number || 0);
-      document.getElementById("arbBlockValue").innerHTML = blockNum > 0
-        ? `<a href="${escapeHtml(explorer)}/block/${blockNum}" target="_blank" rel="noopener noreferrer">#${blockNum.toLocaleString("en-US")}</a>`
-        : "-";
-      document.getElementById("arbBlockSub").textContent =
-        `最終更新: ${Number(data.last_block_age_secs || 0)}秒前 / 稼働: ${fmtDuration(data.uptime_secs)}`;
-
-      document.getElementById("arbEthValue").textContent =
-        data.eth_price_usd > 0 ? fmtUsd(data.eth_price_usd, 2) : "取得中...";
-      document.getElementById("arbGasSub").textContent =
-        `BaseFee: ${Number(data.base_fee_gwei || 0).toFixed(4)} gwei`;
-
-      document.getElementById("arbPoolValue").textContent =
-        `${data.monitored_pairs || 0} ペア / ${data.monitored_pools || 0} プール`;
-
-      const activeList = Array.isArray(data.active_opportunities) ? data.active_opportunities : [];
-      const liveEl = document.getElementById("arbLiveOppValue");
-      liveEl.textContent = String(activeList.length);
-      liveEl.className = "card-value " + (activeList.length > 0 ? "text-green" : "");
-      document.getElementById("arbThresholdSub").textContent =
-        `閾値: ≥ ${Number(data.min_net_spread_bps || 0).toFixed(1)} bps / ${fmtUsd(data.min_profit_usd || 0, 2)}`;
-
-      const stats = data.stats || {};
-      const total = Number(stats.total_opportunities || 0);
-      const multi = Number(stats.multi_block_opportunities || 0);
-      document.getElementById("arbStatTotal").textContent = String(total);
-      document.getElementById("arbStatMulti").textContent = String(multi);
-      document.getElementById("arbStatMultiRate").textContent =
-        total > 0 ? `残存率: ${((multi / total) * 100).toFixed(1)}%` : "残存率: -";
-      document.getElementById("arbStatDuration").textContent =
-        total > 0 ? fmtDurationMs(stats.avg_duration_ms) : "-";
-      document.getElementById("arbStatMaxDuration").textContent =
-        total > 0 ? `最大: ${fmtDurationMs(stats.max_duration_ms)}` : "最大: -";
-      document.getElementById("arbStatProfit").textContent =
-        fmtUsd(Number(stats.cumulative_peak_profit_usd || 0), 2);
-
-      // Pair spreads table
-      const spreads = Array.isArray(data.pair_spreads) ? data.pair_spreads : [];
-      const spreadsBody = document.getElementById("arbSpreadsTbody");
-      if (spreads.length === 0) {
-        spreadsBody.innerHTML = `<tr><td colspan="8" class="empty-msg">対象ペアの流動性プールをスキャン中...</td></tr>`;
-      } else {
-        spreadsBody.innerHTML = spreads.map(row => {
-          const netCls = row.net_spread_bps >= (data.min_net_spread_bps || 5)
-            ? "text-green"
-            : (row.net_spread_bps > 0 ? "text-yellow" : "text-muted");
-          const statusCell = row.is_live_opportunity
-            ? `<span class="badge badge-live">黒字発生中 +${fmtUsd(row.live_net_profit_usd, 2)}</span>`
-            : `<span class="pill pill-unknown">監視中</span>`;
-          return `
-            <tr class="${row.is_live_opportunity ? "row-live" : ""}">
-              <td><strong>${escapeHtml(row.pair_symbol)}</strong></td>
-              <td class="num">${Number(row.active_pools || 0)}</td>
-              <td>
-                ${poolLink(explorer, row.best_buy_pool, row.best_buy_dex)}
-                <span class="dex-sub mono">価格 ${fmtPrice(row.best_buy_price)} (fee ${Number(row.best_buy_fee_bps).toFixed(1)}bps)</span>
-              </td>
-              <td>
-                ${poolLink(explorer, row.best_sell_pool, row.best_sell_dex)}
-                <span class="dex-sub mono">価格 ${fmtPrice(row.best_sell_price)} (fee ${Number(row.best_sell_fee_bps).toFixed(1)}bps)</span>
-              </td>
-              <td class="num mono">${Number(row.gross_spread_bps).toFixed(2)} bps</td>
-              <td class="num mono ${netCls}"><strong>${row.net_spread_bps >= 0 ? "+" : ""}${Number(row.net_spread_bps).toFixed(2)} bps</strong></td>
-              <td class="num mono">${fmtUsd(row.min_depth_usd, 0)}</td>
-              <td>${statusCell}</td>
-            </tr>
-          `;
-        }).join("");
-      }
-
-      // History table
-      const history = Array.isArray(data.recent_history) ? data.recent_history : [];
-      const combined = [...activeList, ...history];
-      const historyBody = document.getElementById("arbHistoryTbody");
-      if (combined.length === 0) {
-        historyBody.innerHTML = `<tr><td colspan="10" class="empty-msg">まだ黒字チャンスは検知されていません（監視継続中）</td></tr>`;
-      } else {
-        historyBody.innerHTML = combined.map(rec => {
-          const statePill = rec.is_active
-            ? `<span class="badge badge-live">LIVE</span>`
-            : `<span class="pill pill-closed">終了</span>`;
-          const feeAndGas = Number(rec.flashloan_fee_usd || 0) + Number(rec.gas_cost_usd || 0);
-          const blocksCls = Number(rec.blocks_persisted || 0) >= 2 ? "text-green" : "";
-          return `
-            <tr class="${rec.is_active ? "row-live" : ""}">
-              <td>${statePill}</td>
-              <td class="mono">${fmtTime(rec.started_unix)}</td>
-              <td class="num mono ${blocksCls}"><strong>${Number(rec.blocks_persisted || 1)} blk</strong> / ${fmtDurationMs(rec.duration_ms)}</td>
-              <td><strong>${escapeHtml(rec.pair_symbol)}</strong></td>
-              <td>
-                ${poolLink(explorer, rec.buy_pool, rec.buy_dex)} → ${poolLink(explorer, rec.sell_pool, rec.sell_dex)}
-                <span class="dex-sub mono">正味 ${Number(rec.net_spread_bps).toFixed(2)} bps (#${rec.first_block}..#${rec.last_block})</span>
-              </td>
-              <td class="num mono">${fmtUsd(rec.best_trade_size_usd, 0)}</td>
-              <td class="num mono">${fmtUsd(rec.gross_profit_usd, 3)}</td>
-              <td class="num mono">${fmtUsd(feeAndGas, 3)}</td>
-              <td class="num mono text-green"><strong>+${fmtUsd(rec.peak_net_profit_usd, 3)}</strong></td>
-              <td class="mono">${escapeHtml(rec.quote_method)}</td>
-            </tr>
-          `;
-        }).join("");
       }
     }
 
@@ -2911,39 +2124,17 @@ docker compose --profile trade up -d --build</div>
       const liveNames = morphoBots
         .filter(b => b.execution && b.execution.mode === "LIVE")
         .map(b => String(b.chain || b.name).toUpperCase());
-      const liveNote = liveNames.length > 0
-        ? `（LIVE 本番稼働中の ${liveNames.join(", ")} は継続します）`
-        : "（現在稼働中の全監視専用 Bot が停止します）";
-      if (!confirm(`監視専用 Bot（Aave / DEX Arb / 非LIVE Morpho）を一斉に 監視OFF にしますか？\n${liveNote}\n※ 管理画面からいつでも 1クリックで再開できます。`)) {
+      if (nonLiveMorpho.length === 0) {
+        alert("対象となる非 LIVE の Morpho Bot がありません。");
         return;
       }
-      try {
-        const reqs = [
-          fetch("/api/bot/aave/power-all", {
-            method: "POST",
-            headers: { "Content-Type": "application/json" },
-            body: JSON.stringify({ enabled: false })
-          }),
-          fetch("/api/bot/arb/power-all", {
-            method: "POST",
-            headers: { "Content-Type": "application/json" },
-            body: JSON.stringify({ enabled: false })
-          })
-        ];
-        if (nonLiveMorpho.length > 0) {
-          reqs.push(
-            fetch("/api/bot/morpho/power-all", {
-              method: "POST",
-              headers: { "Content-Type": "application/json" },
-              body: JSON.stringify({ enabled: false, targets: nonLiveMorpho })
-            })
-          );
-        }
-        await Promise.all(reqs);
-        await fetchOverview(true);
-      } catch (err) {
-        alert(`一括切替エラー: ${err.message}`);
+      const liveNote = liveNames.length > 0
+        ? `（LIVE 本番稼働中の ${liveNames.join(", ")} は継続します）`
+        : "（非LIVEの全 Morpho 監視を停止します）";
+      if (!confirm(`非LIVE の Morpho Bot (${nonLiveMorpho.length}体) を一括 監視OFF にしますか？\n${liveNote}\n※ 管理画面からいつでも 1クリックで再開できます。`)) {
+        return;
       }
+      await setGroupPower("morpho", false, nonLiveMorpho);
     }
 
     async function setAllBotsPower(enabled) {
@@ -3604,8 +2795,6 @@ docker compose --profile trade up -d --build</div>
       document.getElementById("viewMorpho").classList.toggle("hidden", activePortal !== "MORPHO");
       document.getElementById("viewLp").classList.toggle("hidden", activePortal !== "LP");
       document.getElementById("viewTrade").classList.toggle("hidden", activePortal !== "TRADE");
-      document.getElementById("viewAave").classList.toggle("hidden", activePortal !== "AAVE");
-      document.getElementById("viewArb").classList.toggle("hidden", activePortal !== "ARB");
 
       if (activePortal === "HOME") {
         renderHomeView(overview);
@@ -3613,12 +2802,8 @@ docker compose --profile trade up -d --build</div>
         renderMorphoView(overview);
       } else if (activePortal === "LP") {
         renderLpView(overview);
-      } else if (activePortal === "TRADE") {
-        renderTradeView(overview);
-      } else if (activePortal === "AAVE") {
-        renderAaveView(overview);
       } else {
-        renderArbView(overview);
+        renderTradeView(overview);
       }
     }
 
