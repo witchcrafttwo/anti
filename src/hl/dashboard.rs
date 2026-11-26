@@ -50,6 +50,7 @@ struct HlModeRequest {
 
 #[derive(Clone)]
 struct HlDashboardState {
+    rx: watch::Receiver<Arc<HlDashboardSnapshot>>,
     dash_tx: watch::Sender<Arc<HlDashboardSnapshot>>,
     power_tx: watch::Sender<bool>,
     mode_tx: mpsc::UnboundedSender<HlModeCommand>,
@@ -96,6 +97,7 @@ pub async fn spawn_hl_dashboard_server(
     );
 
     let state = HlDashboardState {
+        rx: dash_tx.subscribe(),
         dash_tx,
         power_tx,
         mode_tx,
@@ -120,7 +122,7 @@ pub async fn spawn_hl_dashboard_server(
 }
 
 async fn status_handler(State(state): State<HlDashboardState>) -> impl IntoResponse {
-    let snap = state.dash_tx.borrow().clone();
+    let snap = state.rx.borrow().clone();
     Json((*snap).clone())
 }
 
@@ -147,7 +149,7 @@ async fn power_handler(
         snap.status_detail = PAUSED_STATUS_DETAIL.to_string();
     }
     let status_out = snap.status.clone();
-    let _ = state.dash_tx.send(Arc::new(snap));
+    state.dash_tx.send_replace(Arc::new(snap));
 
     (
         StatusCode::OK,

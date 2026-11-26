@@ -1,4 +1,10 @@
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::{
+    sync::{
+        atomic::{AtomicI64, AtomicU64, Ordering},
+        Arc,
+    },
+    time::{SystemTime, UNIX_EPOCH},
+};
 
 use alloy::{
     primitives::{keccak256, Address, B256, U256},
@@ -85,11 +91,49 @@ pub struct HlSignature {
 #[derive(Clone)]
 pub struct HyperliquidClient {
     http: Client,
+    clock_offset_ms: Arc<AtomicI64>,
+    last_nonce_ms: Arc<AtomicU64>,
 }
 
 impl HyperliquidClient {
     pub fn new(http: Client) -> Self {
-        Self { http }
+        Self {
+            http,
+            clock_offset_ms: Arc::new(AtomicI64::new(0)),
+            last_nonce_ms: Arc::new(AtomicU64::new(0)),
+        }
+    }
+
+    fn update_clock_offset(&self, server_ms: u64) {
+        if server_ms == 0 {
+            return;
+        }
+        let local = unix_now_ms() as i64;
+        let offset = (server_ms as i64).saturating_sub(local);
+        // Only apply offset if clock drift exceeds 2 seconds
+        if offset.abs() >= 2_000 {
+            self.clock_offset_ms.store(offset, Ordering::Relaxed);
+        }
+    }
+
+    /// Returns a strictly monotonically increasing millisecond nonce synced to Hyperliquid server time.
+    pub fn next_nonce_ms(&self) -> u64 {
+        let local = unix_now_ms() as i64;
+        let offset = self.clock_offset_ms.load(Ordering::Relaxed);
+        let candidate = local.saturating_add(offset).max(1) as u64;
+        let mut prev = self.last_nonce_ms.load(Ordering::Relaxed);
+        loop {
+            let next = candidate.max(prev.saturating_add(1));
+            match self.last_nonce_ms.compare_exchange_weak(
+                prev,
+                next,
+                Ordering::SeqCst,
+                Ordering::Relaxed,
+            ) {
+                Ok(_) => return next,
+                Err(actual) => prev = actual,
+            }
+        }
     }
 
     pub async fn fetch_meta_and_ctxs(&self) -> Result<Vec<HlAssetMarket>> {
@@ -200,6 +244,10 @@ impl HyperliquidClient {
 
         let (val_res, spot_val_opt, abs_val_opt) = tokio::join!(perp_fut, spot_fut, abs_fut);
         let val = val_res?;
+
+        if let Some(server_ms) = val.get("time").and_then(|v| v.as_u64()) {
+            self.update_clock_offset(server_ms);
+        }
 
         let summary = val
             .get("marginSummary")
@@ -335,7 +383,7 @@ impl HyperliquidClient {
         is_cross: bool,
         leverage: u32,
     ) -> Result<()> {
-        let nonce = unix_now_ms();
+        let nonce = self.next_nonce_ms();
         let mp = encode_msgpack_update_leverage(asset, is_cross, leverage);
         let hash = compute_action_hash(&mp, nonce, None);
         let sig = sign_l1_action(signer, hash, true)?;
@@ -357,7 +405,7 @@ impl HyperliquidClient {
         signer: &PrivateKeySigner,
         order: &HlOrderWire,
     ) -> Result<HlOrderResult> {
-        let nonce = unix_now_ms();
+        let nonce = self.next_nonce_ms();
         let mp = encode_msgpack_order(order);
         let hash = compute_action_hash(&mp, nonce, None);
         let sig = sign_l1_action(signer, hash, true)?;
@@ -401,7 +449,7 @@ impl HyperliquidClient {
         asset: u32,
         oid: u64,
     ) -> Result<()> {
-        let nonce = unix_now_ms();
+        let nonce = self.next_nonce_ms();
         let mp = encode_msgpack_cancel(asset, oid);
         let hash = compute_action_hash(&mp, nonce, None);
         let sig = sign_l1_action(signer, hash, true)?;

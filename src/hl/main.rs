@@ -73,7 +73,7 @@ async fn main() -> Result<()> {
         initial_snap.status = "PAUSED".to_string();
         initial_snap.status_detail = PAUSED_STATUS_DETAIL.to_string();
     }
-    let (dash_tx, _) = watch::channel(Arc::new(initial_snap));
+    let (dash_tx, _dash_rx) = watch::channel(Arc::new(initial_snap));
     let (mode_tx, mut mode_rx) = mpsc::unbounded_channel::<HlModeCommand>();
 
     let _dashboard_handle = spawn_hl_dashboard_server(
@@ -94,7 +94,7 @@ async fn main() -> Result<()> {
             snap.status = "PAUSED".to_string();
             snap.status_detail = PAUSED_STATUS_DETAIL.to_string();
             snap.uptime_secs = started_at.elapsed().as_secs();
-            let _ = dash_tx.send(Arc::new(snap));
+            dash_tx.send_replace(Arc::new(snap));
 
             tokio::select! {
                 _ = shutdown_signal() => {
@@ -146,7 +146,7 @@ async fn main() -> Result<()> {
                 snap.status = "RECONNECTING".to_string();
                 snap.status_detail = format!("再接続待機中 ({backoff_secs}秒): {err}");
                 snap.uptime_secs = started_at.elapsed().as_secs();
-                let _ = dash_tx.send(Arc::new(snap));
+                dash_tx.send_replace(Arc::new(snap));
 
                 tokio::select! {
                     _ = shutdown_signal() => break,
@@ -287,7 +287,7 @@ fn publish_dashboard(
         markets: monitored,
         live,
     };
-    let _ = dash_tx.send(Arc::new(snap));
+    dash_tx.send_replace(Arc::new(snap));
 }
 
 fn init_tracing(log_format: LogFormat) {

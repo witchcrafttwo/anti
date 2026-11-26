@@ -541,11 +541,14 @@ impl HlLiveManager {
         match self.strategy_mode {
             HlStrategyMode::Grid => {
                 let (half_pct, grid_count, preset_name) = hl_preset_spec(&self.preset_id);
+                // Always keep >= 10% free margin cushion above grid margin allocation
+                let effective_budget = self.budget_usd.min(equity * 0.90);
                 let order_sz = validate_hl_grid_feasibility(
                     &mkt.coin,
-                    self.budget_usd,
+                    effective_budget,
                     safe_lev,
                     grid_count,
+                    half_pct,
                     mkt.mark_px,
                     mkt.sz_decimals,
                 )?;
@@ -600,6 +603,7 @@ impl HlLiveManager {
         let sz_str = format_hl_size(order_sz, mkt.sz_decimals);
         let mut buys = 0usize;
         let mut sells = 0usize;
+        let mut last_err: Option<String> = None;
 
         for (lvl_idx, px) in levels {
             if self.daily_orders_placed >= config.max_daily_orders {
@@ -642,8 +646,15 @@ impl HlLiveManager {
                 }
                 Err(err) => {
                     warn!(level = lvl_idx, coin = %mkt.coin, error = %err, "Failed placing HL grid rung");
+                    last_err = Some(format!("{err:#}"));
                 }
             }
+        }
+        if buys == 0 && sells == 0 {
+            return Err(anyhow!(
+                "Hyperliquid グリッド注文の配置に失敗しました (0本): {}",
+                last_err.unwrap_or_else(|| "有効な注文レベルがありません".to_string())
+            ));
         }
         Ok((buys, sells))
     }
@@ -728,6 +739,29 @@ impl HlLiveManager {
                     if counter_is_buy { "BUY" } else { "SELL" },
                     safe_px,
                     self.live_realized_pnl_usd
+                ));
+            }
+        }
+
+        // Auto-recenter grid if price broke > 1.5% past the outer edge and daily order budget allows
+        if (mkt.mid_px < lo * 0.985 || mkt.mid_px > hi * 1.015)
+            && self.daily_orders_placed.saturating_add(self.grid_count as u32) <= config.max_daily_orders
+        {
+            let (half_pct, grid_count, preset_name) = hl_preset_spec(&self.preset_id);
+            let new_lo = mkt.mid_px * (1.0 - half_pct / 100.0);
+            let new_hi = mkt.mid_px * (1.0 + half_pct / 100.0);
+            let _ = self.cancel_all_open_orders(markets).await;
+            if let Ok((buys, sells)) = self
+                .populate_grid_orders(config, &mkt, new_lo, new_hi, grid_count, self.order_size)
+                .await
+            {
+                self.grid_lower_usd = Some(new_lo);
+                self.grid_upper_usd = Some(new_hi);
+                self.grid_count = grid_count;
+                changed = true;
+                self.last_status_message = Some(format!(
+                    "[HL自動リセンター] {} {} | 新レンジ ${:.4}〜${:.4} (買{}・売{}本)",
+                    mkt.coin, preset_name, new_lo, new_hi, buys, sells
                 ));
             }
         }
@@ -980,34 +1014,45 @@ pub fn hl_preset_spec(id: &str) -> (f64, usize, &'static str) {
     }
 }
 
-/// Validates that 1 Hyperliquid grid rung satisfies Hyperliquid's >= $10 minimum notional
-/// and rounds cleanly to `sz_decimals`.
+/// Validates that every Hyperliquid grid rung (including the lowest buy rung at `-half_pct`)
+/// satisfies Hyperliquid's >= $10 minimum notional and rounds cleanly to `sz_decimals`.
 pub fn validate_hl_grid_feasibility(
     coin: &str,
     budget_usd: f64,
     leverage: u32,
     grid_count: usize,
+    half_pct: f64,
     mark_px: f64,
     sz_decimals: u32,
 ) -> Result<f64> {
     if !mark_px.is_finite() || mark_px <= 0.0 {
         return Err(anyhow!("{coin} の価格をまだ取得できていません"));
     }
-    let total_notional = budget_usd * (leverage.clamp(1, 3) as f64);
+    let safe_lev = leverage.clamp(1, 3);
+    let total_notional = budget_usd * (safe_lev as f64);
     let per_rung_usd = total_notional / (grid_count.max(2) as f64);
     if per_rung_usd < 10.5 {
-        let min_budget = ((10.5 * grid_count as f64) / (leverage.clamp(1, 3) as f64)).ceil();
+        let min_budget = ((10.5 * grid_count as f64) / (safe_lev as f64)).ceil();
         return Err(anyhow!(
-            "Hyperliquid は 1 注文あたり $10 以上必要です（現在 1本 ${per_rung_usd:.2}）。{}x / {}本なら予算 ${min_budget:.0} 以上、または「FR金利獲得」モード（$10〜可）を選んでください。",
-            leverage,
+            "Hyperliquid は 1 注文あたり $10 以上必要です（現在 1本 ${per_rung_usd:.2}）。{}x / {}本なら証拠金 ${min_budget:.0} 以上（口座残高は10%余力含む）、または「FR金利獲得」モード（$10〜可）を選んでください。",
+            safe_lev,
             grid_count
         ));
     }
     let scale = 10_f64.powi(sz_decimals as i32);
-    let sz = ((per_rung_usd / mark_px) * scale).floor() / scale;
-    if sz * mark_px < 10.0 {
+    let step_sz = 1.0 / scale;
+    let lowest_px = mark_px * (1.0 - half_pct / 100.0);
+    let mut sz = ((per_rung_usd / mark_px) * scale).floor() / scale;
+    // Ensure even the lowest buy rung clears Hyperliquid's strict $10 minimum notional
+    if sz * lowest_px < 10.10 {
+        let bumped = sz + step_sz;
+        if bumped * mark_px * (grid_count as f64) <= total_notional * 1.15 {
+            sz = bumped;
+        }
+    }
+    if sz * lowest_px < 10.05 {
         return Err(anyhow!(
-            "{coin} の 1 本あたり数量が最小 $10 未満になるため予算を少し上げてください"
+            "{coin} の最安値買い注文が最小 $10 未満になるため、証拠金予算を少し上げるか銘柄を変更してください"
         ));
     }
     Ok(sz)
@@ -1044,13 +1089,17 @@ mod tests {
 
     #[test]
     fn enforces_hyperliquid_10_usd_min_notional_per_grid_rung() {
-        // $30 * 3x = $90 / 8 rungs = $11.25/rung >= $10.5 -> OK!
-        let sz = validate_hl_grid_feasibility("SOL", 30.0, 3, 8, 70.0, 2).unwrap();
+        // $30 * 3x = $90 / 8 rungs = $11.25/rung >= $10.5 -> OK even at lowest -4% buy rung!
+        let sz = validate_hl_grid_feasibility("SOL", 30.0, 3, 8, 4.0, 70.0, 2).unwrap();
         assert!((sz - 0.16).abs() < 1e-9);
-        assert!(sz * 70.0 >= 10.0);
+        assert!(sz * (70.0 * 0.96) >= 10.10);
+
+        // Edge case where floor at mark_px is $10.50 -> lowest -4% rung is $10.08 -> bumps by 0.01 SOL to clear $10.10
+        let sz_edge = validate_hl_grid_feasibility("SOL", 30.0, 3, 8, 4.0, 105.0, 2).unwrap();
+        assert!(sz_edge * (105.0 * 0.96) >= 10.10);
 
         // $20 * 2x = $40 / 8 rungs = $5/rung < $10.5 -> Rejected cleanly with hint
-        let err = validate_hl_grid_feasibility("SOL", 20.0, 2, 8, 70.0, 2)
+        let err = validate_hl_grid_feasibility("SOL", 20.0, 2, 8, 4.0, 70.0, 2)
             .unwrap_err()
             .to_string();
         assert!(err.contains("$10"));

@@ -1653,7 +1653,7 @@ docker compose --profile hl up -d --build</div>
       }
       tabHtml += `
         <div class="exec-toolbar" style="margin-left:auto;">
-          <button class="${isPaused ? "btn-power-on" : "btn-power-off"}" onclick="setBotPower('lp', '${escapeHtml(data.name)}', ${isPaused ? "true" : "false"})">${isPaused ? "監視 ON (再開)" : "監視 OFF (帯域節約)"}</button>
+          <button class="${isPaused ? "btn-power-on" : "btn-power-off"}" onclick="setBotPower('lp', '${escapeHtml(data.name)}', ${isPaused ? "true" : "false"})">${isPaused ? "監視OFF中 → 監視ONにする" : "監視ON中 → 停止(OFF)にする"}</button>
         </div>
       `;
       tabBar.innerHTML = tabHtml;
@@ -1894,7 +1894,7 @@ docker compose --profile hl up -d --build</div>
       }
       tabHtml += `
         <div class="exec-toolbar" style="margin-left:auto;">
-          <button class="${isPaused ? "btn-power-on" : "btn-power-off"}" onclick="setBotPower('trade', '${escapeHtml(data.name)}', ${isPaused ? "true" : "false"})">${isPaused ? "監視 ON (再開)" : "監視 OFF (帯域節約)"}</button>
+          <button class="${isPaused ? "btn-power-on" : "btn-power-off"}" onclick="setBotPower('trade', '${escapeHtml(data.name)}', ${isPaused ? "true" : "false"})">${isPaused ? "監視OFF中 → 監視ONにする" : "監視ON中 → 停止(OFF)にする"}</button>
         </div>
       `;
       tabBar.innerHTML = tabHtml;
@@ -2140,7 +2140,7 @@ docker compose --profile hl up -d --build</div>
       }
       tabHtml += `
         <div class="exec-toolbar" style="margin-left:auto;">
-          <button class="${isPaused ? "btn-power-on" : "btn-power-off"}" onclick="setBotPower('hl', '${escapeHtml(data.name)}', ${isPaused ? "true" : "false"})">${isPaused ? "監視 ON (再開)" : "監視 OFF (帯域節約)"}</button>
+          <button class="${isPaused ? "btn-power-on" : "btn-power-off"}" onclick="setBotPower('hl', '${escapeHtml(data.name)}', ${isPaused ? "true" : "false"})">${isPaused ? "監視OFF中 → 監視ONにする" : "監視ON中 → 停止(OFF)にする"}</button>
         </div>
       `;
       tabBar.innerHTML = tabHtml;
