@@ -1325,7 +1325,7 @@ docker compose --profile trade up -d --build</div>
         `上限 $${Number(live.max_capital_usd || 50).toFixed(0)} | 再配分 ${Number(live.daily_rebalances || 0)}/${Number(live.max_daily_rebalances || 6)}回`;
       document.getElementById("lpLiveBreakerSub").textContent = live.circuit_breaker_tripped
         ? `停止: ${live.circuit_breaker_reason || "上限到達"}`
-        : `ガス消費 $${Number(live.daily_gas_spent_usd || 0).toFixed(3)} / $${Number(live.max_daily_gas_usd || 2).toFixed(2)} | ETH保護 ≥ ${Number(live.min_eth_gas_reserve || 0.001).toFixed(4)}`;
+        : `ガス消費 $${Number(live.daily_gas_spent_usd || 0).toFixed(3)} / $${Number(live.max_daily_gas_usd || 2).toFixed(2)} | ETH保護 ≥ ${Number(live.min_eth_gas_reserve || 0.0005).toFixed(4)}`;
 
       document.getElementById("lpLiveDetailLine").textContent =
         live.last_status_message || "DRY_RUN 待機中";

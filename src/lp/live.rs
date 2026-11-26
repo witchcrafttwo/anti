@@ -1333,9 +1333,12 @@ impl LpLiveManager {
         let (p0_usd, p1_usd) = pool_token_usd_prices(spec.id, sim.eth_price_usd, sim.btc_price_usd);
         let (a0, a1) = pool_token_amounts(spec, bal);
         let paired_erc20_usd = a0 * p0_usd + a1 * p1_usd;
+        // Keep an extra 0.0003 ETH cushion above min_eth_gas_reserve when wrapping so subsequent
+        // wrap/approve/swap/mint gas never drops native ETH below the LIVE start threshold.
+        let wrap_keep_eth = config.min_eth_gas_reserve + WRAP_GAS_BUFFER_ETH;
         let wrappable_eth = compute_wrappable_eth(
             eth_bal,
-            config.min_eth_gas_reserve,
+            wrap_keep_eth,
             paired_erc20_usd,
             sim.eth_price_usd,
             config.live_max_capital_usd,
@@ -1608,6 +1611,8 @@ pub fn f64_to_u256_floor(amount: f64, decimals: u8) -> U256 {
     U256::from(scaled as u128)
 }
 
+pub const WRAP_GAS_BUFFER_ETH: f64 = 0.0003;
+
 pub fn compute_wrappable_eth(
     eth_bal: f64,
     min_eth_gas_reserve: f64,
@@ -1827,8 +1832,13 @@ mod tests {
             0.0
         );
         // Have 0.02 ETH, reserve 0.001 -> excess 0.019 ETH ($38), max_cap $50, paired $20 USDC -> wrap $30 worth = 0.015 ETH
-        let wrap = compute_wrappable_eth(0.02, 0.001, 20.0, 2000.0, 50.0);
-        assert!((wrap - 0.015).abs() < 1e-9);
+        // Wrapping with min_eth_gas_reserve + WRAP_GAS_BUFFER_ETH keeps a safety cushion above reserve
+        let wrap_buf = compute_wrappable_eth(0.001, 0.0005 + WRAP_GAS_BUFFER_ETH, 0.0, 2000.0, 50.0);
+        assert!((wrap_buf - 0.0002).abs() < 1e-9);
+        assert_eq!(
+            compute_wrappable_eth(0.00075, 0.0005 + WRAP_GAS_BUFFER_ETH, 0.0, 2000.0, 50.0),
+            0.0
+        );
     }
 
     #[test]

@@ -177,7 +177,7 @@ impl LpBotConfig {
         };
         let live_preset_index = parse_env("LP_LIVE_PRESET_INDEX", 1usize)?.min(2);
         let live_max_capital_usd = parse_env("LP_LIVE_MAX_CAPITAL_USD", 50.0f64)?.max(5.0);
-        let min_eth_gas_reserve = parse_env("LP_MIN_ETH_GAS_RESERVE", 0.001f64)?.max(0.0002);
+        let min_eth_gas_reserve = parse_env("LP_MIN_ETH_GAS_RESERVE", 0.0005f64)?.max(0.0002);
         let max_slippage_bps = parse_env("LP_MAX_SLIPPAGE_BPS", 100u64)?.clamp(10, 500);
         let max_daily_rebalances = parse_env("LP_MAX_DAILY_REBALANCES", 6u32)?.max(1);
         let max_daily_gas_usd = parse_env("LP_MAX_DAILY_GAS_USD", 2.0f64)?.max(0.1);
