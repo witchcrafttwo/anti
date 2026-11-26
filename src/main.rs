@@ -89,6 +89,7 @@ async fn main() -> Result<()> {
         config.dashboard_arb_peers.clone(),
         config.dashboard_morpho_peers.clone(),
         config.dashboard_lp_peers.clone(),
+        config.dashboard_trade_peers.clone(),
         dash_tx.clone(),
         power_tx,
         pause_marker,

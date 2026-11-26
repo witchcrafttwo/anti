@@ -21,6 +21,10 @@ path = "src/morpho/main.rs"
 name = "lp-bot"
 path = "src/lp/main.rs"
 
+[[bin]]
+name = "trade-bot"
+path = "src/trade/main.rs"
+
 [dependencies]
 alloy = { version = "2.5", default-features = false, features = [
     "contract",

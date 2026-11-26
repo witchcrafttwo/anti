@@ -789,6 +789,7 @@ mod tests {
             dashboard_arb_peers: Vec::new(),
             dashboard_morpho_peers: Vec::new(),
             dashboard_lp_peers: Vec::new(),
+            dashboard_trade_peers: Vec::new(),
             watch_addresses: Vec::new(),
             log_format: LogFormat::Pretty,
         };

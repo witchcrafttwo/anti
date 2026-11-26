@@ -339,6 +339,12 @@
     .chain-card.lp-accent:hover {
       border-color: rgba(139, 92, 246, 0.9);
     }
+    .chain-card.trade-accent {
+      border-color: rgba(245, 158, 11, 0.42);
+    }
+    .chain-card.trade-accent:hover {
+      border-color: rgba(245, 158, 11, 0.9);
+    }
     .chain-card.is-paused {
       opacity: 0.62;
       border-style: dashed;
@@ -588,6 +594,18 @@
           </div>
         </div>
         <div id="homeLpCards" class="chain-cards" style="margin-bottom: 0;"></div>
+      </div>
+
+      <div class="section">
+        <div class="section-header">
+          <h2 class="section-title">現物グリッド (#4) / トレンド売買 (#5) Bot（bitbank 公開API・追証ゼロ / クリックで比較画面へ）</h2>
+          <div class="exec-toolbar">
+            <button class="btn-power-off" onclick="setGroupPower('trade', false)">現物Bot 監視OFF</button>
+            <button class="btn-power-on" onclick="setGroupPower('trade', true)">現物Bot 監視ON</button>
+            <button class="btn-ghost" onclick="openTrade(null)">現物グリッド / トレンド画面を開く →</button>
+          </div>
+        </div>
+        <div id="homeTradeCards" class="chain-cards" style="margin-bottom: 0;"></div>
       </div>
     </div>
 
@@ -1150,16 +1168,113 @@ docker compose --profile lp up -d --build</div>
         </div>
       </div>
     </div>
+
+    <!-- ========================================================= -->
+    <!-- VIEW 6: 現物グリッド (#4) / トレンド自動売買 (#5)           -->
+    <!-- ========================================================= -->
+    <div id="viewTrade" class="hidden">
+      <div id="tradeTabBar" class="tab-bar"></div>
+
+      <div id="tradeEmptyState" class="section hidden">
+        <h2 class="section-title" style="margin-bottom:8px;">現物グリッド / トレンド自動売買 Bot がまだ起動していません</h2>
+        <p class="text-muted" style="margin:0 0 8px;">
+          Phase 1 は仮想元本（初期 <span class="mono">5,000円</span> / 追証ゼロ現物のみ）を使い、bitbank 公開相場と過去 30 日分の 4 時間足から <strong>#4 現物グリッド売買</strong> と <strong>#5 テクニカル・トレンド売買</strong>（ETH / BTC / SOL × 4 戦略 = 計 12 戦略）をリアルタイム検証＆バックテスト比較します（<span class="mono">.\start-all.bat</span> で自動起動）。
+        </p>
+        <div class="code-box">Copy-Item .env.trade.bitbank.example .env.trade.bitbank
+docker compose --profile trade up -d --build</div>
+      </div>
+
+      <div id="tradeContent" class="hidden">
+        <div class="grid-4">
+          <div class="card">
+            <div class="card-label">bitbank 実測価格 (ETH / BTC / SOL)</div>
+            <div class="card-value" id="tradePricesValue">-</div>
+            <div class="card-sub" id="tradePricesSub">-</div>
+          </div>
+          <div class="card">
+            <div class="card-label">リアルタイム最良 純損益 (vs 5,000円)</div>
+            <div class="card-value text-green" id="tradeBestLiveValue">-</div>
+            <div class="card-sub" id="tradeBestLiveSub">-</div>
+          </div>
+          <div class="card">
+            <div class="card-label">過去30日バックテスト 最良損益</div>
+            <div class="card-value text-cyan" id="tradeBestBtValue">-</div>
+            <div class="card-sub" id="tradeBestBtSub">-</div>
+          </div>
+          <div class="card">
+            <div class="card-label">リアルタイム約定回数 / 適用手数料</div>
+            <div class="card-value mono" id="tradeFillsCountValue">0回</div>
+            <div class="card-sub" id="tradeFeeSub">-</div>
+          </div>
+        </div>
+
+        <div class="section">
+          <div class="section-header">
+            <h2 class="section-title">現物グリッド (#4) vs トレンド売買 (#5) 12戦略 リアルタイム＋30日バックテスト比較</h2>
+            <span class="text-muted">※ 仮想元本 5,000円（レバレッジ・追証なし）／ bitbank 2026実データ検証済み（ヒステリシス指値グリッド + Donchian36/18 + EMA60限定RSI押し目）</span>
+          </div>
+          <div class="table-wrap">
+            <table>
+              <thead>
+                <tr>
+                  <th>ペア / 戦略</th>
+                  <th>種別 / 現在シグナル</th>
+                  <th class="num">現在値</th>
+                  <th class="num">保有状況 (現金/現物)</th>
+                  <th class="num">リアルタイム損益</th>
+                  <th class="num">vs ガチホ</th>
+                  <th class="num">約定 / 勝率</th>
+                  <th class="num">30日BT 損益</th>
+                  <th class="num">30日BT vsガチホ</th>
+                  <th class="num">30日 最大DD / 回数</th>
+                </tr>
+              </thead>
+              <tbody id="tradeStrategiesTbody">
+                <tr><td colspan="10" class="empty-msg">bitbank 相場データと 30 日バックテストを取得中...</td></tr>
+              </tbody>
+            </table>
+          </div>
+        </div>
+
+        <div class="section">
+          <div class="section-header">
+            <h2 class="section-title">リアルタイム仮想約定履歴（直近 100 件）</h2>
+            <span class="text-muted">15秒ごとの実測 Bid/Ask・価格クロスで発生した売買約定（実資金は使われません）</span>
+          </div>
+          <div class="table-wrap">
+            <table>
+              <thead>
+                <tr>
+                  <th>約定時刻</th>
+                  <th>ペア</th>
+                  <th>戦略</th>
+                  <th>売買</th>
+                  <th class="num">約定価格</th>
+                  <th class="num">数量</th>
+                  <th class="num">取引金額</th>
+                  <th class="num">手数料</th>
+                  <th class="num">確定損益</th>
+                </tr>
+              </thead>
+              <tbody id="tradeFillsTbody">
+                <tr><td colspan="9" class="empty-msg">まだリアルタイム売買は発生していません（シグナル／価格到達待ち）</td></tr>
+              </tbody>
+            </table>
+          </div>
+        </div>
+      </div>
+    </div>
   </div>
 
   <script>
     let countdown = 5;
     let loading = false;
-    let activePortal = "HOME"; // "HOME" | "MORPHO" | "AAVE" | "ARB" | "LP"
+    let activePortal = "HOME"; // "HOME" | "MORPHO" | "LP" | "TRADE" | "AAVE" | "ARB"
     let selectedMorphoTab = null; // morpho bot name
     let selectedAaveTab = null; // "ALL" or chain name
     let selectedArbTab = null;  // arb bot name
     let selectedLpTab = null;   // lp bot name
+    let selectedTradeTab = null; // trade bot name
     let latestOverview = null;
 
     function escapeHtml(str) {
@@ -1308,6 +1423,28 @@ docker compose --profile lp up -d --build</div>
       if (latestOverview) renderAll(latestOverview);
     }
 
+    function openTrade(botName) {
+      activePortal = "TRADE";
+      if (botName) selectedTradeTab = botName;
+      if (latestOverview) renderAll(latestOverview);
+    }
+
+    function fmtYen(v, signed = false) {
+      if (v === null || v === undefined || !isFinite(v)) return "-";
+      const n = Number(v);
+      const abs = Math.abs(n);
+      const sign = n < 0 ? "-" : (signed && n > 0 ? "+" : "");
+      let formatted;
+      if (abs >= 100) {
+        formatted = Math.round(abs).toLocaleString("en-US");
+      } else if (abs >= 10) {
+        formatted = abs.toLocaleString("en-US", { minimumFractionDigits: 1, maximumFractionDigits: 1 });
+      } else {
+        formatted = abs.toLocaleString("en-US", { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+      }
+      return `${sign}${formatted}円`;
+    }
+
     function fmtLpPrice(v, unit) {
       if (v === null || v === undefined || !isFinite(v) || Number(v) <= 0) return "-";
       if (unit === "USD") return fmtUsd(v, 2);
@@ -1329,14 +1466,17 @@ docker compose --profile lp up -d --build</div>
       const arbBots = overview.arb_bots || [];
       const morphoBots = overview.morpho_bots || [];
       const lpBots = overview.lp_bots || [];
+      const tradeBots = overview.trade_bots || [];
       const agg = overview.aggregate || {};
       const arbLiveCount = arbBots.reduce((acc, b) => acc + ((b.active_opportunities || []).length), 0);
       const morphoHot = morphoBots.reduce((acc, b) => acc + Number(b.hot_count || 0), 0);
       const morphoLive = morphoBots.reduce((acc, b) => acc + ((b.active_opportunities || []).length), 0);
-      const totalBots = chains.length + arbBots.length + morphoBots.length + lpBots.length;
+      const totalBots = chains.length + arbBots.length + morphoBots.length + lpBots.length + tradeBots.length;
 
       const lpStrats = lpBots.flatMap(b => Array.isArray(b.strategies) ? b.strategies : []);
       const lpBestApr = lpStrats.reduce((m, s) => Math.max(m, Number(s.realized_fee_apr_pct || 0)), 0);
+      const tradeStrats = tradeBots.flatMap(b => Array.isArray(b.strategies) ? b.strategies : []);
+      const tradeFills = tradeBots.reduce((acc, b) => acc + Number(b.total_live_trades || 0), 0);
 
       const nav = document.getElementById("portalNav");
       nav.innerHTML = `
@@ -1351,6 +1491,10 @@ docker compose --profile lp up -d --build</div>
         <button class="portal-btn ${activePortal === "LP" ? "active" : ""}" onclick="selectPortal('LP')">
           <span>LP 自動管理 (UniV3)</span>
           <span class="tab-count">${lpBots.length > 0 ? `${lpStrats.length}戦略 / 最大APR ${lpBestApr.toFixed(1)}%` : "未起動"}</span>
+        </button>
+        <button class="portal-btn ${activePortal === "TRADE" ? "active" : ""}" onclick="selectPortal('TRADE')">
+          <span>現物グリッド / トレンド</span>
+          <span class="tab-count">${tradeBots.length > 0 ? `${tradeStrats.length}戦略 / 約定 ${tradeFills}回` : "未起動"}</span>
         </button>
         <button class="portal-btn ${activePortal === "AAVE" ? "active" : ""}" onclick="selectPortal('AAVE')">
           <span>Aave V3 清算監視</span>
@@ -1368,9 +1512,10 @@ docker compose --profile lp up -d --build</div>
       const arbBots = overview.arb_bots || [];
       const morphoBots = overview.morpho_bots || [];
       const lpBots = overview.lp_bots || [];
+      const tradeBots = overview.trade_bots || [];
       const agg = overview.aggregate || {};
 
-      const allBots = [...chains, ...morphoBots, ...arbBots, ...lpBots];
+      const allBots = [...chains, ...morphoBots, ...arbBots, ...lpBots, ...tradeBots];
       const pausedCount = allBots.filter(b => b.status === "PAUSED").length;
       const totalBots = allBots.length;
       const activeCount = totalBots - pausedCount;
@@ -1608,6 +1753,55 @@ docker compose --profile lp up -d --build</div>
                   <div><span class="text-muted">最良戦略:</span> <strong class="text-cyan">${best ? `${escapeHtml(best.pool_label.split(" ")[0])} ${escapeHtml(best.strategy_name)}` : "-"}</strong></div>
                   <div><span class="text-muted">最良 APR / 手数料:</span> <strong class="text-green">${bestApr.toFixed(1)}%</strong> (${fmtJpy(totalFees, jpyRate, true)} / ${fmtUsd4(totalFees)})</div>
                   <div><span class="text-muted">実質損益 / vsガチホ:</span> <strong class="${bestPnl >= 0 ? "text-green" : "text-red"}">${fmtJpy(bestPnl, jpyRate, true)}</strong> <span class="text-muted">(LP増分 <strong class="${bestVsHodl >= 0 ? "text-green" : "text-orange"}">${fmtJpy(bestVsHodl, jpyRate, true)}</strong>)</span></div>
+                </div>
+              </div>
+            `;
+          }).join("");
+        }
+      }
+
+      // Home Spot Grid & Trend Trading Cards
+      const homeTradeEl = document.getElementById("homeTradeCards");
+      if (homeTradeEl) {
+        if (tradeBots.length === 0) {
+          homeTradeEl.innerHTML = `
+            <div class="chain-card trade-accent" onclick="openTrade(null)">
+              <div class="chain-card-top">
+                <strong>現物グリッド / トレンド: BITBANK (未起動)</strong>
+                <span class="badge badge-init">OFFLINE</span>
+              </div>
+              <div class="text-muted" style="font-size:0.82rem;">
+                <span class="mono">.\\start-all.bat</span> で自動起動し、bitbank 公開相場と過去 30 日バックテスト（#4 グリッド &amp; #5 トレンド 12戦略）を開始します。
+              </div>
+            </div>
+          `;
+        } else {
+          homeTradeEl.innerHTML = tradeBots.map(b => {
+            const isPaused = b.status === "PAUSED";
+            const capJpy = Number(b.capital_jpy || 5000);
+            const strats = Array.isArray(b.strategies) ? b.strategies : [];
+            const bestLive = strats.slice().sort((x, y) => Number(y.net_pnl_jpy || 0) - Number(x.net_pnl_jpy || 0))[0] || null;
+            const bestBt = strats.slice().sort((x, y) => Number(y.bt_30d_pnl_jpy ?? -1e9) - Number(x.bt_30d_pnl_jpy ?? -1e9))[0] || null;
+            const livePnl = bestLive ? Number(bestLive.net_pnl_jpy || 0) : 0;
+            const btPnl = bestBt && bestBt.bt_30d_pnl_jpy != null ? Number(bestBt.bt_30d_pnl_jpy) : 0;
+            const pairs = Array.isArray(b.pairs) ? b.pairs : [];
+            const ethPx = pairs.find(p => p.pair === "eth_jpy")?.last_jpy || 0;
+            const btcPx = pairs.find(p => p.pair === "btc_jpy")?.last_jpy || 0;
+            const powerBtn = isPaused
+              ? `<button class="btn-power-on btn-sm" onclick="event.stopPropagation(); setBotPower('trade', '${escapeHtml(b.name)}', true)">監視 ON</button>`
+              : `<button class="btn-power-off btn-sm" onclick="event.stopPropagation(); setBotPower('trade', '${escapeHtml(b.name)}', false)">監視 OFF</button>`;
+            return `
+              <div class="chain-card trade-accent ${isPaused ? "is-paused" : ""}" onclick="openTrade('${escapeHtml(b.name)}')">
+                <div class="chain-card-top">
+                  <strong>現物売買: ${escapeHtml(String(b.exchange || b.name).toUpperCase())}</strong>
+                  <div class="exec-toolbar"><span class="badge ${statusClass(b.status)}"><span class="dot"></span>${escapeHtml(b.status || "INIT")}</span>${powerBtn}</div>
+                </div>
+                <div class="chain-card-metrics">
+                  <div><span class="text-muted">監視戦略 / 約定:</span> <strong>${strats.length}本</strong> (${Number(b.total_live_trades || 0)}回 / 元本 ${fmtYen(capJpy, false)})</div>
+                  <div><span class="text-muted">更新:</span> <span class="mono">${isPaused ? "通信停止中" : `${b.last_poll_age_secs ?? 0}秒前`}</span></div>
+                  <div><span class="text-muted">ETH / BTC:</span> <span class="mono">${ethPx > 0 ? fmtYen(ethPx, false) : "-"} / ${btcPx > 0 ? fmtYen(btcPx, false) : "-"}</span></div>
+                  <div><span class="text-muted">リアルタイム最良:</span> <strong class="${livePnl >= 0 ? "text-green" : "text-red"}">${fmtYen(livePnl, true)}</strong> <span class="text-muted">${bestLive ? `(${escapeHtml(bestLive.pair_label)} ${escapeHtml(bestLive.name)})` : ""}</span></div>
+                  <div><span class="text-muted">30日BT最良:</span> <strong class="${btPnl >= 0 ? "text-cyan" : "text-orange"}">${bestBt && bestBt.bt_30d_pnl_jpy != null ? fmtYen(btPnl, true) : "-"}</strong> <span class="text-muted">${bestBt ? `(${escapeHtml(bestBt.pair_label)} ${escapeHtml(bestBt.name)})` : ""}</span></div>
                 </div>
               </div>
             `;
@@ -2786,6 +2980,193 @@ docker compose --profile lp up -d --build</div>
       }
     }
 
+    async function resetSelectedTradeSim() {
+      if (!selectedTradeTab) return;
+      if (!confirm("bitbank 現物グリッド・トレンド売買の仮想約定履歴と損益を初期状態（5,000円）にリセットしますか？")) {
+        return;
+      }
+      try {
+        const res = await fetch(`/api/trade/${encodeURIComponent(selectedTradeTab)}/reset`, {
+          method: "POST"
+        });
+        const data = await res.json();
+        if (!res.ok || !data.ok) {
+          alert(`リセットエラー: ${data.error || ("HTTP " + res.status)}`);
+        } else {
+          await fetchOverview(true);
+        }
+      } catch (err) {
+        alert(`通信エラー: ${err.message}`);
+      }
+    }
+
+    function fmtJpyPrice(v) {
+      if (v === null || v === undefined || !isFinite(v) || Number(v) <= 0) return "-";
+      const n = Number(v);
+      return Math.round(n).toLocaleString("en-US") + "円";
+    }
+
+    function renderTradeView(overview) {
+      const tradeBots = overview.trade_bots || [];
+      const tabBar = document.getElementById("tradeTabBar");
+
+      if (tradeBots.length === 0) {
+        tabBar.innerHTML = (overview.inactive_trade_peers && overview.inactive_trade_peers.length > 0)
+          ? `<span class="inactive-note" style="margin-left:0;">未接続 現物Bot: ${escapeHtml(overview.inactive_trade_peers.join(", "))}</span>`
+          : "";
+        document.getElementById("tradeEmptyState").classList.remove("hidden");
+        document.getElementById("tradeContent").classList.add("hidden");
+        document.getElementById("contextBadge").textContent = "現物売買 (未起動)";
+        setHealthHeader("INITIALIZING", "現物グリッド / トレンド自動売買 Bot が起動していません（.\\start-all.bat で起動できます）");
+        document.getElementById("bannerRightText").textContent = "起動すると bitbank 公開相場と過去30日バックテストが始まります";
+        return;
+      }
+
+      document.getElementById("tradeEmptyState").classList.add("hidden");
+      document.getElementById("tradeContent").classList.remove("hidden");
+
+      if (!selectedTradeTab || !tradeBots.some(b => b.name === selectedTradeTab)) {
+        selectedTradeTab = tradeBots[0].name;
+      }
+
+      const data = tradeBots.find(b => b.name === selectedTradeTab) || tradeBots[0];
+      const isPaused = data.status === "PAUSED";
+      const capJpy = Number(data.capital_jpy || 5000);
+      const strats = Array.isArray(data.strategies) ? data.strategies : [];
+      const pairs = Array.isArray(data.pairs) ? data.pairs : [];
+
+      let tabHtml = "";
+      for (const b of tradeBots) {
+        const label = String(b.exchange || b.name).toUpperCase();
+        tabHtml += `
+          <button class="tab-btn ${selectedTradeTab === b.name ? "active" : ""}" onclick="openTrade('${escapeHtml(b.name)}')">
+            <span class="dot" style="background:${statusColorDot(b.status)};"></span>
+            <span>現物売買: ${escapeHtml(label)}</span>
+            <span class="tab-count">${(b.strategies || []).length}戦略</span>
+          </button>
+        `;
+      }
+      tabHtml += `
+        <div class="exec-toolbar" style="margin-left:auto;">
+          <button class="${isPaused ? "btn-power-on" : "btn-power-off"}" onclick="setBotPower('trade', '${escapeHtml(data.name)}', ${isPaused ? "true" : "false"})">${isPaused ? "監視 ON (再開)" : "監視 OFF (帯域節約)"}</button>
+          <button class="btn-ghost" onclick="resetSelectedTradeSim()">シミュレーションリセット</button>
+        </div>
+      `;
+      tabBar.innerHTML = tabHtml;
+
+      document.getElementById("contextBadge").textContent =
+        `現物売買: ${String(data.exchange || "BITBANK").toUpperCase()}`;
+      document.getElementById("uptimeText").textContent = fmtDuration(data.uptime_secs);
+      setHealthHeader(data.status || "INITIALIZING", data.status_detail || "bitbank 現物グリッド & トレンドシミュレーター");
+      document.getElementById("bannerRightText").textContent =
+        `仮想元本: ${fmtYen(capJpy, false)} (追証ゼロ) / 更新間隔: ${data.scan_interval_secs || 15}秒 / 最終更新: ${Number(data.last_poll_age_secs || 0)}秒前`;
+
+      const eth = pairs.find(p => p.pair === "eth_jpy");
+      const btc = pairs.find(p => p.pair === "btc_jpy");
+      const sol = pairs.find(p => p.pair === "sol_jpy");
+      document.getElementById("tradePricesValue").textContent =
+        `${eth ? fmtJpyPrice(eth.last_jpy) : "-"} / ${btc ? fmtJpyPrice(btc.last_jpy) : "-"} / ${sol ? fmtJpyPrice(sol.last_jpy) : "-"}`;
+      document.getElementById("tradePricesSub").textContent = eth && eth.rsi_14 != null
+        ? `ETH: ${eth.ema_60 && eth.last_jpy > eth.ema_60 ? "EMA60上(上昇)" : "EMA60下(防衛)"} RSI ${Number(eth.rsi_14).toFixed(1)} | BTC RSI ${btc && btc.rsi_14 != null ? Number(btc.rsi_14).toFixed(1) : "-"}`
+        : "4時間足テクニカル指標を算出中";
+
+      const bestLive = strats.slice().sort((a, b) => Number(b.net_pnl_jpy || 0) - Number(a.net_pnl_jpy || 0))[0] || null;
+      const liveEl = document.getElementById("tradeBestLiveValue");
+      if (bestLive) {
+        const pnl = Number(bestLive.net_pnl_jpy || 0);
+        liveEl.innerHTML = `${escapeHtml(fmtYen(pnl, true))} <span style="font-size:0.88rem;color:var(--text-muted);font-weight:500;">(${Number(bestLive.net_pnl_pct || 0).toFixed(2)}%)</span>`;
+        liveEl.className = "card-value " + (pnl >= 0 ? "text-green" : "text-red");
+        document.getElementById("tradeBestLiveSub").textContent =
+          `${bestLive.pair_label} ${bestLive.name} | vsガチホ ${fmtYen(bestLive.vs_hodl_jpy, true)}`;
+      } else {
+        liveEl.textContent = "-";
+        document.getElementById("tradeBestLiveSub").textContent = "初期データ取得中";
+      }
+
+      const bestBt = strats
+        .filter(s => s.bt_30d_pnl_jpy !== null && s.bt_30d_pnl_jpy !== undefined)
+        .sort((a, b) => Number(b.bt_30d_pnl_jpy) - Number(a.bt_30d_pnl_jpy))[0] || null;
+      if (bestBt) {
+        document.getElementById("tradeBestBtValue").innerHTML =
+          `${escapeHtml(fmtYen(bestBt.bt_30d_pnl_jpy, true))} <span style="font-size:0.88rem;color:var(--text-muted);font-weight:500;">(${Number(bestBt.bt_30d_pnl_pct || 0).toFixed(1)}%)</span>`;
+        document.getElementById("tradeBestBtSub").textContent =
+          `${bestBt.pair_label} ${bestBt.name} | vsガチホ ${fmtYen(bestBt.bt_30d_vs_hodl_jpy, true)}`;
+      } else {
+        document.getElementById("tradeBestBtValue").textContent = "-";
+        document.getElementById("tradeBestBtSub").textContent = "過去30日 4時間足を検証中";
+      }
+
+      document.getElementById("tradeFillsCountValue").textContent = `${Number(data.total_live_trades || 0)}回`;
+      document.getElementById("tradeFeeSub").textContent =
+        `Maker: ${Number(data.maker_fee_bps ?? -2).toFixed(1)} bps / Taker: ${Number(data.taker_fee_bps ?? 12).toFixed(1)} bps`;
+
+      const tbody = document.getElementById("tradeStrategiesTbody");
+      if (strats.length === 0) {
+        tbody.innerHTML = `<tr><td colspan="10" class="empty-msg">bitbank 公開相場と 30 日バックテストを取得中...</td></tr>`;
+      } else {
+        tbody.innerHTML = strats.map(s => {
+          const isGrid = s.kind === "GRID";
+          const kindBadge = isGrid
+            ? `<span class="badge badge-chain">#4 グリッド</span>`
+            : `<span class="badge badge-live">#5 トレンド</span>`;
+          const rangeNote = isGrid && s.grid_lower_jpy
+            ? `<span class="dex-sub mono">${fmtJpyPrice(s.grid_lower_jpy)} 〜 ${fmtJpyPrice(s.grid_upper_jpy)}</span>`
+            : `<span class="dex-sub">${escapeHtml(s.params_desc)}</span>`;
+          const pnl = Number(s.net_pnl_jpy || 0);
+          const vsHodl = Number(s.vs_hodl_jpy || 0);
+          const posPct = Number(s.position_pct || 0);
+          const hasBt = s.bt_30d_pnl_jpy !== null && s.bt_30d_pnl_jpy !== undefined;
+          const btPnl = hasBt ? Number(s.bt_30d_pnl_jpy) : 0;
+          const btVsHodl = hasBt ? Number(s.bt_30d_vs_hodl_jpy || 0) : 0;
+
+          return `
+            <tr class="${Number(s.trades_count || 0) > 0 ? "row-live" : ""}">
+              <td><strong>${escapeHtml(s.pair_label)}</strong><span class="dex-sub">${escapeHtml(s.name)}</span>${rangeNote}</td>
+              <td>${kindBadge}<span class="dex-sub">${escapeHtml(s.signal_note)}</span></td>
+              <td class="num mono"><strong>${fmtJpyPrice(s.current_price_jpy)}</strong></td>
+              <td class="num mono">${fmtYen(s.cash_jpy, false)} <span class="dex-sub">現物 ${posPct.toFixed(0)}% (${fmtYen(s.coin_value_jpy, false)})</span></td>
+              <td class="num mono ${pnl >= 0 ? "text-green" : "text-red"}"><strong>${fmtYen(pnl, true)}</strong><span class="dex-sub">${Number(s.net_pnl_pct || 0).toFixed(2)}% (評価 ${fmtYen(s.equity_jpy, false)})</span></td>
+              <td class="num mono ${vsHodl >= 0 ? "text-green" : "text-orange"}"><strong>${fmtYen(vsHodl, true)}</strong><span class="dex-sub">手数料 ${fmtYen(s.total_fees_jpy, false)}</span></td>
+              <td class="num mono">${Number(s.trades_count || 0)}回<span class="dex-sub">勝率 ${Number(s.win_rate_pct || 0).toFixed(0)}%</span></td>
+              <td class="num mono ${hasBt ? (btPnl >= 0 ? "text-cyan" : "text-red") : "text-muted"}"><strong>${hasBt ? fmtYen(btPnl, true) : "-"}</strong><span class="dex-sub">${hasBt ? `${Number(s.bt_30d_pnl_pct || 0).toFixed(1)}%` : "-"}</span></td>
+              <td class="num mono ${hasBt ? (btVsHodl >= 0 ? "text-green" : "text-orange") : "text-muted"}"><strong>${hasBt ? fmtYen(btVsHodl, true) : "-"}</strong></td>
+              <td class="num mono">${hasBt ? `DD -${Number(s.bt_30d_max_dd_pct || 0).toFixed(1)}%` : "-"}<span class="dex-sub">${hasBt ? `${Number(s.bt_30d_trades || 0)}回取引` : "-"}</span></td>
+            </tr>
+          `;
+        }).join("");
+      }
+
+      const fills = Array.isArray(data.recent_fills) ? data.recent_fills : [];
+      const fillsBody = document.getElementById("tradeFillsTbody");
+      if (fills.length === 0) {
+        fillsBody.innerHTML = `<tr><td colspan="9" class="empty-msg">まだリアルタイム売買は発生していません（シグナル／価格到達待ち）</td></tr>`;
+      } else {
+        fillsBody.innerHTML = fills.map(f => {
+          const sideBadge = f.side === "BUY"
+            ? `<span class="badge badge-live">買 BUY</span>`
+            : f.side === "SELL"
+              ? `<span class="badge badge-chain">売 SELL</span>`
+              : `<span class="pill pill-unknown">再配置</span>`;
+          const rpnl = f.realized_pnl_jpy !== null && f.realized_pnl_jpy !== undefined
+            ? `<strong class="${Number(f.realized_pnl_jpy) >= 0 ? "text-green" : "text-red"}">${fmtYen(f.realized_pnl_jpy, true)}</strong>`
+            : "-";
+          return `
+            <tr>
+              <td class="mono">${fmtTime(f.timestamp_unix)}</td>
+              <td><strong>${escapeHtml(f.pair_label)}</strong></td>
+              <td>${escapeHtml(f.strategy_name)}</td>
+              <td>${sideBadge}</td>
+              <td class="num mono">${fmtJpyPrice(f.price_jpy)}</td>
+              <td class="num mono">${Number(f.qty_coin || 0).toFixed(6)}</td>
+              <td class="num mono">${fmtYen(f.notional_jpy, false)}</td>
+              <td class="num mono">${fmtYen(f.fee_jpy, true)}</td>
+              <td class="num mono">${rpnl}</td>
+            </tr>
+          `;
+        }).join("");
+      }
+    }
+
     function renderAll(overview) {
       latestOverview = overview;
       document.getElementById("lastUpdatedText").textContent =
@@ -2797,6 +3178,7 @@ docker compose --profile lp up -d --build</div>
       document.getElementById("viewHome").classList.toggle("hidden", activePortal !== "HOME");
       document.getElementById("viewMorpho").classList.toggle("hidden", activePortal !== "MORPHO");
       document.getElementById("viewLp").classList.toggle("hidden", activePortal !== "LP");
+      document.getElementById("viewTrade").classList.toggle("hidden", activePortal !== "TRADE");
       document.getElementById("viewAave").classList.toggle("hidden", activePortal !== "AAVE");
       document.getElementById("viewArb").classList.toggle("hidden", activePortal !== "ARB");
 
@@ -2806,6 +3188,8 @@ docker compose --profile lp up -d --build</div>
         renderMorphoView(overview);
       } else if (activePortal === "LP") {
         renderLpView(overview);
+      } else if (activePortal === "TRADE") {
+        renderTradeView(overview);
       } else if (activePortal === "AAVE") {
         renderAaveView(overview);
       } else {

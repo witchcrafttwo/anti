@@ -34,6 +34,7 @@ services:
       DASHBOARD_ARB_PEERS: "dex-arb-base=http://dex-arb-bot-base:18080"
       DASHBOARD_MORPHO_PEERS: "morpho-base=http://morpho-liq-bot-base:18080,morpho-worldchain=http://morpho-liq-bot-worldchain:18080,morpho-hyperevm=http://morpho-liq-bot-hyperevm:18080,morpho-arbitrum=http://morpho-liq-bot-arbitrum:18080,morpho-polygon=http://morpho-liq-bot-polygon:18080,morpho-katana=http://morpho-liq-bot-katana:18080,morpho-monad=http://morpho-liq-bot-monad:18080,morpho-optimism=http://morpho-liq-bot-optimism:18080,morpho-ethereum=http://morpho-liq-bot-ethereum:18080"
       DASHBOARD_LP_PEERS: "lp-base=http://lp-bot-base:18080"
+      DASHBOARD_TRADE_PEERS: "trade-bitbank=http://trade-bot-bitbank:18080"
 
   # Base 用並列コンテナ（.env.base を作成後、`docker compose --profile base up -d` 等で起動）
   aave-liq-bot-base:
@@ -186,3 +187,14 @@ services:
       - "${LP_BASE_DASHBOARD_PORT:-18094}:18080"
     env_file:
       - .env.lp.base
+
+  # bitbank 現物グリッド (#4) & トレンド/テクニカル (#5) 自動売買 Phase 1（統合画面: http://localhost:18080）
+  trade-bot-bitbank:
+    <<: *common-bot
+    profiles: ["trade", "all"]
+    entrypoint: ["trade-bot"]
+    container_name: trade-bot-bitbank
+    ports:
+      - "${TRADE_BITBANK_DASHBOARD_PORT:-18095}:18080"
+    env_file:
+      - .env.trade.bitbank

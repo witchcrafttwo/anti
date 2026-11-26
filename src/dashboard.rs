@@ -102,6 +102,7 @@ struct DashboardAppState {
     arb_peers: Vec<DashboardPeer>,
     morpho_peers: Vec<DashboardPeer>,
     lp_peers: Vec<DashboardPeer>,
+    trade_peers: Vec<DashboardPeer>,
     http_client: reqwest::Client,
 }
 
@@ -162,6 +163,8 @@ pub struct OverviewSnapshot {
     pub inactive_morpho_peers: Vec<String>,
     pub lp_bots: Vec<ArbBotEntry>,
     pub inactive_lp_peers: Vec<String>,
+    pub trade_bots: Vec<ArbBotEntry>,
+    pub inactive_trade_peers: Vec<String>,
 }
 
 /// Starts the lightweight Axum dashboard server on a separate Tokio task.
@@ -172,6 +175,7 @@ pub async fn spawn_dashboard_server(
     arb_peers: Vec<DashboardPeer>,
     morpho_peers: Vec<DashboardPeer>,
     lp_peers: Vec<DashboardPeer>,
+    trade_peers: Vec<DashboardPeer>,
     dash_tx: watch::Sender<Arc<DashboardSnapshot>>,
     power_tx: watch::Sender<bool>,
     pause_marker_path: PathBuf,
@@ -190,6 +194,7 @@ pub async fn spawn_dashboard_server(
     let arb_peer_names: Vec<&str> = arb_peers.iter().map(|p| p.name.as_str()).collect();
     let morpho_peer_names: Vec<&str> = morpho_peers.iter().map(|p| p.name.as_str()).collect();
     let lp_peer_names: Vec<&str> = lp_peers.iter().map(|p| p.name.as_str()).collect();
+    let trade_peer_names: Vec<&str> = trade_peers.iter().map(|p| p.name.as_str()).collect();
     info!(
         bind = %bind_addr,
         url = %format!("http://{bind_addr}"),
@@ -197,6 +202,7 @@ pub async fn spawn_dashboard_server(
         arb_peers = ?arb_peer_names,
         morpho_peers = ?morpho_peer_names,
         lp_peers = ?lp_peer_names,
+        trade_peers = ?trade_peer_names,
         "Web management dashboard listening (control enabled)"
     );
 
@@ -211,6 +217,7 @@ pub async fn spawn_dashboard_server(
         arb_peers,
         morpho_peers,
         lp_peers,
+        trade_peers,
         http_client,
     };
 
@@ -222,6 +229,7 @@ pub async fn spawn_dashboard_server(
         .route("/api/bot/{kind}/{target}/power", post(bot_power_proxy_handler))
         .route("/api/bot/{kind}/power-all", post(bot_power_all_proxy_handler))
         .route("/api/lp/{peer}/reset", post(lp_reset_proxy_handler))
+        .route("/api/trade/{peer}/reset", post(trade_reset_proxy_handler))
         .route("/api/morpho/mode-all", post(morpho_mode_all_proxy_handler))
         .route("/api/morpho/{peer}/mode", post(morpho_mode_proxy_handler))
         .route("/healthz", get(healthz_handler))
@@ -287,11 +295,12 @@ async fn overview_handler(State(state): State<DashboardAppState>) -> impl IntoRe
         }
     });
 
-    let (peer_results, arb_results, morpho_results, lp_results) = tokio::join!(
+    let (peer_results, arb_results, morpho_results, lp_results, trade_results) = tokio::join!(
         join_all(aave_futures),
         fetch_json_peers(&state.arb_peers, &state.http_client),
         fetch_json_peers(&state.morpho_peers, &state.http_client),
-        fetch_json_peers(&state.lp_peers, &state.http_client)
+        fetch_json_peers(&state.lp_peers, &state.http_client),
+        fetch_json_peers(&state.trade_peers, &state.http_client)
     );
     Json(build_overview_snapshot(
         local,
@@ -299,6 +308,7 @@ async fn overview_handler(State(state): State<DashboardAppState>) -> impl IntoRe
         arb_results,
         morpho_results,
         lp_results,
+        trade_results,
     ))
 }
 
@@ -530,6 +540,7 @@ async fn bot_power_proxy_handler(
         "arb" => &state.arb_peers,
         "morpho" => &state.morpho_peers,
         "lp" => &state.lp_peers,
+        "trade" => &state.trade_peers,
         _ => {
             return (
                 StatusCode::BAD_REQUEST,
@@ -635,6 +646,14 @@ async fn bot_power_all_proxy_handler(
         }
     }
 
+    if kind_lc == "trade" || kind_lc == "all" {
+        for p in &state.trade_peers {
+            if target_in_filter(&p.name, &req.targets) {
+                remote_targets.push((p.name.clone(), p.url.clone()));
+            }
+        }
+    }
+
     let enabled = req.enabled;
     let client = state.http_client.clone();
     let remote_futs = remote_targets.into_iter().map(|(name, url)| {
@@ -660,12 +679,13 @@ async fn bot_power_all_proxy_handler(
     )
 }
 
-async fn lp_reset_proxy_handler(
-    State(state): State<DashboardAppState>,
-    AxumPath(peer_name): AxumPath<String>,
-) -> impl IntoResponse {
-    let Some(peer) = state
-        .lp_peers
+async fn proxy_bot_reset(
+    peers: &[DashboardPeer],
+    peer_name: &str,
+    client: &reqwest::Client,
+    kind_label: &str,
+) -> (StatusCode, Json<serde_json::Value>) {
+    let Some(peer) = peers
         .iter()
         .find(|p| p.name.eq_ignore_ascii_case(peer_name.trim()))
     else {
@@ -673,14 +693,13 @@ async fn lp_reset_proxy_handler(
             StatusCode::NOT_FOUND,
             Json(serde_json::json!({
                 "ok": false,
-                "error": format!("未知の LP Bot: {peer_name}"),
+                "error": format!("未知の {kind_label} Bot: {peer_name}"),
             })),
         );
     };
 
     let url = format!("{}/api/reset", peer.url);
-    match state
-        .http_client
+    match client
         .post(&url)
         .timeout(Duration::from_secs(6))
         .send()
@@ -695,7 +714,7 @@ async fn lp_reset_proxy_handler(
                     StatusCode::BAD_GATEWAY,
                     Json(serde_json::json!({
                         "ok": false,
-                        "error": format!("LP Bot 応答の解析に失敗しました: {err}"),
+                        "error": format!("{kind_label} Bot 応答の解析に失敗しました: {err}"),
                     })),
                 ),
             }
@@ -710,12 +729,27 @@ async fn lp_reset_proxy_handler(
     }
 }
 
+async fn lp_reset_proxy_handler(
+    State(state): State<DashboardAppState>,
+    AxumPath(peer_name): AxumPath<String>,
+) -> impl IntoResponse {
+    proxy_bot_reset(&state.lp_peers, &peer_name, &state.http_client, "LP").await
+}
+
+async fn trade_reset_proxy_handler(
+    State(state): State<DashboardAppState>,
+    AxumPath(peer_name): AxumPath<String>,
+) -> impl IntoResponse {
+    proxy_bot_reset(&state.trade_peers, &peer_name, &state.http_client, "現物トレード").await
+}
+
 pub fn build_overview_snapshot(
     local: DashboardSnapshot,
     peer_results: Vec<(String, Option<DashboardSnapshot>)>,
     arb_results: Vec<(String, Option<serde_json::Value>)>,
     morpho_results: Vec<(String, Option<serde_json::Value>)>,
     lp_results: Vec<(String, Option<serde_json::Value>)>,
+    trade_results: Vec<(String, Option<serde_json::Value>)>,
 ) -> OverviewSnapshot {
     let mut chains = Vec::with_capacity(1 + peer_results.len());
     chains.push(local);
@@ -833,6 +867,15 @@ pub fn build_overview_snapshot(
         }
     }
 
+    let mut trade_bots = Vec::new();
+    let mut inactive_trade_peers = Vec::new();
+    for (name, maybe_trade) in trade_results {
+        match maybe_trade {
+            Some(snapshot) => trade_bots.push(ArbBotEntry { name, snapshot }),
+            None => inactive_trade_peers.push(name),
+        }
+    }
+
     OverviewSnapshot {
         chains,
         inactive_peers,
@@ -845,6 +888,8 @@ pub fn build_overview_snapshot(
         inactive_morpho_peers,
         lp_bots,
         inactive_lp_peers,
+        trade_bots,
+        inactive_trade_peers,
     }
 }
 
@@ -943,9 +988,11 @@ mod tests {
                 ("morpho-hyperevm".to_string(), None),
             ],
             Vec::new(),
+            Vec::new(),
         );
 
         assert_eq!(overview.aggregate.active_chains, 2);
+        assert!(overview.trade_bots.is_empty());
         assert_eq!(overview.aggregate.total_tracked, 200);
         assert_eq!(overview.aggregate.hot, 4);
         assert!((overview.aggregate.lowest_hf.unwrap() - 0.99).abs() < 1e-9);

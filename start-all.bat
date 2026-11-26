@@ -21,7 +21,7 @@ if not exist ".env" (
     )
 )
 
-for %%F in (.env.base .env.optimism .env.polygon .env.arb.base .env.lp.base) do (
+for %%F in (.env.base .env.optimism .env.polygon .env.arb.base .env.lp.base .env.trade.bitbank) do (
     if not exist "%%F" (
         if exist "%%F.example" (
             copy /Y "%%F.example" "%%F" >nul
@@ -63,6 +63,10 @@ if exist ".env.arb.base" (
 if exist ".env.lp.base" (
     set "PROFILES=!PROFILES! --profile lp"
     echo [ON] lp-bot-base ^(.env.lp.base^)
+)
+if exist ".env.trade.bitbank" (
+    set "PROFILES=!PROFILES! --profile trade"
+    echo [ON] trade-bot-bitbank ^(.env.trade.bitbank^)
 )
 
 for %%C in (%MORPHO_CHAINS%) do (
