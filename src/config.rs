@@ -28,7 +28,6 @@ impl LogFormat {
 pub struct HubConfig {
     pub dashboard_bind: String,
     pub log_format: LogFormat,
-    pub morpho_peers: Vec<DashboardPeer>,
     pub lp_peers: Vec<DashboardPeer>,
     pub trade_peers: Vec<DashboardPeer>,
 }
@@ -37,14 +36,12 @@ impl HubConfig {
     pub fn from_env() -> Result<Self> {
         let dashboard_bind = env_or_default("DASHBOARD_BIND", "0.0.0.0:18080");
         let log_format = LogFormat::from_env_str(&env_or_default("LOG_FORMAT", "pretty"))?;
-        let morpho_peers = parse_dashboard_peers(&env_or_default("DASHBOARD_MORPHO_PEERS", ""));
         let lp_peers = parse_dashboard_peers(&env_or_default("DASHBOARD_LP_PEERS", ""));
         let trade_peers = parse_dashboard_peers(&env_or_default("DASHBOARD_TRADE_PEERS", ""));
 
         Ok(Self {
             dashboard_bind,
             log_format,
-            morpho_peers,
             lp_peers,
             trade_peers,
         })
@@ -89,21 +86,21 @@ mod tests {
     #[test]
     fn parses_dashboard_peers_list() {
         let peers = parse_dashboard_peers(
-            "morpho-base=http://morpho-liq-bot-base:18080/, lp-base=http://lp-bot-base:18080 , invalid-entry",
+            "lp-base=http://lp-bot-base:18080/, trade-bitbank=http://trade-bot-bitbank:18080 , invalid-entry",
         );
         assert_eq!(peers.len(), 2);
         assert_eq!(
             peers[0],
             DashboardPeer {
-                name: "morpho-base".to_string(),
-                url: "http://morpho-liq-bot-base:18080".to_string(),
+                name: "lp-base".to_string(),
+                url: "http://lp-bot-base:18080".to_string(),
             }
         );
         assert_eq!(
             peers[1],
             DashboardPeer {
-                name: "lp-base".to_string(),
-                url: "http://lp-bot-base:18080".to_string(),
+                name: "trade-bitbank".to_string(),
+                url: "http://trade-bot-bitbank:18080".to_string(),
             }
         );
     }

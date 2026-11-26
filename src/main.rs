@@ -21,16 +21,14 @@ async fn main() -> Result<()> {
 
     info!(
         dashboard_bind = %config.dashboard_bind,
-        morpho_peers = config.morpho_peers.len(),
         lp_peers = config.lp_peers.len(),
         trade_peers = config.trade_peers.len(),
-        "Starting DeFi Bot Unified Dashboard Hub (Zero-RPC Aggregator)"
+        "Starting Crypto Bot Unified Dashboard Hub (Zero-RPC Aggregator)"
     );
 
     let started_at = Instant::now();
     let _dashboard_handle = spawn_dashboard_server(
         config.dashboard_bind.clone(),
-        config.morpho_peers.clone(),
         config.lp_peers.clone(),
         config.trade_peers.clone(),
         started_at,

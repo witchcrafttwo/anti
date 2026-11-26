@@ -31,7 +31,6 @@ struct BulkPowerRequest {
 #[derive(Clone)]
 struct DashboardAppState {
     started_at: Instant,
-    morpho_peers: Vec<DashboardPeer>,
     lp_peers: Vec<DashboardPeer>,
     trade_peers: Vec<DashboardPeer>,
     http_client: reqwest::Client,
@@ -47,18 +46,15 @@ pub struct BotEntry {
 #[derive(Debug, Clone, Serialize)]
 pub struct OverviewSnapshot {
     pub hub_uptime_secs: u64,
-    pub morpho_bots: Vec<BotEntry>,
-    pub inactive_morpho_peers: Vec<String>,
     pub lp_bots: Vec<BotEntry>,
     pub inactive_lp_peers: Vec<String>,
     pub trade_bots: Vec<BotEntry>,
     pub inactive_trade_peers: Vec<String>,
 }
 
-/// Starts the zero-RPC Axum dashboard hub aggregating Morpho Blue, LP, and Spot Trade bots.
+/// Starts the zero-RPC Axum dashboard hub aggregating Base LP and bitbank Spot Grid bots.
 pub async fn spawn_dashboard_server(
     bind_addr: String,
-    morpho_peers: Vec<DashboardPeer>,
     lp_peers: Vec<DashboardPeer>,
     trade_peers: Vec<DashboardPeer>,
     started_at: Instant,
@@ -72,13 +68,11 @@ pub async fn spawn_dashboard_server(
         .build()
         .context("Failed to initialize dashboard HTTP aggregator client")?;
 
-    let morpho_names: Vec<&str> = morpho_peers.iter().map(|p| p.name.as_str()).collect();
     let lp_names: Vec<&str> = lp_peers.iter().map(|p| p.name.as_str()).collect();
     let trade_names: Vec<&str> = trade_peers.iter().map(|p| p.name.as_str()).collect();
     info!(
         bind = %bind_addr,
         url = %format!("http://{bind_addr}"),
-        morpho_peers = ?morpho_names,
         lp_peers = ?lp_names,
         trade_peers = ?trade_names,
         "Unified Dashboard Hub listening"
@@ -86,7 +80,6 @@ pub async fn spawn_dashboard_server(
 
     let app_state = DashboardAppState {
         started_at,
-        morpho_peers,
         lp_peers,
         trade_peers,
         http_client,
@@ -101,8 +94,6 @@ pub async fn spawn_dashboard_server(
         .route("/api/lp/{peer}/mode", post(lp_mode_proxy_handler))
         .route("/api/trade/{peer}/reset", post(trade_reset_proxy_handler))
         .route("/api/trade/{peer}/mode", post(trade_mode_proxy_handler))
-        .route("/api/morpho/mode-all", post(morpho_mode_all_proxy_handler))
-        .route("/api/morpho/{peer}/mode", post(morpho_mode_proxy_handler))
         .route("/healthz", get(healthz_handler))
         .with_state(app_state);
 
@@ -145,86 +136,15 @@ async fn fetch_json_peers(
 }
 
 async fn overview_handler(State(state): State<DashboardAppState>) -> impl IntoResponse {
-    let (morpho_results, lp_results, trade_results) = tokio::join!(
-        fetch_json_peers(&state.morpho_peers, &state.http_client),
+    let (lp_results, trade_results) = tokio::join!(
         fetch_json_peers(&state.lp_peers, &state.http_client),
         fetch_json_peers(&state.trade_peers, &state.http_client)
     );
     Json(build_overview_snapshot(
         state.started_at.elapsed().as_secs(),
-        morpho_results,
         lp_results,
         trade_results,
     ))
-}
-
-async fn morpho_mode_proxy_handler(
-    State(state): State<DashboardAppState>,
-    AxumPath(peer_name): AxumPath<String>,
-    Json(body): Json<serde_json::Value>,
-) -> impl IntoResponse {
-    proxy_bot_post(
-        &state.morpho_peers,
-        &peer_name,
-        &state.http_client,
-        "Morpho",
-        "/api/mode",
-        Duration::from_secs(6),
-        Some(&body),
-    )
-    .await
-}
-
-async fn morpho_mode_all_proxy_handler(
-    State(state): State<DashboardAppState>,
-    Json(body): Json<serde_json::Value>,
-) -> impl IntoResponse {
-    let futs = state.morpho_peers.iter().map(|peer| {
-        let client = state.http_client.clone();
-        let name = peer.name.clone();
-        let url = format!("{}/api/mode", peer.url);
-        let payload = body.clone();
-        async move {
-            match client
-                .post(&url)
-                .timeout(Duration::from_secs(6))
-                .json(&payload)
-                .send()
-                .await
-            {
-                Ok(resp) => {
-                    let ok_http = resp.status().is_success();
-                    match resp.json::<serde_json::Value>().await {
-                        Ok(val) => serde_json::json!({
-                            "peer": name,
-                            "ok": ok_http && val.get("ok").and_then(|v| v.as_bool()).unwrap_or(ok_http),
-                            "error": val.get("error").cloned().unwrap_or(serde_json::Value::Null),
-                            "execution": val.get("execution").cloned().unwrap_or(serde_json::Value::Null),
-                        }),
-                        Err(err) => serde_json::json!({
-                            "peer": name,
-                            "ok": false,
-                            "error": format!("応答解析失敗: {err}"),
-                        }),
-                    }
-                }
-                Err(err) => serde_json::json!({
-                    "peer": name,
-                    "ok": false,
-                    "error": format!("未接続/オフライン: {err}"),
-                }),
-            }
-        }
-    });
-
-    let results = join_all(futs).await;
-    (
-        StatusCode::OK,
-        Json(serde_json::json!({
-            "ok": true,
-            "results": results,
-        })),
-    )
 }
 
 async fn post_peer_power(
@@ -271,7 +191,6 @@ async fn bot_power_proxy_handler(
 ) -> impl IntoResponse {
     let kind_lc = kind.trim().to_ascii_lowercase();
     let peer_list = match kind_lc.as_str() {
-        "morpho" => &state.morpho_peers,
         "lp" => &state.lp_peers,
         "trade" => &state.trade_peers,
         _ => {
@@ -315,7 +234,7 @@ async fn bot_power_all_proxy_handler(
     Json(req): Json<BulkPowerRequest>,
 ) -> impl IntoResponse {
     let kind_lc = kind.trim().to_ascii_lowercase();
-    if !matches!(kind_lc.as_str(), "morpho" | "lp" | "trade" | "all") {
+    if !matches!(kind_lc.as_str(), "lp" | "trade" | "all") {
         return (
             StatusCode::BAD_REQUEST,
             Json(serde_json::json!({
@@ -327,13 +246,6 @@ async fn bot_power_all_proxy_handler(
 
     let mut remote_targets: Vec<(String, String)> = Vec::new();
 
-    if kind_lc == "morpho" || kind_lc == "all" {
-        for p in &state.morpho_peers {
-            if target_in_filter(&p.name, &req.targets) {
-                remote_targets.push((p.name.clone(), p.url.clone()));
-            }
-        }
-    }
     if kind_lc == "lp" || kind_lc == "all" {
         for p in &state.lp_peers {
             if target_in_filter(&p.name, &req.targets) {
@@ -495,7 +407,6 @@ async fn trade_mode_proxy_handler(
 
 pub fn build_overview_snapshot(
     hub_uptime_secs: u64,
-    morpho_results: Vec<(String, Option<serde_json::Value>)>,
     lp_results: Vec<(String, Option<serde_json::Value>)>,
     trade_results: Vec<(String, Option<serde_json::Value>)>,
 ) -> OverviewSnapshot {
@@ -511,14 +422,11 @@ pub fn build_overview_snapshot(
         (active, inactive)
     };
 
-    let (morpho_bots, inactive_morpho_peers) = split_peers(morpho_results);
     let (lp_bots, inactive_lp_peers) = split_peers(lp_results);
     let (trade_bots, inactive_trade_peers) = split_peers(trade_results);
 
     OverviewSnapshot {
         hub_uptime_secs,
-        morpho_bots,
-        inactive_morpho_peers,
         lp_bots,
         inactive_lp_peers,
         trade_bots,
@@ -531,14 +439,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn merges_hub_overview_snapshot_without_aave_or_arb() {
-        let morpho_sample = serde_json::json!({
-            "chain": "polygon",
-            "chain_id": 137,
-            "status": "HEALTHY",
-            "tracked_positions": 16,
-            "hot_count": 3
-        });
+    fn merges_hub_overview_snapshot_for_lp_and_trade() {
         let lp_sample = serde_json::json!({
             "chain": "base",
             "chain_id": 8453,
@@ -547,22 +448,13 @@ mod tests {
 
         let overview = build_overview_snapshot(
             125,
-            vec![
-                ("morpho-polygon".to_string(), Some(morpho_sample)),
-                ("morpho-katana".to_string(), None),
-            ],
             vec![("lp-base".to_string(), Some(lp_sample))],
             vec![("trade-bitbank".to_string(), None)],
         );
 
         assert_eq!(overview.hub_uptime_secs, 125);
-        assert_eq!(overview.morpho_bots.len(), 1);
-        assert_eq!(overview.morpho_bots[0].name, "morpho-polygon");
-        assert_eq!(
-            overview.inactive_morpho_peers,
-            vec!["morpho-katana".to_string()]
-        );
         assert_eq!(overview.lp_bots.len(), 1);
+        assert_eq!(overview.lp_bots[0].name, "lp-base");
         assert!(overview.inactive_lp_peers.is_empty());
         assert!(overview.trade_bots.is_empty());
         assert_eq!(

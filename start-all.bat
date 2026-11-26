@@ -6,7 +6,7 @@ set "DOCKER_BUILDKIT=1"
 set "COMPOSE_DOCKER_CLI_BUILD=1"
 
 echo ==================================================
-echo  DeFi Bot All-in-One Launcher (Morpho + LP + Grid)
+echo  Crypto Bot All-in-One Launcher (LP + Spot Grid)
 echo ==================================================
 
 if not exist ".env" (
@@ -29,17 +29,6 @@ for %%F in (.env.lp.base .env.trade.bitbank) do (
     )
 )
 
-set "MORPHO_CHAINS=base worldchain hyperevm arbitrum polygon katana monad optimism ethereum"
-
-for %%C in (%MORPHO_CHAINS%) do (
-    if not exist ".env.morpho.%%C" (
-        if exist ".env.morpho.%%C.example" (
-            copy /Y ".env.morpho.%%C.example" ".env.morpho.%%C" >nul
-            echo [INIT] Created .env.morpho.%%C from .env.morpho.%%C.example
-        )
-    )
-)
-
 set "PROFILES="
 
 if exist ".env.lp.base" (
@@ -51,16 +40,9 @@ if exist ".env.trade.bitbank" (
     echo [ON] trade-bot-bitbank ^(.env.trade.bitbank^)
 )
 
-for %%C in (%MORPHO_CHAINS%) do (
-    if exist ".env.morpho.%%C" (
-        set "PROFILES=!PROFILES! --profile morpho-%%C"
-        echo [ON] morpho-liq-bot-%%C ^(.env.morpho.%%C^)
-    )
-)
-
 echo.
-echo Stopping legacy Aave/DEX Arb containers if present...
-for %%C in (aave-liq-bot aave-liq-bot-base aave-liq-bot-optimism aave-liq-bot-polygon dex-arb-bot-base) do (
+echo Stopping legacy liquidation/DEX Arb containers if present...
+for %%C in (aave-liq-bot aave-liq-bot-base aave-liq-bot-optimism aave-liq-bot-polygon dex-arb-bot-base morpho-liq-bot-base morpho-liq-bot-worldchain morpho-liq-bot-hyperevm morpho-liq-bot-arbitrum morpho-liq-bot-polygon morpho-liq-bot-katana morpho-liq-bot-monad morpho-liq-bot-optimism morpho-liq-bot-ethereum) do (
     docker rm -f %%C >nul 2>&1
 )
 

@@ -3,15 +3,11 @@ name = "aave-liq-bot"
 version = "0.1.0"
 edition = "2021"
 default-run = "dashboard-hub"
-description = "DeFi Bot Suite: Dashboard Hub, Morpho Blue Flash Liquidation, Base UniV3 LP, bitbank Spot Grid"
+description = "Crypto Auto-Trading Suite: Dashboard Hub, Base UniV3 LP, bitbank Spot Grid"
 
 [[bin]]
 name = "dashboard-hub"
 path = "src/main.rs"
-
-[[bin]]
-name = "morpho-liq-bot"
-path = "src/morpho/main.rs"
 
 [[bin]]
 name = "lp-bot"

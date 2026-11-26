@@ -3,11 +3,6 @@ x-common-bot: &common-bot
   # Keep default bridge network for Windows Docker Desktop (WSL2) compatibility
   # (Do NOT use network_mode: host)
   restart: unless-stopped
-  environment:
-    # Shared Discord notifications from root .env (individual .env.morpho.<chain> overrides if set)
-    DISCORD_WEBHOOK_URL_GLOBAL: "${DISCORD_WEBHOOK_URL:-}"
-    DISCORD_NOTIFY_DRY_RUN_GLOBAL: "${DISCORD_NOTIFY_DRY_RUN:-}"
-    DISCORD_NOTIFY_ALL_GLOBAL: "${DISCORD_NOTIFY_ALL:-}"
   volumes:
     - ./data:/app/data
   logging:
@@ -30,108 +25,8 @@ services:
     env_file:
       - .env
     environment:
-      DASHBOARD_MORPHO_PEERS: "morpho-base=http://morpho-liq-bot-base:18080,morpho-worldchain=http://morpho-liq-bot-worldchain:18080,morpho-hyperevm=http://morpho-liq-bot-hyperevm:18080,morpho-arbitrum=http://morpho-liq-bot-arbitrum:18080,morpho-polygon=http://morpho-liq-bot-polygon:18080,morpho-katana=http://morpho-liq-bot-katana:18080,morpho-monad=http://morpho-liq-bot-monad:18080,morpho-optimism=http://morpho-liq-bot-optimism:18080,morpho-ethereum=http://morpho-liq-bot-ethereum:18080"
       DASHBOARD_LP_PEERS: "lp-base=http://lp-bot-base:18080"
       DASHBOARD_TRADE_PEERS: "trade-bitbank=http://trade-bot-bitbank:18080"
-
-  # Morpho Blue 清算監視＆フラッシュ執行（Base / 統合画面: http://localhost:18080）
-  morpho-liq-bot-base:
-    <<: *common-bot
-    profiles: ["morpho", "morpho-base", "all"]
-    entrypoint: ["morpho-liq-bot"]
-    container_name: morpho-liq-bot-base
-    ports:
-      - "${MORPHO_BASE_DASHBOARD_PORT:-18085}:18080"
-    env_file:
-      - .env.morpho.base
-
-  # Morpho Blue 清算監視＆フラッシュ執行（World Chain）
-  morpho-liq-bot-worldchain:
-    <<: *common-bot
-    profiles: ["morpho", "morpho-worldchain", "all"]
-    entrypoint: ["morpho-liq-bot"]
-    container_name: morpho-liq-bot-worldchain
-    ports:
-      - "${MORPHO_WORLDCHAIN_DASHBOARD_PORT:-18086}:18080"
-    env_file:
-      - .env.morpho.worldchain
-
-  # Morpho Blue 清算監視＆フラッシュ執行（HyperEVM）
-  morpho-liq-bot-hyperevm:
-    <<: *common-bot
-    profiles: ["morpho", "morpho-hyperevm", "all"]
-    entrypoint: ["morpho-liq-bot"]
-    container_name: morpho-liq-bot-hyperevm
-    ports:
-      - "${MORPHO_HYPEREVM_DASHBOARD_PORT:-18087}:18080"
-    env_file:
-      - .env.morpho.hyperevm
-
-  # Morpho Blue 清算監視＆フラッシュ執行（Arbitrum One）
-  morpho-liq-bot-arbitrum:
-    <<: *common-bot
-    profiles: ["morpho", "morpho-arbitrum", "all"]
-    entrypoint: ["morpho-liq-bot"]
-    container_name: morpho-liq-bot-arbitrum
-    ports:
-      - "${MORPHO_ARBITRUM_DASHBOARD_PORT:-18088}:18080"
-    env_file:
-      - .env.morpho.arbitrum
-
-  # Morpho Blue 清算監視＆フラッシュ執行（Polygon）
-  morpho-liq-bot-polygon:
-    <<: *common-bot
-    profiles: ["morpho", "morpho-polygon", "all"]
-    entrypoint: ["morpho-liq-bot"]
-    container_name: morpho-liq-bot-polygon
-    ports:
-      - "${MORPHO_POLYGON_DASHBOARD_PORT:-18089}:18080"
-    env_file:
-      - .env.morpho.polygon
-
-  # Morpho Blue 清算監視＆フラッシュ執行（Katana）
-  morpho-liq-bot-katana:
-    <<: *common-bot
-    profiles: ["morpho", "morpho-katana", "all"]
-    entrypoint: ["morpho-liq-bot"]
-    container_name: morpho-liq-bot-katana
-    ports:
-      - "${MORPHO_KATANA_DASHBOARD_PORT:-18090}:18080"
-    env_file:
-      - .env.morpho.katana
-
-  # Morpho Blue 清算監視＆フラッシュ執行（Monad）
-  morpho-liq-bot-monad:
-    <<: *common-bot
-    profiles: ["morpho", "morpho-monad", "all"]
-    entrypoint: ["morpho-liq-bot"]
-    container_name: morpho-liq-bot-monad
-    ports:
-      - "${MORPHO_MONAD_DASHBOARD_PORT:-18091}:18080"
-    env_file:
-      - .env.morpho.monad
-
-  # Morpho Blue 清算監視＆フラッシュ執行（Optimism）
-  morpho-liq-bot-optimism:
-    <<: *common-bot
-    profiles: ["morpho", "morpho-optimism", "all"]
-    entrypoint: ["morpho-liq-bot"]
-    container_name: morpho-liq-bot-optimism
-    ports:
-      - "${MORPHO_OPTIMISM_DASHBOARD_PORT:-18092}:18080"
-    env_file:
-      - .env.morpho.optimism
-
-  # Morpho Blue 清算監視＆フラッシュ執行（Ethereum Mainnet）
-  morpho-liq-bot-ethereum:
-    <<: *common-bot
-    profiles: ["morpho", "morpho-ethereum", "all"]
-    entrypoint: ["morpho-liq-bot"]
-    container_name: morpho-liq-bot-ethereum
-    ports:
-      - "${MORPHO_ETHEREUM_DASHBOARD_PORT:-18093}:18080"
-    env_file:
-      - .env.morpho.ethereum
 
   # Uniswap v3 集中流動性 LP 自動管理（Base Mainnet / 統合画面: http://localhost:18080）
   lp-bot-base:
@@ -144,7 +39,7 @@ services:
     env_file:
       - .env.lp.base
 
-  # bitbank 現物グリッド (#4) & トレンド/テクニカル (#5) 自動売買（統合画面: http://localhost:18080）
+  # bitbank 現物グリッド自動売買（統合画面: http://localhost:18080）
   trade-bot-bitbank:
     <<: *common-bot
     profiles: ["trade", "all"]

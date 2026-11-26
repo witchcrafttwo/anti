@@ -3,7 +3,7 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-    <title>DeFi Bot 統合管理ダッシュボード</title>
+    <title>Crypto Bot 統合管理ダッシュボード</title>
   <style>
     :root {
       --bg: #0b101b;
@@ -335,18 +335,6 @@
       border-color: rgba(59, 130, 246, 0.7);
       transform: translateY(-1px);
     }
-    .chain-card.arb-accent {
-      border-color: rgba(56, 189, 248, 0.35);
-    }
-    .chain-card.arb-accent:hover {
-      border-color: rgba(56, 189, 248, 0.85);
-    }
-    .chain-card.morpho-accent {
-      border-color: rgba(16, 185, 129, 0.38);
-    }
-    .chain-card.morpho-accent:hover {
-      border-color: rgba(16, 185, 129, 0.9);
-    }
     .chain-card.lp-accent {
       border-color: rgba(139, 92, 246, 0.42);
     }
@@ -495,7 +483,7 @@
   <div class="container">
     <header>
       <div class="title-group">
-        <h1>DeFi Bot 統合管理ダッシュボード</h1>
+        <h1>Crypto Bot 統合管理ダッシュボード</h1>
         <span id="contextBadge" class="badge badge-chain">LOADING</span>
         <span id="globalModeBadge" class="badge badge-dryrun">DRY-RUN 監視中</span>
         <span id="healthBadge" class="badge badge-init"><span class="dot"></span><span id="healthText">確認中</span></span>
@@ -527,12 +515,12 @@
         <div class="card">
           <div class="card-label">稼働中 Bot 総数</div>
           <div class="card-value" id="homeActiveBots">-</div>
-          <div class="card-sub" id="homeActiveBotsSub">Morpho / LP / 現物</div>
+          <div class="card-sub" id="homeActiveBotsSub">LP / 現物グリッド</div>
         </div>
         <div class="card">
-          <div class="card-label">Morpho Blue 監視 / Hot</div>
-          <div class="card-value text-green" id="homeMorphoTracked">-</div>
-          <div class="card-sub" id="homeMorphoSub">24h実清算 / 2blk残存</div>
+          <div class="card-label">LIVE 本番稼働</div>
+          <div class="card-value text-green" id="homeLiveBots">-</div>
+          <div class="card-sub" id="homeLiveBotsSub">本番状態</div>
         </div>
         <div class="card">
           <div class="card-label">LP 自動管理 (Base UniV3)</div>
@@ -550,28 +538,13 @@
         <div class="section-header" style="margin-bottom: 0;">
           <div>
             <h2 class="section-title">ネットワーク帯域節約コントロール（監視 ON / OFF・再起動後も記憶）</h2>
-            <div class="text-muted" style="font-size:0.78rem; margin-top:2px;">監視 OFF にした Bot は RPC / WebSocket / GraphQL 通信を完全停止します（管理画面からいつでも即再開）</div>
+            <div class="text-muted" style="font-size:0.78rem; margin-top:2px;">監視 OFF にした Bot は RPC / API 通信を完全停止します（管理画面からいつでも即再開）</div>
           </div>
           <div class="exec-toolbar">
-            <button class="btn-power-off" onclick="pauseNonLiveMonitoringBots()">帯域節約: 非LIVE Morpho Bot を一括 監視OFF（本番のみ維持）</button>
+            <button class="btn-power-off" onclick="setAllBotsPower(false)">全 Bot 一括 監視OFF</button>
             <button class="btn-power-on" onclick="setAllBotsPower(true)">全 Bot 一括 監視ON</button>
           </div>
         </div>
-      </div>
-
-      <div class="section">
-        <div class="section-header">
-          <h2 class="section-title">Morpho Blue 清算監視 Bot（本命・各カードまたは一括ボタンで本番 ON/OFF 可能）</h2>
-          <div class="exec-toolbar">
-            <button class="btn-live" onclick="setAllMorphoMode('live')">準備済みを一斉 本番 ON</button>
-            <button class="btn-stop" onclick="setAllMorphoMode('dry_run')">全チェーン緊急停止 (DRY_RUN)</button>
-            <button class="btn-power-off" onclick="pauseDryRunMorphoBots()">未稼働チェーンを 監視OFF</button>
-            <button class="btn-power-on" onclick="setGroupPower('morpho', true)">Morpho 全監視ON</button>
-            <button class="btn-ghost" onclick="resetAllMorphoStats()">累計利益リセット (全チェーン)</button>
-            <button class="btn-ghost" onclick="openMorpho(null)">Morpho Blue 詳細画面を開く →</button>
-          </div>
-        </div>
-        <div id="homeMorphoCards" class="chain-cards" style="margin-bottom: 0;"></div>
       </div>
 
       <div class="section">
@@ -596,203 +569,6 @@
           </div>
         </div>
         <div id="homeTradeCards" class="chain-cards" style="margin-bottom: 0;"></div>
-      </div>
-    </div>
-
-    <!-- ========================================================= -->
-    <!-- VIEW 2: Morpho Blue 清算監視 (MORPHO)                     -->
-    <!-- ========================================================= -->
-    <div id="viewMorpho" class="hidden">
-      <div id="morphoTabBar" class="tab-bar"></div>
-
-      <div id="morphoEmptyState" class="section hidden">
-        <h2 class="section-title" style="margin-bottom:8px;">Morpho Blue 清算監視 Bot がまだ起動していません</h2>
-        <p class="text-muted" style="margin:0 0 8px;">
-          設定ファイルをコピーして起動すると、この統合管理画面の「統合ホーム」および「Morpho Blue 清算」タブへ自動で集約表示されます（World Chain / HyperEVM は API キー不要でそのまま起動可能）。
-        </p>
-        <div class="code-box">Copy-Item .env.morpho.base.example .env.morpho.base
-Copy-Item .env.morpho.worldchain.example .env.morpho.worldchain
-Copy-Item .env.morpho.hyperevm.example .env.morpho.hyperevm
-docker compose --profile morpho up -d --build</div>
-      </div>
-
-      <div id="morphoContent" class="hidden">
-        <div class="grid-4">
-          <div class="card">
-            <div class="card-label">最新ブロック / 遅延</div>
-            <div class="card-value mono" id="morphoBlockValue">-</div>
-            <div class="card-sub" id="morphoBlockSub">-</div>
-          </div>
-          <div class="card">
-            <div class="card-label" id="morphoNativeLabel">ETH 価格 / ガス単価</div>
-            <div class="card-value" id="morphoNativeValue">-</div>
-            <div class="card-sub" id="morphoGasSub">BaseFee: - gwei</div>
-          </div>
-          <div class="card">
-            <div class="card-label">監視ポジション / Hot (HF &lt; 1.05)</div>
-            <div class="card-value" id="morphoPosValue">-</div>
-            <div class="card-sub" id="morphoLowestHfSub">最小 HF: -</div>
-          </div>
-          <div class="card">
-            <div class="card-label">チェーン全体 24h実清算 / LIVE検知</div>
-            <div class="card-value text-cyan" id="morphoPulseValue">-</div>
-            <div class="card-sub" id="morphoThresholdSub">Morpho公式 24時間集計</div>
-          </div>
-        </div>
-
-        <div class="section">
-          <div class="section-header">
-            <h2 class="section-title">Phase 2 実弾化判断指標（Morpho ゼロ原資フラッシュ清算ドライラン統計）</h2>
-            <span class="text-muted">※ 2ブロック以上残存が多いほど、コールバック契約デプロイ後の本番勝率が高い目安になります</span>
-          </div>
-          <div class="grid-4" style="margin-bottom: 0;">
-            <div class="tier-box">
-              <div class="tier-name">黒字チャンス検知総数</div>
-              <div class="tier-count" id="morphoStatTotal">0</div>
-              <div class="card-sub">終了済みチャンス累計</div>
-            </div>
-            <div class="tier-box">
-              <div class="tier-name" style="color:#6ee7b7;">2ブロック以上残存回数</div>
-              <div class="tier-count text-green" id="morphoStatMulti">0</div>
-              <div class="card-sub" id="morphoStatMultiRate">残存率: -</div>
-            </div>
-            <div class="tier-box">
-              <div class="tier-name">平均 / 最大 残存時間</div>
-              <div class="tier-count" id="morphoStatDuration">-</div>
-              <div class="card-sub" id="morphoStatMaxDuration">最大: -</div>
-            </div>
-            <div class="tier-box">
-              <div class="tier-name">累計予想純利益（ピーク合算）</div>
-              <div class="tier-count text-green" id="morphoStatProfit">$0.00</div>
-              <div class="card-sub">※ シミュレーション上の参考合計</div>
-            </div>
-          </div>
-        </div>
-
-        <div class="section" id="morphoExecSection">
-          <div class="section-header">
-            <h2 class="section-title">Phase 2 本番フラッシュ執行 &amp; 利益→ガス代自動補充（ここから即 ON / OFF）</h2>
-            <div class="exec-toolbar">
-              <span id="morphoExecModeBadge" class="pill pill-unknown">DRY_RUN</span>
-              <button id="morphoBtnDryRun" class="btn-ghost" onclick="setSelectedMorphoMode('dry_run')">ドライラン (停止)</button>
-              <button id="morphoBtnSim" class="btn-sim" onclick="setSelectedMorphoMode('simulate_contract')">本番契約検証 (eth_call)</button>
-              <button id="morphoBtnLive" class="btn-live" onclick="setSelectedMorphoMode('live')">本番取引 ON (実弾)</button>
-              <button class="btn-ghost" onclick="resetSelectedMorphoStats()">累計リセット</button>
-              <button id="morphoBtnPower" class="btn-power-off" onclick="toggleSelectedMorphoPower()">監視 OFF</button>
-              <button id="morphoBtnDiscordTest" class="btn-ghost" onclick="testSelectedMorphoDiscord()">Discordテスト</button>
-              <button id="morphoBtnResetBreaker" class="btn-stop hidden" onclick="resetSelectedMorphoBreaker()">ブレーカー解除</button>
-            </div>
-          </div>
-          <div class="grid-4" style="margin-bottom: 10px;">
-            <div class="tier-box">
-              <div class="tier-name">執行ウォレット ガス残高</div>
-              <div class="tier-count mono" id="morphoExecBalance">-</div>
-              <div class="card-sub" id="morphoExecRefillSub">自動ガス補充: -</div>
-            </div>
-            <div class="tier-box">
-              <div class="tier-name">本番コントラクト eth_call 検証</div>
-              <div class="tier-count text-cyan" id="morphoExecSims">0 / 0</div>
-              <div class="card-sub">合格 / 失敗（ガス消費 $0）</div>
-            </div>
-            <div class="tier-box">
-              <div class="tier-name" style="color:#6ee7b7;">実清算 成功 / リバート</div>
-              <div class="tier-count text-green" id="morphoExecLiveTxs">0 / 0</div>
-              <div class="card-sub" id="morphoExecRealized">実獲得純利益: $0.00</div>
-            </div>
-            <div class="tier-box">
-              <div class="tier-name">本日消費ガス / 上限（安全装置）</div>
-              <div class="tier-count" id="morphoExecDailyGas">$0.00 / $5.00</div>
-              <div class="card-sub" id="morphoExecBreakerSub">サーキットブレーカー: 正常</div>
-            </div>
-          </div>
-          <div class="card-sub mono" id="morphoExecDetailLine">Phase 1 ドライラン中（EXECUTION_MODE=dry_run）</div>
-        </div>
-
-        <div class="section">
-          <div class="section-header">
-            <h2 class="section-title">危険ポジション一覧（オンチェーン実測 HF 低い上位 25 件）</h2>
-            <label class="toggle" style="font-size:0.82rem; color:var(--muted);">
-              <input type="checkbox" id="showMorphoExcluded" onchange="if(latestOverview) renderMorphoView(latestOverview)" />
-              <span>オラクル乖離・ゾンビ・紙上赤字も表示 <span id="morphoHiddenCountText" class="text-muted"></span></span>
-            </label>
-          </div>
-          <div class="text-muted" style="font-size:0.78rem; margin:-4px 0 8px;">
-            ※ 実際の DEX スワップ相場（KyberSwap 実測）とオラクル価格の乖離も自動検証し、DEX 即売りで赤字になる銘柄は「偽黒字」として表示・自動除外しています。
-          </div>
-          <div class="table-wrap">
-            <table>
-              <thead>
-                <tr>
-                  <th>#</th>
-                  <th>ペア (担保/借入)</th>
-                  <th>借り手</th>
-                  <th class="num">Health Factor</th>
-                  <th class="num">LLTV / ボーナス</th>
-                  <th class="num">担保額 (Spot)</th>
-                  <th class="num">借入額</th>
-                  <th class="num">予想純利益</th>
-                  <th>状態</th>
-                </tr>
-              </thead>
-              <tbody id="morphoRiskyTbody">
-                <tr><td colspan="9" class="empty-msg">オンチェーン位置データを読み込み中...</td></tr>
-              </tbody>
-            </table>
-          </div>
-        </div>
-
-        <div class="section">
-          <div class="section-header">
-            <h2 class="section-title">黒字チャンス検知＆残存時間ログ（直近 100 件）</h2>
-            <span class="text-muted">スリッページ・L2ガス代控除後の純利益と何ブロック放置されたかを記録</span>
-          </div>
-          <div class="table-wrap">
-            <table>
-              <thead>
-                <tr>
-                  <th>状態</th>
-                  <th>検知時刻</th>
-                  <th class="num">残存</th>
-                  <th>ペア</th>
-                  <th>借り手</th>
-                  <th class="num">HF</th>
-                  <th class="num">返済額</th>
-                  <th class="num">粗利</th>
-                  <th class="num">Slip+ガス</th>
-                  <th class="num">最大純利益</th>
-                </tr>
-              </thead>
-              <tbody id="morphoHistoryTbody">
-                <tr><td colspan="10" class="empty-msg">まだ黒字チャンスは検知されていません（監視継続中）</td></tr>
-              </tbody>
-            </table>
-          </div>
-        </div>
-
-        <div class="section">
-          <div class="section-header">
-            <h2 class="section-title">チェーン全体 直近の実清算フィード（直近 15 件 / 他Bot含む実績）</h2>
-            <span class="text-muted">対象チェーン上で実際に発生している清算の規模感・競争相手を確認できます</span>
-          </div>
-          <div class="table-wrap">
-            <table>
-              <thead>
-                <tr>
-                  <th>時刻</th>
-                  <th>ペア</th>
-                  <th>清算実行者 (Bot)</th>
-                  <th class="num">返済額</th>
-                  <th class="num">差押担保額</th>
-                  <th class="num">推定ボーナス</th>
-                  <th>Tx</th>
-                </tr>
-              </thead>
-              <tbody id="morphoChainFeedTbody">
-                <tr><td colspan="7" class="empty-msg">チェーン清算フィードを取得中...</td></tr>
-              </tbody>
-            </table>
-          </div>
-        </div>
       </div>
     </div>
 
@@ -985,8 +761,7 @@ docker compose --profile trade up -d --build</div>
   <script>
     let countdown = 5;
     let loading = false;
-    let activePortal = "HOME"; // "HOME" | "MORPHO" | "LP" | "TRADE"
-    let selectedMorphoTab = null; // morpho bot name
+    let activePortal = "HOME"; // "HOME" | "LP" | "TRADE"
     let selectedLpTab = null;   // lp bot name
     let selectedTradeTab = null; // trade bot name
     let latestOverview = null;
@@ -1040,13 +815,6 @@ docker compose --profile trade up -d --build</div>
       return `${sign}${formatted}円`;
     }
 
-    function fmtPrice(v) {
-      if (typeof v !== "number" || !Number.isFinite(v) || v <= 0) return "-";
-      if (v >= 1000) return v.toLocaleString("en-US", { maximumFractionDigits: 2 });
-      if (v >= 1) return v.toLocaleString("en-US", { maximumFractionDigits: 5 });
-      return v.toExponential(4);
-    }
-
     function fmtDuration(secs) {
       if (secs === null || secs === undefined) return "-";
       const s = Number(secs);
@@ -1058,22 +826,6 @@ docker compose --profile trade up -d --build</div>
       if (h > 0) return `${h}h ${m}m ${r}s`;
       if (m > 0) return `${m}m ${r}s`;
       return `${r}s`;
-    }
-
-    function fmtDurationMs(ms) {
-      const n = Number(ms || 0);
-      if (n < 1000) return `${n}ms`;
-      return `${(n / 1000).toFixed(1)}秒`;
-    }
-
-    function fmtUnix(ts) {
-      if (!ts) return "-";
-      return new Date(ts * 1000).toLocaleString("ja-JP", { hour12: false });
-    }
-
-    function fmtTime(ts) {
-      if (!ts) return "-";
-      return new Date(ts * 1000).toLocaleTimeString("ja-JP", { hour12: false });
     }
 
     function statusClass(status) {
@@ -1110,12 +862,6 @@ docker compose --profile trade up -d --build</div>
 
     function selectPortal(portal) {
       activePortal = portal;
-      if (latestOverview) renderAll(latestOverview);
-    }
-
-    function openMorpho(botName) {
-      activePortal = "MORPHO";
-      if (botName) selectedMorphoTab = botName;
       if (latestOverview) renderAll(latestOverview);
     }
 
@@ -1164,12 +910,9 @@ docker compose --profile trade up -d --build</div>
     }
 
     function renderPortalNav(overview) {
-      const morphoBots = overview.morpho_bots || [];
       const lpBots = overview.lp_bots || [];
       const tradeBots = overview.trade_bots || [];
-      const morphoHot = morphoBots.reduce((acc, b) => acc + Number(b.hot_count || 0), 0);
-      const morphoLive = morphoBots.reduce((acc, b) => acc + ((b.active_opportunities || []).length), 0);
-      const totalBots = morphoBots.length + lpBots.length + tradeBots.length;
+      const totalBots = lpBots.length + tradeBots.length;
 
       const lpSummary = (() => {
         if (lpBots.length === 0) return "未起動";
@@ -1200,10 +943,6 @@ docker compose --profile trade up -d --build</div>
           <span>統合ホーム</span>
           <span class="tab-count">${totalBots} Bots</span>
         </button>
-        <button class="portal-btn ${activePortal === "MORPHO" ? "active" : ""}" onclick="selectPortal('MORPHO')">
-          <span>Morpho Blue 清算</span>
-          <span class="tab-count">${morphoBots.length > 0 ? `${morphoBots.length} chains / Hot ${morphoHot}${morphoLive > 0 ? ` / LIVE ${morphoLive}` : ""}` : "未起動"}</span>
-        </button>
         <button class="portal-btn ${activePortal === "LP" ? "active" : ""}" onclick="selectPortal('LP')">
           <span>LP 自動管理 (UniV3)</span>
           <span class="tab-count">${escapeHtml(lpSummary)}</span>
@@ -1216,11 +955,10 @@ docker compose --profile trade up -d --build</div>
     }
 
     function renderHomeView(overview) {
-      const morphoBots = overview.morpho_bots || [];
       const lpBots = overview.lp_bots || [];
       const tradeBots = overview.trade_bots || [];
 
-      const allBots = [...morphoBots, ...lpBots, ...tradeBots];
+      const allBots = [...lpBots, ...tradeBots];
       const pausedCount = allBots.filter(b => b.status === "PAUSED").length;
       const totalBots = allBots.length;
       const activeCount = totalBots - pausedCount;
@@ -1235,7 +973,6 @@ docker compose --profile trade up -d --build</div>
               ? "HEALTHY"
               : "INITIALIZING";
 
-      const activeMorpho = morphoBots.filter(b => b.status !== "PAUSED").length;
       const activeLp = lpBots.filter(b => b.status !== "PAUSED").length;
       const activeTrade = tradeBots.filter(b => b.status !== "PAUSED").length;
 
@@ -1243,26 +980,25 @@ docker compose --profile trade up -d --build</div>
       document.getElementById("uptimeText").textContent = fmtDuration(overview.hub_uptime_secs ?? 0);
       setHealthHeader(
         overallStatus,
-        `Morpho ${activeMorpho}/${morphoBots.length} + LP ${activeLp}/${lpBots.length} + 現物 ${activeTrade}/${tradeBots.length}（監視OFF: ${pausedCount}体）`
+        `LP ${activeLp}/${lpBots.length} + 現物 ${activeTrade}/${tradeBots.length}（監視OFF: ${pausedCount}体）`
       );
       document.getElementById("bannerRightText").textContent =
         "各カードの「監視 OFF / ON」および本番ボタンから運用を即時操作できます";
 
-      const morphoPos = morphoBots.reduce((s, b) => s + Number(b.tracked_positions || 0), 0);
-      const morphoHot = morphoBots.reduce((s, b) => s + Number(b.hot_count || 0), 0);
-      const morpho24h = morphoBots.reduce((s, b) => s + Number(b.chain_24h_liquidations || 0), 0);
-      const morphoMulti = morphoBots.reduce((s, b) => s + Number(b.stats?.multi_block_opportunities || 0), 0);
-
       document.getElementById("homeActiveBots").textContent = `稼働 ${activeCount} / ${totalBots} 体`;
       document.getElementById("homeActiveBotsSub").textContent =
-        `Morpho ${activeMorpho}/${morphoBots.length} | LP ${activeLp}/${lpBots.length} | 現物 ${activeTrade}/${tradeBots.length}`;
+        `LP ${activeLp}/${lpBots.length} | 現物 ${activeTrade}/${tradeBots.length}`;
 
-      document.getElementById("homeMorphoTracked").innerHTML = morphoBots.length > 0
-        ? `${morphoPos.toLocaleString("en-US")} <span class="text-orange" style="font-size:0.95rem;">(Hot: ${morphoHot})</span>`
-        : "未起動";
-      document.getElementById("homeMorphoSub").textContent = morphoBots.length > 0
-        ? `24h実清算: ${morpho24h.toLocaleString("en-US")}件 / 2blk残存: ${morphoMulti}回`
-        : "docker compose --profile morpho で起動";
+      const liveNames = [];
+      for (const b of lpBots) {
+        if (b.status !== "PAUSED" && b.live?.mode === "LIVE") liveNames.push("Base LP");
+      }
+      for (const b of tradeBots) {
+        if (b.status !== "PAUSED" && b.live?.mode === "LIVE") liveNames.push("bitbank 現物");
+      }
+      document.getElementById("homeLiveBots").textContent = `${liveNames.length} / ${totalBots} LIVE`;
+      document.getElementById("homeLiveBotsSub").textContent =
+        liveNames.length > 0 ? `稼働中: ${liveNames.join(" / ")}` : "DRY_RUN 待機中（各画面から本番 ON 可）";
 
       const lpPrimary = lpBots[0] || null;
       const lpLive = lpPrimary?.live || {};
@@ -1294,72 +1030,6 @@ docker compose --profile trade up -d --build</div>
       document.getElementById("homeTradeBestSub").textContent = tradePrimary
         ? `買${Number(tradeLive.open_buy_orders || 0)}・売${Number(tradeLive.open_sell_orders || 0)}本 | 評価額 ${fmtYen(tradeLive.account_pair_equity_jpy || 0, false)} | 約定 ${Number(tradeLive.live_fills_count || 0)}回`
         : "bitbank 現物グリッド (追証ゼロ)";
-
-      // Home Morpho Cards
-      const homeMorphoEl = document.getElementById("homeMorphoCards");
-      if (morphoBots.length === 0) {
-        homeMorphoEl.innerHTML = `
-          <div class="chain-card morpho-accent" onclick="openMorpho(null)">
-            <div class="chain-card-top">
-              <strong>MORPHO BLUE (未起動)</strong>
-              <span class="badge badge-init">OFFLINE</span>
-            </div>
-            <div class="text-muted" style="font-size:0.82rem;">
-              .env.morpho.base / .env.morpho.worldchain / .env.morpho.hyperevm を作成し <span class="mono">docker compose --profile morpho up -d --build</span> で起動できます（クリックで手順確認）。
-            </div>
-          </div>
-        `;
-      } else {
-        homeMorphoEl.innerHTML = morphoBots.map(b => {
-          const st = b.stats || {};
-          const ex = b.execution || {};
-          const exMode = String(ex.mode || "DRY_RUN");
-          const isPaused = b.status === "PAUSED";
-          const sym = b.native_token_symbol || "ETH";
-          const liveCount = (b.active_opportunities || []).length;
-          const lowHf = b.lowest_hf != null ? Number(b.lowest_hf).toFixed(4) : "N/A";
-          const modePill = isPaused
-            ? `<span class="badge badge-paused">監視 OFF</span>`
-            : exMode === "LIVE"
-              ? `<span class="badge badge-live">LIVE 本番</span>`
-              : exMode === "CIRCUIT_BREAKER"
-                ? `<span class="pill pill-rejected">BREAKER停止</span>`
-                : exMode === "SIMULATE_CONTRACT"
-                  ? `<span class="pill pill-profit">契約検証</span>`
-                  : `<span class="pill pill-unknown">DRY_RUN</span>`;
-          const powerBtn = isPaused
-            ? `<button class="btn-power-on btn-sm" onclick="event.stopPropagation(); setBotPower('morpho', '${escapeHtml(b.name)}', true)">監視 ON</button>`
-            : `<button class="btn-power-off btn-sm" onclick="event.stopPropagation(); setBotPower('morpho', '${escapeHtml(b.name)}', false)">監視 OFF</button>`;
-          const quickBtn = isPaused
-            ? ``
-            : exMode === "LIVE"
-              ? `<button class="btn-stop btn-sm" onclick="event.stopPropagation(); setMorphoMode('${escapeHtml(b.name)}', 'dry_run')">停止 (DRY_RUN)</button>`
-              : ex.can_go_live
-                ? `<button class="btn-live btn-sm" onclick="event.stopPropagation(); setMorphoMode('${escapeHtml(b.name)}', 'live')">本番 ON</button>`
-                : ex.can_simulate
-                  ? `<button class="btn-sim btn-sm" onclick="event.stopPropagation(); setMorphoMode('${escapeHtml(b.name)}', 'simulate_contract')">検証 ON</button>`
-                  : `<button class="btn-live btn-sm" disabled title=".env に契約アドレスと秘密鍵を設定すると本番 ON できます">未配備</button>`;
-          const gasStr = ex.executor_native_balance != null
-            ? `${Number(ex.executor_native_balance).toFixed(4)} ${sym}`
-            : "-";
-          return `
-            <div class="chain-card morpho-accent ${isPaused ? "is-paused" : ""}" onclick="openMorpho('${escapeHtml(b.name)}')">
-              <div class="chain-card-top">
-                <strong>MORPHO: ${escapeHtml(String(b.chain || b.name).toUpperCase())} <span class="text-muted" style="font-size:0.78rem;">(${b.chain_id || "-"})</span></strong>
-                <div class="exec-toolbar">${modePill}${powerBtn}${quickBtn}</div>
-              </div>
-              <div class="chain-card-metrics">
-                <div><span class="text-muted">Block:</span> <span class="mono">${b.latest_block_number > 0 ? Number(b.latest_block_number).toLocaleString("en-US") : "-"}</span> <span class="text-muted">(${isPaused ? "通信停止中" : `${b.last_block_age_secs ?? 0}s前`})</span></div>
-                <div><span class="text-muted">監視/Hot:</span> <strong>${b.tracked_positions || 0}</strong> <span class="text-orange">(Hot: ${b.hot_count || 0})</span></div>
-                <div><span class="text-muted">最小HF:</span> <strong class="text-orange">${lowHf}</strong></div>
-                <div><span class="text-muted">ガス残高:</span> <strong class="mono">${gasStr}</strong></div>
-                <div><span class="text-muted">2blk残存:</span> <strong class="text-green">${st.multi_block_opportunities || 0} / ${st.total_opportunities || 0}</strong> ${liveCount > 0 ? `<span class="badge badge-live">LIVE ${liveCount}</span>` : ""}</div>
-                <div><span class="text-muted">予想/実利益:</span> <strong class="text-green">${fmtUsd(st.cumulative_peak_profit_usd || 0)}</strong> / <strong class="text-cyan">${fmtUsd(ex.realized_profit_usd || 0)}</strong></div>
-              </div>
-            </div>
-          `;
-        }).join("");
-      }
 
       // Home LP Auto-Management Cards
       const homeLpEl = document.getElementById("homeLpCards");
@@ -1470,348 +1140,15 @@ docker compose --profile trade up -d --build</div>
       }
     }
 
-    function renderMorphoView(overview) {
-      const morphoBots = overview.morpho_bots || [];
-      const tabBar = document.getElementById("morphoTabBar");
-
-      if (morphoBots.length === 0) {
-        tabBar.innerHTML = (overview.inactive_morpho_peers && overview.inactive_morpho_peers.length > 0)
-          ? `<span class="inactive-note" style="margin-left:0;">未接続 Morpho Bot: ${escapeHtml(overview.inactive_morpho_peers.join(", "))}</span>`
-          : "";
-        document.getElementById("morphoEmptyState").classList.remove("hidden");
-        document.getElementById("morphoContent").classList.add("hidden");
-        document.getElementById("contextBadge").textContent = "MORPHO BLUE (未起動)";
-        setHealthHeader("INITIALIZING", "Morpho Blue 監視 Bot が起動していません（下記コマンドで起動できます）");
-        document.getElementById("bannerRightText").textContent = "起動すると自動でこの画面に接続されます";
-        return;
-      }
-
-      document.getElementById("morphoEmptyState").classList.add("hidden");
-      document.getElementById("morphoContent").classList.remove("hidden");
-
-      if (!selectedMorphoTab || !morphoBots.some(b => b.name === selectedMorphoTab)) {
-        selectedMorphoTab = morphoBots[0].name;
-      }
-
-      let tabHtml = "";
-      for (const b of morphoBots) {
-        const label = String(b.chain || b.name).toUpperCase();
-        tabHtml += `
-          <button class="tab-btn ${selectedMorphoTab === b.name ? "active" : ""}" onclick="openMorpho('${escapeHtml(b.name)}')">
-            <span class="dot" style="background:${statusColorDot(b.status)};"></span>
-            <span>MORPHO: ${escapeHtml(label)}</span>
-            <span class="tab-count">${b.tracked_positions || 0} pos / Hot ${b.hot_count || 0}</span>
-          </button>
-        `;
-      }
-      if (overview.inactive_morpho_peers && overview.inactive_morpho_peers.length > 0) {
-        tabHtml += `<span class="inactive-note">未起動Morpho: ${escapeHtml(overview.inactive_morpho_peers.join(", "))}</span>`;
-      }
-      tabBar.innerHTML = tabHtml;
-
-      const data = morphoBots.find(b => b.name === selectedMorphoTab) || morphoBots[0];
-      const explorer = data.explorer_url || "https://basescan.org";
-      const nativeSym = data.native_token_symbol || "ETH";
-
-      document.getElementById("contextBadge").textContent =
-        `MORPHO: ${String(data.chain || "-").toUpperCase()} (${data.chain_id || "-"})`;
-      document.getElementById("uptimeText").textContent = fmtDuration(data.uptime_secs);
-      setHealthHeader(data.status || "INITIALIZING", data.status_detail || "Morpho Blue 危険ポジション監視中");
-      document.getElementById("bannerRightText").textContent =
-        `閾値: 最小借入 ${fmtUsd(data.min_debt_usd || 10, 0)} / 最小純利益 ${fmtUsd(data.min_profit_usd || 0.5, 2)} / 監視市場 ${data.tracked_markets || 0}件`;
-
-      const blockNum = Number(data.latest_block_number || 0);
-      document.getElementById("morphoBlockValue").innerHTML = blockNum > 0
-        ? `<a href="${escapeHtml(explorer)}/block/${blockNum}" target="_blank" rel="noopener noreferrer">#${blockNum.toLocaleString("en-US")}</a>`
-        : "-";
-      document.getElementById("morphoBlockSub").textContent =
-        `最終更新: ${Number(data.last_block_age_secs || 0)}秒前 / 稼働: ${fmtDuration(data.uptime_secs)}`;
-
-      document.getElementById("morphoNativeLabel").textContent = `${nativeSym} 価格 / ガス単価`;
-      document.getElementById("morphoNativeValue").textContent =
-        data.native_price_usd > 0 ? fmtUsd(data.native_price_usd, 2) : "-";
-      document.getElementById("morphoGasSub").textContent =
-        `BaseFee: ${Number(data.base_fee_gwei || 0).toFixed(4)} gwei`;
-
-      document.getElementById("morphoPosValue").innerHTML =
-        `${data.tracked_positions || 0} <span class="text-orange" style="font-size:1rem;">(Hot: ${data.hot_count || 0})</span>`;
-      document.getElementById("morphoLowestHfSub").textContent =
-        `最小 HF: ${data.lowest_hf != null ? Number(data.lowest_hf).toFixed(4) : "N/A"} / 市場数: ${data.tracked_markets || 0}`;
-
-      const activeList = Array.isArray(data.active_opportunities) ? data.active_opportunities : [];
-      document.getElementById("morphoPulseValue").innerHTML =
-        `${Number(data.chain_24h_liquidations || 0).toLocaleString("en-US")}件 ${activeList.length > 0 ? `<span class="badge badge-live">LIVE ${activeList.length}</span>` : ""}`;
-      document.getElementById("morphoThresholdSub").textContent =
-        `現在 HF < 1.00 件数: ${data.liquidatable_now || 0}件`;
-
-      const stats = data.stats || {};
-      const total = Number(stats.total_opportunities || 0);
-      const multi = Number(stats.multi_block_opportunities || 0);
-      document.getElementById("morphoStatTotal").textContent = String(total);
-      document.getElementById("morphoStatMulti").textContent = String(multi);
-      document.getElementById("morphoStatMultiRate").textContent =
-        total > 0 ? `残存率: ${((multi / total) * 100).toFixed(1)}%` : "残存率: -";
-      document.getElementById("morphoStatDuration").textContent =
-        total > 0 ? fmtDurationMs(stats.avg_duration_ms) : "-";
-      document.getElementById("morphoStatMaxDuration").textContent =
-        total > 0 ? `最大: ${fmtDurationMs(stats.max_duration_ms)}` : "最大: -";
-      document.getElementById("morphoStatProfit").textContent =
-        fmtUsd(Number(stats.cumulative_peak_profit_usd || 0), 2);
-
-      // Phase 2 Execution & Auto Gas Refill panel
-      const exec = data.execution || {};
-      const execMode = String(exec.mode || "DRY_RUN");
-      const modeBadge = document.getElementById("morphoExecModeBadge");
-      if (modeBadge) {
-        modeBadge.textContent = execMode;
-        modeBadge.className = execMode === "LIVE"
-          ? "badge badge-live"
-          : execMode === "CIRCUIT_BREAKER"
-            ? "pill pill-rejected"
-            : execMode === "SIMULATE_CONTRACT"
-              ? "pill pill-profit"
-              : "pill pill-unknown";
-      }
-      const balEl = document.getElementById("morphoExecBalance");
-      if (balEl) {
-        balEl.textContent = exec.executor_native_balance != null
-          ? `${Number(exec.executor_native_balance).toFixed(5)} ${nativeSym}`
-          : "-";
-      }
-      const refillEl = document.getElementById("morphoExecRefillSub");
-      if (refillEl) {
-        refillEl.textContent = exec.auto_gas_refill_enabled
-          ? `利益→ガス自動補充: ON (実行 ${Number(exec.gas_refills_succeeded || 0)}回)`
-          : "利益→ガス自動補充: OFF";
-      }
-      const simsEl = document.getElementById("morphoExecSims");
-      if (simsEl) {
-        simsEl.textContent = `${Number(exec.simulations_passed || 0)} / ${Number(exec.simulations_failed || 0)}`;
-      }
-      const liveTxEl = document.getElementById("morphoExecLiveTxs");
-      if (liveTxEl) {
-        liveTxEl.textContent = `${Number(exec.live_txs_succeeded || 0)} / ${Number(exec.live_txs_reverted || 0)}`;
-      }
-      const realizedEl = document.getElementById("morphoExecRealized");
-      if (realizedEl) {
-        realizedEl.textContent = `実獲得純利益: ${fmtUsd(Number(exec.realized_profit_usd || 0), 3)}`;
-      }
-      const dailyGasEl = document.getElementById("morphoExecDailyGas");
-      if (dailyGasEl) {
-        dailyGasEl.textContent = `${fmtUsd(Number(exec.daily_gas_spent_usd || 0), 3)} / ${fmtUsd(Number(exec.max_daily_gas_spend_usd || 5), 2)}`;
-      }
-      const breakerEl = document.getElementById("morphoExecBreakerSub");
-      if (breakerEl) {
-        breakerEl.textContent = exec.circuit_breaker_tripped
-          ? `自動停止中: ${exec.circuit_breaker_reason || "安全上限到達"}`
-          : `サーキットブレーカー: 正常 (連続リバート ${Number(exec.consecutive_reverts || 0)})`;
-      }
-      const detailEl = document.getElementById("morphoExecDetailLine");
-      if (detailEl) {
-        const parts = [];
-        if (exec.liquidator_contract) {
-          parts.push(`契約: ${poolLink(explorer, exec.liquidator_contract, shortAddr(exec.liquidator_contract))}`);
-        }
-        if (exec.last_dispatch_latency_ms != null) {
-          parts.push(`最新反応: <strong class="text-cyan">${Number(exec.last_dispatch_latency_ms)}ms</strong>`);
-        }
-        if (Number(exec.quote_cache_hits || 0) > 0) {
-          parts.push(`DEX先読み命中: <strong class="text-green">${Number(exec.quote_cache_hits)}回</strong>`);
-        }
-        if (exec.last_tx_hash) {
-          parts.push(`最新TX: <a href="${escapeHtml(explorer)}/tx/${escapeHtml(exec.last_tx_hash)}" target="_blank" rel="noopener noreferrer">${escapeHtml(shortAddr(exec.last_tx_hash))} ↗</a>`);
-        }
-        if (exec.last_status_message) {
-          parts.push(escapeHtml(exec.last_status_message));
-        } else if (execMode === "DRY_RUN") {
-          parts.push(exec.can_go_live
-            ? "準備完了：「本番取引 ON (実弾)」ボタンで即本番稼働に切り替えできます"
-            : "コントラクト配備＆EXECUTOR_PRIVATE_KEY設定後に上のボタンで即本番切替できます");
-        }
-        detailEl.innerHTML = parts.join(" &nbsp;|&nbsp; ");
-      }
-
-      const btnDry = document.getElementById("morphoBtnDryRun");
-      const btnSim = document.getElementById("morphoBtnSim");
-      const btnLive = document.getElementById("morphoBtnLive");
-      const btnReset = document.getElementById("morphoBtnResetBreaker");
-      const btnDiscord = document.getElementById("morphoBtnDiscordTest");
-      if (btnDry) btnDry.disabled = (execMode === "DRY_RUN");
-      if (btnSim) {
-        btnSim.disabled = (!exec.can_simulate || execMode === "SIMULATE_CONTRACT");
-        btnSim.title = exec.can_simulate
-          ? "本番コントラクトで eth_call 検証のみ行う（ガス代$0）"
-          : "LIQUIDATOR_CONTRACT_ADDRESS を先に設定してください";
-      }
-      if (btnLive) {
-        btnLive.disabled = (!exec.can_go_live || execMode === "LIVE");
-        btnLive.title = exec.can_go_live
-          ? "利益が出る機会のみ実トランザクションを送信します"
-          : "LIQUIDATOR_CONTRACT_ADDRESS と EXECUTOR_PRIVATE_KEY を設定すると有効化できます";
-      }
-      if (btnDiscord) {
-        btnDiscord.disabled = !exec.discord_enabled;
-        btnDiscord.title = exec.discord_enabled
-          ? "このチェーンから Discord Webhook へテスト通知を送信します"
-          : ".env に DISCORD_WEBHOOK_URL を設定すると有効化されます";
-      }
-      if (btnReset) {
-        btnReset.classList.toggle("hidden", !exec.circuit_breaker_tripped);
-      }
-      const btnPower = document.getElementById("morphoBtnPower");
-      if (btnPower) {
-        const isPaused = data.status === "PAUSED";
-        btnPower.textContent = isPaused ? "監視 ON (再開)" : "監視 OFF";
-        btnPower.className = isPaused ? "btn-power-on" : "btn-power-off";
-        btnPower.title = isPaused
-          ? "このチェーンの RPC / WSS / GraphQL 監視を再開します"
-          : "帯域節約のためこのチェーンの監視通信を完全停止します";
-      }
-
-      // Top Risky Positions table
-      const risky = Array.isArray(data.top_risky_positions) ? data.top_risky_positions : [];
-      const showExcluded = document.getElementById("showMorphoExcluded")?.checked ?? false;
-      const defaultRisky = risky.filter(
-        p => (p.oracle_status === "OK" && Number(p.est_net_profit_usd || 0) > 0)
-          || p.oracle_status === "DEX_DISCOUNT"
-          || p.oracle_status === "DEX_NO_ROUTE"
-      );
-      const hiddenCount = risky.length - defaultRisky.length;
-      const hiddenCountEl = document.getElementById("morphoHiddenCountText");
-      if (hiddenCountEl) {
-        hiddenCountEl.textContent = hiddenCount > 0 ? `(現在 ${hiddenCount}件を非表示中)` : "";
-      }
-      const visibleRisky = (showExcluded ? risky : defaultRisky).slice(0, 25);
-
-      const riskyBody = document.getElementById("morphoRiskyTbody");
-      if (visibleRisky.length === 0) {
-        const msg = risky.length > 0 && !showExcluded
-          ? `正常・黒字見込みのポジションは現在ありません（除外中 ${hiddenCount}件は右上のチェックで表示可）`
-          : "現在監視条件に一致するポジションはありません（待機中）";
-        riskyBody.innerHTML = `<tr><td colspan="9" class="empty-msg">${escapeHtml(msg)}</td></tr>`;
-      } else {
-        riskyBody.innerHTML = visibleRisky.map((p, idx) => {
-          const isTrap = p.oracle_status === "DEX_DISCOUNT" || p.oracle_status === "DEX_NO_ROUTE";
-          const hfCls = p.health_factor < 1.0 ? "text-red" : p.health_factor < 1.05 ? "text-orange" : "";
-          const paperProfit = Number(p.est_net_profit_usd || 0);
-          const hasDexProfit = p.dex_est_net_profit_usd !== null && p.dex_est_net_profit_usd !== undefined;
-          const dexProfit = hasDexProfit ? Number(p.dex_est_net_profit_usd) : null;
-          const hasGap = p.dex_gap_pct !== null && p.dex_gap_pct !== undefined;
-          const gapPct = hasGap ? Number(p.dex_gap_pct) : null;
-
-          let profitCellHtml;
-          if (p.oracle_status === "DEX_DISCOUNT" && dexProfit !== null) {
-            const gapStr = gapPct !== null ? `乖離 ${gapPct >= 0 ? "+" : ""}${gapPct.toFixed(1)}%` : "DEX割安";
-            profitCellHtml = `<span class="text-red"><strong>DEX実売 ${dexProfit >= 0 ? "+" : ""}${fmtUsd(dexProfit, 2)}</strong></span><span class="dex-sub">紙上 ${paperProfit >= 0 ? "+" : ""}${fmtUsd(paperProfit, 2)} (${gapStr})</span>`;
-          } else if (p.oracle_status === "DEX_NO_ROUTE") {
-            profitCellHtml = `<span class="text-red"><strong>DEX経路なし</strong></span><span class="dex-sub">紙上 ${paperProfit >= 0 ? "+" : ""}${fmtUsd(paperProfit, 2)}</span>`;
-          } else {
-            const profitCls = paperProfit >= (data.min_profit_usd || 0.5) ? "text-green" : "text-muted";
-            const gapSub = gapPct !== null
-              ? `<span class="dex-sub ${gapPct < -1.0 ? "text-orange" : "text-muted"}">DEX乖離 ${gapPct >= 0 ? "+" : ""}${gapPct.toFixed(2)}%</span>`
-              : "";
-            profitCellHtml = `<span class="${profitCls}">${paperProfit >= 0 ? "+" : ""}${fmtUsd(paperProfit, 2)}</span>${gapSub}`;
-          }
-
-          let statusCell = `<span class="pill pill-unknown">監視中</span>`;
-          if (p.oracle_status === "DEX_DISCOUNT") {
-            const gapLabel = gapPct !== null ? `DEX ${gapPct.toFixed(1)}%` : "DEX割安";
-            statusCell = `<span class="pill pill-rejected">偽黒字 (${gapLabel})</span>`;
-          } else if (p.oracle_status === "DEX_NO_ROUTE") {
-            statusCell = `<span class="pill pill-rejected">偽黒字 (経路なし)</span>`;
-          } else if (p.oracle_status === "ORACLE_MISMATCH") {
-            statusCell = `<span class="pill pill-rejected">オラクル乖離</span>`;
-          } else if (p.oracle_status === "ZOMBIE") {
-            statusCell = `<span class="pill pill-rejected">ゾンビ除外</span>`;
-          } else if (p.is_live_opportunity) {
-            statusCell = `<span class="badge badge-live">黒字発生中!</span>`;
-          }
-
-          return `
-            <tr class="${p.is_live_opportunity ? "row-live" : ""}" style="${isTrap ? "opacity:0.76;" : ""}">
-              <td>${idx + 1}</td>
-              <td><strong>${escapeHtml(p.pair_symbol)}</strong></td>
-              <td class="mono">${poolLink(explorer, p.borrower, shortAddr(p.borrower))}</td>
-              <td class="num mono ${hfCls}"><strong>${Number(p.health_factor).toFixed(4)}</strong></td>
-              <td class="num mono">${Number(p.lltv_pct).toFixed(1)}% <span class="text-muted">(+${Number(p.lif_bonus_pct).toFixed(2)}%)</span></td>
-              <td class="num mono">${fmtUsd(p.collateral_usd, 1)}</td>
-              <td class="num mono">${fmtUsd(p.debt_usd, 1)}</td>
-              <td class="num mono">${profitCellHtml}</td>
-              <td>${statusCell}</td>
-            </tr>
-          `;
-        }).join("");
-      }
-
-      // Opportunity History Table
-      const history = Array.isArray(data.recent_history) ? data.recent_history : [];
-      const combined = [...activeList, ...history];
-      const histBody = document.getElementById("morphoHistoryTbody");
-      if (combined.length === 0) {
-        histBody.innerHTML = `<tr><td colspan="10" class="empty-msg">まだ黒字チャンスは検知されていません（監視継続中）</td></tr>`;
-      } else {
-        histBody.innerHTML = combined.map(rec => {
-          const statePill = rec.is_active
-            ? `<span class="badge badge-live">LIVE</span>`
-            : `<span class="pill pill-closed">終了</span>`;
-          const costTotal = Number(rec.slippage_cost_usd || 0) + Number(rec.gas_cost_usd || 0);
-          const blkCls = Number(rec.blocks_persisted || 0) >= 2 ? "text-green" : "";
-          return `
-            <tr class="${rec.is_active ? "row-live" : ""}">
-              <td>${statePill}</td>
-              <td class="mono">${fmtTime(rec.started_unix)}</td>
-              <td class="num mono ${blkCls}"><strong>${Number(rec.blocks_persisted || 1)} blk</strong> / ${fmtDurationMs(rec.duration_ms)}</td>
-              <td><strong>${escapeHtml(rec.pair_symbol)}</strong> <span class="dex-sub mono">#${rec.first_block}..#${rec.last_block}</span></td>
-              <td class="mono">${poolLink(explorer, rec.borrower, shortAddr(rec.borrower))}</td>
-              <td class="num mono text-red">${Number(rec.health_factor).toFixed(4)}</td>
-              <td class="num mono">${fmtUsd(rec.repaid_usd, 1)}</td>
-              <td class="num mono">${fmtUsd(rec.gross_profit_usd, 2)}</td>
-              <td class="num mono">${fmtUsd(costTotal, 2)}</td>
-              <td class="num mono text-green"><strong>+${fmtUsd(rec.peak_net_profit_usd, 2)}</strong></td>
-            </tr>
-          `;
-        }).join("");
-      }
-
-      // Live Chain Liquidation Feed Table
-      const feed = Array.isArray(data.recent_chain_liquidations) ? data.recent_chain_liquidations : [];
-      const feedBody = document.getElementById("morphoChainFeedTbody");
-      if (feed.length === 0) {
-        feedBody.innerHTML = `<tr><td colspan="7" class="empty-msg">直近24時間以内の清算ログはまだありません。</td></tr>`;
-      } else {
-        feedBody.innerHTML = feed.map(item => {
-          const safeExp = escapeHtml(explorer);
-          const safeHash = escapeHtml(item.tx_hash || "");
-          const txCell = safeHash
-            ? `<a href="${safeExp}/tx/${safeHash}" target="_blank" rel="noopener noreferrer" class="mono">${escapeHtml(safeHash.slice(0, 10))}...</a>`
-            : "-";
-          return `
-            <tr>
-              <td class="mono text-muted">${escapeHtml(fmtUnix(item.timestamp_unix))}</td>
-              <td><strong>${escapeHtml(item.pair_symbol)}</strong></td>
-              <td class="mono">${poolLink(explorer, item.liquidator, shortAddr(item.liquidator))}</td>
-              <td class="num mono">${fmtUsd(item.repaid_usd, 2)}</td>
-              <td class="num mono">${fmtUsd(item.seized_usd, 2)}</td>
-              <td class="num mono text-green">+${fmtUsd(item.est_bonus_usd, 2)}</td>
-              <td>${txCell}</td>
-            </tr>
-          `;
-        }).join("");
-      }
-    }
-
     function renderGlobalModeBadge(overview) {
       const badge = document.getElementById("globalModeBadge");
       if (!badge) return;
-      const morphoBots = overview.morpho_bots || [];
       const lpBots = overview.lp_bots || [];
       const tradeBots = overview.trade_bots || [];
       const liveCount =
-        morphoBots.filter(b => b.status !== "PAUSED" && b.execution && b.execution.mode === "LIVE").length +
         lpBots.filter(b => b.status !== "PAUSED" && b.live && b.live.mode === "LIVE").length +
         tradeBots.filter(b => b.status !== "PAUSED" && b.live && b.live.mode === "LIVE").length;
       const breakerCount =
-        morphoBots.filter(b => b.execution && b.execution.circuit_breaker_tripped).length +
         lpBots.filter(b => b.live && b.live.circuit_breaker_tripped).length +
         tradeBots.filter(b => b.live && b.live.circuit_breaker_tripped).length;
       if (liveCount > 0) {
@@ -1823,151 +1160,6 @@ docker compose --profile trade up -d --build</div>
       } else {
         badge.className = "badge badge-dryrun";
         badge.textContent = "DRY-RUN 監視中";
-      }
-    }
-
-    async function setMorphoMode(peerName, mode) {
-      const bots = latestOverview?.morpho_bots || [];
-      const bot = bots.find(b => b.name === peerName);
-      if (mode === "live") {
-        const chainLabel = (bot?.chain || peerName).toUpperCase();
-        const cap = bot?.execution?.max_daily_gas_spend_usd ?? 5.0;
-        if (!confirm(`${chainLabel} の本番フラッシュ清算 (LIVE) を ON にしますか？\n※ ガス代上限: $${Number(cap).toFixed(2)} / 日\n※ 赤字ならオンチェーンで自動リバートします`)) {
-          return;
-        }
-      }
-      try {
-        const res = await fetch(`/api/morpho/${encodeURIComponent(peerName)}/mode`, {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ mode })
-        });
-        const data = await res.json();
-        if (!res.ok || !data.ok) {
-          alert(`切替エラー: ${data.error || ("HTTP " + res.status)}`);
-        } else {
-          await fetchOverview(true);
-        }
-      } catch (err) {
-        alert(`通信エラー: ${err.message}`);
-      }
-    }
-
-    function setSelectedMorphoMode(mode) {
-      if (!selectedMorphoTab) return;
-      setMorphoMode(selectedMorphoTab, mode);
-    }
-
-    async function resetSelectedMorphoBreaker() {
-      if (!selectedMorphoTab) return;
-      try {
-        const res = await fetch(`/api/morpho/${encodeURIComponent(selectedMorphoTab)}/mode`, {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ reset_breaker: true })
-        });
-        const data = await res.json();
-        if (!res.ok || !data.ok) {
-          alert(`解除エラー: ${data.error || ("HTTP " + res.status)}`);
-        } else {
-          await fetchOverview(true);
-        }
-      } catch (err) {
-        alert(`通信エラー: ${err.message}`);
-      }
-    }
-
-    async function setAllMorphoMode(mode) {
-      const bots = latestOverview?.morpho_bots || [];
-      if (mode === "live") {
-        const ready = bots.filter(b => b.execution && b.execution.can_go_live);
-        if (ready.length === 0) {
-          alert("本番 ON にできるチェーンがありません。\n各チェーンの .env.morpho.<chain> に LIQUIDATOR_CONTRACT_ADDRESS と EXECUTOR_PRIVATE_KEY を設定してから再起動してください。");
-          return;
-        }
-        const names = ready.map(b => String(b.chain || b.name).toUpperCase()).join(", ");
-        if (!confirm(`準備済みの全 ${ready.length} チェーン (${names}) で本番取引 (LIVE) を一斉 ON にしますか？`)) {
-          return;
-        }
-      }
-      try {
-        const res = await fetch("/api/morpho/mode-all", {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ mode })
-        });
-        const data = await res.json();
-        await fetchOverview(true);
-        if (mode === "live" && Array.isArray(data.results)) {
-          const okCount = data.results.filter(r => r.ok).length;
-          const failList = data.results.filter(r => !r.ok).map(r => `${r.peer}: ${r.error}`);
-          if (failList.length > 0 && okCount > 0) {
-            alert(`${okCount}チェーンを LIVE に切り替えました。\n未設定スキップ: ${failList.length}チェーン`);
-          }
-        }
-      } catch (err) {
-        alert(`一斉切替エラー: ${err.message}`);
-      }
-    }
-
-    async function resetSelectedMorphoStats() {
-      if (!selectedMorphoTab) return;
-      if (!confirm("このチェーンの累計利益・ドライラン履歴を 0 にリセットしますか？（日次ガス上限の保護は維持されます）")) {
-        return;
-      }
-      try {
-        const res = await fetch(`/api/morpho/${encodeURIComponent(selectedMorphoTab)}/mode`, {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ reset_stats: true })
-        });
-        const data = await res.json();
-        if (!res.ok || !data.ok) {
-          alert(`リセットエラー: ${data.error || ("HTTP " + res.status)}`);
-        } else {
-          await fetchOverview(true);
-        }
-      } catch (err) {
-        alert(`通信エラー: ${err.message}`);
-      }
-    }
-
-    async function resetAllMorphoStats() {
-      if (!confirm("起動中の全 Morpho チェーンの累計利益・履歴を 0 にリセットしますか？（日次ガス上限の保護は維持されます）")) {
-        return;
-      }
-      try {
-        const res = await fetch("/api/morpho/mode-all", {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ reset_stats: true })
-        });
-        if (!res.ok) {
-          alert(`一斉リセットエラー: HTTP ${res.status}`);
-        } else {
-          await fetchOverview(true);
-        }
-      } catch (err) {
-        alert(`通信エラー: ${err.message}`);
-      }
-    }
-
-    async function testSelectedMorphoDiscord() {
-      if (!selectedMorphoTab) return;
-      try {
-        const res = await fetch(`/api/morpho/${encodeURIComponent(selectedMorphoTab)}/mode`, {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ test_discord: true })
-        });
-        const data = await res.json();
-        if (!res.ok || !data.ok) {
-          alert(`Discord送信エラー: ${data.error || ("HTTP " + res.status)}`);
-        } else {
-          alert("Discord へテスト通知を送信しました！チャンネルを確認してください。");
-        }
-      } catch (err) {
-        alert(`通信エラー: ${err.message}`);
       }
     }
 
@@ -2006,46 +1198,6 @@ docker compose --profile trade up -d --build</div>
       } catch (err) {
         alert(`通信エラー: ${err.message}`);
       }
-    }
-
-    function toggleSelectedMorphoPower() {
-      if (!selectedMorphoTab) return;
-      const bot = (latestOverview?.morpho_bots || []).find(b => b.name === selectedMorphoTab);
-      const isPaused = bot?.status === "PAUSED";
-      setBotPower("morpho", selectedMorphoTab, isPaused);
-    }
-
-    async function pauseDryRunMorphoBots() {
-      const bots = latestOverview?.morpho_bots || [];
-      const targets = bots
-        .filter(b => !(b.execution && b.execution.mode === "LIVE"))
-        .map(b => b.name);
-      if (targets.length === 0) {
-        alert("対象となる非 LIVE の Morpho Bot がありません。");
-        return;
-      }
-      await setGroupPower("morpho", false, targets);
-    }
-
-    async function pauseNonLiveMonitoringBots() {
-      const morphoBots = latestOverview?.morpho_bots || [];
-      const nonLiveMorpho = morphoBots
-        .filter(b => !(b.execution && b.execution.mode === "LIVE"))
-        .map(b => b.name);
-      const liveNames = morphoBots
-        .filter(b => b.execution && b.execution.mode === "LIVE")
-        .map(b => String(b.chain || b.name).toUpperCase());
-      if (nonLiveMorpho.length === 0) {
-        alert("対象となる非 LIVE の Morpho Bot がありません。");
-        return;
-      }
-      const liveNote = liveNames.length > 0
-        ? `（LIVE 本番稼働中の ${liveNames.join(", ")} は継続します）`
-        : "（非LIVEの全 Morpho 監視を停止します）";
-      if (!confirm(`非LIVE の Morpho Bot (${nonLiveMorpho.length}体) を一括 監視OFF にしますか？\n${liveNote}\n※ 管理画面からいつでも 1クリックで再開できます。`)) {
-        return;
-      }
-      await setGroupPower("morpho", false, nonLiveMorpho);
     }
 
     async function setAllBotsPower(enabled) {
@@ -2520,14 +1672,11 @@ docker compose --profile trade up -d --build</div>
       renderPortalNav(overview);
 
       document.getElementById("viewHome").classList.toggle("hidden", activePortal !== "HOME");
-      document.getElementById("viewMorpho").classList.toggle("hidden", activePortal !== "MORPHO");
       document.getElementById("viewLp").classList.toggle("hidden", activePortal !== "LP");
       document.getElementById("viewTrade").classList.toggle("hidden", activePortal !== "TRADE");
 
       if (activePortal === "HOME") {
         renderHomeView(overview);
-      } else if (activePortal === "MORPHO") {
-        renderMorphoView(overview);
       } else if (activePortal === "LP") {
         renderLpView(overview);
       } else {
