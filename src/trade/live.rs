@@ -351,9 +351,25 @@ impl TradeLiveManager {
                 self.circuit_breaker_tripped = false;
                 self.circuit_breaker_reason = None;
                 self.consecutive_errors = 0;
+                // Re-baseline equity & peak so post-withdrawal balance does not re-trip drawdown breaker
+                let _ = self.sync_private_account().await;
+                let (coin_sym, _) = pair_symbol_and_label(&self.selected_pair);
+                let last_px = sim
+                    .pairs
+                    .get(&self.selected_pair)
+                    .map(|p| p.last_jpy)
+                    .unwrap_or(0.0);
+                let eq_now = self.compute_pair_equity(coin_sym, last_px);
+                self.initial_live_equity_jpy = if eq_now > 0.0 { Some(eq_now) } else { None };
+                self.peak_live_equity_jpy = eq_now;
+                if self.daily_orders_placed >= config.live_max_daily_orders {
+                    self.daily_orders_placed = 0;
+                }
                 self.mode = TradeExecutionMode::DryRun;
-                self.last_status_message =
-                    Some("サーキットブレーカーを解除しました（DRY_RUN 待機中）".to_string());
+                self.last_status_message = Some(format!(
+                    "サーキットブレーカーを解除し、基準資産を現在残高 ({:.0}円) に再設定しました（DRY_RUN 待機中）",
+                    eq_now
+                ));
                 let _ = self.save_to_disk(&config.live_state_path);
                 Ok(self.build_telemetry(config, sim))
             }
@@ -555,10 +571,14 @@ impl TradeLiveManager {
             .await?;
 
         let equity_now = self.compute_pair_equity(coin_sym, pair_mkt.last_jpy);
-        if self.initial_live_equity_jpy.is_none() {
+        // If starting LIVE cleanly from DRY_RUN after an external withdrawal, re-baseline peak to current balance
+        if self.initial_live_equity_jpy.is_none()
+            || (self.peak_live_equity_jpy > 0.0
+                && equity_now < self.peak_live_equity_jpy * (1.0 - config.live_max_drawdown_pct / 100.0))
+        {
             self.initial_live_equity_jpy = Some(equity_now);
-        }
-        if equity_now > self.peak_live_equity_jpy {
+            self.peak_live_equity_jpy = equity_now;
+        } else if equity_now > self.peak_live_equity_jpy {
             self.peak_live_equity_jpy = equity_now;
         }
 

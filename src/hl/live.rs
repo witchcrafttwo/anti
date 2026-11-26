@@ -346,9 +346,19 @@ impl HlLiveManager {
                 self.circuit_breaker_tripped = false;
                 self.circuit_breaker_reason = None;
                 self.consecutive_errors = 0;
+                // Re-baseline equity & peak so post-withdrawal balance does not re-trip stop-loss breaker
+                let _ = self.sync_account().await;
+                let eq_now = self.last_account.account_value_usd;
+                self.initial_equity_usd = if eq_now > 0.0 { Some(eq_now) } else { None };
+                self.peak_equity_usd = eq_now;
+                if self.daily_orders_placed >= config.max_daily_orders {
+                    self.daily_orders_placed = 0;
+                }
                 self.mode = HlExecutionMode::DryRun;
-                self.last_status_message =
-                    Some("サーキットブレーカーを解除しました（DRY_RUN 待機中）".to_string());
+                self.last_status_message = Some(format!(
+                    "サーキットブレーカーを解除し、基準資産を現在残高 (${:.2}) に再設定しました（DRY_RUN 待機中）",
+                    eq_now
+                ));
                 let _ = self.save_to_disk(&config.live_state_path);
                 Ok(self.build_telemetry(config))
             }
@@ -521,10 +531,13 @@ impl HlLiveManager {
         }
 
         let equity = self.last_account.account_value_usd;
-        if self.initial_equity_usd.is_none() {
+        if self.initial_equity_usd.is_none()
+            || (self.peak_equity_usd > 0.0
+                && equity < self.peak_equity_usd * (1.0 - config.stop_loss_pct / 100.0))
+        {
             self.initial_equity_usd = Some(equity);
-        }
-        if equity > self.peak_equity_usd {
+            self.peak_equity_usd = equity;
+        } else if equity > self.peak_equity_usd {
             self.peak_equity_usd = equity;
         }
 
