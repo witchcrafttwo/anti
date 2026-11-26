@@ -271,10 +271,13 @@ impl HyperliquidClient {
                 .as_ref()
                 .map(parse_spot_usdc_collateral)
                 .unwrap_or((0.0, 0.0, 0.0));
-            (
-                (spot_total + perp_account_value_usd).max(0.0),
-                spot_avail.max(perp_withdrawable_usd),
-                perp_margin_used_usd.max(spot_hold),
+            compute_unified_account_equity(
+                spot_total,
+                spot_hold,
+                spot_avail,
+                perp_account_value_usd,
+                perp_withdrawable_usd,
+                perp_margin_used_usd,
             )
         } else {
             (
@@ -457,12 +460,18 @@ impl HyperliquidClient {
             "type": "cancel",
             "cancels": [{
                 "a": asset,
-                "oid": oid,
+                "o": oid,
             }],
         });
         let resp = self.post_exchange(action, nonce, sig).await?;
         if resp.get("status").and_then(|v| v.as_str()) != Some("ok") {
             return Err(anyhow!("Hyperliquid cancel rejected: {resp}"));
+        }
+        if let Some(err_str) = resp
+            .pointer("/response/data/statuses/0/error")
+            .and_then(|v| v.as_str())
+        {
+            return Err(anyhow!("Hyperliquid cancel error: {err_str}"));
         }
         Ok(())
     }
@@ -602,7 +611,7 @@ pub fn encode_msgpack_cancel(asset: u32, oid: u64) -> Vec<u8> {
     mp.write_map_len(2);
     mp.write_str("a");
     mp.write_u64(asset as u64);
-    mp.write_str("oid");
+    mp.write_str("o");
     mp.write_u64(oid);
     mp.into_bytes()
 }
@@ -728,6 +737,23 @@ fn strip_trailing_zeros(mut s: String) -> String {
     }
 }
 
+/// Computes true total equity in Hyperliquid Unified Account mode without double-counting
+/// USDC held from Spot into Perps (`spot_hold` is already reflected inside `perp_account_value`).
+pub fn compute_unified_account_equity(
+    spot_total: f64,
+    spot_hold: f64,
+    spot_avail: f64,
+    perp_account_value: f64,
+    perp_withdrawable: f64,
+    perp_margin_used: f64,
+) -> (f64, f64, f64) {
+    let free_spot = (spot_total - spot_hold).max(0.0);
+    let total_equity = (free_spot + perp_account_value).max(0.0);
+    let withdrawable = spot_avail.max(perp_withdrawable);
+    let margin_used = perp_margin_used.max(spot_hold);
+    (total_equity, withdrawable, margin_used)
+}
+
 fn parse_spot_usdc_collateral(val: &Value) -> (f64, f64, f64) {
     let mut usdc_total = 0.0;
     let mut usdc_hold = 0.0;
@@ -832,18 +858,31 @@ mod tests {
     }
 
     #[test]
-    fn parses_unified_account_spot_usdc_collateral() {
+    fn parses_unified_account_spot_usdc_collateral_without_double_counting() {
         let spot_val = serde_json::json!({
             "balances": [
-                { "coin": "USDC", "token": 0, "total": "38.95", "hold": "2.50" }
+                { "coin": "USDC", "token": 0, "total": "38.95", "hold": "29.494626" }
             ],
             "tokenToAvailableAfterMaintenance": [
-                [0, "36.45"]
+                [0, "38.95"]
             ]
         });
         let (total, hold, avail) = parse_spot_usdc_collateral(&spot_val);
         assert!((total - 38.95).abs() < 1e-6);
-        assert!((hold - 2.50).abs() < 1e-6);
-        assert!((avail - 36.45).abs() < 1e-6);
+        assert!((hold - 29.494626).abs() < 1e-6);
+        assert!((avail - 38.95).abs() < 1e-6);
+
+        // Open orders reserve $29.494626 from Spot -> Perps: true equity must remain $38.95 (not $68.44!)
+        let (eq_flat, _, _) = compute_unified_account_equity(total, hold, avail, 29.494626, 0.29, 0.0);
+        assert!((eq_flat - 38.95).abs() < 1e-6);
+
+        // With +$4 unrealized PnL on Perps: true equity must be $42.95
+        let (eq_up, _, _) = compute_unified_account_equity(total, hold, avail, 33.494626, 0.29, 10.0);
+        assert!((eq_up - 42.95).abs() < 1e-6);
+
+        // Cancel msgpack wire key must be "o" (not "oid")
+        let cancel_mp = encode_msgpack_cancel(5, 617_424_794_452);
+        assert!(cancel_mp.windows(2).any(|w| w == [0xa1, b'o']));
+        assert!(!cancel_mp.windows(4).any(|w| w == [0xa3, b'o', b'i', b'd']));
     }
 }

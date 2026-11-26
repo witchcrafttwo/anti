@@ -455,6 +455,16 @@ impl HlLiveManager {
         }
 
         let equity = self.last_account.account_value_usd;
+        // Self-heal stale peak_equity_usd (e.g. after external withdrawal or prior unified-account upgrade)
+        // when no fills or open positions have occurred yet.
+        if self.live_fills_count == 0
+            && self.last_account.positions.is_empty()
+            && equity > 0.0
+            && self.peak_equity_usd > equity * 1.20
+        {
+            self.initial_equity_usd = Some(equity);
+            self.peak_equity_usd = equity;
+        }
         if equity > self.peak_equity_usd {
             self.peak_equity_usd = equity;
         }
@@ -884,8 +894,11 @@ impl HlLiveManager {
         let mut count = 0usize;
         for ord in orders {
             if let Some(mkt) = markets.get(&ord.coin) {
-                if self.client.cancel_order(&signer, mkt.asset_index, ord.oid).await.is_ok() {
-                    count += 1;
+                match self.client.cancel_order(&signer, mkt.asset_index, ord.oid).await {
+                    Ok(()) => count += 1,
+                    Err(err) => {
+                        warn!(coin = %ord.coin, oid = ord.oid, error = %err, "Failed cancelling Hyperliquid order");
+                    }
                 }
             }
         }
