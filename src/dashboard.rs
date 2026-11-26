@@ -229,7 +229,9 @@ pub async fn spawn_dashboard_server(
         .route("/api/bot/{kind}/{target}/power", post(bot_power_proxy_handler))
         .route("/api/bot/{kind}/power-all", post(bot_power_all_proxy_handler))
         .route("/api/lp/{peer}/reset", post(lp_reset_proxy_handler))
+        .route("/api/lp/{peer}/mode", post(lp_mode_proxy_handler))
         .route("/api/trade/{peer}/reset", post(trade_reset_proxy_handler))
+        .route("/api/trade/{peer}/mode", post(trade_mode_proxy_handler))
         .route("/api/morpho/mode-all", post(morpho_mode_all_proxy_handler))
         .route("/api/morpho/{peer}/mode", post(morpho_mode_proxy_handler))
         .route("/healthz", get(healthz_handler))
@@ -582,7 +584,7 @@ async fn bot_power_all_proxy_handler(
     Json(req): Json<BulkPowerRequest>,
 ) -> impl IntoResponse {
     let kind_lc = kind.trim().to_ascii_lowercase();
-    if !matches!(kind_lc.as_str(), "aave" | "arb" | "morpho" | "lp" | "all") {
+    if !matches!(kind_lc.as_str(), "aave" | "arb" | "morpho" | "lp" | "trade" | "all") {
         return (
             StatusCode::BAD_REQUEST,
             Json(serde_json::json!({
@@ -729,6 +731,58 @@ async fn proxy_bot_reset(
     }
 }
 
+async fn proxy_bot_mode(
+    peers: &[DashboardPeer],
+    peer_name: &str,
+    client: &reqwest::Client,
+    kind_label: &str,
+    body: &serde_json::Value,
+) -> (StatusCode, Json<serde_json::Value>) {
+    let Some(peer) = peers
+        .iter()
+        .find(|p| p.name.eq_ignore_ascii_case(peer_name.trim()))
+    else {
+        return (
+            StatusCode::NOT_FOUND,
+            Json(serde_json::json!({
+                "ok": false,
+                "error": format!("未知の {kind_label} Bot: {peer_name}"),
+            })),
+        );
+    };
+
+    let url = format!("{}/api/mode", peer.url);
+    match client
+        .post(&url)
+        .timeout(Duration::from_secs(30))
+        .json(body)
+        .send()
+        .await
+    {
+        Ok(resp) => {
+            let status = StatusCode::from_u16(resp.status().as_u16())
+                .unwrap_or(StatusCode::BAD_GATEWAY);
+            match resp.json::<serde_json::Value>().await {
+                Ok(val) => (status, Json(val)),
+                Err(err) => (
+                    StatusCode::BAD_GATEWAY,
+                    Json(serde_json::json!({
+                        "ok": false,
+                        "error": format!("{kind_label} Bot 応答の解析に失敗しました: {err}"),
+                    })),
+                ),
+            }
+        }
+        Err(err) => (
+            StatusCode::BAD_GATEWAY,
+            Json(serde_json::json!({
+                "ok": false,
+                "error": format!("{} へ接続できません: {err}", peer.name),
+            })),
+        ),
+    }
+}
+
 async fn lp_reset_proxy_handler(
     State(state): State<DashboardAppState>,
     AxumPath(peer_name): AxumPath<String>,
@@ -736,11 +790,34 @@ async fn lp_reset_proxy_handler(
     proxy_bot_reset(&state.lp_peers, &peer_name, &state.http_client, "LP").await
 }
 
+async fn lp_mode_proxy_handler(
+    State(state): State<DashboardAppState>,
+    AxumPath(peer_name): AxumPath<String>,
+    Json(body): Json<serde_json::Value>,
+) -> impl IntoResponse {
+    proxy_bot_mode(&state.lp_peers, &peer_name, &state.http_client, "LP", &body).await
+}
+
 async fn trade_reset_proxy_handler(
     State(state): State<DashboardAppState>,
     AxumPath(peer_name): AxumPath<String>,
 ) -> impl IntoResponse {
     proxy_bot_reset(&state.trade_peers, &peer_name, &state.http_client, "現物トレード").await
+}
+
+async fn trade_mode_proxy_handler(
+    State(state): State<DashboardAppState>,
+    AxumPath(peer_name): AxumPath<String>,
+    Json(body): Json<serde_json::Value>,
+) -> impl IntoResponse {
+    proxy_bot_mode(
+        &state.trade_peers,
+        &peer_name,
+        &state.http_client,
+        "現物トレード",
+        &body,
+    )
+    .await
 }
 
 pub fn build_overview_snapshot(

@@ -195,6 +195,20 @@
       align-items: center;
       gap: 8px;
     }
+    select.form-select {
+      background: var(--surface-alt);
+      color: var(--text);
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 5px 10px;
+      font-size: 0.8rem;
+      font-weight: 600;
+      cursor: pointer;
+    }
+    select.form-select:focus {
+      outline: none;
+      border-color: rgba(56, 189, 248, 0.7);
+    }
 
     /* Top-level Portal Navigation */
     .portal-nav {
@@ -1114,6 +1128,54 @@ docker compose --profile lp up -d --build</div>
           </div>
         </div>
 
+        <div class="section" id="lpLiveSection">
+          <div class="section-header">
+            <h2 class="section-title">Phase 2 本番 Uniswap v3 自動 LP 運用（Base / ボタン 1 つで即 ON / OFF）</h2>
+            <div class="exec-toolbar">
+              <span id="lpLiveModeBadge" class="pill pill-unknown">DRY_RUN</span>
+              <select id="lpLivePoolSelect" class="form-select" onchange="setLpConfig()">
+                <option value="weth-usdc-500">WETH/USDC (0.05%)</option>
+                <option value="cbbtc-usdc-500">cbBTC/USDC (0.05%)</option>
+                <option value="weth-cbbtc-500">WETH/cbBTC (0.05%)</option>
+              </select>
+              <select id="lpLivePresetSelect" class="form-select" onchange="setLpConfig()">
+                <option value="0">狭め (±4% / ±2.5%)</option>
+                <option value="1" selected>標準 (±8% / ±5%)</option>
+                <option value="2">広め (±15% / ±10%)</option>
+              </select>
+              <button id="lpBtnDryRun" class="btn-ghost" onclick="setLpMode('dry_run')">ドライラン (停止)</button>
+              <button id="lpBtnVerify" class="btn-sim" onclick="lpAction('verify')">残高・契約確認 ($0)</button>
+              <button id="lpBtnLive" class="btn-live" onclick="setLpMode('live')">本番 LP 開始 (LIVE)</button>
+              <button id="lpBtnCollect" class="btn-ghost" onclick="lpAction('collect_fees')">手数料回収</button>
+              <button id="lpBtnClose" class="btn-stop" onclick="lpAction('close_position')">全額撤退 (Close LP)</button>
+              <button id="lpBtnResetBreaker" class="btn-stop hidden" onclick="lpAction('reset_breaker')">ブレーカー解除</button>
+            </div>
+          </div>
+          <div class="grid-4" style="margin-bottom: 10px;">
+            <div class="tier-box">
+              <div class="tier-name">Base ウォレット残高</div>
+              <div class="tier-count mono" id="lpLiveWalletUsd">$0.00</div>
+              <div class="card-sub mono" id="lpLiveWalletSub">ETH - / WETH - / USDC -</div>
+            </div>
+            <div class="tier-box">
+              <div class="tier-name">稼働中 LP NFT (実ポジション)</div>
+              <div class="tier-count text-cyan mono" id="lpLiveNftValue">-</div>
+              <div class="card-sub" id="lpLiveNftSub">未作成</div>
+            </div>
+            <div class="tier-box">
+              <div class="tier-name" style="color:#6ee7b7;">実取引 Mint / リバランス / 回収</div>
+              <div class="tier-count text-green mono" id="lpLiveExecCounts">0 / 0 / 0</div>
+              <div class="card-sub" id="lpLiveLastTxSub">最新TX: なし</div>
+            </div>
+            <div class="tier-box">
+              <div class="tier-name">安全装置 (上限・ガス保護)</div>
+              <div class="tier-count" id="lpLiveSafetyValue">-</div>
+              <div class="card-sub" id="lpLiveBreakerSub">サーキットブレーカー: 正常</div>
+            </div>
+          </div>
+          <div class="card-sub mono" id="lpLiveDetailLine">Phase 1 ドライラン中（.env.lp.base に LP_PRIVATE_KEY を設定すると即本番切替できます）</div>
+        </div>
+
         <div class="section">
           <div class="section-header">
             <h2 class="section-title">Uniswap v3 集中流動性 9戦略 リアルタイム損益比較（狭め / 標準 / 広め）</h2>
@@ -1206,6 +1268,58 @@ docker compose --profile trade up -d --build</div>
             <div class="card-value mono" id="tradeFillsCountValue">0回</div>
             <div class="card-sub" id="tradeFeeSub">-</div>
           </div>
+        </div>
+
+        <div class="section" id="tradeLiveSection">
+          <div class="section-header">
+            <h2 class="section-title">Phase 2 本番 bitbank 現物グリッド自動売買（追証ゼロ / ボタン 1 つで即 ON / OFF）</h2>
+            <div class="exec-toolbar">
+              <span id="tradeLiveModeBadge" class="pill pill-unknown">DRY_RUN</span>
+              <select id="tradeLivePairSelect" class="form-select" onchange="setTradeConfig()">
+                <option value="eth_jpy">ETH/JPY (5,000円〜)</option>
+                <option value="sol_jpy">SOL/JPY (5,000円〜)</option>
+                <option value="btc_jpy">BTC/JPY (15,000円〜)</option>
+              </select>
+              <select id="tradeLivePresetSelect" class="form-select" onchange="setTradeConfig()">
+                <option value="grid_std">#4 標準 (±8% / 10本)</option>
+                <option value="grid_wide">#4 広め (±12% / 12本)</option>
+              </select>
+              <select id="tradeLiveBudgetSelect" class="form-select" onchange="setTradeConfig()">
+                <option value="5000">予算 5,000円</option>
+                <option value="10000">予算 10,000円</option>
+                <option value="30000">予算 30,000円</option>
+                <option value="50000">予算 50,000円</option>
+              </select>
+              <button id="tradeBtnDryRun" class="btn-ghost" onclick="setTradeMode('dry_run')">ドライラン (停止＆取消)</button>
+              <button id="tradeBtnVerify" class="btn-sim" onclick="tradeAction('verify')">API接続＆残高確認</button>
+              <button id="tradeBtnLive" class="btn-live" onclick="setTradeMode('live')">本番グリッド開始 (LIVE)</button>
+              <button id="tradeBtnCancelAll" class="btn-stop" onclick="tradeAction('cancel_all')">全注文キャンセル</button>
+              <button id="tradeBtnResetBreaker" class="btn-stop hidden" onclick="tradeAction('reset_breaker')">ブレーカー解除</button>
+            </div>
+          </div>
+          <div class="grid-4" style="margin-bottom: 10px;">
+            <div class="tier-box">
+              <div class="tier-name">bitbank 実口座残高 (JPY / 現物)</div>
+              <div class="tier-count mono" id="tradeLiveBalanceValue">-</div>
+              <div class="card-sub mono" id="tradeLiveBalanceSub">フリー / 注文拘束</div>
+            </div>
+            <div class="tier-box">
+              <div class="tier-name">本番グリッド注文網 (Maker -0.02%)</div>
+              <div class="tier-count text-cyan mono" id="tradeLiveOrdersValue">買 0 / 売 0</div>
+              <div class="card-sub mono" id="tradeLiveRangeSub">レンジ: 未配置</div>
+            </div>
+            <div class="tier-box">
+              <div class="tier-name" style="color:#6ee7b7;">実約定回数 / 本番確定利益</div>
+              <div class="tier-count text-green mono" id="tradeLiveFillsValue">0回 / +0円</div>
+              <div class="card-sub" id="tradeLiveEquitySub">評価額推移: -</div>
+            </div>
+            <div class="tier-box">
+              <div class="tier-name">安全装置 (発注上限 / DD保護)</div>
+              <div class="tier-count mono" id="tradeLiveSafetyValue">0 / 60</div>
+              <div class="card-sub" id="tradeLiveBreakerSub">サーキットブレーカー: 正常</div>
+            </div>
+          </div>
+          <div class="card-sub mono" id="tradeLiveDetailLine">Phase 1 ドライラン中（.env.trade.bitbank に BITBANK_API_KEY / SECRET を設定すると即本番切替できます）</div>
         </div>
 
         <div class="section">
@@ -1737,6 +1851,15 @@ docker compose --profile trade up -d --build</div>
             const bestPnl = best ? Number(best.net_pnl_usd || 0) : 0;
             const bestVsHodl = best ? Number(best.vs_hodl_usd || 0) : 0;
             const bestApr = best ? Number(best.realized_fee_apr_pct || 0) : 0;
+            const live = b.live || {};
+            const liveMode = String(live.mode || "DRY_RUN");
+            const modePill = isPaused
+              ? `<span class="badge badge-paused">監視 OFF</span>`
+              : liveMode === "LIVE"
+                ? `<span class="badge badge-live">LIVE 本番</span>`
+                : liveMode === "CIRCUIT_BREAKER"
+                  ? `<span class="pill pill-rejected">BREAKER停止</span>`
+                  : `<span class="pill pill-unknown">DRY_RUN</span>`;
             const powerBtn = isPaused
               ? `<button class="btn-power-on btn-sm" onclick="event.stopPropagation(); setBotPower('lp', '${escapeHtml(b.name)}', true)">監視 ON</button>`
               : `<button class="btn-power-off btn-sm" onclick="event.stopPropagation(); setBotPower('lp', '${escapeHtml(b.name)}', false)">監視 OFF</button>`;
@@ -1744,11 +1867,11 @@ docker compose --profile trade up -d --build</div>
               <div class="chain-card lp-accent ${isPaused ? "is-paused" : ""}" onclick="openLp('${escapeHtml(b.name)}')">
                 <div class="chain-card-top">
                   <strong>LP UniV3: ${escapeHtml(String(b.chain || b.name).toUpperCase())} <span class="text-muted" style="font-size:0.78rem;">(${b.chain_id || 8453})</span></strong>
-                  <div class="exec-toolbar"><span class="badge ${statusClass(b.status)}"><span class="dot"></span>${escapeHtml(b.status || "INIT")}</span>${powerBtn}</div>
+                  <div class="exec-toolbar">${modePill}<span class="badge ${statusClass(b.status)}"><span class="dot"></span>${escapeHtml(b.status || "INIT")}</span>${powerBtn}</div>
                 </div>
                 <div class="chain-card-metrics">
                   <div><span class="text-muted">Block:</span> <span class="mono">${b.latest_block_number > 0 ? Number(b.latest_block_number).toLocaleString("en-US") : "-"}</span> <span class="text-muted">(${isPaused ? "通信停止中" : `${b.last_block_age_secs ?? 0}s前`})</span></div>
-                  <div><span class="text-muted">監視戦略:</span> <strong>${strats.length}本</strong> <span class="text-muted">(元本 ${fmtJpy(capUsd, jpyRate, false)} / ${fmtUsd(capUsd, 0)})</span></div>
+                  <div><span class="text-muted">監視戦略 / 本番:</span> <strong>${strats.length}本</strong> <span class="text-muted">${live.active_token_id ? `(NFT #${live.active_token_id})` : `(元本 ${fmtJpy(capUsd, jpyRate, false)})`}</span></div>
                   <div><span class="text-muted">ETH / cbBTC:</span> <span class="mono">${b.eth_price_usd > 0 ? fmtUsd(b.eth_price_usd, 0) : "-"} / ${b.btc_price_usd > 0 ? fmtUsd(b.btc_price_usd, 0) : "-"}</span></div>
                   <div><span class="text-muted">最良戦略:</span> <strong class="text-cyan">${best ? `${escapeHtml(best.pool_label.split(" ")[0])} ${escapeHtml(best.strategy_name)}` : "-"}</strong></div>
                   <div><span class="text-muted">最良 APR / 手数料:</span> <strong class="text-green">${bestApr.toFixed(1)}%</strong> (${fmtJpy(totalFees, jpyRate, true)} / ${fmtUsd4(totalFees)})</div>
@@ -1787,6 +1910,15 @@ docker compose --profile trade up -d --build</div>
             const pairs = Array.isArray(b.pairs) ? b.pairs : [];
             const ethPx = pairs.find(p => p.pair === "eth_jpy")?.last_jpy || 0;
             const btcPx = pairs.find(p => p.pair === "btc_jpy")?.last_jpy || 0;
+            const live = b.live || {};
+            const liveMode = String(live.mode || "DRY_RUN");
+            const modePill = isPaused
+              ? `<span class="badge badge-paused">監視 OFF</span>`
+              : liveMode === "LIVE"
+                ? `<span class="badge badge-live">LIVE 本番</span>`
+                : liveMode === "CIRCUIT_BREAKER"
+                  ? `<span class="pill pill-rejected">BREAKER停止</span>`
+                  : `<span class="pill pill-unknown">DRY_RUN</span>`;
             const powerBtn = isPaused
               ? `<button class="btn-power-on btn-sm" onclick="event.stopPropagation(); setBotPower('trade', '${escapeHtml(b.name)}', true)">監視 ON</button>`
               : `<button class="btn-power-off btn-sm" onclick="event.stopPropagation(); setBotPower('trade', '${escapeHtml(b.name)}', false)">監視 OFF</button>`;
@@ -1794,14 +1926,15 @@ docker compose --profile trade up -d --build</div>
               <div class="chain-card trade-accent ${isPaused ? "is-paused" : ""}" onclick="openTrade('${escapeHtml(b.name)}')">
                 <div class="chain-card-top">
                   <strong>現物売買: ${escapeHtml(String(b.exchange || b.name).toUpperCase())}</strong>
-                  <div class="exec-toolbar"><span class="badge ${statusClass(b.status)}"><span class="dot"></span>${escapeHtml(b.status || "INIT")}</span>${powerBtn}</div>
+                  <div class="exec-toolbar">${modePill}<span class="badge ${statusClass(b.status)}"><span class="dot"></span>${escapeHtml(b.status || "INIT")}</span>${powerBtn}</div>
                 </div>
                 <div class="chain-card-metrics">
                   <div><span class="text-muted">監視戦略 / 約定:</span> <strong>${strats.length}本</strong> (${Number(b.total_live_trades || 0)}回 / 元本 ${fmtYen(capJpy, false)})</div>
-                  <div><span class="text-muted">更新:</span> <span class="mono">${isPaused ? "通信停止中" : `${b.last_poll_age_secs ?? 0}秒前`}</span></div>
+                  <div><span class="text-muted">更新 / 本番注文:</span> <span class="mono">${isPaused ? "通信停止中" : `${b.last_poll_age_secs ?? 0}秒前`}</span> / <strong>買${Number(live.open_buy_orders || 0)}・売${Number(live.open_sell_orders || 0)}</strong></div>
                   <div><span class="text-muted">ETH / BTC:</span> <span class="mono">${ethPx > 0 ? fmtYen(ethPx, false) : "-"} / ${btcPx > 0 ? fmtYen(btcPx, false) : "-"}</span></div>
                   <div><span class="text-muted">リアルタイム最良:</span> <strong class="${livePnl >= 0 ? "text-green" : "text-red"}">${fmtYen(livePnl, true)}</strong> <span class="text-muted">${bestLive ? `(${escapeHtml(bestLive.pair_label)} ${escapeHtml(bestLive.name)})` : ""}</span></div>
                   <div><span class="text-muted">30日BT最良:</span> <strong class="${btPnl >= 0 ? "text-cyan" : "text-orange"}">${bestBt && bestBt.bt_30d_pnl_jpy != null ? fmtYen(btPnl, true) : "-"}</strong> <span class="text-muted">${bestBt ? `(${escapeHtml(bestBt.pair_label)} ${escapeHtml(bestBt.name)})` : ""}</span></div>
+                  <div><span class="text-muted">本番確定利益:</span> <strong class="text-green">${fmtYen(live.live_realized_pnl_jpy || 0, true)}</strong> <span class="text-muted">(${Number(live.live_fills_count || 0)}回)</span></div>
                 </div>
               </div>
             `;
@@ -2547,8 +2680,16 @@ docker compose --profile trade up -d --build</div>
       const badge = document.getElementById("globalModeBadge");
       if (!badge) return;
       const morphoBots = overview.morpho_bots || [];
-      const liveCount = morphoBots.filter(b => b.status !== "PAUSED" && b.execution && b.execution.mode === "LIVE").length;
-      const breakerCount = morphoBots.filter(b => b.execution && b.execution.circuit_breaker_tripped).length;
+      const lpBots = overview.lp_bots || [];
+      const tradeBots = overview.trade_bots || [];
+      const liveCount =
+        morphoBots.filter(b => b.status !== "PAUSED" && b.execution && b.execution.mode === "LIVE").length +
+        lpBots.filter(b => b.status !== "PAUSED" && b.live && b.live.mode === "LIVE").length +
+        tradeBots.filter(b => b.status !== "PAUSED" && b.live && b.live.mode === "LIVE").length;
+      const breakerCount =
+        morphoBots.filter(b => b.execution && b.execution.circuit_breaker_tripped).length +
+        lpBots.filter(b => b.live && b.live.circuit_breaker_tripped).length +
+        tradeBots.filter(b => b.live && b.live.circuit_breaker_tripped).length;
       if (liveCount > 0) {
         badge.className = "badge badge-live";
         badge.textContent = `LIVE 本番稼働中 (${liveCount}体)`;
@@ -2829,6 +2970,146 @@ docker compose --profile trade up -d --build</div>
       }
     }
 
+    let lpLiveConfigSynced = false;
+    let tradeLiveConfigSynced = false;
+
+    async function postLpModePayload(payload) {
+      if (!selectedLpTab) return null;
+      const res = await fetch(`/api/lp/${encodeURIComponent(selectedLpTab)}/mode`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(payload)
+      });
+      const data = await res.json();
+      if (!res.ok || !data.ok) {
+        alert(`LP操作エラー: ${data.error || ("HTTP " + res.status)}`);
+        return null;
+      }
+      await fetchOverview(true);
+      return data;
+    }
+
+    async function setLpConfig() {
+      const pool_id = document.getElementById("lpLivePoolSelect")?.value;
+      const preset_index = Number(document.getElementById("lpLivePresetSelect")?.value ?? 1);
+      await postLpModePayload({ pool_id, preset_index });
+    }
+
+    async function setLpMode(mode) {
+      if (mode === "live") {
+        const poolText = document.getElementById("lpLivePoolSelect")?.selectedOptions?.[0]?.textContent || "WETH/USDC";
+        const presetText = document.getElementById("lpLivePresetSelect")?.selectedOptions?.[0]?.textContent || "標準";
+        if (!confirm(`Base Mainnet で本番 Uniswap v3 LP 運用 (LIVE) を開始しますか？\n対象: ${poolText} / ${presetText}\n※ 未保有なら自動で適量スワップ＆LP NFT を新規作成します。\n※ ETH ガス保護残高・日次上限が有効です。`)) {
+          return;
+        }
+      }
+      const btn = document.getElementById(mode === "live" ? "lpBtnLive" : "lpBtnDryRun");
+      if (btn) btn.disabled = true;
+      try {
+        await postLpModePayload({ mode });
+      } finally {
+        if (btn) btn.disabled = false;
+      }
+    }
+
+    async function lpAction(action) {
+      if (action === "close_position") {
+        if (!confirm("稼働中の Uniswap v3 LP ポジションを全額解約 (decreaseLiquidity + collect + burn) し、ウォレットへ戻しますか？\n同時に自動運転は DRY_RUN へ停止します。")) {
+          return;
+        }
+      }
+      const btnId = action === "verify"
+        ? "lpBtnVerify"
+        : action === "collect_fees"
+          ? "lpBtnCollect"
+          : action === "close_position"
+            ? "lpBtnClose"
+            : "lpBtnResetBreaker";
+      const btn = document.getElementById(btnId);
+      if (btn) btn.disabled = true;
+      try {
+        await postLpModePayload({ action });
+      } finally {
+        if (btn) btn.disabled = false;
+      }
+    }
+
+    function renderLpLivePanel(data) {
+      const live = data.live || {};
+      const explorer = data.explorer_url || "https://basescan.org";
+      const jpyRate = Number(data.usd_jpy_rate || 155);
+      const modeStr = String(live.mode || "DRY_RUN");
+
+      const badge = document.getElementById("lpLiveModeBadge");
+      if (badge) {
+        badge.textContent = modeStr;
+        badge.className = modeStr === "LIVE"
+          ? "badge badge-live"
+          : modeStr === "CIRCUIT_BREAKER"
+            ? "pill pill-rejected"
+            : "pill pill-unknown";
+      }
+
+      const poolSel = document.getElementById("lpLivePoolSelect");
+      const presetSel = document.getElementById("lpLivePresetSelect");
+      if (poolSel && live.selected_pool_id && (!lpLiveConfigSynced || modeStr === "LIVE" || document.activeElement !== poolSel)) {
+        poolSel.value = live.selected_pool_id;
+      }
+      if (presetSel && live.selected_preset_index !== undefined && (!lpLiveConfigSynced || modeStr === "LIVE" || document.activeElement !== presetSel)) {
+        presetSel.value = String(live.selected_preset_index);
+      }
+      lpLiveConfigSynced = true;
+
+      const walletUsd = Number(live.wallet_total_usd || 0);
+      document.getElementById("lpLiveWalletUsd").textContent =
+        `${fmtUsd(walletUsd, 2)} (${fmtJpy(walletUsd, jpyRate, false)})`;
+      document.getElementById("lpLiveWalletSub").textContent =
+        `ETH ${Number(live.eth_balance || 0).toFixed(4)} | WETH ${Number(live.weth_balance || 0).toFixed(4)} | USDC ${Number(live.usdc_balance || 0).toFixed(2)} | cbBTC ${Number(live.cbbtc_balance || 0).toFixed(5)}`;
+
+      const nftValEl = document.getElementById("lpLiveNftValue");
+      const nftSubEl = document.getElementById("lpLiveNftSub");
+      if (live.active_token_id) {
+        const pv = Number(live.position_value_usd || 0);
+        const unit = live.position_price_unit || "USD";
+        const statusTag = live.position_in_range
+          ? `<span class="text-green">レンジ内</span>`
+          : `<span class="text-orange">レンジ外 ${fmtDuration(live.position_out_of_range_secs)}</span>`;
+        nftValEl.innerHTML = `<a href="${escapeHtml(explorer)}/token/0x03a520b32C04BF3bEEf7BEb72E919cf822Ed34f1?a=${live.active_token_id}" target="_blank" rel="noopener noreferrer">#${live.active_token_id}</a> / ${fmtUsd(pv, 2)}`;
+        nftSubEl.innerHTML = `${escapeHtml(live.position_pool_label || "")} | ${statusTag} | ${fmtLpPrice(live.position_price_lower, unit)}〜${fmtLpPrice(live.position_price_upper, unit)} (未回収 ${fmtUsd4(live.uncollected_fees_usd || 0)})`;
+      } else {
+        nftValEl.textContent = "未作成";
+        nftSubEl.textContent = "「本番 LP 開始 (LIVE)」で自動構築＆自動リバランス開始";
+      }
+
+      document.getElementById("lpLiveExecCounts").textContent =
+        `${Number(live.live_mints || 0)} / ${Number(live.live_rebalances || 0)} / ${Number(live.live_collects || 0)}`;
+      document.getElementById("lpLiveLastTxSub").innerHTML = live.last_tx_hash
+        ? `最新TX: <a href="${escapeHtml(explorer)}/tx/${escapeHtml(live.last_tx_hash)}" target="_blank" rel="noopener noreferrer">${escapeHtml(shortAddr(live.last_tx_hash))} ↗</a>`
+        : (live.wallet_address ? `Wallet: ${poolLink(explorer, live.wallet_address, shortAddr(live.wallet_address))}` : "Wallet: 未設定");
+
+      document.getElementById("lpLiveSafetyValue").textContent =
+        `上限 $${Number(live.max_capital_usd || 50).toFixed(0)} | 再配分 ${Number(live.daily_rebalances || 0)}/${Number(live.max_daily_rebalances || 6)}回`;
+      document.getElementById("lpLiveBreakerSub").textContent = live.circuit_breaker_tripped
+        ? `停止: ${live.circuit_breaker_reason || "上限到達"}`
+        : `ガス消費 $${Number(live.daily_gas_spent_usd || 0).toFixed(3)} / $${Number(live.max_daily_gas_usd || 2).toFixed(2)} | ETH保護 ≥ ${Number(live.min_eth_gas_reserve || 0.001).toFixed(4)}`;
+
+      document.getElementById("lpLiveDetailLine").textContent =
+        live.last_status_message || "Phase 1 ドライラン中";
+
+      const btnDry = document.getElementById("lpBtnDryRun");
+      const btnVer = document.getElementById("lpBtnVerify");
+      const btnLive = document.getElementById("lpBtnLive");
+      const btnCol = document.getElementById("lpBtnCollect");
+      const btnCls = document.getElementById("lpBtnClose");
+      const btnRst = document.getElementById("lpBtnResetBreaker");
+      if (btnDry) btnDry.disabled = (modeStr === "DRY_RUN");
+      if (btnVer) btnVer.disabled = !live.can_go_live;
+      if (btnLive) btnLive.disabled = (!live.can_go_live || modeStr === "LIVE");
+      if (btnCol) btnCol.disabled = (!live.can_go_live || !live.active_token_id);
+      if (btnCls) btnCls.disabled = (!live.can_go_live || !live.active_token_id);
+      if (btnRst) btnRst.classList.toggle("hidden", !live.circuit_breaker_tripped);
+    }
+
     function renderLpView(overview) {
       const lpBots = overview.lp_bots || [];
       const tabBar = document.getElementById("lpTabBar");
@@ -2896,6 +3177,8 @@ docker compose --profile trade up -d --build</div>
         `${data.eth_price_usd > 0 ? fmtUsd(data.eth_price_usd, 2) : "-"} / ${data.btc_price_usd > 0 ? fmtUsd(data.btc_price_usd, 0) : "-"}`;
       document.getElementById("lpGasSub").textContent =
         `BaseFee: ${Number(data.base_fee_gwei || 0).toFixed(4)} gwei`;
+
+      renderLpLivePanel(data);
 
       const bestByPnl = strats.slice().sort((a, b) => Number(b.net_pnl_usd || 0) - Number(a.net_pnl_usd || 0))[0] || null;
       const pnlEl = document.getElementById("lpBestPnlValue");
@@ -3006,6 +3289,146 @@ docker compose --profile trade up -d --build</div>
       return Math.round(n).toLocaleString("en-US") + "円";
     }
 
+    async function postTradeModePayload(payload) {
+      if (!selectedTradeTab) return null;
+      const res = await fetch(`/api/trade/${encodeURIComponent(selectedTradeTab)}/mode`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(payload)
+      });
+      const data = await res.json();
+      if (!res.ok || !data.ok) {
+        alert(`現物グリッド操作エラー: ${data.error || ("HTTP " + res.status)}`);
+        return null;
+      }
+      await fetchOverview(true);
+      return data;
+    }
+
+    async function setTradeConfig() {
+      const pair = document.getElementById("tradeLivePairSelect")?.value;
+      const preset_id = document.getElementById("tradeLivePresetSelect")?.value;
+      const budget_jpy = Number(document.getElementById("tradeLiveBudgetSelect")?.value ?? 5000);
+      await postTradeModePayload({ pair, preset_id, budget_jpy });
+    }
+
+    async function setTradeMode(mode) {
+      if (mode === "live") {
+        const pairText = document.getElementById("tradeLivePairSelect")?.selectedOptions?.[0]?.textContent || "ETH/JPY";
+        const presetText = document.getElementById("tradeLivePresetSelect")?.selectedOptions?.[0]?.textContent || "#4 標準";
+        const budgetVal = Number(document.getElementById("tradeLiveBudgetSelect")?.value ?? 5000);
+        if (!confirm(`bitbank で本番 現物グリッド自動売買 (LIVE / 追証ゼロ) を開始しますか？\n対象: ${pairText} / ${presetText} / 予算 ${budgetVal.toLocaleString("en-US")}円\n※ 必要に応じて初回バランス用の現物を少額成行購入し、上下に Maker (手数料 -0.02%) 指値網を並べます。`)) {
+          return;
+        }
+      }
+      const btn = document.getElementById(mode === "live" ? "tradeBtnLive" : "tradeBtnDryRun");
+      if (btn) btn.disabled = true;
+      try {
+        await postTradeModePayload({ mode });
+      } finally {
+        if (btn) btn.disabled = false;
+      }
+    }
+
+    async function tradeAction(action) {
+      if (action === "cancel_all") {
+        if (!confirm("選択中ペアの bitbank 未約定注文をすべてキャンセルし、DRY_RUN へ停止しますか？")) {
+          return;
+        }
+      }
+      const btnId = action === "verify"
+        ? "tradeBtnVerify"
+        : action === "cancel_all"
+          ? "tradeBtnCancelAll"
+          : "tradeBtnResetBreaker";
+      const btn = document.getElementById(btnId);
+      if (btn) btn.disabled = true;
+      try {
+        await postTradeModePayload({ action });
+      } finally {
+        if (btn) btn.disabled = false;
+      }
+    }
+
+    function renderTradeLivePanel(data) {
+      const live = data.live || {};
+      const modeStr = String(live.mode || "DRY_RUN");
+
+      const badge = document.getElementById("tradeLiveModeBadge");
+      if (badge) {
+        badge.textContent = modeStr;
+        badge.className = modeStr === "LIVE"
+          ? "badge badge-live"
+          : modeStr === "CIRCUIT_BREAKER"
+            ? "pill pill-rejected"
+            : "pill pill-unknown";
+      }
+
+      const pairSel = document.getElementById("tradeLivePairSelect");
+      const presetSel = document.getElementById("tradeLivePresetSelect");
+      const budgetSel = document.getElementById("tradeLiveBudgetSelect");
+      if (pairSel && live.selected_pair && (!tradeLiveConfigSynced || modeStr === "LIVE" || document.activeElement !== pairSel)) {
+        pairSel.value = live.selected_pair;
+      }
+      if (presetSel && live.selected_preset_id && (!tradeLiveConfigSynced || modeStr === "LIVE" || document.activeElement !== presetSel)) {
+        presetSel.value = live.selected_preset_id;
+      }
+      if (budgetSel && live.budget_jpy && (!tradeLiveConfigSynced || modeStr === "LIVE" || document.activeElement !== budgetSel)) {
+        const bStr = String(Math.round(Number(live.budget_jpy)));
+        if (![...budgetSel.options].some(o => o.value === bStr)) {
+          const opt = document.createElement("option");
+          opt.value = bStr;
+          opt.textContent = `予算 ${Number(live.budget_jpy).toLocaleString("en-US")}円`;
+          budgetSel.appendChild(opt);
+        }
+        budgetSel.value = bStr;
+      }
+      tradeLiveConfigSynced = true;
+
+      const sym = live.coin_symbol || "ETH";
+      const coinTotal = Number(live.coin_free || 0) + Number(live.coin_locked || 0);
+      document.getElementById("tradeLiveBalanceValue").textContent =
+        `${fmtJpyPrice(live.jpy_free)} / ${coinTotal.toFixed(4)} ${sym}`;
+      document.getElementById("tradeLiveBalanceSub").textContent =
+        `拘束: ${fmtJpyPrice(live.jpy_locked)}・${Number(live.coin_locked || 0).toFixed(4)} ${sym} | 合計約 ${fmtJpyPrice(live.account_pair_equity_jpy)}`;
+
+      document.getElementById("tradeLiveOrdersValue").textContent =
+        `買 ${Number(live.open_buy_orders || 0)}本 / 売 ${Number(live.open_sell_orders || 0)}本`;
+      document.getElementById("tradeLiveRangeSub").textContent = live.grid_lower_jpy && live.grid_upper_jpy
+        ? `レンジ ${fmtJpyPrice(live.grid_lower_jpy)}〜${fmtJpyPrice(live.grid_upper_jpy)} (1本 ${Number(live.order_qty_coin || 0).toFixed(4)} ${sym})`
+        : "レンジ: 未配置（「本番グリッド開始」で自動配置）";
+
+      document.getElementById("tradeLiveFillsValue").textContent =
+        `${Number(live.live_fills_count || 0)}回 / ${fmtYen(live.live_realized_pnl_jpy || 0, true)}`;
+      document.getElementById("tradeLiveEquitySub").textContent = live.initial_live_equity_jpy
+        ? `開始時 ${fmtJpyPrice(live.initial_live_equity_jpy)} → 現在 ${fmtJpyPrice(live.account_pair_equity_jpy)} (DD -${Number(live.current_drawdown_pct || 0).toFixed(1)}%)`
+        : "開始後に損益・ドローダウンを自動計測";
+
+      document.getElementById("tradeLiveSafetyValue").textContent =
+        `${Number(live.daily_orders_placed || 0)} / ${Number(live.max_daily_orders || 60)}回`;
+      document.getElementById("tradeLiveBreakerSub").textContent = live.circuit_breaker_tripped
+        ? `停止: ${live.circuit_breaker_reason || "安全上限到達"}`
+        : `予算上限 ${fmtJpyPrice(live.budget_jpy)} | DD許容 -${Number(live.max_drawdown_pct || 15).toFixed(0)}% | 再配置 ${live.auto_recenter ? "ON" : "OFF"}`;
+
+      document.getElementById("tradeLiveDetailLine").textContent =
+        live.last_status_message || "Phase 1 ドライラン中";
+
+      const isLive = modeStr === "LIVE";
+      if (pairSel) pairSel.disabled = isLive;
+      if (presetSel) presetSel.disabled = isLive;
+      if (budgetSel) budgetSel.disabled = isLive;
+      const btnDry = document.getElementById("tradeBtnDryRun");
+      const btnVer = document.getElementById("tradeBtnVerify");
+      const btnLive = document.getElementById("tradeBtnLive");
+      const btnCan = document.getElementById("tradeBtnCancelAll");
+      const btnRst = document.getElementById("tradeBtnResetBreaker");
+      if (btnDry) btnDry.disabled = (modeStr === "DRY_RUN");
+      if (btnVer) btnVer.disabled = !live.can_go_live;
+      if (btnLive) btnLive.disabled = (!live.can_go_live || isLive);
+      if (btnCan) btnCan.disabled = !live.can_go_live;
+      if (btnRst) btnRst.classList.toggle("hidden", !live.circuit_breaker_tripped);
+    }
+
     function renderTradeView(overview) {
       const tradeBots = overview.trade_bots || [];
       const tabBar = document.getElementById("tradeTabBar");
@@ -3099,6 +3522,8 @@ docker compose --profile trade up -d --build</div>
       document.getElementById("tradeFillsCountValue").textContent = `${Number(data.total_live_trades || 0)}回`;
       document.getElementById("tradeFeeSub").textContent =
         `Maker: ${Number(data.maker_fee_bps ?? -2).toFixed(1)} bps / Taker: ${Number(data.taker_fee_bps ?? 12).toFixed(1)} bps`;
+
+      renderTradeLivePanel(data);
 
       const tbody = document.getElementById("tradeStrategiesTbody");
       if (strats.length === 0) {

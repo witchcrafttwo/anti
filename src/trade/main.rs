@@ -1,6 +1,8 @@
+mod bitbank_private;
 mod config;
 mod dashboard;
 mod engine;
+mod live;
 mod market;
 
 use std::{
@@ -23,6 +25,7 @@ use crate::{
         PAUSED_STATUS_DETAIL,
     },
     engine::{unix_now_secs, TradeDashboardSnapshot, TradeState},
+    live::{TradeLiveManager, TradeModeCommand},
     market::{fetch_bitbank_4h_candles, fetch_bitbank_tickers},
 };
 
@@ -66,12 +69,21 @@ async fn main() -> Result<()> {
     }
     let (dash_tx, _) = watch::channel(Arc::new(initial_snap));
     let (reset_tx, mut reset_rx) = mpsc::unbounded_channel::<oneshot::Sender<Result<(), String>>>();
+    let (mode_tx, mut mode_rx) = mpsc::unbounded_channel::<TradeModeCommand>();
+
+    let http_client = reqwest::Client::builder()
+        .timeout(Duration::from_secs(8))
+        .user_agent("antigravity-trade-bot/0.1")
+        .build()
+        .context("Failed to initialize HTTP client for bitbank")?;
+    let mut live_mgr = TradeLiveManager::initialize(http_client.clone(), &config);
 
     let _dashboard_handle = spawn_trade_dashboard_server(
         config.dashboard_bind.clone(),
         dash_tx.clone(),
         power_tx,
         reset_tx,
+        mode_tx,
         pause_marker,
         started_at,
     )
@@ -101,16 +113,22 @@ async fn main() -> Result<()> {
                     let _ = std::fs::remove_file(&config.state_path);
                     let _ = reply_tx.send(Ok(()));
                 }
+                Some(cmd) = mode_rx.recv() => {
+                    let _ = cmd.reply_tx.send(Err("監視 OFF 中です。先に「監視 ON」にしてください".to_string()));
+                }
             }
             continue;
         }
 
         let session_started = Instant::now();
         match run_session(
+            &http_client,
             &config,
             started_at,
             &dash_tx,
             &mut reset_rx,
+            &mut mode_rx,
+            &mut live_mgr,
             &mut power_rx,
         )
         .await
@@ -160,6 +178,9 @@ async fn main() -> Result<()> {
                         let _ = std::fs::remove_file(&config.state_path);
                         let _ = reply_tx.send(Ok(()));
                     }
+                    Some(cmd) = mode_rx.recv() => {
+                        let _ = cmd.reply_tx.send(Err("bitbank API 再接続中のため少し待ってから再試行してください".to_string()));
+                    }
                     _ = tokio::time::sleep(Duration::from_secs(backoff_secs)) => {}
                 }
                 backoff_secs = (backoff_secs * 2).min(60);
@@ -171,18 +192,15 @@ async fn main() -> Result<()> {
 }
 
 async fn run_session(
+    client: &reqwest::Client,
     config: &TradeBotConfig,
     started_at: Instant,
     dash_tx: &watch::Sender<Arc<TradeDashboardSnapshot>>,
     reset_rx: &mut mpsc::UnboundedReceiver<oneshot::Sender<Result<(), String>>>,
+    mode_rx: &mut mpsc::UnboundedReceiver<TradeModeCommand>,
+    live_mgr: &mut TradeLiveManager,
     power_rx: &mut watch::Receiver<bool>,
 ) -> Result<SessionOutcome> {
-    let client = reqwest::Client::builder()
-        .timeout(Duration::from_secs(8))
-        .user_agent("antigravity-trade-bot/0.1")
-        .build()
-        .context("Failed to initialize HTTP client for bitbank")?;
-
     let mut state = TradeState::new();
     match state.load_from_disk(&config.state_path, config.capital_jpy) {
         Ok(true) => info!(
@@ -194,12 +212,13 @@ async fn run_session(
         Err(err) => warn!(error = %err, "Failed to load Trade state; starting fresh"),
     }
 
-    refresh_all_candles(&client, config, &mut state).await;
-    poll_tickers_once(&client, config, &mut state).await?;
+    refresh_all_candles(client, config, &mut state).await;
+    poll_tickers_once(client, config, &mut state).await?;
     if let Err(err) = state.save_to_disk(&config.state_path, config.capital_jpy) {
         warn!(error = %err, "Failed to save initial Trade state");
     }
-    publish_dashboard(&state, config, started_at, dash_tx, None);
+    live_mgr.on_tick(config, &state).await;
+    publish_dashboard(&state, config, started_at, dash_tx, None, live_mgr);
 
     if !*power_rx.borrow_and_update() {
         return Ok(SessionOutcome::Paused);
@@ -243,29 +262,38 @@ async fn run_session(
 
             Some(reply_tx) = reset_rx.recv() => {
                 state.reset();
-                let _ = poll_tickers_once(&client, config, &mut state).await;
+                let _ = poll_tickers_once(client, config, &mut state).await;
                 let res = state.save_to_disk(&config.state_path, config.capital_jpy)
                     .map_err(|e| e.to_string());
-                publish_dashboard(&state, config, started_at, dash_tx, None);
+                publish_dashboard(&state, config, started_at, dash_tx, None, live_mgr);
                 let _ = reply_tx.send(res);
                 info!("Spot trade simulation state reset via dashboard");
             }
 
+            Some(cmd) = mode_rx.recv() => {
+                let res = live_mgr
+                    .handle_control_command(config, &state, cmd.action)
+                    .await;
+                publish_dashboard(&state, config, started_at, dash_tx, None, live_mgr);
+                let _ = cmd.reply_tx.send(res);
+            }
+
             _ = scan_tick.tick() => {
-                match poll_tickers_once(&client, config, &mut state).await {
+                match poll_tickers_once(client, config, &mut state).await {
                     Ok(had_fill) => {
+                        live_mgr.on_tick(config, &state).await;
                         if had_fill || state.last_saved_at.elapsed() >= Duration::from_secs(300) {
                             if let Err(err) = state.save_to_disk(&config.state_path, config.capital_jpy) {
                                 warn!(error = %err, "Failed to persist Trade state");
                             }
                         }
-                        publish_dashboard(&state, config, started_at, dash_tx, None);
+                        publish_dashboard(&state, config, started_at, dash_tx, None, live_mgr);
                     }
                     Err(err) => {
                         warn!(error = %err, "bitbank /tickers_jpy poll failed");
                         let stale = state.last_poll_received_at.elapsed().as_secs();
                         if stale > config.stale_timeout_secs {
-                            publish_dashboard(&state, config, started_at, dash_tx, None);
+                            publish_dashboard(&state, config, started_at, dash_tx, None, live_mgr);
                             bail!("bitbank ticker feed stale for {stale}s; restarting session");
                         }
                     }
@@ -273,13 +301,18 @@ async fn run_session(
             }
 
             _ = candle_tick.tick() => {
-                refresh_all_candles(&client, config, &mut state).await;
+                refresh_all_candles(client, config, &mut state).await;
                 let _ = state.save_to_disk(&config.state_path, config.capital_jpy);
-                publish_dashboard(&state, config, started_at, dash_tx, None);
+                publish_dashboard(&state, config, started_at, dash_tx, None, live_mgr);
             }
 
             _ = heartbeat_tick.tick() => {
-                let snap = state.build_dashboard_snapshot(config, started_at, None);
+                let snap = state.build_dashboard_snapshot(
+                    config,
+                    started_at,
+                    None,
+                    live_mgr.build_telemetry(config, &state),
+                );
                 let best = snap
                     .strategies
                     .iter()
@@ -333,8 +366,14 @@ fn publish_dashboard(
     started_at: Instant,
     dash_tx: &watch::Sender<Arc<TradeDashboardSnapshot>>,
     status_override: Option<(&str, &str)>,
+    live_mgr: &TradeLiveManager,
 ) {
-    let snap = state.build_dashboard_snapshot(config, started_at, status_override);
+    let snap = state.build_dashboard_snapshot(
+        config,
+        started_at,
+        status_override,
+        live_mgr.build_telemetry(config, state),
+    );
     let _ = dash_tx.send(Arc::new(snap));
 }
 

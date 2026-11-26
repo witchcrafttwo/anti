@@ -18,7 +18,11 @@ use serde::{Deserialize, Serialize};
 use tokio::sync::{mpsc, oneshot, watch};
 use tracing::{error, info};
 
-use crate::simulator::LpDashboardSnapshot;
+use crate::{
+    config::LpExecutionMode,
+    live::{LpControlAction, LpLiveTelemetry, LpModeCommand},
+    simulator::LpDashboardSnapshot,
+};
 
 pub const PAUSED_STATUS_DETAIL: &str =
     "帯域節約のため監視 OFF 中（RPC 通信停止・管理画面から即再開可能）";
@@ -115,22 +119,41 @@ const LP_FALLBACK_HTML: &str = r#"<!DOCTYPE html>
 </html>
 "#;
 
+#[derive(Debug, Deserialize)]
+struct LpModeRequest {
+    mode: Option<String>,
+    pool_id: Option<String>,
+    preset_index: Option<usize>,
+    action: Option<String>,
+}
+
+#[derive(Debug, Serialize)]
+struct LpModeResponse {
+    ok: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    error: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    live: Option<LpLiveTelemetry>,
+}
+
 #[derive(Clone)]
 struct LpDashboardAppState {
     rx: watch::Receiver<Arc<LpDashboardSnapshot>>,
     dash_tx: watch::Sender<Arc<LpDashboardSnapshot>>,
     power_tx: watch::Sender<bool>,
     reset_tx: mpsc::UnboundedSender<oneshot::Sender<Result<(), String>>>,
+    mode_tx: mpsc::UnboundedSender<LpModeCommand>,
     pause_marker_path: PathBuf,
     started_at: Instant,
 }
 
-/// Starts the Axum dashboard / status, power, and simulation-reset API server for lp-bot.
+/// Starts the Axum dashboard / status, power, mode, and simulation-reset API server for lp-bot.
 pub async fn spawn_lp_dashboard_server(
     bind_addr: String,
     dash_tx: watch::Sender<Arc<LpDashboardSnapshot>>,
     power_tx: watch::Sender<bool>,
     reset_tx: mpsc::UnboundedSender<oneshot::Sender<Result<(), String>>>,
+    mode_tx: mpsc::UnboundedSender<LpModeCommand>,
     pause_marker_path: PathBuf,
     started_at: Instant,
 ) -> Result<tokio::task::JoinHandle<()>> {
@@ -150,6 +173,7 @@ pub async fn spawn_lp_dashboard_server(
         dash_tx,
         power_tx,
         reset_tx,
+        mode_tx,
         pause_marker_path,
         started_at,
     };
@@ -158,6 +182,7 @@ pub async fn spawn_lp_dashboard_server(
         .route("/api/status", get(status_handler))
         .route("/api/power", post(power_handler))
         .route("/api/reset", post(reset_handler))
+        .route("/api/mode", post(mode_handler))
         .route("/healthz", get(healthz_handler))
         .with_state(app_state);
 
@@ -244,6 +269,101 @@ async fn reset_handler(State(state): State<LpDashboardAppState>) -> impl IntoRes
         _ => (
             StatusCode::GATEWAY_TIMEOUT,
             Json(serde_json::json!({ "ok": false, "error": "リセット応答がタイムアウトしました" })),
+        ),
+    }
+}
+
+async fn mode_handler(
+    State(state): State<LpDashboardAppState>,
+    Json(req): Json<LpModeRequest>,
+) -> impl IntoResponse {
+    let action = if let Some(ref act) = req.action {
+        match act.trim().to_ascii_lowercase().as_str() {
+            "verify" => LpControlAction::Verify,
+            "collect_fees" | "collect" => LpControlAction::CollectFees,
+            "close_position" | "close" => LpControlAction::ClosePosition,
+            "reset_breaker" => LpControlAction::ResetBreaker,
+            other => {
+                return (
+                    StatusCode::BAD_REQUEST,
+                    Json(LpModeResponse {
+                        ok: false,
+                        error: Some(format!("未知の LP アクション: {other}")),
+                        live: None,
+                    }),
+                );
+            }
+        }
+    } else if let Some(ref mode_str) = req.mode {
+        match LpExecutionMode::from_env_str(mode_str) {
+            Ok(mode) => LpControlAction::SetMode(mode),
+            Err(err) => {
+                return (
+                    StatusCode::BAD_REQUEST,
+                    Json(LpModeResponse {
+                        ok: false,
+                        error: Some(err.to_string()),
+                        live: None,
+                    }),
+                );
+            }
+        }
+    } else if req.pool_id.is_some() || req.preset_index.is_some() {
+        LpControlAction::SelectConfig {
+            pool_id: req.pool_id,
+            preset_index: req.preset_index,
+        }
+    } else {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(LpModeResponse {
+                ok: false,
+                error: Some("mode, action, pool_id, preset_index のいずれかを指定してください".to_string()),
+                live: None,
+            }),
+        );
+    };
+
+    let (reply_tx, reply_rx) = oneshot::channel();
+    if state
+        .mode_tx
+        .send(LpModeCommand { action, reply_tx })
+        .is_err()
+    {
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(LpModeResponse {
+                ok: false,
+                error: Some("LP Bot が初期化中のため少し待ってから再試行してください".to_string()),
+                live: None,
+            }),
+        );
+    }
+
+    match tokio::time::timeout(std::time::Duration::from_secs(28), reply_rx).await {
+        Ok(Ok(Ok(live))) => (
+            StatusCode::OK,
+            Json(LpModeResponse {
+                ok: true,
+                error: None,
+                live: Some(live),
+            }),
+        ),
+        Ok(Ok(Err(msg))) => (
+            StatusCode::BAD_REQUEST,
+            Json(LpModeResponse {
+                ok: false,
+                error: Some(msg),
+                live: None,
+            }),
+        ),
+        _ => (
+            StatusCode::GATEWAY_TIMEOUT,
+            Json(LpModeResponse {
+                ok: false,
+                error: Some("LP 実行コマンドがタイムアウトしました".to_string()),
+                live: None,
+            }),
         ),
     }
 }

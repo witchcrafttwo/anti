@@ -11,6 +11,7 @@ use tracing::info;
 
 use crate::{
     config::{TradeBotConfig, TradePairSpec},
+    live::TradeLiveTelemetry,
     market::{Candle, TickerQuote},
 };
 
@@ -362,6 +363,7 @@ pub struct TradeDashboardSnapshot {
     pub pairs: Vec<TradePairView>,
     pub strategies: Vec<TradeStrategyView>,
     pub recent_fills: Vec<TradeFillRecord>,
+    pub live: TradeLiveTelemetry,
 }
 
 impl TradeDashboardSnapshot {
@@ -382,6 +384,7 @@ impl TradeDashboardSnapshot {
             pairs: Vec::new(),
             strategies: Vec::new(),
             recent_fills: Vec::new(),
+            live: TradeLiveTelemetry::from_config(config),
         }
     }
 }
@@ -607,6 +610,7 @@ impl TradeState {
         config: &TradeBotConfig,
         started_at: Instant,
         status_override: Option<(&str, &str)>,
+        live: TradeLiveTelemetry,
     ) -> TradeDashboardSnapshot {
         let now_unix = unix_now_secs();
         let last_poll_age_secs = if self.latest_poll_unix > 0 {
@@ -752,6 +756,7 @@ impl TradeState {
             pairs: pair_views,
             strategies: strat_views,
             recent_fills: self.recent_fills.clone(),
+            live,
         }
     }
 }

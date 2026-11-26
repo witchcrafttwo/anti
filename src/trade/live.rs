@@ -1,0 +1,1094 @@
+use std::{
+    collections::{BTreeMap, HashMap, HashSet},
+    fs,
+    path::Path,
+    time::{Duration, Instant},
+};
+
+use anyhow::{anyhow, Result};
+use reqwest::Client;
+use serde::{Deserialize, Serialize};
+use tokio::sync::oneshot;
+use tracing::{error, info, warn};
+
+use crate::{
+    bitbank_private::{AssetBalance, BitbankOrder, BitbankPrivateClient},
+    config::{TradeBotConfig, TradeExecutionMode},
+    engine::{unix_now_secs, TradeState},
+};
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TradeLiveTelemetry {
+    pub mode: String,
+    pub can_go_live: bool,
+    pub selected_pair: String,
+    pub selected_pair_label: String,
+    pub selected_preset_id: String,
+    pub selected_preset_name: String,
+    pub budget_jpy: f64,
+    pub auto_recenter: bool,
+    pub jpy_free: f64,
+    pub jpy_locked: f64,
+    pub coin_symbol: String,
+    pub coin_free: f64,
+    pub coin_locked: f64,
+    pub account_pair_equity_jpy: f64,
+    pub grid_lower_jpy: Option<f64>,
+    pub grid_upper_jpy: Option<f64>,
+    pub grid_step_jpy: Option<f64>,
+    pub order_qty_coin: f64,
+    pub open_buy_orders: usize,
+    pub open_sell_orders: usize,
+    pub active_order_ids_count: usize,
+    pub live_fills_count: u64,
+    pub live_realized_pnl_jpy: f64,
+    pub initial_live_equity_jpy: Option<f64>,
+    pub current_drawdown_pct: f64,
+    pub max_drawdown_pct: f64,
+    pub daily_orders_placed: u32,
+    pub max_daily_orders: u32,
+    pub consecutive_errors: u32,
+    pub circuit_breaker_tripped: bool,
+    pub circuit_breaker_reason: Option<String>,
+    pub last_status_message: Option<String>,
+}
+
+impl TradeLiveTelemetry {
+    pub fn from_config(config: &TradeBotConfig) -> Self {
+        let (coin_symbol, pair_label) = pair_symbol_and_label(&config.live_pair);
+        let can_go_live =
+            config.bitbank_api_key.is_some() && config.bitbank_api_secret.is_some();
+        Self {
+            mode: config.execution_mode.label().to_string(),
+            can_go_live,
+            selected_pair: config.live_pair.clone(),
+            selected_pair_label: pair_label.to_string(),
+            selected_preset_id: config.live_preset_id.clone(),
+            selected_preset_name: preset_spec(&config.live_preset_id).2.to_string(),
+            budget_jpy: config.live_budget_jpy,
+            auto_recenter: config.live_auto_recenter,
+            jpy_free: 0.0,
+            jpy_locked: 0.0,
+            coin_symbol: coin_symbol.to_string(),
+            coin_free: 0.0,
+            coin_locked: 0.0,
+            account_pair_equity_jpy: 0.0,
+            grid_lower_jpy: None,
+            grid_upper_jpy: None,
+            grid_step_jpy: None,
+            order_qty_coin: 0.0,
+            open_buy_orders: 0,
+            open_sell_orders: 0,
+            active_order_ids_count: 0,
+            live_fills_count: 0,
+            live_realized_pnl_jpy: 0.0,
+            initial_live_equity_jpy: None,
+            current_drawdown_pct: 0.0,
+            max_drawdown_pct: config.live_max_drawdown_pct,
+            daily_orders_placed: 0,
+            max_daily_orders: config.live_max_daily_orders,
+            consecutive_errors: 0,
+            circuit_breaker_tripped: false,
+            circuit_breaker_reason: None,
+            last_status_message: None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TrackedGridOrder {
+    pub order_id: u64,
+    pub level_idx: usize,
+    pub side: String, // "buy" | "sell"
+    pub price_jpy: u64,
+    pub qty_coin: f64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct TradeLiveDiskState {
+    selected_pair: String,
+    selected_preset_id: String,
+    budget_jpy: f64,
+    grid_lower_jpy: Option<f64>,
+    grid_upper_jpy: Option<f64>,
+    grid_count: usize,
+    order_qty_coin: f64,
+    tracked_orders: BTreeMap<usize, TrackedGridOrder>,
+    live_fills_count: u64,
+    live_realized_pnl_jpy: f64,
+    initial_live_equity_jpy: Option<f64>,
+    peak_live_equity_jpy: f64,
+    utc_day: u64,
+    daily_orders_placed: u32,
+    last_recenter_unix: u64,
+}
+
+#[derive(Debug)]
+pub enum TradeControlAction {
+    SetMode(TradeExecutionMode),
+    SelectConfig {
+        pair: Option<String>,
+        preset_id: Option<String>,
+        budget_jpy: Option<f64>,
+    },
+    Verify,
+    CancelAll,
+    ResetBreaker,
+}
+
+#[derive(Debug)]
+pub struct TradeModeCommand {
+    pub action: TradeControlAction,
+    pub reply_tx: oneshot::Sender<Result<TradeLiveTelemetry, String>>,
+}
+
+pub struct TradeLiveManager {
+    client: Option<BitbankPrivateClient>,
+    mode: TradeExecutionMode,
+    selected_pair: String,
+    selected_preset_id: String,
+    budget_jpy: f64,
+    grid_lower_jpy: Option<f64>,
+    grid_upper_jpy: Option<f64>,
+    grid_count: usize,
+    order_qty_coin: f64,
+    tracked_orders: BTreeMap<usize, TrackedGridOrder>,
+    live_fills_count: u64,
+    live_realized_pnl_jpy: f64,
+    initial_live_equity_jpy: Option<f64>,
+    peak_live_equity_jpy: f64,
+    utc_day: u64,
+    daily_orders_placed: u32,
+    last_recenter_unix: u64,
+    consecutive_errors: u32,
+    circuit_breaker_tripped: bool,
+    circuit_breaker_reason: Option<String>,
+    last_status_message: Option<String>,
+    last_balances: HashMap<String, AssetBalance>,
+    last_active_orders: Vec<BitbankOrder>,
+    last_sync_at: Instant,
+}
+
+impl TradeLiveManager {
+    pub fn initialize(http: Client, config: &TradeBotConfig) -> Self {
+        let client = match (
+            config.bitbank_api_key.clone(),
+            config.bitbank_api_secret.clone(),
+        ) {
+            (Some(k), Some(s)) => Some(BitbankPrivateClient::new(http, k, s)),
+            _ => None,
+        };
+
+        let mut mgr = Self {
+            client,
+            mode: if config.execution_mode == TradeExecutionMode::Live
+                && config.bitbank_api_key.is_some()
+                && config.bitbank_api_secret.is_some()
+            {
+                TradeExecutionMode::Live
+            } else {
+                TradeExecutionMode::DryRun
+            },
+            selected_pair: config.live_pair.clone(),
+            selected_preset_id: config.live_preset_id.clone(),
+            budget_jpy: config.live_budget_jpy,
+            grid_lower_jpy: None,
+            grid_upper_jpy: None,
+            grid_count: 10,
+            order_qty_coin: 0.0,
+            tracked_orders: BTreeMap::new(),
+            live_fills_count: 0,
+            live_realized_pnl_jpy: 0.0,
+            initial_live_equity_jpy: None,
+            peak_live_equity_jpy: 0.0,
+            utc_day: current_utc_day(),
+            daily_orders_placed: 0,
+            last_recenter_unix: 0,
+            consecutive_errors: 0,
+            circuit_breaker_tripped: false,
+            circuit_breaker_reason: None,
+            last_status_message: None,
+            last_balances: HashMap::new(),
+            last_active_orders: Vec::new(),
+            last_sync_at: Instant::now() - Duration::from_secs(120),
+        };
+
+        let _ = mgr.load_from_disk(&config.live_state_path, config);
+        if mgr.client.is_none() {
+            mgr.mode = TradeExecutionMode::DryRun;
+            mgr.last_status_message = Some(
+                "未設定: .env.trade.bitbank に BITBANK_API_KEY / SECRET を設定するとワンボタンで bitbank 本番グリッドが稼働できます".to_string(),
+            );
+        } else {
+            mgr.last_status_message = Some(match mgr.mode {
+                TradeExecutionMode::Live => "本番 bitbank 現物グリッド (LIVE) 有効".to_string(),
+                TradeExecutionMode::DryRun => {
+                    "準備完了: 「API接続＆残高確認」または「本番グリッド開始」ボタンからすぐ起動できます".to_string()
+                }
+            });
+        }
+        mgr
+    }
+
+    pub fn build_telemetry(&self, config: &TradeBotConfig, sim: &TradeState) -> TradeLiveTelemetry {
+        let mut t = TradeLiveTelemetry::from_config(config);
+        let (coin_sym, pair_label) = pair_symbol_and_label(&self.selected_pair);
+        let (_, _, preset_name) = preset_spec(&self.selected_preset_id);
+
+        t.mode = if self.circuit_breaker_tripped {
+            "CIRCUIT_BREAKER".to_string()
+        } else {
+            self.mode.label().to_string()
+        };
+        t.can_go_live = self.client.is_some();
+        t.selected_pair = self.selected_pair.clone();
+        t.selected_pair_label = pair_label.to_string();
+        t.selected_preset_id = self.selected_preset_id.clone();
+        t.selected_preset_name = preset_name.to_string();
+        t.budget_jpy = self.budget_jpy;
+
+        let jpy = self.last_balances.get("jpy");
+        let coin = self.last_balances.get(&coin_sym.to_ascii_lowercase());
+        t.jpy_free = jpy.map(|b| b.free_amount).unwrap_or(0.0);
+        t.jpy_locked = jpy.map(|b| b.locked_amount).unwrap_or(0.0);
+        t.coin_symbol = coin_sym.to_string();
+        t.coin_free = coin.map(|b| b.free_amount).unwrap_or(0.0);
+        t.coin_locked = coin.map(|b| b.locked_amount).unwrap_or(0.0);
+
+        let last_px = sim
+            .pairs
+            .get(&self.selected_pair)
+            .map(|p| p.last_jpy)
+            .unwrap_or(0.0);
+        let equity = (t.jpy_free + t.jpy_locked) + (t.coin_free + t.coin_locked) * last_px;
+        t.account_pair_equity_jpy = equity;
+
+        t.grid_lower_jpy = self.grid_lower_jpy;
+        t.grid_upper_jpy = self.grid_upper_jpy;
+        t.grid_step_jpy = match (self.grid_lower_jpy, self.grid_upper_jpy) {
+            (Some(lo), Some(hi)) if self.grid_count > 0 && hi > lo => {
+                Some((hi - lo) / self.grid_count as f64)
+            }
+            _ => None,
+        };
+        t.order_qty_coin = self.order_qty_coin;
+        t.open_buy_orders = self
+            .tracked_orders
+            .values()
+            .filter(|o| o.side == "buy")
+            .count();
+        t.open_sell_orders = self
+            .tracked_orders
+            .values()
+            .filter(|o| o.side == "sell")
+            .count();
+        t.active_order_ids_count = self.last_active_orders.len();
+        t.live_fills_count = self.live_fills_count;
+        t.live_realized_pnl_jpy = self.live_realized_pnl_jpy;
+        t.initial_live_equity_jpy = self.initial_live_equity_jpy;
+        if self.peak_live_equity_jpy > 0.0 && equity > 0.0 {
+            t.current_drawdown_pct =
+                ((self.peak_live_equity_jpy - equity) / self.peak_live_equity_jpy * 100.0).max(0.0);
+        }
+        t.daily_orders_placed = self.daily_orders_placed;
+        t.consecutive_errors = self.consecutive_errors;
+        t.circuit_breaker_tripped = self.circuit_breaker_tripped;
+        t.circuit_breaker_reason = self.circuit_breaker_reason.clone();
+        t.last_status_message = self.last_status_message.clone();
+        t
+    }
+
+    pub async fn handle_control_command(
+        &mut self,
+        config: &TradeBotConfig,
+        sim: &TradeState,
+        action: TradeControlAction,
+    ) -> Result<TradeLiveTelemetry, String> {
+        self.maybe_rollover_day();
+
+        match action {
+            TradeControlAction::SelectConfig {
+                pair,
+                preset_id,
+                budget_jpy,
+            } => {
+                if self.mode == TradeExecutionMode::Live {
+                    return Err(
+                        "LIVE 稼働中は通貨ペアや設定を変更できません。先に「ドライラン (停止＆取消)」を押してください".to_string(),
+                    );
+                }
+                if let Some(p) = pair {
+                    let p_lc = p.trim().to_ascii_lowercase();
+                    if config.pairs.iter().any(|spec| spec.pair == p_lc) {
+                        self.selected_pair = p_lc;
+                    } else {
+                        return Err(format!("未対応のペア: {p}"));
+                    }
+                }
+                if let Some(pid) = preset_id {
+                    self.selected_preset_id = match pid.trim().to_ascii_lowercase().as_str() {
+                        "grid_wide" => "grid_wide".to_string(),
+                        _ => "grid_std".to_string(),
+                    };
+                }
+                if let Some(b) = budget_jpy {
+                    if !b.is_finite() || b < 1_000.0 || b > 10_000_000.0 {
+                        return Err("運用予算は 1,000円 〜 10,000,000円 の範囲で指定してください".to_string());
+                    }
+                    self.budget_jpy = b;
+                }
+                self.last_status_message = Some(format!(
+                    "設定更新: {} / {} / 予算 {:.0}円",
+                    pair_symbol_and_label(&self.selected_pair).1,
+                    preset_spec(&self.selected_preset_id).2,
+                    self.budget_jpy
+                ));
+                let _ = self.save_to_disk(&config.live_state_path);
+                Ok(self.build_telemetry(config, sim))
+            }
+            TradeControlAction::ResetBreaker => {
+                self.circuit_breaker_tripped = false;
+                self.circuit_breaker_reason = None;
+                self.consecutive_errors = 0;
+                self.mode = TradeExecutionMode::DryRun;
+                self.last_status_message =
+                    Some("サーキットブレーカーを解除しました（DRY_RUN 待機中）".to_string());
+                let _ = self.save_to_disk(&config.live_state_path);
+                Ok(self.build_telemetry(config, sim))
+            }
+            TradeControlAction::Verify => {
+                self.sync_private_account().await.map_err(|e| format!("{e:#}"))?;
+                let snap_pre = self.build_telemetry(config, sim);
+                self.last_status_message = Some(format!(
+                    "[API接続 OK] 日本円 フリー {:.0}円 (注文中 {:.0}円) | {} {:.4} | 発注中 {}件",
+                    snap_pre.jpy_free,
+                    snap_pre.jpy_locked,
+                    snap_pre.coin_symbol,
+                    snap_pre.coin_free + snap_pre.coin_locked,
+                    snap_pre.active_order_ids_count
+                ));
+                Ok(self.build_telemetry(config, sim))
+            }
+            TradeControlAction::SetMode(TradeExecutionMode::DryRun) => {
+                self.stop_and_cancel_grid(config).await;
+                self.last_status_message = Some(
+                    "DRY_RUN へ切り替え、Bot 管理中の全指値注文をキャンセルしました".to_string(),
+                );
+                let _ = self.save_to_disk(&config.live_state_path);
+                Ok(self.build_telemetry(config, sim))
+            }
+            TradeControlAction::CancelAll => {
+                let cancelled = self.cancel_all_pair_orders(config).await.map_err(|e| format!("{e:#}"))?;
+                self.mode = TradeExecutionMode::DryRun;
+                self.last_status_message = Some(format!(
+                    "{} の未約定注文 {} 件をキャンセルし DRY_RUN へ停止しました",
+                    pair_symbol_and_label(&self.selected_pair).1,
+                    cancelled
+                ));
+                let _ = self.save_to_disk(&config.live_state_path);
+                Ok(self.build_telemetry(config, sim))
+            }
+            TradeControlAction::SetMode(TradeExecutionMode::Live) => {
+                if self.client.is_none() {
+                    return Err(
+                        ".env.trade.bitbank に BITBANK_API_KEY と BITBANK_API_SECRET を設定してから本番グリッドを開始してください".to_string(),
+                    );
+                }
+                if self.circuit_breaker_tripped {
+                    return Err(format!(
+                        "サーキットブレーカー停止中のため LIVE 化できません: {}",
+                        self.circuit_breaker_reason.as_deref().unwrap_or("上限到達")
+                    ));
+                }
+                self.start_live_grid(config, sim)
+                    .await
+                    .map_err(|e| format!("{e:#}"))?;
+                let _ = self.save_to_disk(&config.live_state_path);
+                Ok(self.build_telemetry(config, sim))
+            }
+        }
+    }
+
+    pub async fn on_tick(&mut self, config: &TradeBotConfig, sim: &TradeState) {
+        if self.client.is_none() {
+            return;
+        }
+        self.maybe_rollover_day();
+
+        let sync_interval = if self.mode == TradeExecutionMode::Live {
+            Duration::from_secs(12)
+        } else {
+            Duration::from_secs(60)
+        };
+        if self.last_sync_at.elapsed() < sync_interval {
+            return;
+        }
+
+        if let Err(err) = self.sync_private_account().await {
+            warn!(error = %err, "bitbank private account sync failed");
+            return;
+        }
+
+        if self.mode != TradeExecutionMode::Live || self.circuit_breaker_tripped {
+            return;
+        }
+
+        let Some(pair_mkt) = sim.pairs.get(&self.selected_pair) else {
+            return;
+        };
+        let last_px = pair_mkt.last_jpy;
+        let (coin_sym, _) = pair_symbol_and_label(&self.selected_pair);
+        let equity = self.compute_pair_equity(coin_sym, last_px);
+        if equity > self.peak_live_equity_jpy {
+            self.peak_live_equity_jpy = equity;
+        }
+
+        if self.peak_live_equity_jpy > 0.0 && equity > 0.0 {
+            let dd_pct =
+                ((self.peak_live_equity_jpy - equity) / self.peak_live_equity_jpy) * 100.0;
+            if dd_pct >= config.live_max_drawdown_pct {
+                self.trip_breaker(
+                    config,
+                    format!(
+                        "資産ドローダウン上限到達 (-{:.1}% >= 許容 -{:.1}%)",
+                        dd_pct, config.live_max_drawdown_pct
+                    ),
+                )
+                .await;
+                return;
+            }
+        }
+
+        if let Err(err) = self
+            .process_filled_orders_and_recenter(config, pair_mkt.bid_jpy, pair_mkt.ask_jpy, last_px)
+            .await
+        {
+            self.consecutive_errors += 1;
+            error!(
+                error = %err,
+                consecutive_errors = self.consecutive_errors,
+                "Live bitbank grid sync/counter-order error"
+            );
+            self.last_status_message = Some(format!(
+                "グリッド同期エラー ({}回目): {err:#}",
+                self.consecutive_errors
+            ));
+            if self.consecutive_errors >= 5 {
+                self.trip_breaker(
+                    config,
+                    format!("API エラー {} 回連続により安全停止", self.consecutive_errors),
+                )
+                .await;
+            }
+        } else {
+            self.consecutive_errors = 0;
+        }
+    }
+
+    async fn sync_private_account(&mut self) -> Result<()> {
+        let client = self
+            .client
+            .as_ref()
+            .ok_or_else(|| anyhow!("BITBANK_API_KEY / SECRET が未設定です"))?
+            .clone();
+        let (assets_res, orders_res) = tokio::join!(
+            client.fetch_assets(),
+            client.fetch_active_orders(&self.selected_pair)
+        );
+        self.last_balances = assets_res?;
+        self.last_active_orders = orders_res?;
+        self.last_sync_at = Instant::now();
+        Ok(())
+    }
+
+    async fn start_live_grid(&mut self, config: &TradeBotConfig, sim: &TradeState) -> Result<()> {
+        let pair_mkt = sim
+            .pairs
+            .get(&self.selected_pair)
+            .ok_or_else(|| anyhow!("bitbank 相場データ ({}) を取得待ちです", self.selected_pair))?;
+        let bid = pair_mkt.bid_jpy;
+        let ask = pair_mkt.ask_jpy;
+        let mid = (bid + ask) * 0.5;
+        let (half_pct, grid_count, preset_name) = preset_spec(&self.selected_preset_id);
+
+        let qty_per_rung = validate_grid_feasibility(
+            &self.selected_pair,
+            self.budget_jpy,
+            grid_count,
+            mid,
+        )?;
+
+        self.sync_private_account().await?;
+        self.stop_existing_tracked_orders().await;
+        self.sync_private_account().await?;
+
+        let (coin_sym, pair_label) = pair_symbol_and_label(&self.selected_pair);
+        let jpy_free = self.last_balances.get("jpy").map(|b| b.free_amount).unwrap_or(0.0);
+        let coin_free = self
+            .last_balances
+            .get(&coin_sym.to_ascii_lowercase())
+            .map(|b| b.free_amount)
+            .unwrap_or(0.0);
+
+        let total_pair_avail_jpy = jpy_free + coin_free * mid;
+        let min_req = (qty_per_rung * mid) * 2.5;
+        if total_pair_avail_jpy < min_req {
+            return Err(anyhow!(
+                "bitbank 口座のフリー残高不足です（合計約 {:.0}円 < 最小必要額 {:.0}円）。bitbank に日本円を入金してから再実行してください。",
+                total_pair_avail_jpy, min_req
+            ));
+        }
+
+        let effective_budget = self.budget_jpy.min(total_pair_avail_jpy * 0.98);
+        let coin_val_jpy = coin_free * mid;
+        // If holding almost no coin (< 35% of budget), acquire ~48% base coin so SELL rungs can be placed immediately
+        if coin_val_jpy < effective_budget * 0.35 && jpy_free > effective_budget * 0.50 {
+            let target_buy_jpy = (effective_budget * 0.48 - coin_val_jpy).min(jpy_free * 0.90);
+            let buy_qty = floor_4_decimals(target_buy_jpy / ask);
+            if buy_qty >= 0.0001 {
+                if let Some(ref client) = self.client {
+                    client
+                        .place_market_order(&self.selected_pair, "buy", buy_qty)
+                        .await?;
+                    self.daily_orders_placed += 1;
+                    tokio::time::sleep(Duration::from_millis(400)).await;
+                    self.sync_private_account().await?;
+                }
+            }
+        }
+
+        let equity_now = self.compute_pair_equity(coin_sym, pair_mkt.last_jpy);
+        if self.initial_live_equity_jpy.is_none() {
+            self.initial_live_equity_jpy = Some(equity_now);
+        }
+        if equity_now > self.peak_live_equity_jpy {
+            self.peak_live_equity_jpy = equity_now;
+        }
+
+        let lower = (mid * (1.0 - half_pct / 100.0)).round();
+        let upper = (mid * (1.0 + half_pct / 100.0)).round();
+        self.grid_lower_jpy = Some(lower);
+        self.grid_upper_jpy = Some(upper);
+        self.grid_count = grid_count;
+        self.order_qty_coin = qty_per_rung;
+        self.last_recenter_unix = unix_now_secs();
+
+        let (placed_buys, placed_sells) = self
+            .populate_grid_orders(config, lower, upper, grid_count, qty_per_rung, bid, ask)
+            .await?;
+
+        self.mode = TradeExecutionMode::Live;
+        self.last_status_message = Some(format!(
+            "[本番グリッド稼働中] {} {} | レンジ {:.0}〜{:.0}円 | 買{}本・売{}本 (Maker -0.02%)",
+            pair_label, preset_name, lower, upper, placed_buys, placed_sells
+        ));
+        Ok(())
+    }
+
+    async fn populate_grid_orders(
+        &mut self,
+        config: &TradeBotConfig,
+        lower: f64,
+        upper: f64,
+        grid_count: usize,
+        qty_per_rung: f64,
+        bid: f64,
+        ask: f64,
+    ) -> Result<(usize, usize)> {
+        let client = self
+            .client
+            .as_ref()
+            .ok_or_else(|| anyhow!("No private client"))?
+            .clone();
+        let (coin_sym, _) = pair_symbol_and_label(&self.selected_pair);
+        let mut avail_jpy = self
+            .last_balances
+            .get("jpy")
+            .map(|b| b.free_amount)
+            .unwrap_or(0.0)
+            .min(self.budget_jpy);
+        let mut avail_coin = self
+            .last_balances
+            .get(&coin_sym.to_ascii_lowercase())
+            .map(|b| b.free_amount)
+            .unwrap_or(0.0)
+            .min(self.budget_jpy / ask.max(1.0));
+
+        let levels = build_grid_levels(lower, upper, grid_count, (bid + ask) * 0.5);
+        let mut buys = 0usize;
+        let mut sells = 0usize;
+
+        for (lvl_idx, price_jpy) in levels {
+            if self.daily_orders_placed >= config.live_max_daily_orders {
+                break;
+            }
+            let px = price_jpy as f64;
+            // Strict Post-Only margin from current top of book
+            if px <= bid * 0.999 {
+                let cost = px * qty_per_rung;
+                if avail_jpy >= cost * 1.005 {
+                    match client
+                        .place_limit_order(&self.selected_pair, "buy", price_jpy, qty_per_rung, true)
+                        .await
+                    {
+                        Ok(ord) => {
+                            avail_jpy -= cost;
+                            self.daily_orders_placed += 1;
+                            buys += 1;
+                            self.tracked_orders.insert(
+                                lvl_idx,
+                                TrackedGridOrder {
+                                    order_id: ord.order_id,
+                                    level_idx: lvl_idx,
+                                    side: "buy".to_string(),
+                                    price_jpy,
+                                    qty_coin: qty_per_rung,
+                                },
+                            );
+                        }
+                        Err(err) => warn!(level = lvl_idx, price = price_jpy, error = %err, "Failed placing live BUY rung"),
+                    }
+                }
+            } else if px >= ask * 1.001 && avail_coin >= qty_per_rung {
+                match client
+                    .place_limit_order(&self.selected_pair, "sell", price_jpy, qty_per_rung, true)
+                    .await
+                {
+                    Ok(ord) => {
+                        avail_coin -= qty_per_rung;
+                        self.daily_orders_placed += 1;
+                        sells += 1;
+                        self.tracked_orders.insert(
+                            lvl_idx,
+                            TrackedGridOrder {
+                                order_id: ord.order_id,
+                                level_idx: lvl_idx,
+                                side: "sell".to_string(),
+                                price_jpy,
+                                qty_coin: qty_per_rung,
+                            },
+                        );
+                    }
+                    Err(err) => warn!(level = lvl_idx, price = price_jpy, error = %err, "Failed placing live SELL rung"),
+                }
+            }
+        }
+        Ok((buys, sells))
+    }
+
+    async fn process_filled_orders_and_recenter(
+        &mut self,
+        config: &TradeBotConfig,
+        bid: f64,
+        ask: f64,
+        last_px: f64,
+    ) -> Result<()> {
+        let client = self
+            .client
+            .as_ref()
+            .ok_or_else(|| anyhow!("No private client"))?
+            .clone();
+
+        let active_ids: HashSet<u64> = self
+            .last_active_orders
+            .iter()
+            .map(|o| o.order_id)
+            .collect();
+
+        let missing: Vec<(usize, TrackedGridOrder)> = self
+            .tracked_orders
+            .iter()
+            .filter(|(_, ord)| !active_ids.contains(&ord.order_id))
+            .map(|(lvl, ord)| (*lvl, ord.clone()))
+            .collect();
+
+        let mut changed = false;
+        let step_jpy = match (self.grid_lower_jpy, self.grid_upper_jpy) {
+            (Some(lo), Some(hi)) if self.grid_count > 0 => (hi - lo) / self.grid_count as f64,
+            _ => 0.0,
+        };
+
+        for (lvl_idx, old_ord) in missing {
+            let fetched = client.fetch_order(&self.selected_pair, old_ord.order_id).await?;
+            self.tracked_orders.remove(&lvl_idx);
+            changed = true;
+
+            if fetched.status != "FULLY_FILLED" {
+                continue;
+            }
+
+            self.live_fills_count += 1;
+            if self.daily_orders_placed >= config.live_max_daily_orders {
+                warn!("Daily order cap reached; skipping counter-order placement");
+                continue;
+            }
+
+            let Some((lo, hi)) = self.grid_lower_jpy.zip(self.grid_upper_jpy) else {
+                continue;
+            };
+            let (counter_lvl, counter_side) = if old_ord.side == "buy" {
+                (lvl_idx + 1, "sell")
+            } else if lvl_idx > 0 {
+                self.live_realized_pnl_jpy += step_jpy * old_ord.qty_coin;
+                (lvl_idx - 1, "buy")
+            } else {
+                continue;
+            };
+
+            if counter_lvl > self.grid_count || self.tracked_orders.contains_key(&counter_lvl) {
+                continue;
+            }
+
+            let target_px = level_price_jpy(lo, hi, self.grid_count, counter_lvl);
+            let safe_for_post_only = if counter_side == "sell" {
+                (target_px as f64) > bid
+            } else {
+                (target_px as f64) < ask
+            };
+            if !safe_for_post_only {
+                continue;
+            }
+
+            match client
+                .place_limit_order(
+                    &self.selected_pair,
+                    counter_side,
+                    target_px,
+                    old_ord.qty_coin,
+                    true,
+                )
+                .await
+            {
+                Ok(new_ord) => {
+                    self.daily_orders_placed += 1;
+                    self.tracked_orders.insert(
+                        counter_lvl,
+                        TrackedGridOrder {
+                            order_id: new_ord.order_id,
+                            level_idx: counter_lvl,
+                            side: counter_side.to_string(),
+                            price_jpy: target_px,
+                            qty_coin: old_ord.qty_coin,
+                        },
+                    );
+                    self.last_status_message = Some(format!(
+                        "[約定＆反対注文完了] {} {} @ {}円 約定 → {} @ {}円 配置 (確定損益累計 {:+.1}円)",
+                        old_ord.side.to_uppercase(),
+                        old_ord.qty_coin,
+                        old_ord.price_jpy,
+                        counter_side.to_uppercase(),
+                        target_px,
+                        self.live_realized_pnl_jpy
+                    ));
+                    info!(
+                        filled_side = %old_ord.side,
+                        filled_px = old_ord.price_jpy,
+                        counter_side,
+                        counter_px = target_px,
+                        "bitbank live grid counter-order placed"
+                    );
+                }
+                Err(err) => warn!(error = %err, "Failed placing counter grid order"),
+            }
+        }
+
+        // Gentle auto-recenter if price broke outside range & >= 30m since last recenter
+        if config.live_auto_recenter && self.daily_orders_placed + 4 < config.live_max_daily_orders {
+            if let Some((lo, hi)) = self.grid_lower_jpy.zip(self.grid_upper_jpy) {
+                let now_unix = unix_now_secs();
+                let broken = (last_px < lo * 0.995 || last_px > hi * 1.005)
+                    && now_unix.saturating_sub(self.last_recenter_unix) >= 1800;
+                if broken {
+                    info!(last_px, lo, hi, "Auto-recentering live bitbank grid range");
+                    self.stop_existing_tracked_orders().await;
+                    self.sync_private_account().await?;
+                    let (half_pct, grid_count, _) = preset_spec(&self.selected_preset_id);
+                    let mid = (bid + ask) * 0.5;
+                    let new_lo = (mid * (1.0 - half_pct / 100.0)).round();
+                    let new_hi = (mid * (1.0 + half_pct / 100.0)).round();
+                    self.grid_lower_jpy = Some(new_lo);
+                    self.grid_upper_jpy = Some(new_hi);
+                    self.grid_count = grid_count;
+                    self.last_recenter_unix = now_unix;
+                    let qty = self.order_qty_coin.max(0.0001);
+                    let _ = self
+                        .populate_grid_orders(config, new_lo, new_hi, grid_count, qty, bid, ask)
+                        .await;
+                    changed = true;
+                }
+            }
+        }
+
+        if changed {
+            let _ = self.save_to_disk(&config.live_state_path);
+        }
+        Ok(())
+    }
+
+    async fn stop_and_cancel_grid(&mut self, _config: &TradeBotConfig) {
+        self.mode = TradeExecutionMode::DryRun;
+        self.stop_existing_tracked_orders().await;
+    }
+
+    async fn stop_existing_tracked_orders(&mut self) {
+        let Some(ref client) = self.client else {
+            self.tracked_orders.clear();
+            return;
+        };
+        let to_cancel: Vec<u64> = self.tracked_orders.values().map(|o| o.order_id).collect();
+        for oid in to_cancel {
+            let _ = client.cancel_order(&self.selected_pair, oid).await;
+        }
+        self.tracked_orders.clear();
+    }
+
+    async fn cancel_all_pair_orders(&mut self, _config: &TradeBotConfig) -> Result<usize> {
+        let client = self
+            .client
+            .as_ref()
+            .ok_or_else(|| anyhow!("BITBANK_API_KEY / SECRET が未設定です"))?
+            .clone();
+        let active = client.fetch_active_orders(&self.selected_pair).await?;
+        let mut count = 0usize;
+        for ord in active {
+            if client.cancel_order(&self.selected_pair, ord.order_id).await.is_ok() {
+                count += 1;
+            }
+        }
+        self.tracked_orders.clear();
+        Ok(count)
+    }
+
+    async fn trip_breaker(&mut self, config: &TradeBotConfig, reason: String) {
+        self.circuit_breaker_tripped = true;
+        self.circuit_breaker_reason = Some(reason.clone());
+        self.mode = TradeExecutionMode::DryRun;
+        self.stop_existing_tracked_orders().await;
+        self.last_status_message = Some(format!("安全装置発動（全注文取消済み）: {reason}"));
+        let _ = self.save_to_disk(&config.live_state_path);
+    }
+
+    fn compute_pair_equity(&self, coin_sym: &str, coin_price_jpy: f64) -> f64 {
+        let jpy = self
+            .last_balances
+            .get("jpy")
+            .map(|b| b.free_amount + b.locked_amount)
+            .unwrap_or(0.0);
+        let coin = self
+            .last_balances
+            .get(&coin_sym.to_ascii_lowercase())
+            .map(|b| b.free_amount + b.locked_amount)
+            .unwrap_or(0.0);
+        jpy + coin * coin_price_jpy
+    }
+
+    fn maybe_rollover_day(&mut self) {
+        let today = current_utc_day();
+        if today != self.utc_day {
+            self.utc_day = today;
+            self.daily_orders_placed = 0;
+        }
+    }
+
+    fn load_from_disk(&mut self, path: &Path, config: &TradeBotConfig) -> Result<bool> {
+        if !path.exists() {
+            return Ok(false);
+        }
+        let raw = fs::read_to_string(path)?;
+        if raw.trim().is_empty() {
+            return Ok(false);
+        }
+        let d: TradeLiveDiskState = serde_json::from_str(&raw)?;
+        if config.pairs.iter().any(|p| p.pair == d.selected_pair) {
+            self.selected_pair = d.selected_pair;
+        }
+        self.selected_preset_id = d.selected_preset_id;
+        self.budget_jpy = d.budget_jpy.max(1000.0);
+        self.grid_lower_jpy = d.grid_lower_jpy;
+        self.grid_upper_jpy = d.grid_upper_jpy;
+        self.grid_count = d.grid_count.max(2);
+        self.order_qty_coin = d.order_qty_coin;
+        self.tracked_orders = d.tracked_orders;
+        self.live_fills_count = d.live_fills_count;
+        self.live_realized_pnl_jpy = d.live_realized_pnl_jpy;
+        self.initial_live_equity_jpy = d.initial_live_equity_jpy;
+        self.peak_live_equity_jpy = d.peak_live_equity_jpy;
+        if d.utc_day == self.utc_day {
+            self.daily_orders_placed = d.daily_orders_placed;
+        }
+        self.last_recenter_unix = d.last_recenter_unix;
+        Ok(true)
+    }
+
+    fn save_to_disk(&self, path: &Path) -> Result<()> {
+        if let Some(parent) = path.parent() {
+            if !parent.as_os_str().is_empty() {
+                fs::create_dir_all(parent)?;
+            }
+        }
+        let payload = TradeLiveDiskState {
+            selected_pair: self.selected_pair.clone(),
+            selected_preset_id: self.selected_preset_id.clone(),
+            budget_jpy: self.budget_jpy,
+            grid_lower_jpy: self.grid_lower_jpy,
+            grid_upper_jpy: self.grid_upper_jpy,
+            grid_count: self.grid_count,
+            order_qty_coin: self.order_qty_coin,
+            tracked_orders: self.tracked_orders.clone(),
+            live_fills_count: self.live_fills_count,
+            live_realized_pnl_jpy: self.live_realized_pnl_jpy,
+            initial_live_equity_jpy: self.initial_live_equity_jpy,
+            peak_live_equity_jpy: self.peak_live_equity_jpy,
+            utc_day: self.utc_day,
+            daily_orders_placed: self.daily_orders_placed,
+            last_recenter_unix: self.last_recenter_unix,
+        };
+        let json = serde_json::to_string_pretty(&payload)?;
+        let tmp = path.with_extension("json.tmp");
+        if fs::write(&tmp, &json).is_err() || fs::rename(&tmp, path).is_err() {
+            fs::write(path, &json)?;
+            let _ = fs::remove_file(&tmp);
+        }
+        Ok(())
+    }
+}
+
+pub fn pair_symbol_and_label(pair: &str) -> (&'static str, &'static str) {
+    match pair {
+        "btc_jpy" => ("BTC", "BTC/JPY"),
+        "sol_jpy" => ("SOL", "SOL/JPY"),
+        _ => ("ETH", "ETH/JPY"),
+    }
+}
+
+pub fn preset_spec(id: &str) -> (f64, usize, &'static str) {
+    match id {
+        "grid_wide" => (12.0, 12, "#4 グリッド 広め (±12% / 12本)"),
+        _ => (8.0, 10, "#4 グリッド 標準 (±8% / 10本)"),
+    }
+}
+
+pub fn floor_4_decimals(qty: f64) -> f64 {
+    if !qty.is_finite() || qty <= 0.0 {
+        return 0.0;
+    }
+    (qty * 10_000.0).floor() / 10_000.0
+}
+
+/// Validates that 1 grid slice >= bitbank's 0.0001 minimum order unit cleanly before risking orders.
+pub fn validate_grid_feasibility(
+    pair: &str,
+    budget_jpy: f64,
+    grid_count: usize,
+    mid_price_jpy: f64,
+) -> Result<f64> {
+    if mid_price_jpy <= 0.0 || !mid_price_jpy.is_finite() {
+        return Err(anyhow!("対象ペアの価格がまだ取得できていません"));
+    }
+    // Deploy up to half of budget on each side so each rung is budget / grid_count
+    let per_rung_jpy = budget_jpy / (grid_count.max(2) as f64);
+    let raw_qty = per_rung_jpy / mid_price_jpy;
+    let qty = floor_4_decimals(raw_qty);
+    if qty < 0.0001 {
+        let min_budget = (0.0001 * mid_price_jpy * (grid_count as f64)).ceil();
+        return Err(anyhow!(
+            "{} の予算 {:.0}円 は最小注文単位 0.0001 未満になるため発注できません（最低必要予算 約 {:.0}円／少額 5,000円なら ETH/JPY または SOL/JPY を選んでください）",
+            pair_symbol_and_label(pair).1,
+            budget_jpy,
+            min_budget
+        ));
+    }
+    Ok(qty)
+}
+
+pub fn level_price_jpy(lower: f64, upper: f64, grid_count: usize, lvl: usize) -> u64 {
+    let step = (upper - lower) / grid_count.max(1) as f64;
+    (lower + step * (lvl as f64)).round().max(1.0) as u64
+}
+
+/// Builds `(level_idx, price_jpy)` rungs skipping the single level closest to `mid_price`.
+pub fn build_grid_levels(
+    lower: f64,
+    upper: f64,
+    grid_count: usize,
+    mid_price: f64,
+) -> Vec<(usize, u64)> {
+    let step = (upper - lower) / grid_count.max(1) as f64;
+    let anchor = ((mid_price - lower) / step).round().clamp(0.0, grid_count as f64) as usize;
+    (0..=grid_count)
+        .filter(|&lvl| lvl != anchor)
+        .map(|lvl| (lvl, level_price_jpy(lower, upper, grid_count, lvl)))
+        .collect()
+}
+
+fn current_utc_day() -> u64 {
+    unix_now_secs() / 86_400
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn validates_minimum_order_unit_across_pairs() {
+        // ETH @ 270,000 JPY with 5,000 JPY / 10 rungs = 500 JPY -> 0.0018 ETH (>= 0.0001 OK!)
+        let eth_qty = validate_grid_feasibility("eth_jpy", 5000.0, 10, 270_000.0).unwrap();
+        assert!((eth_qty - 0.0018).abs() < 1e-9);
+
+        // SOL @ 20,000 JPY with 5,000 JPY / 10 rungs = 500 JPY -> 0.0250 SOL (OK!)
+        let sol_qty = validate_grid_feasibility("sol_jpy", 5000.0, 10, 20_000.0).unwrap();
+        assert!((sol_qty - 0.0250).abs() < 1e-9);
+
+        // BTC @ 10,000,000 JPY with 5,000 JPY / 10 rungs = 500 JPY -> 0.00005 BTC (< 0.0001 REJECTED cleanly!)
+        let btc_err = validate_grid_feasibility("btc_jpy", 5000.0, 10, 10_000_000.0)
+            .unwrap_err()
+            .to_string();
+        assert!(btc_err.contains("ETH/JPY"));
+
+        // BTC @ 10,000,000 JPY with 15,000 JPY -> 0.0001 BTC (OK!)
+        let btc_ok = validate_grid_feasibility("btc_jpy", 15000.0, 10, 10_000_000.0).unwrap();
+        assert!((btc_ok - 0.0001).abs() < 1e-9);
+    }
+
+    #[test]
+    fn builds_strictly_increasing_grid_levels_skipping_mid() {
+        let levels = build_grid_levels(248_400.0, 291_600.0, 10, 270_000.0);
+        assert_eq!(levels.len(), 10); // 11 minus mid anchor level 5
+        assert!(!levels.iter().any(|(idx, _)| *idx == 5));
+        for w in levels.windows(2) {
+            assert!(w[1].1 > w[0].1);
+        }
+    }
+
+    #[test]
+    fn checks_daily_rollover_and_equity_calculation() {
+        let cfg = TradeBotConfig::from_env().unwrap();
+        let http = Client::new();
+        let mut mgr = TradeLiveManager::initialize(http, &cfg);
+        mgr.daily_orders_placed = 42;
+        mgr.last_balances.insert(
+            "jpy".to_string(),
+            AssetBalance {
+                asset: "jpy".to_string(),
+                free_amount: 2500.0,
+                locked_amount: 500.0,
+                onhand_amount: 3000.0,
+            },
+        );
+        mgr.last_balances.insert(
+            "eth".to_string(),
+            AssetBalance {
+                asset: "eth".to_string(),
+                free_amount: 0.01,
+                locked_amount: 0.0,
+                onhand_amount: 0.01,
+            },
+        );
+        let eq = mgr.compute_pair_equity("ETH", 270_000.0);
+        assert!((eq - 5700.0).abs() < 1e-6);
+
+        mgr.utc_day = mgr.utc_day.saturating_sub(1);
+        mgr.maybe_rollover_day();
+        assert_eq!(mgr.daily_orders_placed, 0);
+    }
+}

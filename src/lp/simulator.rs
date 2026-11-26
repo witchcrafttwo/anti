@@ -16,6 +16,7 @@ use tracing::info;
 use crate::{
     config::LpBotConfig,
     contracts::{decode_slot0_raw, IMulticall3, IUniswapV3Pool},
+    live::LpLiveTelemetry,
 };
 
 const Q96_F64: f64 = 79_228_162_514_264_337_593_543_950_336.0; // 2^96
@@ -150,6 +151,7 @@ pub struct LpDashboardSnapshot {
     pub pools: Vec<LpPoolView>,
     pub strategies: Vec<LpStrategyView>,
     pub recent_rebalances: Vec<RebalanceRecord>,
+    pub live: LpLiveTelemetry,
 }
 
 impl LpDashboardSnapshot {
@@ -174,6 +176,7 @@ impl LpDashboardSnapshot {
             pools: Vec::new(),
             strategies: Vec::new(),
             recent_rebalances: Vec::new(),
+            live: LpLiveTelemetry::from_config(config),
         }
     }
 }
@@ -533,6 +536,7 @@ impl LpState {
         config: &LpBotConfig,
         started_at: Instant,
         status_override: Option<(&str, &str)>,
+        live: LpLiveTelemetry,
     ) -> LpDashboardSnapshot {
         let now = Instant::now();
         let now_unix = unix_now_secs();
@@ -693,6 +697,7 @@ impl LpState {
             pools: pool_views,
             strategies: strat_views,
             recent_rebalances: self.recent_rebalances.clone(),
+            live,
         }
     }
 }
@@ -1164,7 +1169,7 @@ mod tests {
 
         let mut st = LpState::new();
         st.usd_jpy_rate = 159.45;
-        let snap = st.build_dashboard_snapshot(&cfg, Instant::now(), None);
+        let snap = st.build_dashboard_snapshot(&cfg, Instant::now(), None, LpLiveTelemetry::from_config(&cfg));
         assert!((snap.usd_jpy_rate - 159.45).abs() < 1e-9);
     }
 }

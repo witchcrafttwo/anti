@@ -18,7 +18,11 @@ use serde::{Deserialize, Serialize};
 use tokio::sync::{mpsc, oneshot, watch};
 use tracing::{error, info};
 
-use crate::engine::TradeDashboardSnapshot;
+use crate::{
+    config::TradeExecutionMode,
+    engine::TradeDashboardSnapshot,
+    live::{TradeControlAction, TradeLiveTelemetry, TradeModeCommand},
+};
 
 pub const PAUSED_STATUS_DETAIL: &str =
     "帯域節約のため監視 OFF 中（取引所 API 通信停止・管理画面から即再開可能）";
@@ -115,22 +119,42 @@ const TRADE_FALLBACK_HTML: &str = r#"<!DOCTYPE html>
 </html>
 "#;
 
+#[derive(Debug, Deserialize)]
+struct TradeModeRequest {
+    mode: Option<String>,
+    pair: Option<String>,
+    preset_id: Option<String>,
+    budget_jpy: Option<f64>,
+    action: Option<String>,
+}
+
+#[derive(Debug, Serialize)]
+struct TradeModeResponse {
+    ok: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    error: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    live: Option<TradeLiveTelemetry>,
+}
+
 #[derive(Clone)]
 struct TradeDashboardAppState {
     rx: watch::Receiver<Arc<TradeDashboardSnapshot>>,
     dash_tx: watch::Sender<Arc<TradeDashboardSnapshot>>,
     power_tx: watch::Sender<bool>,
     reset_tx: mpsc::UnboundedSender<oneshot::Sender<Result<(), String>>>,
+    mode_tx: mpsc::UnboundedSender<TradeModeCommand>,
     pause_marker_path: PathBuf,
     started_at: Instant,
 }
 
-/// Starts the Axum dashboard / status, power, and simulation-reset API server for trade-bot.
+/// Starts the Axum dashboard / status, power, mode, and simulation-reset API server for trade-bot.
 pub async fn spawn_trade_dashboard_server(
     bind_addr: String,
     dash_tx: watch::Sender<Arc<TradeDashboardSnapshot>>,
     power_tx: watch::Sender<bool>,
     reset_tx: mpsc::UnboundedSender<oneshot::Sender<Result<(), String>>>,
+    mode_tx: mpsc::UnboundedSender<TradeModeCommand>,
     pause_marker_path: PathBuf,
     started_at: Instant,
 ) -> Result<tokio::task::JoinHandle<()>> {
@@ -150,6 +174,7 @@ pub async fn spawn_trade_dashboard_server(
         dash_tx,
         power_tx,
         reset_tx,
+        mode_tx,
         pause_marker_path,
         started_at,
     };
@@ -158,6 +183,7 @@ pub async fn spawn_trade_dashboard_server(
         .route("/api/status", get(status_handler))
         .route("/api/power", post(power_handler))
         .route("/api/reset", post(reset_handler))
+        .route("/api/mode", post(mode_handler))
         .route("/healthz", get(healthz_handler))
         .with_state(app_state);
 
@@ -244,6 +270,101 @@ async fn reset_handler(State(state): State<TradeDashboardAppState>) -> impl Into
         _ => (
             StatusCode::GATEWAY_TIMEOUT,
             Json(serde_json::json!({ "ok": false, "error": "リセット応答がタイムアウトしました" })),
+        ),
+    }
+}
+
+async fn mode_handler(
+    State(state): State<TradeDashboardAppState>,
+    Json(req): Json<TradeModeRequest>,
+) -> impl IntoResponse {
+    let action = if let Some(ref act) = req.action {
+        match act.trim().to_ascii_lowercase().as_str() {
+            "verify" => TradeControlAction::Verify,
+            "cancel_all" => TradeControlAction::CancelAll,
+            "reset_breaker" => TradeControlAction::ResetBreaker,
+            other => {
+                return (
+                    StatusCode::BAD_REQUEST,
+                    Json(TradeModeResponse {
+                        ok: false,
+                        error: Some(format!("未知の現物 Bot アクション: {other}")),
+                        live: None,
+                    }),
+                );
+            }
+        }
+    } else if let Some(ref mode_str) = req.mode {
+        match TradeExecutionMode::from_env_str(mode_str) {
+            Ok(mode) => TradeControlAction::SetMode(mode),
+            Err(err) => {
+                return (
+                    StatusCode::BAD_REQUEST,
+                    Json(TradeModeResponse {
+                        ok: false,
+                        error: Some(err.to_string()),
+                        live: None,
+                    }),
+                );
+            }
+        }
+    } else if req.pair.is_some() || req.preset_id.is_some() || req.budget_jpy.is_some() {
+        TradeControlAction::SelectConfig {
+            pair: req.pair,
+            preset_id: req.preset_id,
+            budget_jpy: req.budget_jpy,
+        }
+    } else {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(TradeModeResponse {
+                ok: false,
+                error: Some("mode, action, pair, preset_id, budget_jpy のいずれかを指定してください".to_string()),
+                live: None,
+            }),
+        );
+    };
+
+    let (reply_tx, reply_rx) = oneshot::channel();
+    if state
+        .mode_tx
+        .send(TradeModeCommand { action, reply_tx })
+        .is_err()
+    {
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(TradeModeResponse {
+                ok: false,
+                error: Some("現物 Bot が初期化中のため少し待ってから再試行してください".to_string()),
+                live: None,
+            }),
+        );
+    }
+
+    match tokio::time::timeout(std::time::Duration::from_secs(28), reply_rx).await {
+        Ok(Ok(Ok(live))) => (
+            StatusCode::OK,
+            Json(TradeModeResponse {
+                ok: true,
+                error: None,
+                live: Some(live),
+            }),
+        ),
+        Ok(Ok(Err(msg))) => (
+            StatusCode::BAD_REQUEST,
+            Json(TradeModeResponse {
+                ok: false,
+                error: Some(msg),
+                live: None,
+            }),
+        ),
+        _ => (
+            StatusCode::GATEWAY_TIMEOUT,
+            Json(TradeModeResponse {
+                ok: false,
+                error: Some("現物取引モード切替応答がタイムアウトしました".to_string()),
+                live: None,
+            }),
         ),
     }
 }

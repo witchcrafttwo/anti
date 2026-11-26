@@ -1,6 +1,7 @@
 mod config;
 mod contracts;
 mod dashboard;
+mod live;
 mod simulator;
 
 use std::{
@@ -26,6 +27,7 @@ use crate::{
         load_initial_monitoring_enabled, pause_marker_path, spawn_lp_dashboard_server,
         PAUSED_STATUS_DETAIL,
     },
+    live::{LpLiveManager, LpModeCommand},
     simulator::{fetch_all_pool_samples, unix_now_secs, LpDashboardSnapshot, LpState},
 };
 
@@ -69,12 +71,15 @@ async fn main() -> Result<()> {
     }
     let (dash_tx, _) = watch::channel(Arc::new(initial_snap));
     let (reset_tx, mut reset_rx) = mpsc::unbounded_channel::<oneshot::Sender<Result<(), String>>>();
+    let (mode_tx, mut mode_rx) = mpsc::unbounded_channel::<LpModeCommand>();
+    let mut live_mgr = LpLiveManager::initialize(&config)?;
 
     let _dashboard_handle = spawn_lp_dashboard_server(
         config.dashboard_bind.clone(),
         dash_tx.clone(),
         power_tx,
         reset_tx,
+        mode_tx,
         pause_marker,
         started_at,
     )
@@ -104,6 +109,9 @@ async fn main() -> Result<()> {
                     let _ = std::fs::remove_file(&config.state_path);
                     let _ = reply_tx.send(Ok(()));
                 }
+                Some(cmd) = mode_rx.recv() => {
+                    let _ = cmd.reply_tx.send(Err("監視 OFF 中です。先に「監視 ON」にしてください".to_string()));
+                }
             }
             continue;
         }
@@ -114,6 +122,8 @@ async fn main() -> Result<()> {
             started_at,
             &dash_tx,
             &mut reset_rx,
+            &mut mode_rx,
+            &mut live_mgr,
             &mut power_rx,
         )
         .await
@@ -163,6 +173,9 @@ async fn main() -> Result<()> {
                         let _ = std::fs::remove_file(&config.state_path);
                         let _ = reply_tx.send(Ok(()));
                     }
+                    Some(cmd) = mode_rx.recv() => {
+                        let _ = cmd.reply_tx.send(Err("RPC 再接続中のため少し待ってから再試行してください".to_string()));
+                    }
                     _ = tokio::time::sleep(Duration::from_secs(backoff_secs)) => {}
                 }
                 backoff_secs = (backoff_secs * 2).min(60);
@@ -178,6 +191,8 @@ async fn run_session(
     started_at: Instant,
     dash_tx: &watch::Sender<Arc<LpDashboardSnapshot>>,
     reset_rx: &mut mpsc::UnboundedReceiver<oneshot::Sender<Result<(), String>>>,
+    mode_rx: &mut mpsc::UnboundedReceiver<LpModeCommand>,
+    live_mgr: &mut LpLiveManager,
     power_rx: &mut watch::Receiver<bool>,
 ) -> Result<SessionOutcome> {
     let mut providers = connect_http_providers(&config.rpc_http_urls)?;
@@ -216,7 +231,8 @@ async fn run_session(
     if let Err(err) = state.save_to_disk(&config.state_path, config.capital_usd) {
         warn!(error = %err, "Failed to save initial LP state");
     }
-    publish_dashboard(&state, config, started_at, dash_tx, None);
+    live_mgr.on_tick(&providers[provider_idx], config, &state).await;
+    publish_dashboard(&state, config, started_at, dash_tx, None, live_mgr);
 
     if !*power_rx.borrow_and_update() {
         return Ok(SessionOutcome::Paused);
@@ -264,21 +280,30 @@ async fn run_session(
                 let _ = poll_once(&providers[provider_idx], config, &mut state).await;
                 let res = state.save_to_disk(&config.state_path, config.capital_usd)
                     .map_err(|e| e.to_string());
-                publish_dashboard(&state, config, started_at, dash_tx, None);
+                publish_dashboard(&state, config, started_at, dash_tx, None, live_mgr);
                 let _ = reply_tx.send(res);
                 info!("LP simulation state reset via dashboard");
+            }
+
+            Some(cmd) = mode_rx.recv() => {
+                let res = live_mgr
+                    .handle_control_command(&providers[provider_idx], config, &state, cmd.action)
+                    .await;
+                publish_dashboard(&state, config, started_at, dash_tx, None, live_mgr);
+                let _ = cmd.reply_tx.send(res);
             }
 
             _ = scan_tick.tick() => {
                 match poll_once(&providers[provider_idx], config, &mut state).await {
                     Ok(rebalanced) => {
                         consecutive_errors = 0;
+                        live_mgr.on_tick(&providers[provider_idx], config, &state).await;
                         if rebalanced || state.last_saved_at.elapsed() >= Duration::from_secs(300) {
                             if let Err(err) = state.save_to_disk(&config.state_path, config.capital_usd) {
                                 warn!(error = %err, "Failed to persist LP state");
                             }
                         }
-                        publish_dashboard(&state, config, started_at, dash_tx, None);
+                        publish_dashboard(&state, config, started_at, dash_tx, None, live_mgr);
                     }
                     Err(err) => {
                         consecutive_errors += 1;
@@ -290,7 +315,7 @@ async fn run_session(
                         }
                         let stale = state.last_block_received_at.elapsed().as_secs();
                         if stale > config.stale_block_timeout_secs {
-                            publish_dashboard(&state, config, started_at, dash_tx, None);
+                            publish_dashboard(&state, config, started_at, dash_tx, None, live_mgr);
                             bail!("LP RPC stale for {stale}s; restarting session");
                         }
                     }
@@ -300,12 +325,17 @@ async fn run_session(
             _ = fx_tick.tick(), if config.usd_jpy_auto_fetch => {
                 if let Some(rate) = fetch_live_usd_jpy(&fx_client).await {
                     state.usd_jpy_rate = rate;
-                    publish_dashboard(&state, config, started_at, dash_tx, None);
+                    publish_dashboard(&state, config, started_at, dash_tx, None, live_mgr);
                 }
             }
 
             _ = heartbeat_tick.tick() => {
-                let snap = state.build_dashboard_snapshot(config, started_at, None);
+                let snap = state.build_dashboard_snapshot(
+                    config,
+                    started_at,
+                    None,
+                    live_mgr.build_telemetry(config, &state),
+                );
                 let best = snap
                     .strategies
                     .iter()
@@ -402,8 +432,14 @@ fn publish_dashboard(
     started_at: Instant,
     dash_tx: &watch::Sender<Arc<LpDashboardSnapshot>>,
     status_override: Option<(&str, &str)>,
+    live_mgr: &LpLiveManager,
 ) {
-    let snap = state.build_dashboard_snapshot(config, started_at, status_override);
+    let snap = state.build_dashboard_snapshot(
+        config,
+        started_at,
+        status_override,
+        live_mgr.build_telemetry(config, state),
+    );
     let _ = dash_tx.send(Arc::new(snap));
 }
 
