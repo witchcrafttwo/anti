@@ -164,29 +164,77 @@ impl HyperliquidClient {
 
     pub async fn fetch_clearinghouse_state(&self, user: Address) -> Result<HlAccountState> {
         let user_str = format!("{user:#x}");
-        let val: Value = self
-            .http
-            .post(HL_INFO_URL)
-            .json(&json!({ "type": "clearinghouseState", "user": user_str }))
-            .send()
-            .await
-            .context("Hyperliquid clearinghouseState request failed")?
-            .error_for_status()
-            .context("Hyperliquid clearinghouseState HTTP error")?
-            .json()
-            .await
-            .context("Hyperliquid clearinghouseState invalid JSON")?;
+        let perp_fut = async {
+            self.http
+                .post(HL_INFO_URL)
+                .json(&json!({ "type": "clearinghouseState", "user": &user_str }))
+                .send()
+                .await
+                .context("Hyperliquid clearinghouseState request failed")?
+                .error_for_status()
+                .context("Hyperliquid clearinghouseState HTTP error")?
+                .json::<Value>()
+                .await
+                .context("Hyperliquid clearinghouseState invalid JSON")
+        };
+        let spot_fut = async {
+            let resp = self
+                .http
+                .post(HL_INFO_URL)
+                .json(&json!({ "type": "spotClearinghouseState", "user": &user_str }))
+                .send()
+                .await
+                .ok()?;
+            resp.error_for_status().ok()?.json::<Value>().await.ok()
+        };
+        let abs_fut = async {
+            let resp = self
+                .http
+                .post(HL_INFO_URL)
+                .json(&json!({ "type": "userAbstraction", "user": &user_str }))
+                .send()
+                .await
+                .ok()?;
+            resp.error_for_status().ok()?.json::<Value>().await.ok()
+        };
+
+        let (val_res, spot_val_opt, abs_val_opt) = tokio::join!(perp_fut, spot_fut, abs_fut);
+        let val = val_res?;
 
         let summary = val
             .get("marginSummary")
             .or_else(|| val.get("crossMarginSummary"));
-        let account_value_usd = summary
+        let perp_account_value_usd = summary
             .map(|s| parse_f64(s.get("accountValue")))
             .unwrap_or(0.0);
-        let total_margin_used_usd = summary
+        let perp_margin_used_usd = summary
             .map(|s| parse_f64(s.get("totalMarginUsed")))
             .unwrap_or(0.0);
-        let withdrawable_usd = parse_f64(val.get("withdrawable"));
+        let perp_withdrawable_usd = parse_f64(val.get("withdrawable"));
+
+        let is_unified = abs_val_opt
+            .as_ref()
+            .and_then(|v| v.as_str())
+            .map(|s| matches!(s, "unifiedAccount" | "portfolioMargin"))
+            .unwrap_or(false);
+
+        let (account_value_usd, withdrawable_usd, total_margin_used_usd) = if is_unified {
+            let (spot_total, spot_hold, spot_avail) = spot_val_opt
+                .as_ref()
+                .map(parse_spot_usdc_collateral)
+                .unwrap_or((0.0, 0.0, 0.0));
+            (
+                (spot_total + perp_account_value_usd).max(0.0),
+                spot_avail.max(perp_withdrawable_usd),
+                perp_margin_used_usd.max(spot_hold),
+            )
+        } else {
+            (
+                perp_account_value_usd,
+                perp_withdrawable_usd,
+                perp_margin_used_usd,
+            )
+        };
 
         let mut positions = Vec::new();
         if let Some(arr) = val.get("assetPositions").and_then(|v| v.as_array()) {
@@ -632,6 +680,41 @@ fn strip_trailing_zeros(mut s: String) -> String {
     }
 }
 
+fn parse_spot_usdc_collateral(val: &Value) -> (f64, f64, f64) {
+    let mut usdc_total = 0.0;
+    let mut usdc_hold = 0.0;
+    if let Some(arr) = val.get("balances").and_then(|v| v.as_array()) {
+        for b in arr {
+            let is_usdc = b
+                .get("coin")
+                .and_then(|v| v.as_str())
+                .map(|c| c.eq_ignore_ascii_case("USDC"))
+                .unwrap_or(false)
+                || b.get("token").and_then(|v| v.as_u64()) == Some(0);
+            if is_usdc {
+                usdc_total = parse_f64(b.get("total"));
+                usdc_hold = parse_f64(b.get("hold"));
+                break;
+            }
+        }
+    }
+    let mut avail = (usdc_total - usdc_hold).max(0.0);
+    if let Some(arr) = val
+        .get("tokenToAvailableAfterMaintenance")
+        .and_then(|v| v.as_array())
+    {
+        for pair in arr {
+            if let Some(items) = pair.as_array() {
+                if items.len() >= 2 && items[0].as_u64() == Some(0) {
+                    avail = parse_f64(items.get(1));
+                    break;
+                }
+            }
+        }
+    }
+    (usdc_total, usdc_hold, avail)
+}
+
 fn parse_f64(val: Option<&Value>) -> f64 {
     let Some(v) = val else {
         return 0.0;
@@ -698,5 +781,21 @@ mod tests {
         assert_eq!(format_hl_price(0.056465, 0), "0.056465");
         assert_eq!(format_hl_price(0.0564656, 0), "0.056466");
         assert_eq!(format_hl_size(199.9, 0), "199");
+    }
+
+    #[test]
+    fn parses_unified_account_spot_usdc_collateral() {
+        let spot_val = serde_json::json!({
+            "balances": [
+                { "coin": "USDC", "token": 0, "total": "38.95", "hold": "2.50" }
+            ],
+            "tokenToAvailableAfterMaintenance": [
+                [0, "36.45"]
+            ]
+        });
+        let (total, hold, avail) = parse_spot_usdc_collateral(&spot_val);
+        assert!((total - 38.95).abs() < 1e-6);
+        assert!((hold - 2.50).abs() < 1e-6);
+        assert!((avail - 36.45).abs() < 1e-6);
     }
 }
