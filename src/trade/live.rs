@@ -941,23 +941,23 @@ impl TradeLiveManager {
                     let (half_pct, grid_count, _) = preset_spec(&self.selected_preset_id);
                     let mid = (bid + ask) * 0.5;
                     let (coin_sym, pair_label) = pair_symbol_and_label(&self.selected_pair);
+                    let avail_jpy = self
+                        .last_balances
+                        .get("jpy")
+                        .map(|b| b.free_amount)
+                        .unwrap_or(0.0);
+                    let avail_coin = self
+                        .last_balances
+                        .get(&coin_sym.to_ascii_lowercase())
+                        .map(|b| b.free_amount)
+                        .unwrap_or(0.0);
+                    let eff_budget = self.budget_jpy.min((avail_jpy + avail_coin * mid) * 0.98);
                     if let Ok(new_qty) = validate_grid_feasibility(
                         &self.selected_pair,
-                        self.budget_jpy,
+                        eff_budget,
                         grid_count,
                         mid,
                     ) {
-                        let avail_jpy = self
-                            .last_balances
-                            .get("jpy")
-                            .map(|b| b.free_amount)
-                            .unwrap_or(0.0);
-                        let avail_coin = self
-                            .last_balances
-                            .get(&coin_sym.to_ascii_lowercase())
-                            .map(|b| b.free_amount)
-                            .unwrap_or(0.0);
-                        let eff_budget = self.budget_jpy.min((avail_jpy + avail_coin * mid) * 0.98);
                         let _ = self
                             .acquire_initial_coin_maker_first(eff_budget, coin_sym, bid, ask)
                             .await;
@@ -1012,7 +1012,13 @@ impl TradeLiveManager {
             self.tracked_orders.clear();
             return;
         };
-        let to_cancel: Vec<u64> = self.tracked_orders.values().map(|o| o.order_id).collect();
+        let mut to_cancel: HashSet<u64> = self.tracked_orders.values().map(|o| o.order_id).collect();
+        // Also cancel any orphaned exchange orders for the selected pair so funds never stay locked
+        for ord in &self.last_active_orders {
+            if ord.pair == self.selected_pair {
+                to_cancel.insert(ord.order_id);
+            }
+        }
         for oid in to_cancel {
             let _ = client.cancel_order(&self.selected_pair, oid).await;
         }

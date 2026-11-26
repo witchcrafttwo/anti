@@ -585,6 +585,7 @@ impl HlLiveManager {
                 let (buys, sells) = self
                     .populate_grid_orders(config, &mkt, lower, upper, grid_count, order_sz)
                     .await?;
+                let _ = self.sync_account().await;
                 self.mode = HlExecutionMode::Live;
                 self.last_status_message = Some(format!(
                     "[LIVE {}] {} {}x {} | ${:.4}〜${:.4} | 買{}・売{}本 (Post-Only)",
@@ -624,6 +625,18 @@ impl HlLiveManager {
             .ok_or_else(|| anyhow!("No signer configured"))?;
         let levels = build_hl_grid_levels(lower, upper, grid_count, mkt.mid_px);
         let sz_str = format_hl_size(order_sz, mkt.sz_decimals);
+        let cur_pos_szi = self
+            .last_account
+            .positions
+            .iter()
+            .find(|p| p.coin.eq_ignore_ascii_case(&mkt.coin))
+            .map(|p| p.szi)
+            .unwrap_or(0.0);
+        let max_notional = self.budget_usd.min(self.last_account.account_value_usd * 0.90)
+            * (self.leverage.clamp(1, 3) as f64);
+        let at_max_long = cur_pos_szi > 0.0 && (cur_pos_szi * mkt.mid_px) >= max_notional * 0.85;
+        let at_max_short = cur_pos_szi < 0.0 && (cur_pos_szi.abs() * mkt.mid_px) >= max_notional * 0.85;
+
         let mut buys = 0usize;
         let mut sells = 0usize;
         let mut last_err: Option<String> = None;
@@ -635,6 +648,10 @@ impl HlLiveManager {
             let is_buy = px < mkt.mid_px * 0.999;
             let is_sell = px > mkt.mid_px * 1.001;
             if !is_buy && !is_sell {
+                continue;
+            }
+            // Enforce strict max exposure cap: never add to a maxed-out directional position
+            if (is_buy && at_max_long) || (is_sell && at_max_short) {
                 continue;
             }
             let wire = HlOrderWire {
@@ -729,20 +746,49 @@ impl HlLiveManager {
             }
 
             let raw_px = lo + step * (counter_lvl as f64);
-            let safe_px = if counter_is_buy {
+            let mut safe_px = if counter_is_buy {
                 raw_px.min(mkt.mid_px * 0.9992)
             } else {
                 raw_px.max(mkt.mid_px * 1.0008)
             };
-            let wire = HlOrderWire {
-                asset: mkt.asset_index,
-                is_buy: counter_is_buy,
-                price: format_hl_price(safe_px, mkt.sz_decimals),
-                size: format_hl_size(old_ord.size, mkt.sz_decimals),
-                reduce_only: false,
-                tif: "Alo",
-            };
-            if let Ok(HlOrderResult::Resting { oid }) = self.client.place_order(&signer, &wire).await {
+            let sz_str = format_hl_size(old_ord.size, mkt.sz_decimals);
+            let mut placed = self
+                .client
+                .place_order(
+                    &signer,
+                    &HlOrderWire {
+                        asset: mkt.asset_index,
+                        is_buy: counter_is_buy,
+                        price: format_hl_price(safe_px, mkt.sz_decimals),
+                        size: sz_str.clone(),
+                        reduce_only: false,
+                        tif: "Alo",
+                    },
+                )
+                .await;
+            // If price moved during HTTP transit and Post-Only (Alo) crossed the book, back off 0.15% and retry once
+            if placed.is_err() {
+                safe_px = if counter_is_buy {
+                    safe_px.min(mkt.mid_px * 0.9980)
+                } else {
+                    safe_px.max(mkt.mid_px * 1.0020)
+                };
+                placed = self
+                    .client
+                    .place_order(
+                        &signer,
+                        &HlOrderWire {
+                            asset: mkt.asset_index,
+                            is_buy: counter_is_buy,
+                            price: format_hl_price(safe_px, mkt.sz_decimals),
+                            size: sz_str,
+                            reduce_only: false,
+                            tif: "Alo",
+                        },
+                    )
+                    .await;
+            }
+            if let Ok(HlOrderResult::Resting { oid }) = placed {
                 self.daily_orders_placed += 1;
                 self.tracked_orders.insert(
                     counter_lvl,
@@ -922,10 +968,11 @@ impl HlLiveManager {
                 continue;
             };
             let is_buy = pos.szi < 0.0;
+            // Use 3% IOC slippage envelope on emergency close-all so stop-loss fills reliably even in fast moves
             let px = if is_buy {
-                mkt.mark_px * 1.01
+                mkt.mark_px * 1.03
             } else {
-                mkt.mark_px * 0.99
+                mkt.mark_px * 0.97
             };
             let sz_str = format_hl_size(pos.szi.abs(), mkt.sz_decimals);
             if sz_str == "0" {
