@@ -512,12 +512,8 @@ impl TradeLiveManager {
         let mid = (bid + ask) * 0.5;
         let (half_pct, grid_count, preset_name) = preset_spec(&self.selected_preset_id);
 
-        let qty_per_rung = validate_grid_feasibility(
-            &self.selected_pair,
-            self.budget_jpy,
-            grid_count,
-            mid,
-        )?;
+        // First check configured budget itself is feasible before touching orders
+        let _ = validate_grid_feasibility(&self.selected_pair, self.budget_jpy, grid_count, mid)?;
 
         self.sync_private_account().await?;
         self.stop_existing_tracked_orders().await;
@@ -532,6 +528,20 @@ impl TradeLiveManager {
             .unwrap_or(0.0);
 
         let total_pair_avail_jpy = jpy_free + coin_free * mid;
+        let effective_budget = self.budget_jpy.min(total_pair_avail_jpy * 0.98);
+        let qty_per_rung = validate_grid_feasibility(
+            &self.selected_pair,
+            effective_budget,
+            grid_count,
+            mid,
+        )
+        .map_err(|_| {
+            anyhow!(
+                "bitbank 口座のフリー残高不足です（合計約 {:.0}円）。bitbank に日本円を入金してから再実行してください。",
+                total_pair_avail_jpy
+            )
+        })?;
+
         let min_req = (qty_per_rung * mid) * 2.5;
         if total_pair_avail_jpy < min_req {
             return Err(anyhow!(
@@ -540,7 +550,6 @@ impl TradeLiveManager {
             ));
         }
 
-        let effective_budget = self.budget_jpy.min(total_pair_avail_jpy * 0.98);
         // Acquire ~48% base coin via Maker Post-Only limit first (-0.02% rebate), with quick fallback
         self.acquire_initial_coin_maker_first(effective_budget, coin_sym, bid, ask)
             .await?;
