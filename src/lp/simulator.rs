@@ -70,6 +70,7 @@ pub struct PoolSimState {
     pub strategies: Vec<VirtualLpStrategy>,
 }
 
+#[allow(dead_code)]
 #[derive(Debug, Serialize, Deserialize)]
 struct LpDiskState {
     capital_usd: f64,
@@ -88,6 +89,7 @@ pub struct LpState {
     pub last_block_received_at: Instant,
     pub pools: HashMap<String, PoolSimState>,
     pub recent_rebalances: Vec<RebalanceRecord>,
+    #[allow(dead_code)]
     pub last_saved_at: Instant,
 }
 
@@ -210,6 +212,7 @@ impl LpState {
         self.recent_rebalances.clear();
     }
 
+    #[allow(dead_code)]
     pub fn load_from_disk(&mut self, path: &Path, expected_capital_usd: f64) -> Result<bool> {
         if !path.exists() {
             return Ok(false);
@@ -237,6 +240,7 @@ impl LpState {
         Ok(!self.pools.is_empty())
     }
 
+    #[allow(dead_code)]
     pub fn save_to_disk(&mut self, path: &Path, capital_usd: f64) -> Result<()> {
         if let Some(parent) = path.parent() {
             if !parent.as_os_str().is_empty() {

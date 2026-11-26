@@ -26,7 +26,7 @@ use crate::{
     },
     engine::{unix_now_secs, TradeDashboardSnapshot, TradeState},
     live::{TradeLiveManager, TradeModeCommand},
-    market::{fetch_bitbank_4h_candles, fetch_bitbank_tickers},
+    market::fetch_bitbank_tickers,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -48,20 +48,21 @@ async fn main() -> Result<()> {
 
     info!(
         exchange = %config.exchange,
-        pairs = config.pairs.len(),
-        capital_jpy = config.capital_jpy,
+        execution_mode = config.execution_mode.label(),
+        live_pair = %config.live_pair,
+        live_preset = %config.live_preset_id,
+        live_budget_jpy = config.live_budget_jpy,
         scan_interval_secs = config.scan_interval_secs,
         maker_fee_bps = config.maker_fee_bps,
-        taker_fee_bps = config.taker_fee_bps,
         dashboard_bind = %config.dashboard_bind,
         monitoring_enabled = initial_enabled,
-        "Starting bitbank Spot Grid (#4) & Technical Trend (#5) Simulator Bot (PHASE 1)"
+        "Starting bitbank Live Spot Grid Bot"
     );
 
     let started_at = Instant::now();
     let mut initial_snap = TradeDashboardSnapshot::initializing(
         &config,
-        "bitbank 公開マーケットへ接続中...",
+        "bitbank マーケットへ接続中...",
     );
     if !initial_enabled {
         initial_snap.status = "PAUSED".to_string();
@@ -202,21 +203,7 @@ async fn run_session(
     power_rx: &mut watch::Receiver<bool>,
 ) -> Result<SessionOutcome> {
     let mut state = TradeState::new();
-    match state.load_from_disk(&config.state_path, config.capital_jpy) {
-        Ok(true) => info!(
-            strategies = state.strategies.len(),
-            fills = state.recent_fills.len(),
-            "Loaded persisted spot grid/trend simulation state"
-        ),
-        Ok(false) => {}
-        Err(err) => warn!(error = %err, "Failed to load Trade state; starting fresh"),
-    }
-
-    refresh_all_candles(client, config, &mut state).await;
     poll_tickers_once(client, config, &mut state).await?;
-    if let Err(err) = state.save_to_disk(&config.state_path, config.capital_jpy) {
-        warn!(error = %err, "Failed to save initial Trade state");
-    }
     live_mgr.on_tick(config, &state).await;
     publish_dashboard(&state, config, started_at, dash_tx, None, live_mgr);
 
@@ -228,10 +215,6 @@ async fn run_session(
     scan_tick.set_missed_tick_behavior(MissedTickBehavior::Skip);
     scan_tick.tick().await;
 
-    let mut candle_tick = interval(Duration::from_secs(6 * 3600));
-    candle_tick.set_missed_tick_behavior(MissedTickBehavior::Skip);
-    candle_tick.tick().await;
-
     let mut heartbeat_tick = interval(Duration::from_secs(60));
     heartbeat_tick.set_missed_tick_behavior(MissedTickBehavior::Skip);
 
@@ -239,23 +222,20 @@ async fn run_session(
     tokio::pin!(shutdown);
 
     info!(
-        strategies = state.strategies.len(),
-        backtests = state.backtests.len(),
-        "Live bitbank Spot Grid & Technical Trend simulator active"
+        execution_mode = config.execution_mode.label(),
+        live_pair = %config.live_pair,
+        live_budget_jpy = config.live_budget_jpy,
+        "Live bitbank Spot Grid ticker & order sync active"
     );
 
     loop {
         tokio::select! {
             _ = &mut shutdown => {
-                if let Err(err) = state.save_to_disk(&config.state_path, config.capital_jpy) {
-                    warn!(error = %err, "Failed to save Trade state on shutdown");
-                }
                 return Ok(SessionOutcome::Shutdown);
             }
 
             res = power_rx.changed() => {
                 if res.is_err() || !*power_rx.borrow_and_update() {
-                    let _ = state.save_to_disk(&config.state_path, config.capital_jpy);
                     return Ok(SessionOutcome::Paused);
                 }
             }
@@ -263,11 +243,9 @@ async fn run_session(
             Some(reply_tx) = reset_rx.recv() => {
                 state.reset();
                 let _ = poll_tickers_once(client, config, &mut state).await;
-                let res = state.save_to_disk(&config.state_path, config.capital_jpy)
-                    .map_err(|e| e.to_string());
                 publish_dashboard(&state, config, started_at, dash_tx, None, live_mgr);
-                let _ = reply_tx.send(res);
-                info!("Spot trade simulation state reset via dashboard");
+                let _ = reply_tx.send(Ok(()));
+                info!("Spot trade state reset via dashboard");
             }
 
             Some(cmd) = mode_rx.recv() => {
@@ -280,13 +258,8 @@ async fn run_session(
 
             _ = scan_tick.tick() => {
                 match poll_tickers_once(client, config, &mut state).await {
-                    Ok(had_fill) => {
+                    Ok(_) => {
                         live_mgr.on_tick(config, &state).await;
-                        if had_fill || state.last_saved_at.elapsed() >= Duration::from_secs(300) {
-                            if let Err(err) = state.save_to_disk(&config.state_path, config.capital_jpy) {
-                                warn!(error = %err, "Failed to persist Trade state");
-                            }
-                        }
                         publish_dashboard(&state, config, started_at, dash_tx, None, live_mgr);
                     }
                     Err(err) => {
@@ -300,52 +273,18 @@ async fn run_session(
                 }
             }
 
-            _ = candle_tick.tick() => {
-                refresh_all_candles(client, config, &mut state).await;
-                let _ = state.save_to_disk(&config.state_path, config.capital_jpy);
-                publish_dashboard(&state, config, started_at, dash_tx, None, live_mgr);
-            }
-
             _ = heartbeat_tick.tick() => {
-                let snap = state.build_dashboard_snapshot(
-                    config,
-                    started_at,
-                    None,
-                    live_mgr.build_telemetry(config, &state),
-                );
-                let best = snap
-                    .strategies
-                    .iter()
-                    .max_by(|a, b| a.net_pnl_jpy.total_cmp(&b.net_pnl_jpy));
+                let live = live_mgr.build_telemetry(config, &state);
                 info!(
-                    total_trades = snap.total_live_trades,
-                    best_strategy = best.map(|s| format!("{} {}", s.pair_label, s.name)).unwrap_or_default(),
-                    best_pnl_jpy = best.map(|s| format!("{:+.1} JPY", s.net_pnl_jpy)).unwrap_or_default(),
-                    "bitbank spot grid/trend simulator heartbeat"
+                    mode = %live.mode,
+                    pair = %live.selected_pair,
+                    budget_jpy = live.budget_jpy,
+                    buy_orders = live.open_buy_orders,
+                    sell_orders = live.open_sell_orders,
+                    live_fills = live.live_fills_count,
+                    realized_pnl_jpy = format!("{:+.1} JPY", live.live_realized_pnl_jpy),
+                    "bitbank spot grid bot heartbeat"
                 );
-            }
-        }
-    }
-}
-
-async fn refresh_all_candles(
-    client: &reqwest::Client,
-    config: &TradeBotConfig,
-    state: &mut TradeState,
-) {
-    let now_unix = unix_now_secs();
-    for spec in &config.pairs {
-        match fetch_bitbank_4h_candles(client, spec.pair, now_unix, 260).await {
-            Ok(candles) => {
-                state.apply_pair_candles(spec, &candles, config);
-                info!(
-                    pair = spec.pair,
-                    candles = candles.len(),
-                    "Loaded 4h candles & updated 30d backtest"
-                );
-            }
-            Err(err) => {
-                warn!(pair = spec.pair, error = %err, "Failed fetching bitbank 4h candles");
             }
         }
     }

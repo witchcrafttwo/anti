@@ -992,7 +992,7 @@ pub fn validate_grid_feasibility(
     if qty < 0.0001 {
         let min_budget = (0.0001 * mid_price_jpy * (grid_count as f64)).ceil();
         return Err(anyhow!(
-            "{} の予算 {:.0}円 は最小注文単位 0.0001 未満になるため発注できません（最低必要予算 約 {:.0}円／少額 5,000円なら ETH/JPY または SOL/JPY を選んでください）",
+            "{} の予算 {:.0}円 は最小注文単位 0.0001 未満になるため発注できません（最低必要予算 約 {:.0}円／少額 1,000円〜なら SOL/JPY または ETH/JPY を選んでください）",
             pair_symbol_and_label(pair).1,
             budget_jpy,
             min_budget
@@ -1031,6 +1031,12 @@ mod tests {
 
     #[test]
     fn validates_minimum_order_unit_across_pairs() {
+        // 1,000 JPY budget works cleanly on SOL/JPY and ETH/JPY
+        let sol_1k = validate_grid_feasibility("sol_jpy", 1000.0, 10, 20_000.0).unwrap();
+        assert!((sol_1k - 0.0050).abs() < 1e-9);
+        let eth_1k = validate_grid_feasibility("eth_jpy", 1000.0, 10, 270_000.0).unwrap();
+        assert!((eth_1k - 0.0003).abs() < 1e-9);
+
         // ETH @ 270,000 JPY with 5,000 JPY / 10 rungs = 500 JPY -> 0.0018 ETH (>= 0.0001 OK!)
         let eth_qty = validate_grid_feasibility("eth_jpy", 5000.0, 10, 270_000.0).unwrap();
         assert!((eth_qty - 0.0018).abs() < 1e-9);

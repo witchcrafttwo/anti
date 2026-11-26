@@ -52,12 +52,13 @@ async fn main() -> Result<()> {
         chain = %config.chain,
         chain_id = config.chain_id,
         http = ?config.redacted_http_urls(),
-        pools = config.pools.len(),
-        capital_usd = config.capital_usd,
+        execution_mode = config.execution_mode.label(),
+        live_pool_id = %config.live_pool_id,
+        live_max_capital_usd = config.live_max_capital_usd,
         scan_interval_secs = config.scan_interval_secs,
         dashboard_bind = %config.dashboard_bind,
         monitoring_enabled = initial_enabled,
-        "Starting Base Uniswap v3 LP Simulator & Auto-Range Bot (PHASE 1)"
+        "Starting Base Uniswap v3 Auto-Range LP Bot"
     );
 
     let started_at = Instant::now();
@@ -213,23 +214,10 @@ async fn run_session(
             info!(usd_jpy_rate = format!("{rate:.2}"), "Fetched live USD/JPY rate");
         }
     }
-    match state.load_from_disk(&config.state_path, config.capital_usd) {
-        Ok(true) => info!(
-            pools = state.pools.len(),
-            rebalances = state.recent_rebalances.len(),
-            "Loaded persisted LP simulation state"
-        ),
-        Ok(false) => {}
-        Err(err) => warn!(error = %err, "Failed to load LP state; starting fresh"),
-    }
-
     if let Err(err) = poll_once(&providers[provider_idx], config, &mut state).await {
         warn!(error = %err, "Initial LP pool poll failed on primary RPC; trying fallback");
         provider_idx = (provider_idx + 1) % providers.len();
         poll_once(&providers[provider_idx], config, &mut state).await?;
-    }
-    if let Err(err) = state.save_to_disk(&config.state_path, config.capital_usd) {
-        warn!(error = %err, "Failed to save initial LP state");
     }
     live_mgr.on_tick(&providers[provider_idx], config, &state).await;
     publish_dashboard(&state, config, started_at, dash_tx, None, live_mgr);
@@ -262,15 +250,11 @@ async fn run_session(
     loop {
         tokio::select! {
             _ = &mut shutdown => {
-                if let Err(err) = state.save_to_disk(&config.state_path, config.capital_usd) {
-                    warn!(error = %err, "Failed to save LP state on shutdown");
-                }
                 return Ok(SessionOutcome::Shutdown);
             }
 
             res = power_rx.changed() => {
                 if res.is_err() || !*power_rx.borrow_and_update() {
-                    let _ = state.save_to_disk(&config.state_path, config.capital_usd);
                     return Ok(SessionOutcome::Paused);
                 }
             }
@@ -278,11 +262,9 @@ async fn run_session(
             Some(reply_tx) = reset_rx.recv() => {
                 state.reset();
                 let _ = poll_once(&providers[provider_idx], config, &mut state).await;
-                let res = state.save_to_disk(&config.state_path, config.capital_usd)
-                    .map_err(|e| e.to_string());
                 publish_dashboard(&state, config, started_at, dash_tx, None, live_mgr);
-                let _ = reply_tx.send(res);
-                info!("LP simulation state reset via dashboard");
+                let _ = reply_tx.send(Ok(()));
+                info!("LP state reset via dashboard");
             }
 
             Some(cmd) = mode_rx.recv() => {
@@ -295,14 +277,9 @@ async fn run_session(
 
             _ = scan_tick.tick() => {
                 match poll_once(&providers[provider_idx], config, &mut state).await {
-                    Ok(rebalanced) => {
+                    Ok(_) => {
                         consecutive_errors = 0;
                         live_mgr.on_tick(&providers[provider_idx], config, &state).await;
-                        if rebalanced || state.last_saved_at.elapsed() >= Duration::from_secs(300) {
-                            if let Err(err) = state.save_to_disk(&config.state_path, config.capital_usd) {
-                                warn!(error = %err, "Failed to persist LP state");
-                            }
-                        }
                         publish_dashboard(&state, config, started_at, dash_tx, None, live_mgr);
                     }
                     Err(err) => {
@@ -330,24 +307,15 @@ async fn run_session(
             }
 
             _ = heartbeat_tick.tick() => {
-                let snap = state.build_dashboard_snapshot(
-                    config,
-                    started_at,
-                    None,
-                    live_mgr.build_telemetry(config, &state),
-                );
-                let best = snap
-                    .strategies
-                    .iter()
-                    .max_by(|a, b| a.net_pnl_usd.total_cmp(&b.net_pnl_usd));
+                let live = live_mgr.build_telemetry(config, &state);
                 info!(
                     block = state.latest_block_number,
-                    eth_usd = format!("{:.2}", state.eth_price_usd),
-                    btc_usd = format!("{:.2}", state.btc_price_usd),
-                    best_strategy = best.map(|s| format!("{} {}", s.pool_label, s.strategy_name)).unwrap_or_default(),
-                    best_apr_pct = best.map(|s| format!("{:.1}%", s.realized_fee_apr_pct)).unwrap_or_default(),
-                    best_net_usd = best.map(|s| format!("{:+.4}", s.net_pnl_usd)).unwrap_or_default(),
-                    "Base Uniswap v3 LP simulator heartbeat"
+                    mode = %live.mode,
+                    active_token_id = ?live.active_token_id,
+                    wallet_usd = format!("{:.2}", live.wallet_total_usd),
+                    position_usd = format!("{:.2}", live.position_value_usd),
+                    uncollected_fees_usd = format!("{:.4}", live.uncollected_fees_usd),
+                    "Base Uniswap v3 LP bot heartbeat"
                 );
             }
         }

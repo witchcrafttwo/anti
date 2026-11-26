@@ -90,6 +90,7 @@ pub struct TechnicalSnapshot {
 impl TechnicalSnapshot {
     /// Initializes exact 4h `EMA(12/26/60)`, `Wilder RSI(14)`, and `Donchian(36/18)` baselines
     /// from closed historical 4-hour candles. Treats the last bar as the active forming bucket.
+    #[allow(dead_code)]
     pub fn from_candles(candles: &[Candle]) -> Option<Self> {
         if candles.len() < 62 {
             return None;
@@ -275,6 +276,7 @@ pub struct PairMarketState {
     pub tech: Option<TechnicalSnapshot>,
 }
 
+#[allow(dead_code)]
 #[derive(Debug, Serialize, Deserialize)]
 struct TradeDiskState {
     capital_jpy: f64,
@@ -291,6 +293,7 @@ pub struct TradeState {
     pub strategies: Vec<VirtualTradeStrategy>,
     pub backtests: HashMap<String, BacktestSummary>,
     pub recent_fills: Vec<TradeFillRecord>,
+    #[allow(dead_code)]
     pub last_saved_at: Instant,
 }
 
@@ -407,6 +410,7 @@ impl TradeState {
         self.recent_fills.clear();
     }
 
+    #[allow(dead_code)]
     pub fn load_from_disk(&mut self, path: &Path, expected_capital_jpy: f64) -> Result<bool> {
         if !path.exists() {
             return Ok(false);
@@ -444,6 +448,7 @@ impl TradeState {
         Ok(!self.strategies.is_empty())
     }
 
+    #[allow(dead_code)]
     pub fn save_to_disk(&mut self, path: &Path, capital_jpy: f64) -> Result<()> {
         if let Some(parent) = path.parent() {
             if !parent.as_os_str().is_empty() {
@@ -470,6 +475,7 @@ impl TradeState {
 
     /// Seeds historical 4-hour technical indicators (`EMA`, `RSI`, `Donchian`) and 30-day
     /// backtest metrics for one market pair.
+    #[allow(dead_code)]
     pub fn apply_pair_candles(
         &mut self,
         spec: &TradePairSpec,
@@ -761,6 +767,7 @@ impl TradeState {
     }
 }
 
+#[allow(dead_code)]
 fn compute_wilder_rsi_components(candles: &[Candle], period: usize) -> (f64, f64) {
     if candles.len() <= period {
         return (0.0, 0.0);
@@ -1461,6 +1468,7 @@ fn step_trend_rsi_ema(
 
 /// Runs an offline 30-day backtest across all 4 strategies for one pair using real historical 4h candles
 /// and the exact same grid hysteresis / Donchian / EMA60-gated RSI rules used in live trading.
+#[allow(dead_code)]
 pub fn run_pair_30d_backtest(
     spec: &TradePairSpec,
     candles: &[Candle],

@@ -15,6 +15,7 @@ pub struct TickerQuote {
     pub timestamp_ms: u64,
 }
 
+#[allow(dead_code)]
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Candle {
     pub timestamp_ms: u64,
@@ -27,6 +28,7 @@ pub struct Candle {
 
 /// Pure arithmetic conversion from UNIX epoch seconds to UTC `(year, month, day)`.
 /// Uses Howard Hinnant's civil-from-days algorithm with zero external date crates.
+#[allow(dead_code)]
 pub fn civil_from_unix(unix_secs: u64) -> (i32, u32, u32) {
     let z = (unix_secs / 86_400) as i64 + 719_468;
     let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
@@ -101,6 +103,7 @@ pub fn parse_bitbank_tickers_json(val: &Value) -> Result<HashMap<String, TickerQ
 
 /// Fetches real 4-hour historical OHLCV candles from bitbank for 30-day backtesting and EMA/RSI warm-up.
 /// Falls back to `{year - 1}` when the current year has fewer than `min_count` candles.
+#[allow(dead_code)]
 pub async fn fetch_bitbank_4h_candles(
     client: &Client,
     pair: &str,
@@ -130,6 +133,7 @@ pub async fn fetch_bitbank_4h_candles(
     Ok(merged.into_values().collect())
 }
 
+#[allow(dead_code)]
 async fn fetch_year_4h_candles(client: &Client, pair: &str, year: i32) -> Result<Vec<Candle>> {
     let url = format!("https://public.bitbank.cc/{pair}/candlestick/4hour/{year}");
     let val: Value = client
@@ -146,6 +150,7 @@ async fn fetch_year_4h_candles(client: &Client, pair: &str, year: i32) -> Result
     parse_bitbank_candles_json(&val)
 }
 
+#[allow(dead_code)]
 pub fn parse_bitbank_candles_json(val: &Value) -> Result<Vec<Candle>> {
     if val.get("success").and_then(|v| v.as_i64()).unwrap_or(0) != 1 {
         return Err(anyhow!("bitbank candlestick returned success != 1"));
