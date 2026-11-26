@@ -1,5 +1,9 @@
 use std::{
     collections::HashMap,
+    sync::{
+        atomic::{AtomicI64, Ordering},
+        Arc,
+    },
     time::{SystemTime, UNIX_EPOCH},
 };
 
@@ -7,9 +11,14 @@ use anyhow::{anyhow, Context, Result};
 use reqwest::Client;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use tracing::warn;
 
 const BITBANK_PRIVATE_BASE: &str = "https://api.bitbank.cc";
-const ACCESS_TIME_WINDOW_MS: &str = "5000";
+const BITBANK_PUBLIC_CLOCK_URL: &str = "https://public.bitbank.cc/btc_jpy/ticker";
+const ACCESS_TIME_WINDOW_MS: &str = "15000";
+/// Keep ACCESS-REQUEST-TIME slightly behind bitbank server time so we never trigger 20034 (future timestamp)
+/// while staying comfortably inside the 15,000 ms ACCESS-TIME-WINDOW.
+const CLOCK_SAFETY_LAG_MS: i64 = 500;
 
 const SHA256_K: [u32; 64] = [
     0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
@@ -159,6 +168,7 @@ pub struct BitbankPrivateClient {
     http: Client,
     api_key: String,
     api_secret: String,
+    clock_offset_ms: Arc<AtomicI64>,
 }
 
 impl BitbankPrivateClient {
@@ -167,6 +177,7 @@ impl BitbankPrivateClient {
             http,
             api_key,
             api_secret,
+            clock_offset_ms: Arc::new(AtomicI64::new(-CLOCK_SAFETY_LAG_MS)),
         }
     }
 
@@ -178,52 +189,143 @@ impl BitbankPrivateClient {
         format!("{req_time_ms}{time_window_ms}{raw_body}")
     }
 
+    fn adjusted_now_ms(&self) -> u64 {
+        let local = unix_now_ms() as i64;
+        let offset = self.clock_offset_ms.load(Ordering::Relaxed);
+        local.saturating_add(offset).max(0) as u64
+    }
+
+    fn update_clock_offset_from_server_ms(&self, server_ms: u64, force: bool) {
+        let local = unix_now_ms() as i64;
+        let new_offset = (server_ms as i64).saturating_sub(local).saturating_sub(CLOCK_SAFETY_LAG_MS);
+        let prev = self.clock_offset_ms.load(Ordering::Relaxed);
+        if force || (new_offset - prev).abs() >= 1500 {
+            self.clock_offset_ms.store(new_offset, Ordering::Relaxed);
+        }
+    }
+
+    async fn sync_clock_from_public_ticker(&self) {
+        if let Ok(resp) = self.http.get(BITBANK_PUBLIC_CLOCK_URL).send().await {
+            if let Some(date_hdr) = resp.headers().get("date").and_then(|v| v.to_str().ok()) {
+                if let Some(server_ms) = parse_http_date_ms(date_hdr) {
+                    self.update_clock_offset_from_server_ms(server_ms, true);
+                    return;
+                }
+            }
+            if let Ok(val) = resp.json::<Value>().await {
+                if let Some(ts) = val.pointer("/data/timestamp").and_then(|v| v.as_u64()) {
+                    self.update_clock_offset_from_server_ms(ts, true);
+                }
+            }
+        }
+    }
+
     async fn signed_get(&self, path_and_query: &str) -> Result<Value> {
-        let req_time = unix_now_ms().to_string();
-        let message = Self::sign_get_message(&req_time, ACCESS_TIME_WINDOW_MS, path_and_query);
-        let signature = hmac_sha256_hex(self.api_secret.as_bytes(), message.as_bytes());
         let url = format!("{BITBANK_PRIVATE_BASE}{path_and_query}");
+        for attempt in 0..2 {
+            let req_time = self.adjusted_now_ms().to_string();
+            let message = Self::sign_get_message(&req_time, ACCESS_TIME_WINDOW_MS, path_and_query);
+            let signature = hmac_sha256_hex(self.api_secret.as_bytes(), message.as_bytes());
 
-        let val: Value = self
-            .http
-            .get(&url)
-            .header("ACCESS-KEY", &self.api_key)
-            .header("ACCESS-REQUEST-TIME", &req_time)
-            .header("ACCESS-TIME-WINDOW", ACCESS_TIME_WINDOW_MS)
-            .header("ACCESS-SIGNATURE", &signature)
-            .send()
-            .await
-            .with_context(|| format!("bitbank GET {path_and_query} failed"))?
-            .json()
-            .await
-            .with_context(|| format!("bitbank GET {path_and_query} invalid JSON"))?;
+            let resp = self
+                .http
+                .get(&url)
+                .header("ACCESS-KEY", &self.api_key)
+                .header("ACCESS-REQUEST-TIME", &req_time)
+                .header("ACCESS-TIME-WINDOW", ACCESS_TIME_WINDOW_MS)
+                .header("ACCESS-SIGNATURE", &signature)
+                .send()
+                .await
+                .with_context(|| format!("bitbank GET {path_and_query} failed"))?;
 
-        check_bitbank_success(val)
+            let date_ms = resp
+                .headers()
+                .get("date")
+                .and_then(|v| v.to_str().ok())
+                .and_then(parse_http_date_ms);
+
+            let val: Value = resp
+                .json()
+                .await
+                .with_context(|| format!("bitbank GET {path_and_query} invalid JSON"))?;
+
+            if let Some(code) = bitbank_error_code(&val) {
+                if matches!(code, 20034 | 20035) && attempt == 0 {
+                    if let Some(ms) = date_ms {
+                        self.update_clock_offset_from_server_ms(ms, true);
+                    } else {
+                        self.sync_clock_from_public_ticker().await;
+                    }
+                    warn!(
+                        code,
+                        offset_ms = self.clock_offset_ms.load(Ordering::Relaxed),
+                        path = path_and_query,
+                        "bitbank clock drift detected; synced to server time and retrying GET"
+                    );
+                    continue;
+                }
+            } else if let Some(ms) = date_ms {
+                self.update_clock_offset_from_server_ms(ms, false);
+            }
+
+            return check_bitbank_success(val);
+        }
+        Err(anyhow!("bitbank GET {path_and_query} failed after clock sync retry"))
     }
 
     async fn signed_post(&self, path: &str, raw_body: String) -> Result<Value> {
-        let req_time = unix_now_ms().to_string();
-        let message = Self::sign_post_message(&req_time, ACCESS_TIME_WINDOW_MS, &raw_body);
-        let signature = hmac_sha256_hex(self.api_secret.as_bytes(), message.as_bytes());
         let url = format!("{BITBANK_PRIVATE_BASE}{path}");
+        for attempt in 0..2 {
+            let req_time = self.adjusted_now_ms().to_string();
+            let message = Self::sign_post_message(&req_time, ACCESS_TIME_WINDOW_MS, &raw_body);
+            let signature = hmac_sha256_hex(self.api_secret.as_bytes(), message.as_bytes());
 
-        let val: Value = self
-            .http
-            .post(&url)
-            .header("Content-Type", "application/json")
-            .header("ACCESS-KEY", &self.api_key)
-            .header("ACCESS-REQUEST-TIME", &req_time)
-            .header("ACCESS-TIME-WINDOW", ACCESS_TIME_WINDOW_MS)
-            .header("ACCESS-SIGNATURE", &signature)
-            .body(raw_body)
-            .send()
-            .await
-            .with_context(|| format!("bitbank POST {path} failed"))?
-            .json()
-            .await
-            .with_context(|| format!("bitbank POST {path} invalid JSON"))?;
+            let resp = self
+                .http
+                .post(&url)
+                .header("Content-Type", "application/json")
+                .header("ACCESS-KEY", &self.api_key)
+                .header("ACCESS-REQUEST-TIME", &req_time)
+                .header("ACCESS-TIME-WINDOW", ACCESS_TIME_WINDOW_MS)
+                .header("ACCESS-SIGNATURE", &signature)
+                .body(raw_body.clone())
+                .send()
+                .await
+                .with_context(|| format!("bitbank POST {path} failed"))?;
 
-        check_bitbank_success(val)
+            let date_ms = resp
+                .headers()
+                .get("date")
+                .and_then(|v| v.to_str().ok())
+                .and_then(parse_http_date_ms);
+
+            let val: Value = resp
+                .json()
+                .await
+                .with_context(|| format!("bitbank POST {path} invalid JSON"))?;
+
+            if let Some(code) = bitbank_error_code(&val) {
+                if matches!(code, 20034 | 20035) && attempt == 0 {
+                    if let Some(ms) = date_ms {
+                        self.update_clock_offset_from_server_ms(ms, true);
+                    } else {
+                        self.sync_clock_from_public_ticker().await;
+                    }
+                    warn!(
+                        code,
+                        offset_ms = self.clock_offset_ms.load(Ordering::Relaxed),
+                        path,
+                        "bitbank clock drift detected; synced to server time and retrying POST"
+                    );
+                    continue;
+                }
+            } else if let Some(ms) = date_ms {
+                self.update_clock_offset_from_server_ms(ms, false);
+            }
+
+            return check_bitbank_success(val);
+        }
+        Err(anyhow!("bitbank POST {path} failed after clock sync retry"))
     }
 
     pub async fn fetch_assets(&self) -> Result<HashMap<String, AssetBalance>> {
@@ -301,6 +403,13 @@ impl BitbankPrivateClient {
     }
 }
 
+fn bitbank_error_code(val: &Value) -> Option<i64> {
+    if val.get("success").and_then(|v| v.as_i64()) == Some(1) {
+        return None;
+    }
+    val.pointer("/data/code").and_then(|v| v.as_i64())
+}
+
 fn check_bitbank_success(val: Value) -> Result<Value> {
     if val.get("success").and_then(|v| v.as_i64()) == Some(1) {
         return Ok(val);
@@ -311,6 +420,7 @@ fn check_bitbank_success(val: Value) -> Result<Value> {
         .unwrap_or(-1);
     let hint = match code {
         20001..=20005 => "APIキー認証または権限（参照・取引権限）を確認してください",
+        20034 | 20035 => "時刻ズレ (ACCESS-REQUEST-TIME) — PC/Docker の時計と bitbank サーバー時刻がずれています",
         50009 | 50010 => "取引所システム混雑中（一時エラー）",
         60001 => "日本円または仮想通貨の残高が不足しています",
         60004 => "注文価格または数量の刻み値が範囲外です",
@@ -412,6 +522,56 @@ fn unix_now_ms() -> u64 {
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_millis() as u64)
         .unwrap_or(0)
+}
+
+/// Parses an RFC 1123 HTTP `Date` header (e.g. `Thu, 26 Nov 2026 17:05:45 GMT`) into Unix ms.
+pub fn parse_http_date_ms(header: &str) -> Option<u64> {
+    let parts: Vec<&str> = header.split_whitespace().collect();
+    // Expect: ["Thu,", "26", "Nov", "2026", "17:05:45", "GMT"]
+    if parts.len() < 6 {
+        return None;
+    }
+    let day: u32 = parts[1].parse().ok()?;
+    let month: u32 = match parts[2] {
+        "Jan" => 1,
+        "Feb" => 2,
+        "Mar" => 3,
+        "Apr" => 4,
+        "May" => 5,
+        "Jun" => 6,
+        "Jul" => 7,
+        "Aug" => 8,
+        "Sep" => 9,
+        "Oct" => 10,
+        "Nov" => 11,
+        "Dec" => 12,
+        _ => return None,
+    };
+    let year: i64 = parts[3].parse().ok()?;
+    let mut hms = parts[4].split(':');
+    let hour: u64 = hms.next()?.parse().ok()?;
+    let min: u64 = hms.next()?.parse().ok()?;
+    let sec: u64 = hms.next()?.parse().ok()?;
+    if day == 0 || day > 31 || hour > 23 || min > 59 || sec > 60 {
+        return None;
+    }
+    let days = days_from_civil(year, month, day);
+    if days < 0 {
+        return None;
+    }
+    let total_secs = (days as u64) * 86_400 + hour * 3_600 + min * 60 + sec;
+    Some(total_secs * 1_000)
+}
+
+/// Howard Hinnant's exact civil-to-days-since-1970-01-01 algorithm.
+fn days_from_civil(y: i64, m: u32, d: u32) -> i64 {
+    let y = y - if m <= 2 { 1 } else { 0 };
+    let era = y.div_euclid(400);
+    let yoe = (y - era * 400) as u64;
+    let m_adj = (m as i64 + if m > 2 { -3 } else { 9 }) as u64;
+    let doy = (153 * m_adj + 2) / 5 + d as u64 - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    era * 146_097 + doe as i64 - 719_468
 }
 
 #[cfg(test)]
@@ -517,5 +677,23 @@ mod tests {
         let err = check_bitbank_success(err_val).unwrap_err().to_string();
         assert!(err.contains("70009"));
         assert!(err.contains("post_only"));
+
+        let err_clock = serde_json::json!({ "success": 0, "data": { "code": 20034 } });
+        let err_c = check_bitbank_success(err_clock).unwrap_err().to_string();
+        assert!(err_c.contains("20034"));
+        assert!(err_c.contains("ACCESS-REQUEST-TIME"));
+    }
+
+    #[test]
+    fn parses_rfc1123_http_date_to_unix_ms() {
+        assert_eq!(parse_http_date_ms("Thu, 01 Jan 1970 00:00:00 GMT"), Some(0));
+        assert_eq!(
+            parse_http_date_ms("Thu, 26 Nov 2026 17:05:45 GMT"),
+            Some(1_795_712_745_000)
+        );
+        assert_eq!(
+            parse_http_date_ms("Thu, 29 Feb 2024 12:30:15 GMT"),
+            Some(1_709_209_815_000)
+        );
     }
 }
