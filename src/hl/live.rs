@@ -154,6 +154,7 @@ pub struct HlLiveManager {
     utc_day: u64,
     daily_orders_placed: u32,
     consecutive_errors: u32,
+    dd_breach_streak: u32,
     circuit_breaker_tripped: bool,
     circuit_breaker_reason: Option<String>,
     last_status_message: Option<String>,
@@ -202,6 +203,7 @@ impl HlLiveManager {
             utc_day: current_utc_day(),
             daily_orders_placed: 0,
             consecutive_errors: 0,
+            dd_breach_streak: 0,
             circuit_breaker_tripped: false,
             circuit_breaker_reason: None,
             last_status_message: None,
@@ -346,6 +348,7 @@ impl HlLiveManager {
                 self.circuit_breaker_tripped = false;
                 self.circuit_breaker_reason = None;
                 self.consecutive_errors = 0;
+                self.dd_breach_streak = 0;
                 // Re-baseline equity & peak so post-withdrawal balance does not re-trip stop-loss breaker
                 let _ = self.sync_account().await;
                 let eq_now = self.last_account.account_value_usd;
@@ -471,16 +474,28 @@ impl HlLiveManager {
         if self.peak_equity_usd > 0.0 && equity > 0.0 {
             let dd_pct = ((self.peak_equity_usd - equity) / self.peak_equity_usd) * 100.0;
             if dd_pct >= config.stop_loss_pct {
-                self.trip_breaker_and_close_all(
-                    config,
-                    markets,
-                    format!(
-                        "自動損切り発動: ドローダウン -{dd_pct:.1}% >= 許容 -{:.1}%",
-                        config.stop_loss_pct
-                    ),
-                )
-                .await;
-                return;
+                self.dd_breach_streak += 1;
+                warn!(
+                    dd_pct = format!("{dd_pct:.2}"),
+                    streak = self.dd_breach_streak,
+                    equity = format!("{equity:.2}"),
+                    peak = format!("{:.2}", self.peak_equity_usd),
+                    "Hyperliquid drawdown threshold breached; requiring 2 consecutive ticks"
+                );
+                if self.dd_breach_streak >= 2 {
+                    self.trip_breaker_and_close_all(
+                        config,
+                        markets,
+                        format!(
+                            "自動損切り発動: ドローダウン -{dd_pct:.1}% >= 許容 -{:.1}%",
+                            config.stop_loss_pct
+                        ),
+                    )
+                    .await;
+                    return;
+                }
+            } else {
+                self.dd_breach_streak = 0;
             }
         }
 
@@ -940,12 +955,18 @@ impl HlLiveManager {
         let mut count = 0usize;
         for ord in orders {
             if let Some(mkt) = markets.get(&ord.coin) {
-                match self.client.cancel_order(&signer, mkt.asset_index, ord.oid).await {
+                let mut res = self.client.cancel_order(&signer, mkt.asset_index, ord.oid).await;
+                if res.is_err() {
+                    tokio::time::sleep(Duration::from_millis(250)).await;
+                    res = self.client.cancel_order(&signer, mkt.asset_index, ord.oid).await;
+                }
+                match res {
                     Ok(()) => count += 1,
                     Err(err) => {
                         warn!(coin = %ord.coin, oid = ord.oid, error = %err, "Failed cancelling Hyperliquid order");
                     }
                 }
+                tokio::time::sleep(Duration::from_millis(120)).await;
             }
         }
         self.tracked_orders.clear();

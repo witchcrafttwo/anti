@@ -1,6 +1,6 @@
 use std::{
     sync::{
-        atomic::{AtomicI64, AtomicU64, Ordering},
+        atomic::{AtomicI64, AtomicU64, AtomicU8, Ordering},
         Arc,
     },
     time::{SystemTime, UNIX_EPOCH},
@@ -93,6 +93,8 @@ pub struct HyperliquidClient {
     http: Client,
     clock_offset_ms: Arc<AtomicI64>,
     last_nonce_ms: Arc<AtomicU64>,
+    /// 0 = unknown, 1 = classic (disabled), 2 = unifiedAccount / portfolioMargin
+    unified_mode_cache: Arc<AtomicU8>,
 }
 
 impl HyperliquidClient {
@@ -101,6 +103,7 @@ impl HyperliquidClient {
             http,
             clock_offset_ms: Arc::new(AtomicI64::new(0)),
             last_nonce_ms: Arc::new(AtomicU64::new(0)),
+            unified_mode_cache: Arc::new(AtomicU8::new(0)),
         }
     }
 
@@ -206,8 +209,37 @@ impl HyperliquidClient {
         Ok(out)
     }
 
+    async fn detect_is_unified(&self, user_str: &str) -> Result<bool> {
+        match self.unified_mode_cache.load(Ordering::Relaxed) {
+            1 => return Ok(false),
+            2 => return Ok(true),
+            _ => {}
+        }
+        let val: Value = self
+            .http
+            .post(HL_INFO_URL)
+            .json(&json!({ "type": "userAbstraction", "user": user_str }))
+            .send()
+            .await
+            .context("Hyperliquid userAbstraction request failed")?
+            .error_for_status()
+            .context("Hyperliquid userAbstraction HTTP error")?
+            .json()
+            .await
+            .context("Hyperliquid userAbstraction invalid JSON")?;
+        let is_unified = val
+            .as_str()
+            .map(|s| matches!(s, "unifiedAccount" | "portfolioMargin"))
+            .unwrap_or(false);
+        self.unified_mode_cache
+            .store(if is_unified { 2 } else { 1 }, Ordering::Relaxed);
+        Ok(is_unified)
+    }
+
     pub async fn fetch_clearinghouse_state(&self, user: Address) -> Result<HlAccountState> {
         let user_str = format!("{user:#x}");
+        let is_unified = self.detect_is_unified(&user_str).await?;
+
         let perp_fut = async {
             self.http
                 .post(HL_INFO_URL)
@@ -221,29 +253,27 @@ impl HyperliquidClient {
                 .await
                 .context("Hyperliquid clearinghouseState invalid JSON")
         };
-        let spot_fut = async {
-            let resp = self
-                .http
-                .post(HL_INFO_URL)
-                .json(&json!({ "type": "spotClearinghouseState", "user": &user_str }))
-                .send()
-                .await
-                .ok()?;
-            resp.error_for_status().ok()?.json::<Value>().await.ok()
-        };
-        let abs_fut = async {
-            let resp = self
-                .http
-                .post(HL_INFO_URL)
-                .json(&json!({ "type": "userAbstraction", "user": &user_str }))
-                .send()
-                .await
-                .ok()?;
-            resp.error_for_status().ok()?.json::<Value>().await.ok()
-        };
 
-        let (val_res, spot_val_opt, abs_val_opt) = tokio::join!(perp_fut, spot_fut, abs_fut);
-        let val = val_res?;
+        let (val, spot_val_opt) = if is_unified {
+            let spot_fut = async {
+                self.http
+                    .post(HL_INFO_URL)
+                    .json(&json!({ "type": "spotClearinghouseState", "user": &user_str }))
+                    .send()
+                    .await
+                    .context("Hyperliquid spotClearinghouseState request failed")?
+                    .error_for_status()
+                    .context("Hyperliquid spotClearinghouseState HTTP error")?
+                    .json::<Value>()
+                    .await
+                    .context("Hyperliquid spotClearinghouseState invalid JSON")
+            };
+            let (val_res, spot_res) = tokio::join!(perp_fut, spot_fut);
+            // Fail the entire sync if spotClearinghouseState errors — NEVER substitute 0.0 into drawdown math!
+            (val_res?, Some(spot_res?))
+        } else {
+            (perp_fut.await?, None)
+        };
 
         if let Some(server_ms) = val.get("time").and_then(|v| v.as_u64()) {
             self.update_clock_offset(server_ms);
@@ -260,17 +290,11 @@ impl HyperliquidClient {
             .unwrap_or(0.0);
         let perp_withdrawable_usd = parse_f64(val.get("withdrawable"));
 
-        let is_unified = abs_val_opt
-            .as_ref()
-            .and_then(|v| v.as_str())
-            .map(|s| matches!(s, "unifiedAccount" | "portfolioMargin"))
-            .unwrap_or(false);
-
         let (account_value_usd, withdrawable_usd, total_margin_used_usd) = if is_unified {
-            let (spot_total, spot_hold, spot_avail) = spot_val_opt
+            let spot_val = spot_val_opt
                 .as_ref()
-                .map(parse_spot_usdc_collateral)
-                .unwrap_or((0.0, 0.0, 0.0));
+                .ok_or_else(|| anyhow!("Missing spotClearinghouseState for unifiedAccount"))?;
+            let (spot_total, spot_hold, spot_avail) = parse_spot_usdc_collateral(spot_val);
             compute_unified_account_equity(
                 spot_total,
                 spot_hold,
