@@ -61,6 +61,13 @@ pub struct HlOpenOrder {
 }
 
 #[derive(Debug, Clone)]
+pub struct HlCandle {
+    pub high: f64,
+    pub low: f64,
+    pub close: f64,
+}
+
+#[derive(Debug, Clone)]
 pub struct HlOrderWire {
     pub asset: u32,
     pub is_buy: bool,
@@ -398,6 +405,44 @@ impl HyperliquidClient {
                     limit_px: parse_f64(item.get("limitPx")),
                     sz: parse_f64(item.get("sz")),
                 });
+            }
+        }
+        Ok(out)
+    }
+
+    pub async fn fetch_candles_1h(&self, coin: &str, hours: u64) -> Result<Vec<HlCandle>> {
+        let now_ms = unix_now_ms();
+        let start_ms = now_ms.saturating_sub(hours.max(24) * 3_600_000);
+        let val: Value = self
+            .http
+            .post(HL_INFO_URL)
+            .json(&json!({
+                "type": "candleSnapshot",
+                "req": {
+                    "coin": coin,
+                    "interval": "1h",
+                    "startTime": start_ms,
+                    "endTime": now_ms,
+                }
+            }))
+            .send()
+            .await
+            .context("Hyperliquid candleSnapshot request failed")?
+            .error_for_status()
+            .context("Hyperliquid candleSnapshot HTTP error")?
+            .json()
+            .await
+            .context("Hyperliquid candleSnapshot invalid JSON")?;
+
+        let mut out = Vec::new();
+        if let Some(arr) = val.as_array() {
+            for item in arr {
+                let high = parse_f64(item.get("h"));
+                let low = parse_f64(item.get("l"));
+                let close = parse_f64(item.get("c"));
+                if high > 0.0 && low > 0.0 && close > 0.0 {
+                    out.push(HlCandle { high, low, close });
+                }
             }
         }
         Ok(out)

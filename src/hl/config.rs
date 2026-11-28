@@ -48,12 +48,14 @@ impl HlExecutionMode {
 pub enum HlStrategyMode {
     Grid,
     Funding,
+    Trend,
 }
 
 impl HlStrategyMode {
     pub fn from_str_loose(value: &str) -> Self {
         match value.trim().to_ascii_lowercase().as_str() {
             "funding" | "fr" => Self::Funding,
+            "trend" | "breakout" => Self::Trend,
             _ => Self::Grid,
         }
     }
@@ -62,6 +64,7 @@ impl HlStrategyMode {
         match self {
             Self::Grid => "grid",
             Self::Funding => "funding",
+            Self::Trend => "trend",
         }
     }
 
@@ -69,6 +72,7 @@ impl HlStrategyMode {
         match self {
             Self::Grid => "低レバ Perp グリッド",
             Self::Funding => "FR 金利獲得ショート",
+            Self::Trend => "トレンド順張り (20hブレイク)",
         }
     }
 }
@@ -118,7 +122,7 @@ impl HlBotConfig {
         } else {
             "SOL".to_string()
         };
-        let leverage = parse_env("HL_LEVERAGE", 2u32)?.clamp(1, 3);
+        let leverage = parse_env("HL_LEVERAGE", 2u32)?.clamp(1, 5);
         let budget_usd = parse_env("HL_BUDGET_USD", 30.0f64)?.max(10.0);
         let preset_raw = env_or_default("HL_PRESET", "grid_std").to_ascii_lowercase();
         let preset_id = match preset_raw.as_str() {

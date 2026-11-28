@@ -828,11 +828,12 @@ docker compose --profile hl up -d --build</div>
 
         <div class="section" id="hlLiveSection">
           <div class="section-header">
-            <h2 class="section-title">Hyperliquid 本番自動運用（低レバ 1〜3倍 / FR 獲得 / ボタン 1 つで即 ON / OFF）</h2>
+            <h2 class="section-title">Hyperliquid 本番自動運用（グリッド / トレンド順張り / FR 獲得 / ボタン 1 つで即 ON / OFF）</h2>
             <div class="exec-toolbar">
               <span id="hlLiveModeBadge" class="pill pill-unknown">DRY_RUN</span>
               <select id="hlStrategySelect" class="form-select" onchange="setHlConfig()">
                 <option value="grid">低レバ Perp グリッド (Maker)</option>
+                <option value="trend">トレンド順張り (20h ブレイクアウト)</option>
                 <option value="funding">FR 金利獲得ショート (Funding)</option>
               </select>
               <select id="hlSymbolSelect" class="form-select" onchange="setHlConfig()">
@@ -847,7 +848,9 @@ docker compose --profile hl up -d --build</div>
               <select id="hlLeverageSelect" class="form-select" onchange="setHlConfig()">
                 <option value="1">1x (安全)</option>
                 <option value="2" selected>2x (推奨)</option>
-                <option value="3">3x (上限)</option>
+                <option value="3">3x (グリッド標準)</option>
+                <option value="4">4x (やや攻め)</option>
+                <option value="5">5x (攻め・高リスク)</option>
               </select>
               <select id="hlBudgetSelect" class="form-select" onchange="setHlConfig()">
                 <option value="20">証拠金 $20</option>
@@ -2084,7 +2087,7 @@ docker compose --profile hl up -d --build</div>
       if (symSel) symSel.disabled = isLive;
       if (levSel) levSel.disabled = isLive;
       if (budSel) budSel.disabled = isLive;
-      if (preSel) preSel.disabled = isLive || (live.strategy_mode === "funding");
+      if (preSel) preSel.disabled = isLive || (live.strategy_mode !== "grid");
 
       const btnDry = document.getElementById("hlBtnDryRun");
       const btnVer = document.getElementById("hlBtnVerify");

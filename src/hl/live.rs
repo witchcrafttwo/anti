@@ -15,8 +15,8 @@ use tracing::{error, warn};
 
 use crate::{
     client::{
-        format_hl_price, format_hl_size, HlAccountState, HlAssetMarket, HlOpenOrder, HlOrderResult,
-        HlOrderWire, HlPosition, HyperliquidClient,
+        format_hl_price, format_hl_size, HlAccountState, HlAssetMarket, HlCandle, HlOpenOrder,
+        HlOrderResult, HlOrderWire, HlPosition, HyperliquidClient,
     },
     config::{HlBotConfig, HlExecutionMode, HlStrategyMode, MONITORED_HL_COINS},
 };
@@ -48,6 +48,10 @@ struct HlLiveDiskState {
     peak_equity_usd: f64,
     utc_day: u64,
     daily_orders_placed: u32,
+    #[serde(default)]
+    trend_peak_px: f64,
+    #[serde(default)]
+    trend_last_exit_unix: u64,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -161,6 +165,11 @@ pub struct HlLiveManager {
     last_account: HlAccountState,
     last_open_orders: Vec<HlOpenOrder>,
     last_sync_at: Instant,
+    trend_peak_px: f64,
+    trend_last_exit_unix: u64,
+    cached_candles: Vec<HlCandle>,
+    cached_candles_coin: String,
+    last_candles_at: Instant,
 }
 
 impl HlLiveManager {
@@ -188,7 +197,7 @@ impl HlLiveManager {
             },
             strategy_mode: config.strategy_mode,
             symbol: config.symbol.clone(),
-            leverage: config.leverage.clamp(1, 3),
+            leverage: config.leverage.clamp(1, 5),
             budget_usd: config.budget_usd,
             preset_id: config.preset_id.clone(),
             grid_lower_usd: None,
@@ -210,6 +219,11 @@ impl HlLiveManager {
             last_account: HlAccountState::default(),
             last_open_orders: Vec::new(),
             last_sync_at: Instant::now() - Duration::from_secs(120),
+            trend_peak_px: 0.0,
+            trend_last_exit_unix: 0,
+            cached_candles: Vec::new(),
+            cached_candles_coin: String::new(),
+            last_candles_at: Instant::now() - Duration::from_secs(300),
         };
 
         let _ = mgr.load_from_disk(&config.live_state_path);
@@ -317,8 +331,8 @@ impl HlLiveManager {
                     }
                 }
                 if let Some(lev) = leverage {
-                    if !(1..=3).contains(&lev) {
-                        return Err("安全のためレバレッジは 1x 〜 3x の範囲で指定してください".to_string());
+                    if !(1..=5).contains(&lev) {
+                        return Err("安全のためレバレッジは 1x 〜 5x の範囲で指定してください".to_string());
                     }
                     self.leverage = lev;
                 }
@@ -502,6 +516,7 @@ impl HlLiveManager {
         let res = match self.strategy_mode {
             HlStrategyMode::Grid => self.tick_live_grid(config, markets).await,
             HlStrategyMode::Funding => self.tick_live_funding(config, markets).await,
+            HlStrategyMode::Trend => self.tick_live_trend(config, markets).await,
         };
         if let Err(err) = res {
             self.consecutive_errors += 1;
@@ -570,7 +585,7 @@ impl HlLiveManager {
             .signer
             .clone()
             .ok_or_else(|| anyhow!("No signer configured"))?;
-        let safe_lev = self.leverage.clamp(1, 3).min(mkt.max_leverage.max(1));
+        let safe_lev = self.leverage.clamp(1, 5).min(mkt.max_leverage.max(1));
         self.client
             .update_leverage(&signer, mkt.asset_index, true, safe_lev)
             .await
@@ -621,6 +636,15 @@ impl HlLiveManager {
                 self.mode = HlExecutionMode::Live;
                 self.tick_live_funding(config, markets).await?;
             }
+            HlStrategyMode::Trend => {
+                let _ = self.cancel_all_open_orders(markets).await;
+                self.grid_lower_usd = None;
+                self.grid_upper_usd = None;
+                self.trend_peak_px = 0.0;
+                self.last_candles_at = Instant::now() - Duration::from_secs(300);
+                self.mode = HlExecutionMode::Live;
+                self.tick_live_trend(config, markets).await?;
+            }
         }
         Ok(())
     }
@@ -648,7 +672,7 @@ impl HlLiveManager {
             .map(|p| p.szi)
             .unwrap_or(0.0);
         let max_notional = self.budget_usd.min(self.last_account.account_value_usd * 0.90)
-            * (self.leverage.clamp(1, 3) as f64);
+            * (self.leverage.clamp(1, 5) as f64);
         let at_max_long = cur_pos_szi > 0.0 && (cur_pos_szi * mkt.mid_px) >= max_notional * 0.85;
         let at_max_short = cur_pos_szi < 0.0 && (cur_pos_szi.abs() * mkt.mid_px) >= max_notional * 0.85;
 
@@ -945,6 +969,172 @@ impl HlLiveManager {
         Ok(())
     }
 
+    async fn tick_live_trend(
+        &mut self,
+        config: &HlBotConfig,
+        markets: &HashMap<String, HlAssetMarket>,
+    ) -> Result<()> {
+        let Some(mkt) = markets.get(&self.symbol).cloned() else {
+            return Ok(());
+        };
+        let signer = self
+            .signer
+            .clone()
+            .ok_or_else(|| anyhow!("No signer configured"))?;
+
+        // Refresh 1h candles at most once per 60s (or when symbol changes)
+        if self.cached_candles_coin != mkt.coin
+            || self.cached_candles.len() < 22
+            || self.last_candles_at.elapsed() >= Duration::from_secs(60)
+        {
+            self.cached_candles = self.client.fetch_candles_1h(&mkt.coin, 48).await?;
+            self.cached_candles_coin = mkt.coin.clone();
+            self.last_candles_at = Instant::now();
+        }
+
+        let existing = self
+            .last_account
+            .positions
+            .iter()
+            .find(|p| p.coin.eq_ignore_ascii_case(&mkt.coin))
+            .cloned();
+
+        match existing {
+            None => {
+                self.trend_peak_px = 0.0;
+                let Some(sig) = evaluate_trend_breakout(&self.cached_candles, mkt.mark_px) else {
+                    self.last_status_message = Some(format!(
+                        "[トレンド準備中] {} の 1時間足データを収集中...",
+                        mkt.coin
+                    ));
+                    return Ok(());
+                };
+                let now_unix = unix_now_secs();
+                let cooldown_left = 3600u64.saturating_sub(now_unix.saturating_sub(self.trend_last_exit_unix));
+                if cooldown_left > 0 {
+                    self.last_status_message = Some(format!(
+                        "[トレンド冷却中 {}分] {} ${:.4} | 上抜 ${:.4} / 下抜 ${:.4}",
+                        (cooldown_left + 59) / 60,
+                        mkt.coin,
+                        mkt.mark_px,
+                        sig.high_20h,
+                        sig.low_20h
+                    ));
+                    return Ok(());
+                }
+
+                if let Some(is_long) = sig.entry_is_long {
+                    let safe_lev = self.leverage.clamp(1, 5).min(mkt.max_leverage.max(1));
+                    let notional = (self.budget_usd.min(self.last_account.account_value_usd * 0.90))
+                        * (safe_lev as f64);
+                    if notional >= 10.5 && self.daily_orders_placed < config.max_daily_orders {
+                        let sz = notional / mkt.mark_px;
+                        let sz_str = format_hl_size(sz, mkt.sz_decimals);
+                        if sz_str != "0" {
+                            let exec_px = if is_long {
+                                mkt.mark_px * 1.006
+                            } else {
+                                mkt.mark_px * 0.994
+                            };
+                            let wire = HlOrderWire {
+                                asset: mkt.asset_index,
+                                is_buy: is_long,
+                                price: format_hl_price(exec_px, mkt.sz_decimals),
+                                size: sz_str,
+                                reduce_only: false,
+                                tif: "Ioc",
+                            };
+                            self.client.place_order(&signer, &wire).await?;
+                            self.daily_orders_placed += 1;
+                            self.live_fills_count += 1;
+                            self.trend_peak_px = mkt.mark_px;
+                            self.last_status_message = Some(format!(
+                                "[トレンド{}突入] {} {}x @ ${:.4} (${:.1}) | トレーリング 3.0% / 損切 2.5%",
+                                if is_long { "ロング" } else { "ショート" },
+                                mkt.coin,
+                                safe_lev,
+                                mkt.mark_px,
+                                notional
+                            ));
+                            let _ = self.sync_account().await;
+                            let _ = self.save_to_disk(&config.live_state_path);
+                        }
+                    }
+                } else {
+                    self.last_status_message = Some(format!(
+                        "[トレンド監視中] {} ${:.4} | 上抜ロング > ${:.4} / 下抜ショート < ${:.4} (EMA20 ${:.4})",
+                        mkt.coin, mkt.mark_px, sig.high_20h, sig.low_20h, sig.ema_20
+                    ));
+                }
+            }
+            Some(pos) => {
+                let is_long = pos.szi > 0.0;
+                if self.trend_peak_px <= 0.0 {
+                    self.trend_peak_px = pos.entry_px.max(mkt.mark_px);
+                    if !is_long {
+                        self.trend_peak_px = pos.entry_px.min(mkt.mark_px);
+                    }
+                }
+                if is_long && mkt.mark_px > self.trend_peak_px {
+                    self.trend_peak_px = mkt.mark_px;
+                    let _ = self.save_to_disk(&config.live_state_path);
+                } else if !is_long && mkt.mark_px < self.trend_peak_px {
+                    self.trend_peak_px = mkt.mark_px;
+                    let _ = self.save_to_disk(&config.live_state_path);
+                }
+
+                let (should_exit, reason, trail_stop_px, hard_stop_px) =
+                    check_trend_exit(is_long, pos.entry_px, self.trend_peak_px, mkt.mark_px);
+
+                if should_exit {
+                    let close_sz = format_hl_size(pos.szi.abs(), mkt.sz_decimals);
+                    if close_sz != "0" {
+                        let close_px = if is_long {
+                            mkt.mark_px * 0.985
+                        } else {
+                            mkt.mark_px * 1.015
+                        };
+                        let wire = HlOrderWire {
+                            asset: mkt.asset_index,
+                            is_buy: !is_long,
+                            price: format_hl_price(close_px, mkt.sz_decimals),
+                            size: close_sz,
+                            reduce_only: true,
+                            tif: "Ioc",
+                        };
+                        self.client.place_order(&signer, &wire).await?;
+                        self.daily_orders_placed += 1;
+                        self.live_fills_count += 1;
+                        self.live_realized_pnl_usd += pos.unrealized_pnl_usd;
+                        self.trend_peak_px = 0.0;
+                        self.trend_last_exit_unix = unix_now_secs();
+                        self.last_status_message = Some(format!(
+                            "[トレンド決済: {reason}] {} {} @ ${:.4} (確定 {:+.2}$ / 1時間冷却)",
+                            mkt.coin,
+                            if is_long { "LONG" } else { "SHORT" },
+                            mkt.mark_px,
+                            pos.unrealized_pnl_usd
+                        ));
+                        let _ = self.sync_account().await;
+                        let _ = self.save_to_disk(&config.live_state_path);
+                    }
+                } else {
+                    self.last_status_message = Some(format!(
+                        "[トレンド{}保有中] {} {:.4} | 現在 ${:.4} (含み {:+.2}$) | 利確ライン ${:.4} / 損切 ${:.4}",
+                        if is_long { "ロング" } else { "ショート" },
+                        mkt.coin,
+                        pos.szi.abs(),
+                        mkt.mark_px,
+                        pos.unrealized_pnl_usd,
+                        trail_stop_px,
+                        hard_stop_px
+                    ));
+                }
+            }
+        }
+        Ok(())
+    }
+
     async fn cancel_all_open_orders(&mut self, markets: &HashMap<String, HlAssetMarket>) -> Result<usize> {
         let Some(signer) = self.signer.clone() else {
             self.tracked_orders.clear();
@@ -1049,7 +1239,7 @@ impl HlLiveManager {
         if MONITORED_HL_COINS.contains(&d.symbol.as_str()) {
             self.symbol = d.symbol;
         }
-        self.leverage = d.leverage.clamp(1, 3);
+        self.leverage = d.leverage.clamp(1, 5);
         self.budget_usd = d.budget_usd.max(10.0);
         self.preset_id = d.preset_id;
         self.grid_lower_usd = d.grid_lower_usd;
@@ -1064,6 +1254,8 @@ impl HlLiveManager {
         if d.utc_day == self.utc_day {
             self.daily_orders_placed = d.daily_orders_placed;
         }
+        self.trend_peak_px = d.trend_peak_px;
+        self.trend_last_exit_unix = d.trend_last_exit_unix;
         Ok(true)
     }
 
@@ -1090,6 +1282,8 @@ impl HlLiveManager {
             peak_equity_usd: self.peak_equity_usd,
             utc_day: self.utc_day,
             daily_orders_placed: self.daily_orders_placed,
+            trend_peak_px: self.trend_peak_px,
+            trend_last_exit_unix: self.trend_last_exit_unix,
         };
         let json = serde_json::to_string_pretty(&payload)?;
         let tmp = path.with_extension("json.tmp");
@@ -1122,7 +1316,7 @@ pub fn validate_hl_grid_feasibility(
     if !mark_px.is_finite() || mark_px <= 0.0 {
         return Err(anyhow!("{coin} の価格をまだ取得できていません"));
     }
-    let safe_lev = leverage.clamp(1, 3);
+    let safe_lev = leverage.clamp(1, 5);
     let total_notional = budget_usd * (safe_lev as f64);
     let per_rung_usd = total_notional / (grid_count.max(2) as f64);
     if per_rung_usd < 10.5 {
@@ -1150,6 +1344,82 @@ pub fn validate_hl_grid_feasibility(
         ));
     }
     Ok(sz)
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct TrendSignal {
+    pub high_20h: f64,
+    pub low_20h: f64,
+    pub ema_20: f64,
+    pub entry_is_long: Option<bool>,
+}
+
+/// Evaluates a 20-hour Donchian channel breakout confirmed by EMA-20 on completed 1h candles.
+pub fn evaluate_trend_breakout(candles: &[HlCandle], current_px: f64) -> Option<TrendSignal> {
+    if candles.len() < 22 || !current_px.is_finite() || current_px <= 0.0 {
+        return None;
+    }
+    // Exclude the currently forming last candle
+    let completed = &candles[..candles.len() - 1];
+    let window = &completed[completed.len() - 20..];
+    let mut high_20h = f64::NEG_INFINITY;
+    let mut low_20h = f64::INFINITY;
+    for c in window {
+        if c.high > high_20h {
+            high_20h = c.high;
+        }
+        if c.low < low_20h {
+            low_20h = c.low;
+        }
+    }
+    let alpha = 2.0 / (20.0 + 1.0);
+    let mut ema = completed[0].close;
+    for c in &completed[1..] {
+        ema = c.close * alpha + ema * (1.0 - alpha);
+    }
+    let entry_is_long = if current_px > high_20h && current_px > ema * 1.002 {
+        Some(true)
+    } else if current_px < low_20h && current_px < ema * 0.998 {
+        Some(false)
+    } else {
+        None
+    };
+    Some(TrendSignal {
+        high_20h,
+        low_20h,
+        ema_20: ema,
+        entry_is_long,
+    })
+}
+
+/// Evaluates trailing take-profit (3.0% from peak/trough) and hard stop-loss (2.5% from entry).
+pub fn check_trend_exit(
+    is_long: bool,
+    entry_px: f64,
+    peak_px: f64,
+    current_px: f64,
+) -> (bool, &'static str, f64, f64) {
+    if is_long {
+        let trail_stop = peak_px * 0.97;
+        let hard_stop = entry_px * 0.975;
+        if current_px <= hard_stop {
+            (true, "損切 -2.5%", trail_stop, hard_stop)
+        } else if current_px <= trail_stop {
+            (true, "トレーリング利確 -3.0%", trail_stop, hard_stop)
+        } else {
+            (false, "", trail_stop, hard_stop)
+        }
+    } else {
+        let trail_stop = peak_px * 1.03;
+        let hard_stop = entry_px * 1.025;
+        if current_px >= hard_stop {
+            (true, "損切 +2.5%", trail_stop, hard_stop)
+        } else if current_px >= trail_stop {
+            (true, "トレーリング利確 +3.0%", trail_stop, hard_stop)
+        } else {
+            (false, "", trail_stop, hard_stop)
+        }
+    }
 }
 
 pub fn build_hl_grid_levels(
@@ -1208,5 +1478,35 @@ mod tests {
         for w in lvls.windows(2) {
             assert!(w[1].1 > w[0].1);
         }
+    }
+
+    #[test]
+    fn detects_trend_breakout_and_trailing_stop_cleanly() {
+        let mut candles = Vec::new();
+        for _ in 0..25 {
+            candles.push(HlCandle {
+                high: 72.0,
+                low: 68.0,
+                close: 70.0,
+            });
+        }
+        // Inside channel -> no signal
+        let s_none = evaluate_trend_breakout(&candles, 71.0).unwrap();
+        assert_eq!(s_none.entry_is_long, None);
+        // Upward breakout above 72.0 & EMA20 -> LONG
+        let s_long = evaluate_trend_breakout(&candles, 72.5).unwrap();
+        assert_eq!(s_long.entry_is_long, Some(true));
+        // Downward breakdown below 68.0 & EMA20 -> SHORT
+        let s_short = evaluate_trend_breakout(&candles, 67.5).unwrap();
+        assert_eq!(s_short.entry_is_long, Some(false));
+
+        // Long entered at 72.5, rallied to 80.0, pulled back to 77.5 (<= 77.6) -> trailing exit!
+        let (exit_trail, reason_t, _, _) = check_trend_exit(true, 72.5, 80.0, 77.5);
+        assert!(exit_trail);
+        assert!(reason_t.contains("トレーリング"));
+        // Long entered at 72.5, dropped to 70.5 (<= 70.6875) -> hard stop!
+        let (exit_sl, reason_s, _, _) = check_trend_exit(true, 72.5, 72.5, 70.5);
+        assert!(exit_sl);
+        assert!(reason_s.contains("損切"));
     }
 }
