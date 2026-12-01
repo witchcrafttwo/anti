@@ -4,6 +4,7 @@ use alloy::{primitives::Address, signers::local::PrivateKeySigner};
 use anyhow::{bail, Context, Result};
 
 pub const MONITORED_HL_COINS: &[&str] = &["SOL", "ETH", "BTC", "DOGE", "XRP", "SUI", "HYPE"];
+pub const MAX_HL_LEVERAGE: u32 = 40;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LogFormat {
@@ -122,7 +123,7 @@ impl HlBotConfig {
         } else {
             "SOL".to_string()
         };
-        let leverage = parse_env("HL_LEVERAGE", 2u32)?.clamp(1, 5);
+        let leverage = parse_env("HL_LEVERAGE", 2u32)?.clamp(1, MAX_HL_LEVERAGE);
         let budget_usd = parse_env("HL_BUDGET_USD", 30.0f64)?.max(10.0);
         let preset_raw = env_or_default("HL_PRESET", "grid_std").to_ascii_lowercase();
         let preset_id = match preset_raw.as_str() {

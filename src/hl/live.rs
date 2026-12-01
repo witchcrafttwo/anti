@@ -18,7 +18,7 @@ use crate::{
         format_hl_price, format_hl_size, HlAccountState, HlAssetMarket, HlCandle, HlOpenOrder,
         HlOrderResult, HlOrderWire, HlPosition, HyperliquidClient,
     },
-    config::{HlBotConfig, HlExecutionMode, HlStrategyMode, MONITORED_HL_COINS},
+    config::{HlBotConfig, HlExecutionMode, HlStrategyMode, MAX_HL_LEVERAGE, MONITORED_HL_COINS},
 };
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -197,7 +197,7 @@ impl HlLiveManager {
             },
             strategy_mode: config.strategy_mode,
             symbol: config.symbol.clone(),
-            leverage: config.leverage.clamp(1, 5),
+            leverage: config.leverage.clamp(1, MAX_HL_LEVERAGE),
             budget_usd: config.budget_usd,
             preset_id: config.preset_id.clone(),
             grid_lower_usd: None,
@@ -331,8 +331,11 @@ impl HlLiveManager {
                     }
                 }
                 if let Some(lev) = leverage {
-                    if !(1..=5).contains(&lev) {
-                        return Err("安全のためレバレッジは 1x 〜 5x の範囲で指定してください".to_string());
+                    if !(1..=MAX_HL_LEVERAGE).contains(&lev) {
+                        return Err(format!(
+                            "レバレッジは 1x 〜 {}x の範囲で指定してください（銘柄の取引所上限を超える場合は自動調整）",
+                            MAX_HL_LEVERAGE
+                        ));
                     }
                     self.leverage = lev;
                 }
@@ -585,7 +588,15 @@ impl HlLiveManager {
             .signer
             .clone()
             .ok_or_else(|| anyhow!("No signer configured"))?;
-        let safe_lev = self.leverage.clamp(1, 5).min(mkt.max_leverage.max(1));
+        let max_strategy_lev = if self.strategy_mode == HlStrategyMode::Funding {
+            2
+        } else {
+            MAX_HL_LEVERAGE
+        };
+        let safe_lev = self
+            .leverage
+            .clamp(1, max_strategy_lev)
+            .min(mkt.max_leverage.max(1));
         self.client
             .update_leverage(&signer, mkt.asset_index, true, safe_lev)
             .await
@@ -671,8 +682,12 @@ impl HlLiveManager {
             .find(|p| p.coin.eq_ignore_ascii_case(&mkt.coin))
             .map(|p| p.szi)
             .unwrap_or(0.0);
+        let safe_lev = self
+            .leverage
+            .clamp(1, MAX_HL_LEVERAGE)
+            .min(mkt.max_leverage.max(1));
         let max_notional = self.budget_usd.min(self.last_account.account_value_usd * 0.90)
-            * (self.leverage.clamp(1, 5) as f64);
+            * (safe_lev as f64);
         let at_max_long = cur_pos_szi > 0.0 && (cur_pos_szi * mkt.mid_px) >= max_notional * 0.85;
         let at_max_short = cur_pos_szi < 0.0 && (cur_pos_szi.abs() * mkt.mid_px) >= max_notional * 0.85;
 
@@ -1024,7 +1039,10 @@ impl HlLiveManager {
                 }
 
                 if let Some(is_long) = sig.entry_is_long {
-                    let safe_lev = self.leverage.clamp(1, 5).min(mkt.max_leverage.max(1));
+                    let safe_lev = self
+                        .leverage
+                        .clamp(1, MAX_HL_LEVERAGE)
+                        .min(mkt.max_leverage.max(1));
                     let notional = (self.budget_usd.min(self.last_account.account_value_usd * 0.90))
                         * (safe_lev as f64);
                     if notional >= 10.5 && self.daily_orders_placed < config.max_daily_orders {
@@ -1239,7 +1257,7 @@ impl HlLiveManager {
         if MONITORED_HL_COINS.contains(&d.symbol.as_str()) {
             self.symbol = d.symbol;
         }
-        self.leverage = d.leverage.clamp(1, 5);
+        self.leverage = d.leverage.clamp(1, MAX_HL_LEVERAGE);
         self.budget_usd = d.budget_usd.max(10.0);
         self.preset_id = d.preset_id;
         self.grid_lower_usd = d.grid_lower_usd;
@@ -1316,7 +1334,7 @@ pub fn validate_hl_grid_feasibility(
     if !mark_px.is_finite() || mark_px <= 0.0 {
         return Err(anyhow!("{coin} の価格をまだ取得できていません"));
     }
-    let safe_lev = leverage.clamp(1, 5);
+    let safe_lev = leverage.clamp(1, MAX_HL_LEVERAGE);
     let total_notional = budget_usd * (safe_lev as f64);
     let per_rung_usd = total_notional / (grid_count.max(2) as f64);
     if per_rung_usd < 10.5 {
@@ -1461,6 +1479,10 @@ mod tests {
         // Edge case where floor at mark_px is $10.50 -> lowest -4% rung is $10.08 -> bumps by 0.01 SOL to clear $10.10
         let sz_edge = validate_hl_grid_feasibility("SOL", 30.0, 3, 8, 4.0, 105.0, 2).unwrap();
         assert!(sz_edge * (105.0 * 0.96) >= 10.10);
+
+        // High leverage up to MAX_HL_LEVERAGE (40x) scales per-rung notional cleanly
+        let sz_high = validate_hl_grid_feasibility("BTC", 30.0, 40, 8, 4.0, 60_000.0, 5).unwrap();
+        assert!((sz_high - 0.0025).abs() < 1e-6);
 
         // $20 * 2x = $40 / 8 rungs = $5/rung < $10.5 -> Rejected cleanly with hint
         let err = validate_hl_grid_feasibility("SOL", 20.0, 2, 8, 4.0, 70.0, 2)

@@ -851,6 +851,12 @@ docker compose --profile hl up -d --build</div>
                 <option value="3">3x (グリッド標準)</option>
                 <option value="4">4x (やや攻め)</option>
                 <option value="5">5x (攻め・高リスク)</option>
+                <option value="7">7x (高レバ・要注意)</option>
+                <option value="10">10x (超高レバ・DOGE/SUI/HYPE最大)</option>
+                <option value="15">15x (危険・SOL/ETH/BTC向け)</option>
+                <option value="20">20x (超危険・SOL/XRP最大)</option>
+                <option value="25">25x (超危険・ETH最大)</option>
+                <option value="40">40x (超危険・BTC最大)</option>
               </select>
               <select id="hlBudgetSelect" class="form-select" onchange="setHlConfig()">
                 <option value="20">証拠金 $20</option>
@@ -1975,7 +1981,10 @@ docker compose --profile hl up -d --build</div>
         const symText = document.getElementById("hlSymbolSelect")?.value || "SOL";
         const levVal = Number(document.getElementById("hlLeverageSelect")?.value ?? 2);
         const budVal = Number(document.getElementById("hlBudgetSelect")?.value ?? 50);
-        if (!confirm(`Hyperliquid で本番先物自動運用 (LIVE) を開始しますか？\n戦略: ${stratText}\n対象: ${symText}-PERP / レバレッジ ${levVal}x / 証拠金上限 $${budVal}\n※ 自動損切りサーキットブレーカーが有効です。`)) {
+        const highLevWarn = levVal >= 6
+          ? `\n⚠ 警告: ${levVal}x の高レバレッジです（銘柄の取引所上限を超える場合は自動調整 / FRモードは最大2x）。急変時に短時間で強制損切り・清算されるリスクが非常に高いです。`
+          : "";
+        if (!confirm(`Hyperliquid で本番先物自動運用 (LIVE) を開始しますか？\n戦略: ${stratText}\n対象: ${symText}-PERP / レバレッジ ${levVal}x / 証拠金上限 $${budVal}${highLevWarn}\n※ 自動損切りサーキットブレーカーが有効です。`)) {
           return;
         }
       }
