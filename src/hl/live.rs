@@ -1,7 +1,7 @@
 use std::{
-    collections::{BTreeMap, HashMap, HashSet},
+    collections::{BTreeMap, HashMap, HashSet, VecDeque},
     fs,
-    path::Path,
+    path::{Path, PathBuf},
     str::FromStr,
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
@@ -18,7 +18,15 @@ use crate::{
         format_hl_price, format_hl_size, HlAccountState, HlAssetMarket, HlCandle, HlOpenOrder,
         HlOrderResult, HlOrderWire, HlPosition, HyperliquidClient,
     },
-    config::{HlBotConfig, HlExecutionMode, HlStrategyMode, MAX_HL_LEVERAGE, MONITORED_HL_COINS},
+    config::{
+        normalize_hl_preset_id, HlBotConfig, HlExecutionMode, HlStrategyMode, MAX_HL_LEVERAGE,
+        MAX_HL_MN_LEVERAGE, MN_UNIVERSE_COINS, MONITORED_HL_COINS,
+    },
+    simulator::{HlPaperSimulator, HlSimConfig, HlSimSnapshot},
+    strategies::{
+        compute_mm_quote, compute_mn_plan, compute_short_vol_and_mom, mm_preset_spec,
+        mn_preset_spec, needs_requote, validate_hl_mm_order_size,
+    },
 };
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -52,6 +60,16 @@ struct HlLiveDiskState {
     trend_peak_px: f64,
     #[serde(default)]
     trend_last_exit_unix: u64,
+    #[serde(default)]
+    mm_bid_order: Option<HlTrackedOrder>,
+    #[serde(default)]
+    mm_ask_order: Option<HlTrackedOrder>,
+    #[serde(default)]
+    mn_last_rebal_unix: u64,
+    #[serde(default)]
+    mn_target_longs: Vec<String>,
+    #[serde(default)]
+    mn_target_shorts: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -86,6 +104,15 @@ pub struct HlLiveTelemetry {
     pub circuit_breaker_tripped: bool,
     pub circuit_breaker_reason: Option<String>,
     pub last_status_message: Option<String>,
+    pub mm_bid_usd: Option<f64>,
+    pub mm_ask_usd: Option<f64>,
+    pub mm_inventory_ratio: f64,
+    pub mm_half_spread_pct: f64,
+    pub mm_vol_pct: f64,
+    pub mn_target_longs: Vec<String>,
+    pub mn_target_shorts: Vec<String>,
+    pub mn_next_rebal_secs: Option<u64>,
+    pub mn_preview_summary: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -98,10 +125,16 @@ pub struct HlDashboardSnapshot {
     pub last_poll_age_secs: u64,
     pub markets: Vec<HlAssetMarket>,
     pub live: HlLiveTelemetry,
+    pub sim: HlSimSnapshot,
 }
 
 impl HlDashboardSnapshot {
-    pub fn initializing(config: &HlBotConfig, detail: &str, live: HlLiveTelemetry) -> Self {
+    pub fn initializing(
+        config: &HlBotConfig,
+        detail: &str,
+        live: HlLiveTelemetry,
+        sim: HlSimSnapshot,
+    ) -> Self {
         Self {
             exchange: "hyperliquid".to_string(),
             status: "INITIALIZING".to_string(),
@@ -111,6 +144,7 @@ impl HlDashboardSnapshot {
             last_poll_age_secs: 0,
             markets: Vec::new(),
             live,
+            sim,
         }
     }
 }
@@ -128,6 +162,12 @@ pub enum HlControlAction {
     Verify,
     CloseAll,
     ResetBreaker,
+    UpdateSim {
+        capital_usd: f64,
+        symbol: Option<String>,
+        mm_leverage: Option<u32>,
+        mn_leverage: Option<u32>,
+    },
 }
 
 #[derive(Debug)]
@@ -170,6 +210,26 @@ pub struct HlLiveManager {
     cached_candles: Vec<HlCandle>,
     cached_candles_coin: String,
     last_candles_at: Instant,
+    // Dynamic MM state
+    mm_bid_order: Option<HlTrackedOrder>,
+    mm_ask_order: Option<HlTrackedOrder>,
+    mm_preview_bid_usd: Option<f64>,
+    mm_preview_ask_usd: Option<f64>,
+    mm_inventory_ratio: f64,
+    mm_half_spread_pct: f64,
+    mm_vol_pct: f64,
+    price_history: HashMap<String, VecDeque<(u64, f64)>>,
+    // Market Neutral (12-coin Multi-Skip-Momentum) state
+    mn_last_rebal_unix: u64,
+    mn_target_longs: Vec<String>,
+    mn_target_shorts: Vec<String>,
+    mn_preview_summary: Option<String>,
+    mn_candles: HashMap<String, Vec<HlCandle>>,
+    last_mn_candles_at: Instant,
+    // Parallel real-time paper simulator
+    simulator: HlPaperSimulator,
+    sim_state_path: PathBuf,
+    last_sim_save_at: Instant,
 }
 
 impl HlLiveManager {
@@ -184,6 +244,15 @@ impl HlLiveManager {
         let account_address = config
             .account_address
             .or_else(|| signer.as_ref().map(|s| s.address()));
+
+        let sim_path = derive_sim_state_path(&config.live_state_path);
+        let default_sim_cfg = HlSimConfig {
+            capital_usd: config.budget_usd.clamp(10.0, 100_000.0),
+            symbol: config.symbol.clone(),
+            mm_leverage: config.leverage.clamp(1, 10),
+            mn_leverage: 2,
+        };
+        let simulator = HlPaperSimulator::load_or_default(&sim_path, default_sim_cfg, unix_now_secs());
 
         let mut mgr = Self {
             client: HyperliquidClient::new(http),
@@ -224,6 +293,23 @@ impl HlLiveManager {
             cached_candles: Vec::new(),
             cached_candles_coin: String::new(),
             last_candles_at: Instant::now() - Duration::from_secs(300),
+            mm_bid_order: None,
+            mm_ask_order: None,
+            mm_preview_bid_usd: None,
+            mm_preview_ask_usd: None,
+            mm_inventory_ratio: 0.0,
+            mm_half_spread_pct: 0.0,
+            mm_vol_pct: 0.0,
+            price_history: HashMap::new(),
+            mn_last_rebal_unix: 0,
+            mn_target_longs: Vec::new(),
+            mn_target_shorts: Vec::new(),
+            mn_preview_summary: None,
+            mn_candles: HashMap::new(),
+            last_mn_candles_at: Instant::now() - Duration::from_secs(7200),
+            simulator,
+            sim_state_path: sim_path,
+            last_sim_save_at: Instant::now(),
         };
 
         let _ = mgr.load_from_disk(&config.live_state_path);
@@ -250,14 +336,49 @@ impl HlLiveManager {
         &self.client
     }
 
+    pub fn build_sim_snapshot(&self, markets: &HashMap<String, HlAssetMarket>) -> HlSimSnapshot {
+        self.simulator.build_snapshot(unix_now_secs(), markets)
+    }
+
     pub fn build_telemetry(&self, config: &HlBotConfig) -> HlLiveTelemetry {
-        let (_, _, preset_name) = hl_preset_spec(&self.preset_id);
+        let preset_name = match self.strategy_mode {
+            HlStrategyMode::DynamicMm => mm_preset_spec(&self.preset_id).label,
+            HlStrategyMode::MarketNeutral => mn_preset_spec(&self.preset_id).2,
+            _ => hl_preset_spec(&self.preset_id).2,
+        };
         let drawdown_pct = if self.peak_equity_usd > 0.0 && self.last_account.account_value_usd > 0.0 {
             ((self.peak_equity_usd - self.last_account.account_value_usd) / self.peak_equity_usd
                 * 100.0)
                 .max(0.0)
         } else {
             0.0
+        };
+        let (open_buy_orders, open_sell_orders) = match self.strategy_mode {
+            HlStrategyMode::Grid => (
+                self.tracked_orders.values().filter(|o| o.is_buy).count(),
+                self.tracked_orders.values().filter(|o| !o.is_buy).count(),
+            ),
+            HlStrategyMode::DynamicMm => (
+                usize::from(self.mm_bid_order.is_some()),
+                usize::from(self.mm_ask_order.is_some()),
+            ),
+            _ => (
+                self.last_open_orders.iter().filter(|o| o.side == "B").count(),
+                self.last_open_orders.iter().filter(|o| o.side != "B").count(),
+            ),
+        };
+        let effective_max_daily = if self.strategy_mode == HlStrategyMode::DynamicMm {
+            config.max_daily_orders.max(240)
+        } else {
+            config.max_daily_orders
+        };
+        let mn_next_rebal_secs = if self.strategy_mode == HlStrategyMode::MarketNeutral
+            && self.mn_last_rebal_unix > 0
+        {
+            let (rebal_secs, _, _) = mn_preset_spec(&self.preset_id);
+            Some(rebal_secs.saturating_sub(unix_now_secs().saturating_sub(self.mn_last_rebal_unix)))
+        } else {
+            None
         };
 
         HlLiveTelemetry {
@@ -283,18 +404,35 @@ impl HlLiveManager {
             open_positions: self.last_account.positions.clone(),
             grid_lower_usd: self.grid_lower_usd,
             grid_upper_usd: self.grid_upper_usd,
-            open_buy_orders: self.tracked_orders.values().filter(|o| o.is_buy).count(),
-            open_sell_orders: self.tracked_orders.values().filter(|o| !o.is_buy).count(),
+            open_buy_orders,
+            open_sell_orders,
             active_open_orders_count: self.last_open_orders.len(),
             live_fills_count: self.live_fills_count,
             live_realized_pnl_usd: self.live_realized_pnl_usd,
             initial_equity_usd: self.initial_equity_usd,
             current_drawdown_pct: drawdown_pct,
             daily_orders_placed: self.daily_orders_placed,
-            max_daily_orders: config.max_daily_orders,
+            max_daily_orders: effective_max_daily,
             circuit_breaker_tripped: self.circuit_breaker_tripped,
             circuit_breaker_reason: self.circuit_breaker_reason.clone(),
             last_status_message: self.last_status_message.clone(),
+            mm_bid_usd: self
+                .mm_bid_order
+                .as_ref()
+                .map(|o| o.price_usd)
+                .or(self.mm_preview_bid_usd),
+            mm_ask_usd: self
+                .mm_ask_order
+                .as_ref()
+                .map(|o| o.price_usd)
+                .or(self.mm_preview_ask_usd),
+            mm_inventory_ratio: self.mm_inventory_ratio,
+            mm_half_spread_pct: self.mm_half_spread_pct,
+            mm_vol_pct: self.mm_vol_pct,
+            mn_target_longs: self.mn_target_longs.clone(),
+            mn_target_shorts: self.mn_target_shorts.clone(),
+            mn_next_rebal_secs,
+            mn_preview_summary: self.mn_preview_summary.clone(),
         }
     }
 
@@ -346,19 +484,72 @@ impl HlLiveManager {
                     self.budget_usd = b;
                 }
                 if let Some(pid) = preset_id {
-                    self.preset_id = match pid.trim().to_ascii_lowercase().as_str() {
-                        "grid_tight" => "grid_tight".to_string(),
-                        _ => "grid_std".to_string(),
-                    };
+                    self.preset_id = normalize_hl_preset_id(&pid, self.strategy_mode);
+                } else {
+                    self.preset_id = normalize_hl_preset_id(&self.preset_id, self.strategy_mode);
                 }
+                self.refresh_dry_run_preview(markets);
+                let target_desc = if self.strategy_mode == HlStrategyMode::MarketNeutral {
+                    format!(
+                        "12銘柄 (最大{}x)",
+                        self.leverage.min(MAX_HL_MN_LEVERAGE)
+                    )
+                } else {
+                    format!("{} | {}x", self.symbol, self.leverage)
+                };
                 self.last_status_message = Some(format!(
-                    "設定更新: {} | {} | {}x | 予算 ${:.0}",
+                    "設定更新: {} | {target_desc} | 予算 ${:.0}",
                     self.strategy_mode.label(),
-                    self.symbol,
-                    self.leverage,
                     self.budget_usd
                 ));
                 let _ = self.save_to_disk(&config.live_state_path);
+                Ok(self.build_telemetry(config))
+            }
+            HlControlAction::UpdateSim {
+                capital_usd,
+                symbol,
+                mm_leverage,
+                mn_leverage,
+            } => {
+                if !capital_usd.is_finite() || !(10.0..=100_000.0).contains(&capital_usd) {
+                    return Err(
+                        "シミュレーション元本は $10 〜 $100,000 の範囲で指定してください"
+                            .to_string(),
+                    );
+                }
+                let sym = match symbol {
+                    Some(raw) => {
+                        let s = raw.trim().to_ascii_uppercase();
+                        if MONITORED_HL_COINS.contains(&s.as_str()) {
+                            s
+                        } else {
+                            return Err(format!("未対応のシミュレーション銘柄: {raw}"));
+                        }
+                    }
+                    None => self.simulator.config.symbol.clone(),
+                };
+                let mm_lev = mm_leverage
+                    .unwrap_or(self.simulator.config.mm_leverage)
+                    .clamp(1, 10);
+                let mn_lev = mn_leverage
+                    .unwrap_or(self.simulator.config.mn_leverage)
+                    .clamp(1, MAX_HL_MN_LEVERAGE);
+                let now_unix = unix_now_secs();
+                self.simulator.reset_with(
+                    HlSimConfig {
+                        capital_usd,
+                        symbol: sym.clone(),
+                        mm_leverage: mm_lev,
+                        mn_leverage: mn_lev,
+                    },
+                    now_unix,
+                );
+                let (vol_1m, mom_10m) = self.short_vol_and_mom(&sym);
+                let _ = self
+                    .simulator
+                    .on_tick(now_unix, markets, vol_1m, mom_10m, &self.mn_candles);
+                let _ = self.simulator.save_to_disk(&self.sim_state_path);
+                self.last_sim_save_at = Instant::now();
                 Ok(self.build_telemetry(config))
             }
             HlControlAction::ResetBreaker => {
@@ -451,7 +642,22 @@ impl HlLiveManager {
         config: &HlBotConfig,
         markets: &HashMap<String, HlAssetMarket>,
     ) {
+        let now_unix = unix_now_secs();
+        self.record_price_samples(now_unix, markets);
+        self.refresh_mn_candles_if_needed(false).await;
+
+        let sim_sym = self.simulator.config.symbol.clone();
+        let (sim_vol, sim_mom) = self.short_vol_and_mom(&sim_sym);
+        let sim_changed =
+            self.simulator
+                .on_tick(now_unix, markets, sim_vol, sim_mom, &self.mn_candles);
+        if sim_changed || self.last_sim_save_at.elapsed() >= Duration::from_secs(60) {
+            let _ = self.simulator.save_to_disk(&self.sim_state_path);
+            self.last_sim_save_at = Instant::now();
+        }
+
         if self.account_address.is_none() {
+            self.refresh_dry_run_preview(markets);
             return;
         }
         self.maybe_rollover_day();
@@ -462,6 +668,9 @@ impl HlLiveManager {
             Duration::from_secs(60)
         };
         if self.last_sync_at.elapsed() < sync_interval {
+            if self.mode != HlExecutionMode::Live {
+                self.refresh_dry_run_preview(markets);
+            }
             return;
         }
 
@@ -471,6 +680,7 @@ impl HlLiveManager {
         }
 
         if self.mode != HlExecutionMode::Live || self.circuit_breaker_tripped {
+            self.refresh_dry_run_preview(markets);
             return;
         }
 
@@ -518,6 +728,8 @@ impl HlLiveManager {
 
         let res = match self.strategy_mode {
             HlStrategyMode::Grid => self.tick_live_grid(config, markets).await,
+            HlStrategyMode::DynamicMm => self.tick_live_dynamic_mm(config, markets).await,
+            HlStrategyMode::MarketNeutral => self.tick_live_market_neutral(config, markets).await,
             HlStrategyMode::Funding => self.tick_live_funding(config, markets).await,
             HlStrategyMode::Trend => self.tick_live_trend(config, markets).await,
         };
@@ -560,10 +772,6 @@ impl HlLiveManager {
         config: &HlBotConfig,
         markets: &HashMap<String, HlAssetMarket>,
     ) -> Result<()> {
-        let mkt = markets
-            .get(&self.symbol)
-            .ok_or_else(|| anyhow!("{} の Hyperliquid マーケットデータを取得待ちです", self.symbol))?
-            .clone();
         self.sync_account().await?;
 
         if self.last_account.account_value_usd < 10.0 {
@@ -588,6 +796,39 @@ impl HlLiveManager {
             .signer
             .clone()
             .ok_or_else(|| anyhow!("No signer configured"))?;
+
+        if self.strategy_mode == HlStrategyMode::MarketNeutral {
+            self.refresh_mn_candles_if_needed(true).await;
+            let safe_lev = self.leverage.clamp(1, MAX_HL_MN_LEVERAGE);
+            let effective_budget = self.budget_usd.min(equity * 0.90);
+            let target_gross = effective_budget * (safe_lev as f64);
+            let (_, buffer_k, _) = mn_preset_spec(&self.preset_id);
+            let fr_map: HashMap<String, f64> = markets
+                .iter()
+                .map(|(k, m)| (k.clone(), m.funding_apr_pct))
+                .collect();
+            let cur_pos: HashMap<String, f64> = self
+                .last_account
+                .positions
+                .iter()
+                .map(|p| (p.coin.clone(), p.szi))
+                .collect();
+            // Validate feasibility BEFORE switching to LIVE
+            let _ = compute_mn_plan(&self.mn_candles, &fr_map, &cur_pos, target_gross, buffer_k)?;
+
+            let _ = self.cancel_all_open_orders(markets).await;
+            self.grid_lower_usd = None;
+            self.grid_upper_usd = None;
+            self.mn_last_rebal_unix = 0;
+            self.mode = HlExecutionMode::Live;
+            self.tick_live_market_neutral(config, markets).await?;
+            return Ok(());
+        }
+
+        let mkt = markets
+            .get(&self.symbol)
+            .ok_or_else(|| anyhow!("{} の Hyperliquid マーケットデータを取得待ちです", self.symbol))?
+            .clone();
         let max_strategy_lev = if self.strategy_mode == HlStrategyMode::Funding {
             2
         } else {
@@ -640,6 +881,25 @@ impl HlLiveManager {
                     sells
                 ));
             }
+            HlStrategyMode::DynamicMm => {
+                let effective_budget = self.budget_usd.min(equity * 0.90);
+                let (order_sz, _) = validate_hl_mm_order_size(
+                    &mkt.coin,
+                    effective_budget,
+                    safe_lev,
+                    mkt.mark_px,
+                    mkt.sz_decimals,
+                )?;
+                let _ = self.cancel_all_open_orders(markets).await;
+                self.grid_lower_usd = None;
+                self.grid_upper_usd = None;
+                self.order_size = order_sz;
+                self.mm_bid_order = None;
+                self.mm_ask_order = None;
+                self.mode = HlExecutionMode::Live;
+                self.tick_live_dynamic_mm(config, markets).await?;
+            }
+            HlStrategyMode::MarketNeutral => {}
             HlStrategyMode::Funding => {
                 let _ = self.cancel_all_open_orders(markets).await;
                 self.grid_lower_usd = None;
@@ -893,6 +1153,573 @@ impl HlLiveManager {
             let _ = self.save_to_disk(&config.live_state_path);
         }
         Ok(())
+    }
+
+    async fn tick_live_dynamic_mm(
+        &mut self,
+        config: &HlBotConfig,
+        markets: &HashMap<String, HlAssetMarket>,
+    ) -> Result<()> {
+        let Some(mkt) = markets.get(&self.symbol).cloned() else {
+            return Ok(());
+        };
+        let signer = self
+            .signer
+            .clone()
+            .ok_or_else(|| anyhow!("No signer configured"))?;
+        let spec = mm_preset_spec(&self.preset_id);
+        let safe_lev = self
+            .leverage
+            .clamp(1, MAX_HL_LEVERAGE)
+            .min(mkt.max_leverage.max(1));
+        let equity = self.last_account.account_value_usd;
+        let effective_budget = self.budget_usd.min(equity * 0.90);
+        let (order_sz, max_notional) = validate_hl_mm_order_size(
+            &mkt.coin,
+            effective_budget,
+            safe_lev,
+            mkt.mark_px,
+            mkt.sz_decimals,
+        )?;
+        self.order_size = order_sz;
+
+        let pos_szi = self
+            .last_account
+            .positions
+            .iter()
+            .find(|p| p.coin.eq_ignore_ascii_case(&mkt.coin))
+            .map(|p| p.szi)
+            .unwrap_or(0.0);
+
+        let open_oids: HashSet<u64> = self.last_open_orders.iter().map(|o| o.oid).collect();
+        let mut changed = false;
+
+        if let Some(old_bid) = self.mm_bid_order.clone() {
+            if !open_oids.contains(&old_bid.oid) {
+                self.live_fills_count += 1;
+                if pos_szi <= 0.0 && self.mm_half_spread_pct > 0.0 {
+                    self.live_realized_pnl_usd +=
+                        old_bid.size * old_bid.price_usd * (self.mm_half_spread_pct / 100.0);
+                }
+                self.mm_bid_order = None;
+                changed = true;
+            }
+        }
+        if let Some(old_ask) = self.mm_ask_order.clone() {
+            if !open_oids.contains(&old_ask.oid) {
+                self.live_fills_count += 1;
+                if pos_szi >= 0.0 && self.mm_half_spread_pct > 0.0 {
+                    self.live_realized_pnl_usd +=
+                        old_ask.size * old_ask.price_usd * (self.mm_half_spread_pct / 100.0);
+                }
+                self.mm_ask_order = None;
+                changed = true;
+            }
+        }
+
+        let (vol_1m, mom_10m) = self.short_vol_and_mom(&mkt.coin);
+        let dec = compute_mm_quote(spec, mkt.mid_px, pos_szi, max_notional, vol_1m, mom_10m);
+        self.mm_preview_bid_usd = dec.bid_px;
+        self.mm_preview_ask_usd = dec.ask_px;
+        self.mm_inventory_ratio = dec.inventory_ratio;
+        self.mm_half_spread_pct = dec.half_spread_pct;
+        self.mm_vol_pct = dec.vol_1m_pct;
+
+        let mm_daily_limit = config.max_daily_orders.max(240);
+        let sz_str = format_hl_size(order_sz, mkt.sz_decimals);
+
+        // Update Bid side if drifted beyond deadband or missing
+        let cur_bid_px = self.mm_bid_order.as_ref().map(|o| o.price_usd);
+        if needs_requote(cur_bid_px, dec.bid_px, spec.requote_drift_bps) {
+            if let Some(old) = self.mm_bid_order.take() {
+                let mut res = self.client.cancel_order(&signer, mkt.asset_index, old.oid).await;
+                if res.is_err() {
+                    tokio::time::sleep(Duration::from_millis(250)).await;
+                    res = self.client.cancel_order(&signer, mkt.asset_index, old.oid).await;
+                }
+                if res.is_err() {
+                    warn!(coin = %mkt.coin, oid = old.oid, "MM bid cancel failed");
+                }
+                tokio::time::sleep(Duration::from_millis(100)).await;
+                changed = true;
+            }
+            if let Some(tgt_px) = dec.bid_px {
+                let is_reducing = pos_szi < -1e-12;
+                if self.daily_orders_placed < mm_daily_limit || is_reducing {
+                    let mut safe_px = tgt_px.min(mkt.mid_px * 0.9994);
+                    let mut placed = self
+                        .client
+                        .place_order(
+                            &signer,
+                            &HlOrderWire {
+                                asset: mkt.asset_index,
+                                is_buy: true,
+                                price: format_hl_price(safe_px, mkt.sz_decimals),
+                                size: sz_str.clone(),
+                                reduce_only: false,
+                                tif: "Alo",
+                            },
+                        )
+                        .await;
+                    if placed.is_err() {
+                        safe_px = safe_px.min(mkt.mid_px * 0.9980);
+                        placed = self
+                            .client
+                            .place_order(
+                                &signer,
+                                &HlOrderWire {
+                                    asset: mkt.asset_index,
+                                    is_buy: true,
+                                    price: format_hl_price(safe_px, mkt.sz_decimals),
+                                    size: sz_str.clone(),
+                                    reduce_only: false,
+                                    tif: "Alo",
+                                },
+                            )
+                            .await;
+                    }
+                    if let Ok(HlOrderResult::Resting { oid }) = placed {
+                        self.daily_orders_placed += 1;
+                        self.mm_bid_order = Some(HlTrackedOrder {
+                            oid,
+                            level_idx: 0,
+                            is_buy: true,
+                            price_usd: safe_px,
+                            size: order_sz,
+                        });
+                        changed = true;
+                    }
+                }
+            }
+        }
+
+        // Update Ask side if drifted beyond deadband or missing
+        let cur_ask_px = self.mm_ask_order.as_ref().map(|o| o.price_usd);
+        if needs_requote(cur_ask_px, dec.ask_px, spec.requote_drift_bps) {
+            if let Some(old) = self.mm_ask_order.take() {
+                let mut res = self.client.cancel_order(&signer, mkt.asset_index, old.oid).await;
+                if res.is_err() {
+                    tokio::time::sleep(Duration::from_millis(250)).await;
+                    res = self.client.cancel_order(&signer, mkt.asset_index, old.oid).await;
+                }
+                if res.is_err() {
+                    warn!(coin = %mkt.coin, oid = old.oid, "MM ask cancel failed");
+                }
+                tokio::time::sleep(Duration::from_millis(100)).await;
+                changed = true;
+            }
+            if let Some(tgt_px) = dec.ask_px {
+                let is_reducing = pos_szi > 1e-12;
+                if self.daily_orders_placed < mm_daily_limit || is_reducing {
+                    let mut safe_px = tgt_px.max(mkt.mid_px * 1.0006);
+                    let mut placed = self
+                        .client
+                        .place_order(
+                            &signer,
+                            &HlOrderWire {
+                                asset: mkt.asset_index,
+                                is_buy: false,
+                                price: format_hl_price(safe_px, mkt.sz_decimals),
+                                size: sz_str.clone(),
+                                reduce_only: false,
+                                tif: "Alo",
+                            },
+                        )
+                        .await;
+                    if placed.is_err() {
+                        safe_px = safe_px.max(mkt.mid_px * 1.0020);
+                        placed = self
+                            .client
+                            .place_order(
+                                &signer,
+                                &HlOrderWire {
+                                    asset: mkt.asset_index,
+                                    is_buy: false,
+                                    price: format_hl_price(safe_px, mkt.sz_decimals),
+                                    size: sz_str,
+                                    reduce_only: false,
+                                    tif: "Alo",
+                                },
+                            )
+                            .await;
+                    }
+                    if let Ok(HlOrderResult::Resting { oid }) = placed {
+                        self.daily_orders_placed += 1;
+                        self.mm_ask_order = Some(HlTrackedOrder {
+                            oid,
+                            level_idx: 1,
+                            is_buy: false,
+                            price_usd: safe_px,
+                            size: order_sz,
+                        });
+                        changed = true;
+                    }
+                }
+            }
+        }
+
+        let bid_disp = self
+            .mm_bid_order
+            .as_ref()
+            .map(|o| format!("${:.4}", o.price_usd))
+            .unwrap_or_else(|| if dec.paused_buy { "急落停止".to_string() } else { "休止".to_string() });
+        let ask_disp = self
+            .mm_ask_order
+            .as_ref()
+            .map(|o| format!("${:.4}", o.price_usd))
+            .unwrap_or_else(|| if dec.paused_sell { "急騰停止".to_string() } else { "休止".to_string() });
+        self.last_status_message = Some(format!(
+            "[LIVE 動的 MM] {} {}x {} | Bid {bid_disp} / Ask {ask_disp} | 幅±{:.2}% | 在庫 {:+.0}% | ボラ {:.2}%",
+            mkt.coin,
+            safe_lev,
+            spec.label,
+            dec.half_spread_pct,
+            dec.inventory_ratio * 100.0,
+            dec.vol_1m_pct
+        ));
+
+        if changed {
+            let _ = self.sync_account().await;
+            let _ = self.save_to_disk(&config.live_state_path);
+        }
+        Ok(())
+    }
+
+    async fn tick_live_market_neutral(
+        &mut self,
+        config: &HlBotConfig,
+        markets: &HashMap<String, HlAssetMarket>,
+    ) -> Result<()> {
+        let signer = self
+            .signer
+            .clone()
+            .ok_or_else(|| anyhow!("No signer configured"))?;
+        let now_unix = unix_now_secs();
+        let (rebal_secs, buffer_k, preset_label) = mn_preset_spec(&self.preset_id);
+        let due = self.mn_last_rebal_unix == 0
+            || now_unix.saturating_sub(self.mn_last_rebal_unix) >= rebal_secs;
+
+        if !due {
+            let rem = rebal_secs.saturating_sub(now_unix.saturating_sub(self.mn_last_rebal_unix));
+            let pos_count = self.last_account.positions.len();
+            let upnl: f64 = self
+                .last_account
+                .positions
+                .iter()
+                .map(|p| p.unrealized_pnl_usd)
+                .sum();
+            self.last_status_message = Some(format!(
+                "[LIVE マーケットニュートラル] {} | L:[{}] / S:[{}] | 建玉 {}件 (含み {:+.2}$) | 次回リバランス {}h{}m後",
+                preset_label,
+                self.mn_target_longs.join(","),
+                self.mn_target_shorts.join(","),
+                pos_count,
+                upnl,
+                rem / 3600,
+                (rem % 3600) / 60
+            ));
+            return Ok(());
+        }
+
+        // Refresh 12-coin 1h candles before rebalancing
+        self.refresh_mn_candles_if_needed(true).await;
+
+        let equity = self.last_account.account_value_usd;
+        let safe_lev = self.leverage.clamp(1, MAX_HL_MN_LEVERAGE);
+        let effective_budget = self.budget_usd.min(equity * 0.90);
+        let target_gross = effective_budget * (safe_lev as f64);
+
+        let fr_map: HashMap<String, f64> = markets
+            .iter()
+            .map(|(k, m)| (k.clone(), m.funding_apr_pct))
+            .collect();
+        let cur_signed: HashMap<String, f64> = self
+            .last_account
+            .positions
+            .iter()
+            .map(|p| (p.coin.clone(), p.szi))
+            .collect();
+
+        let plan = compute_mn_plan(&self.mn_candles, &fr_map, &cur_signed, target_gross, buffer_k)?;
+        self.mn_preview_summary = Some(plan.summary_line.clone());
+
+        let mut desired: HashMap<String, f64> = HashMap::new();
+        for a in &plan.longs {
+            desired.insert(a.coin.clone(), a.target_notional_usd);
+        }
+        for a in &plan.shorts {
+            desired.insert(a.coin.clone(), -a.target_notional_usd);
+        }
+
+        // Clear any stray open orders first
+        if !self.last_open_orders.is_empty() {
+            let _ = self.cancel_all_open_orders(markets).await;
+        }
+
+        let mut executed = 0usize;
+
+        // Step 1: Close positions dropped from basket or flipped in direction (reduce_only)
+        let existing_positions = self.last_account.positions.clone();
+        for pos in existing_positions {
+            let target_signed = desired.get(&pos.coin).copied().unwrap_or(0.0);
+            let should_close = target_signed == 0.0 || target_signed.signum() != pos.szi.signum();
+            if !should_close {
+                continue;
+            }
+            let Some(mkt) = markets.get(&pos.coin) else {
+                continue;
+            };
+            let is_buy = pos.szi < 0.0;
+            let px = if is_buy {
+                mkt.mark_px * 1.008
+            } else {
+                mkt.mark_px * 0.992
+            };
+            let sz_str = format_hl_size(pos.szi.abs(), mkt.sz_decimals);
+            if sz_str == "0" {
+                continue;
+            }
+            let wire = HlOrderWire {
+                asset: mkt.asset_index,
+                is_buy,
+                price: format_hl_price(px, mkt.sz_decimals),
+                size: sz_str,
+                reduce_only: true,
+                tif: "Ioc",
+            };
+            match self.client.place_order(&signer, &wire).await {
+                Ok(_) => {
+                    self.daily_orders_placed += 1;
+                    self.live_fills_count += 1;
+                    self.live_realized_pnl_usd += pos.unrealized_pnl_usd;
+                    executed += 1;
+                }
+                Err(err) => {
+                    warn!(coin = %pos.coin, error = %err, "MN close position failed");
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(140)).await;
+        }
+
+        let _ = self.sync_account().await;
+
+        // Step 2: Interleave Long & Short allocations (L0, S0, L1, S1, ...) to prevent one-sided exposure
+        let max_pairs = plan.longs.len().max(plan.shorts.len());
+        let mut ordered_legs = Vec::with_capacity(plan.longs.len() + plan.shorts.len());
+        for idx in 0..max_pairs {
+            if let Some(a) = plan.longs.get(idx) {
+                ordered_legs.push(a.clone());
+            }
+            if let Some(a) = plan.shorts.get(idx) {
+                ordered_legs.push(a.clone());
+            }
+        }
+
+        for leg in ordered_legs {
+            if self.daily_orders_placed >= config.max_daily_orders {
+                break;
+            }
+            let Some(mkt) = markets.get(&leg.coin) else {
+                continue;
+            };
+            let coin_lev = safe_lev.min(mkt.max_leverage.max(1));
+            let _ = self
+                .client
+                .update_leverage(&signer, mkt.asset_index, true, coin_lev)
+                .await;
+            tokio::time::sleep(Duration::from_millis(100)).await;
+
+            let target_signed = if leg.is_long {
+                leg.target_notional_usd
+            } else {
+                -leg.target_notional_usd
+            };
+            let cur_ntl = self
+                .last_account
+                .positions
+                .iter()
+                .find(|p| p.coin.eq_ignore_ascii_case(&leg.coin))
+                .map(|p| p.szi * mkt.mark_px)
+                .unwrap_or(0.0);
+            let delta_usd = target_signed - cur_ntl;
+
+            // Skip small adjustments below Hyperliquid $10 minimum or < 20% of existing leg
+            if delta_usd.abs() < 10.50
+                || (cur_ntl.abs() > 1.0 && delta_usd.abs() < target_signed.abs() * 0.20)
+            {
+                continue;
+            }
+
+            let scale = 10_f64.powi(mkt.sz_decimals as i32);
+            let step_sz = 1.0 / scale;
+            let mut sz = ((delta_usd.abs() / mkt.mark_px) * scale).floor() / scale;
+            if sz * mkt.mark_px < 10.10 {
+                sz += step_sz;
+            }
+            if sz * mkt.mark_px < 10.05 {
+                continue;
+            }
+            let sz_str = format_hl_size(sz, mkt.sz_decimals);
+            if sz_str == "0" {
+                continue;
+            }
+
+            let is_buy = delta_usd > 0.0;
+            let px = if is_buy {
+                mkt.mark_px * 1.006
+            } else {
+                mkt.mark_px * 0.994
+            };
+            let wire = HlOrderWire {
+                asset: mkt.asset_index,
+                is_buy,
+                price: format_hl_price(px, mkt.sz_decimals),
+                size: sz_str,
+                reduce_only: false,
+                tif: "Ioc",
+            };
+            match self.client.place_order(&signer, &wire).await {
+                Ok(_) => {
+                    self.daily_orders_placed += 1;
+                    self.live_fills_count += 1;
+                    executed += 1;
+                }
+                Err(err) => {
+                    warn!(coin = %leg.coin, error = %err, "MN leg order failed");
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(140)).await;
+        }
+
+        self.mn_last_rebal_unix = now_unix;
+        self.mn_target_longs = plan.longs.iter().map(|a| a.coin.clone()).collect();
+        self.mn_target_shorts = plan.shorts.iter().map(|a| a.coin.clone()).collect();
+        let _ = self.sync_account().await;
+        self.last_status_message = Some(format!(
+            "[LIVE マーケットニュートラル リバランス完了] {} ({}L/{}S, {}x, 執行{}件) | {}",
+            preset_label, plan.top_k, plan.top_k, safe_lev, executed, plan.summary_line
+        ));
+        let _ = self.save_to_disk(&config.live_state_path);
+        Ok(())
+    }
+
+    fn record_price_samples(&mut self, now_unix: u64, markets: &HashMap<String, HlAssetMarket>) {
+        for &coin in MONITORED_HL_COINS {
+            let Some(mkt) = markets.get(coin) else {
+                continue;
+            };
+            if !mkt.mid_px.is_finite() || mkt.mid_px <= 0.0 {
+                continue;
+            }
+            let ring = self
+                .price_history
+                .entry(coin.to_string())
+                .or_insert_with(|| VecDeque::with_capacity(96));
+            ring.push_back((now_unix, mkt.mid_px));
+            while ring.len() > 80 {
+                ring.pop_front();
+            }
+        }
+    }
+
+    fn short_vol_and_mom(&self, coin: &str) -> (f64, f64) {
+        let Some(ring) = self.price_history.get(coin) else {
+            return (0.002, 0.0);
+        };
+        let slice: Vec<(u64, f64)> = ring.iter().copied().collect();
+        compute_short_vol_and_mom(&slice)
+    }
+
+    async fn refresh_mn_candles_if_needed(&mut self, force: bool) {
+        if !force
+            && self.mn_candles.len() >= 10
+            && self.last_mn_candles_at.elapsed() < Duration::from_secs(3600)
+        {
+            return;
+        }
+        let mut updated = 0usize;
+        for &coin in MN_UNIVERSE_COINS {
+            match self.client.fetch_candles_1h(coin, 360).await {
+                Ok(bars) if bars.len() >= 176 => {
+                    self.mn_candles.insert(coin.to_string(), bars);
+                    updated += 1;
+                }
+                Ok(_) => {}
+                Err(err) => {
+                    warn!(coin, error = %err, "Failed fetching MN 1h candles");
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(90)).await;
+        }
+        if updated >= 8 {
+            self.last_mn_candles_at = Instant::now();
+        }
+    }
+
+    fn refresh_dry_run_preview(&mut self, markets: &HashMap<String, HlAssetMarket>) {
+        match self.strategy_mode {
+            HlStrategyMode::DynamicMm => {
+                let Some(mkt) = markets.get(&self.symbol) else {
+                    return;
+                };
+                let spec = mm_preset_spec(&self.preset_id);
+                let safe_lev = self
+                    .leverage
+                    .clamp(1, MAX_HL_LEVERAGE)
+                    .min(mkt.max_leverage.max(1));
+                let base_eq = if self.last_account.account_value_usd > 0.0 {
+                    self.budget_usd.min(self.last_account.account_value_usd * 0.90)
+                } else {
+                    self.budget_usd
+                };
+                let max_ntl = (base_eq * safe_lev as f64).max(21.0);
+                let pos_szi = self
+                    .last_account
+                    .positions
+                    .iter()
+                    .find(|p| p.coin.eq_ignore_ascii_case(&mkt.coin))
+                    .map(|p| p.szi)
+                    .unwrap_or(0.0);
+                let (vol_1m, mom_10m) = self.short_vol_and_mom(&mkt.coin);
+                let dec = compute_mm_quote(spec, mkt.mid_px, pos_szi, max_ntl, vol_1m, mom_10m);
+                self.mm_preview_bid_usd = dec.bid_px;
+                self.mm_preview_ask_usd = dec.ask_px;
+                self.mm_inventory_ratio = dec.inventory_ratio;
+                self.mm_half_spread_pct = dec.half_spread_pct;
+                self.mm_vol_pct = dec.vol_1m_pct;
+            }
+            HlStrategyMode::MarketNeutral => {
+                if self.mn_candles.len() < 8 {
+                    return;
+                }
+                let safe_lev = self.leverage.clamp(1, MAX_HL_MN_LEVERAGE);
+                let base_eq = if self.last_account.account_value_usd > 0.0 {
+                    self.budget_usd.min(self.last_account.account_value_usd * 0.90)
+                } else {
+                    self.budget_usd
+                };
+                let target_gross = (base_eq * safe_lev as f64).max(48.0);
+                let (_, buffer_k, _) = mn_preset_spec(&self.preset_id);
+                let fr_map: HashMap<String, f64> = markets
+                    .iter()
+                    .map(|(k, m)| (k.clone(), m.funding_apr_pct))
+                    .collect();
+                let cur_signed: HashMap<String, f64> = self
+                    .last_account
+                    .positions
+                    .iter()
+                    .map(|p| (p.coin.clone(), p.szi))
+                    .collect();
+                if let Ok(plan) =
+                    compute_mn_plan(&self.mn_candles, &fr_map, &cur_signed, target_gross, buffer_k)
+                {
+                    self.mn_target_longs = plan.longs.iter().map(|a| a.coin.clone()).collect();
+                    self.mn_target_shorts = plan.shorts.iter().map(|a| a.coin.clone()).collect();
+                    self.mn_preview_summary = Some(plan.summary_line);
+                }
+            }
+            _ => {}
+        }
     }
 
     async fn tick_live_funding(
@@ -1178,6 +2005,8 @@ impl HlLiveManager {
             }
         }
         self.tracked_orders.clear();
+        self.mm_bid_order = None;
+        self.mm_ask_order = None;
         Ok(count)
     }
 
@@ -1259,7 +2088,7 @@ impl HlLiveManager {
         }
         self.leverage = d.leverage.clamp(1, MAX_HL_LEVERAGE);
         self.budget_usd = d.budget_usd.max(10.0);
-        self.preset_id = d.preset_id;
+        self.preset_id = normalize_hl_preset_id(&d.preset_id, self.strategy_mode);
         self.grid_lower_usd = d.grid_lower_usd;
         self.grid_upper_usd = d.grid_upper_usd;
         self.grid_count = d.grid_count.max(2);
@@ -1274,6 +2103,11 @@ impl HlLiveManager {
         }
         self.trend_peak_px = d.trend_peak_px;
         self.trend_last_exit_unix = d.trend_last_exit_unix;
+        self.mm_bid_order = d.mm_bid_order;
+        self.mm_ask_order = d.mm_ask_order;
+        self.mn_last_rebal_unix = d.mn_last_rebal_unix;
+        self.mn_target_longs = d.mn_target_longs;
+        self.mn_target_shorts = d.mn_target_shorts;
         Ok(true)
     }
 
@@ -1302,6 +2136,11 @@ impl HlLiveManager {
             daily_orders_placed: self.daily_orders_placed,
             trend_peak_px: self.trend_peak_px,
             trend_last_exit_unix: self.trend_last_exit_unix,
+            mm_bid_order: self.mm_bid_order.clone(),
+            mm_ask_order: self.mm_ask_order.clone(),
+            mn_last_rebal_unix: self.mn_last_rebal_unix,
+            mn_target_longs: self.mn_target_longs.clone(),
+            mn_target_shorts: self.mn_target_shorts.clone(),
         };
         let json = serde_json::to_string_pretty(&payload)?;
         let tmp = path.with_extension("json.tmp");
@@ -1459,6 +2298,13 @@ pub fn unix_now_secs() -> u64 {
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs())
         .unwrap_or(0)
+}
+
+fn derive_sim_state_path(live_state_path: &Path) -> PathBuf {
+    match live_state_path.parent() {
+        Some(dir) if !dir.as_os_str().is_empty() => dir.join("hyperliquid_sim_state.json"),
+        _ => PathBuf::from("data/hl/hyperliquid_sim_state.json"),
+    }
 }
 
 fn current_utc_day() -> u64 {

@@ -4,7 +4,11 @@ use alloy::{primitives::Address, signers::local::PrivateKeySigner};
 use anyhow::{bail, Context, Result};
 
 pub const MONITORED_HL_COINS: &[&str] = &["SOL", "ETH", "BTC", "DOGE", "XRP", "SUI", "HYPE"];
+pub const MN_UNIVERSE_COINS: &[&str] = &[
+    "BTC", "ETH", "SOL", "XRP", "DOGE", "SUI", "LINK", "ADA", "AAVE", "BNB", "UNI", "NEAR",
+];
 pub const MAX_HL_LEVERAGE: u32 = 40;
+pub const MAX_HL_MN_LEVERAGE: u32 = 3;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LogFormat {
@@ -48,6 +52,8 @@ impl HlExecutionMode {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum HlStrategyMode {
     Grid,
+    DynamicMm,
+    MarketNeutral,
     Funding,
     Trend,
 }
@@ -55,6 +61,8 @@ pub enum HlStrategyMode {
 impl HlStrategyMode {
     pub fn from_str_loose(value: &str) -> Self {
         match value.trim().to_ascii_lowercase().as_str() {
+            "mm" | "dynamic_mm" | "dynamic-mm" | "market_making" => Self::DynamicMm,
+            "market_neutral" | "market-neutral" | "mn" | "neutral" => Self::MarketNeutral,
             "funding" | "fr" => Self::Funding,
             "trend" | "breakout" => Self::Trend,
             _ => Self::Grid,
@@ -64,6 +72,8 @@ impl HlStrategyMode {
     pub fn id(self) -> &'static str {
         match self {
             Self::Grid => "grid",
+            Self::DynamicMm => "mm",
+            Self::MarketNeutral => "market_neutral",
             Self::Funding => "funding",
             Self::Trend => "trend",
         }
@@ -72,9 +82,29 @@ impl HlStrategyMode {
     pub fn label(self) -> &'static str {
         match self {
             Self::Grid => "低レバ Perp グリッド",
+            Self::DynamicMm => "在庫スキュー動的 MM",
+            Self::MarketNeutral => "マーケットニュートラル (12銘柄)",
             Self::Funding => "FR 金利獲得ショート",
             Self::Trend => "トレンド順張り (20hブレイク)",
         }
+    }
+}
+
+pub fn normalize_hl_preset_id(raw: &str, strategy: HlStrategyMode) -> String {
+    let lc = raw.trim().to_ascii_lowercase();
+    match strategy {
+        HlStrategyMode::DynamicMm => match lc.as_str() {
+            "mm_defensive" | "defensive" => "mm_defensive".to_string(),
+            _ => "mm_std".to_string(),
+        },
+        HlStrategyMode::MarketNeutral => match lc.as_str() {
+            "mn_48h" | "48h" => "mn_48h".to_string(),
+            _ => "mn_24h".to_string(),
+        },
+        _ => match lc.as_str() {
+            "grid_tight" => "grid_tight".to_string(),
+            _ => "grid_std".to_string(),
+        },
     }
 }
 
@@ -125,11 +155,8 @@ impl HlBotConfig {
         };
         let leverage = parse_env("HL_LEVERAGE", 2u32)?.clamp(1, MAX_HL_LEVERAGE);
         let budget_usd = parse_env("HL_BUDGET_USD", 30.0f64)?.max(10.0);
-        let preset_raw = env_or_default("HL_PRESET", "grid_std").to_ascii_lowercase();
-        let preset_id = match preset_raw.as_str() {
-            "grid_tight" => "grid_tight".to_string(),
-            _ => "grid_std".to_string(),
-        };
+        let preset_raw = env_or_default("HL_PRESET", "grid_std");
+        let preset_id = normalize_hl_preset_id(&preset_raw, strategy_mode);
         let stop_loss_pct = parse_env("HL_STOP_LOSS_PCT", 12.0f64)?.clamp(3.0, 35.0);
         let fr_min_apr_pct = parse_env("HL_FR_MIN_APR_PCT", 25.0f64)?.clamp(5.0, 200.0);
         let max_daily_orders = parse_env("HL_MAX_DAILY_ORDERS", 80u32)?.max(10);

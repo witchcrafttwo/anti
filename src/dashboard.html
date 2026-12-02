@@ -483,6 +483,28 @@
     .text-muted { color: var(--muted); }
     .empty-msg { padding: 22px; text-align: center; color: var(--muted); font-size: 0.86rem; }
     .hidden { display: none !important; }
+    .form-input {
+      background: var(--surface-alt);
+      border: 1px solid var(--border);
+      color: var(--text);
+      border-radius: 8px;
+      padding: 6px 10px;
+      font-size: 0.82rem;
+      font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+      width: 108px;
+    }
+    .form-input:focus { outline: none; border-color: #38bdf8; }
+    .btn-chip {
+      background: rgba(56, 189, 248, 0.12);
+      border: 1px solid rgba(56, 189, 248, 0.35);
+      color: #bae6fd;
+      border-radius: 6px;
+      padding: 4px 8px;
+      font-size: 0.75rem;
+      font-weight: 600;
+      cursor: pointer;
+    }
+    .btn-chip:hover { background: rgba(56, 189, 248, 0.24); }
   </style>
 </head>
 <body>
@@ -828,13 +850,15 @@ docker compose --profile hl up -d --build</div>
 
         <div class="section" id="hlLiveSection">
           <div class="section-header">
-            <h2 class="section-title">Hyperliquid 本番自動運用（グリッド / トレンド順張り / FR 獲得 / ボタン 1 つで即 ON / OFF）</h2>
+            <h2 class="section-title">Hyperliquid 本番自動運用（グリッド / 動的 MM / マーケットニュートラル / FR / 1 クリック ON・OFF）</h2>
             <div class="exec-toolbar">
               <span id="hlLiveModeBadge" class="pill pill-unknown">DRY_RUN</span>
               <select id="hlStrategySelect" class="form-select" onchange="setHlConfig()">
                 <option value="grid">低レバ Perp グリッド (Maker)</option>
-                <option value="trend">トレンド順張り (20h ブレイクアウト)</option>
-                <option value="funding">FR 金利獲得ショート (Funding)</option>
+                <option value="mm">在庫スキュー動的 MM (Maker・暴落耐性)</option>
+                <option value="market_neutral">マーケットニュートラル (12銘柄 2L/2S)</option>
+                <option value="funding">FR 金利獲得ショート (Funding・最大2x)</option>
+                <option value="trend">トレンド順張り (20h ブレイク・実験用)</option>
               </select>
               <select id="hlSymbolSelect" class="form-select" onchange="setHlConfig()">
                 <option value="SOL">SOL-PERP</option>
@@ -848,7 +872,7 @@ docker compose --profile hl up -d --build</div>
               <select id="hlLeverageSelect" class="form-select" onchange="setHlConfig()">
                 <option value="1">1x (安全)</option>
                 <option value="2" selected>2x (推奨)</option>
-                <option value="3">3x (グリッド標準)</option>
+                <option value="3">3x (標準 / MN最大)</option>
                 <option value="4">4x (やや攻め)</option>
                 <option value="5">5x (攻め・高リスク)</option>
                 <option value="7">7x (高レバ・要注意)</option>
@@ -900,6 +924,66 @@ docker compose --profile hl up -d --build</div>
             </div>
           </div>
           <div class="card-sub mono" id="hlLiveDetailLine">DRY_RUN 待機中（.env.hl に HL_PRIVATE_KEY (取引専用 API Wallet 推奨) を設定すると即本番切替できます）</div>
+        </div>
+
+        <div class="section" id="hlSimSection">
+          <div class="section-header">
+            <div>
+              <h2 class="section-title">リアルタイム仮想シミュレーション（本番稼働と並行比較 / 資金リスク $0）</h2>
+              <div class="text-muted" style="font-size:0.78rem; margin-top:2px;">管理画面からシミュレーション元本・銘柄・レバレッジを自由調整し、4 戦略を同じ実相場で同時比較できます（手数料 Maker 0.015% / Taker 0.045% 控除）</div>
+            </div>
+            <div class="exec-toolbar">
+              <span class="text-muted" style="font-size:0.8rem;">仮想元本 ($)</span>
+              <input id="hlSimCapitalInput" type="number" class="form-input" min="10" max="100000" step="10" value="50" />
+              <button class="btn-chip" onclick="quickSetHlSimCapital(30)">$30</button>
+              <button class="btn-chip" onclick="quickSetHlSimCapital(50)">$50</button>
+              <button class="btn-chip" onclick="quickSetHlSimCapital(100)">$100</button>
+              <button class="btn-chip" onclick="quickSetHlSimCapital(500)">$500</button>
+              <button class="btn-chip" onclick="quickSetHlSimCapital(1000)">$1,000</button>
+              <select id="hlSimSymbolSelect" class="form-select">
+                <option value="SOL">SOL</option>
+                <option value="ETH">ETH</option>
+                <option value="BTC">BTC</option>
+                <option value="DOGE">DOGE</option>
+                <option value="XRP">XRP</option>
+                <option value="SUI">SUI</option>
+                <option value="HYPE">HYPE</option>
+              </select>
+              <select id="hlSimMmLevSelect" class="form-select">
+                <option value="1">MM/Grid 1x</option>
+                <option value="2">MM/Grid 2x</option>
+                <option value="3">MM/Grid 3x</option>
+                <option value="5" selected>MM/Grid 5x</option>
+                <option value="7">MM/Grid 7x</option>
+                <option value="10">MM/Grid 10x</option>
+              </select>
+              <select id="hlSimMnLevSelect" class="form-select">
+                <option value="1">MN 1x</option>
+                <option value="2" selected>MN 2x</option>
+                <option value="3">MN 3x</option>
+              </select>
+              <button id="hlBtnApplySim" class="btn-sim" onclick="applyHlSimConfig()">金額を反映してリセット開始</button>
+            </div>
+          </div>
+          <div class="card-sub mono" id="hlSimSummaryLine" style="margin-bottom:10px;">仮想シミュレーション読み込み中...</div>
+          <div class="table-wrap">
+            <table>
+              <thead>
+                <tr>
+                  <th>比較戦略レーン</th>
+                  <th class="num">仮想評価額</th>
+                  <th class="num">純損益 ($ / %)</th>
+                  <th class="num">確定益 / 手数料</th>
+                  <th class="num">約定・再配分</th>
+                  <th class="num">最大 DD (損切)</th>
+                  <th>仮想建玉 / 指値・状態</th>
+                </tr>
+              </thead>
+              <tbody id="hlSimTbody">
+                <tr><td colspan="7" class="empty-msg">仮想シミュレーション準備中...</td></tr>
+              </tbody>
+            </table>
+          </div>
         </div>
 
         <div class="section">
@@ -1129,6 +1213,9 @@ docker compose --profile hl up -d --build</div>
         if (b.status === "PAUSED") return "監視OFF";
         const live = b.live || {};
         if (live.mode === "LIVE") {
+          if (live.strategy_mode === "market_neutral") {
+            return `LIVE / MN ${Math.min(Number(live.leverage || 2), 3)}x`;
+          }
           return `LIVE / ${live.selected_symbol || "SOL"} ${live.leverage || 2}x`;
         }
         if (live.mode === "CIRCUIT_BREAKER") return "BREAKER停止";
@@ -1388,7 +1475,7 @@ docker compose --profile hl up -d --build</div>
                   <div class="exec-toolbar">${modePill}<span class="badge ${statusClass(b.status)}"><span class="dot"></span>${escapeHtml(b.status || "INIT")}</span>${powerBtn}</div>
                 </div>
                 <div class="chain-card-metrics">
-                  <div><span class="text-muted">戦略 / 対象:</span> <strong class="text-cyan">${escapeHtml(live.strategy_label || "低レバ Perp グリッド")}</strong> (${escapeHtml(live.selected_symbol || "SOL")} ${Number(live.leverage || 2)}x)</div>
+                  <div><span class="text-muted">戦略 / 対象:</span> <strong class="text-cyan">${escapeHtml(live.strategy_label || "低レバ Perp グリッド")}</strong> (${live.strategy_mode === "market_neutral" ? `12銘柄 最大${Math.min(Number(live.leverage || 2), 3)}x` : `${escapeHtml(live.selected_symbol || "SOL")} ${Number(live.leverage || 2)}x`})</div>
                   <div><span class="text-muted">最高 FR 年利:</span> <strong class="text-green">${topFr ? `${escapeHtml(topFr.coin)} ${Number(topFr.funding_apr_pct || 0).toFixed(1)}%` : "-"}</strong></div>
                   <div><span class="text-muted">口座評価 / 証拠金上限:</span> <strong>${fmtUsd(live.account_value_usd || 0, 2)}</strong> / ${fmtUsd(live.budget_usd || 50, 0)}</div>
                   <div><span class="text-muted">建玉 / 指値:</span> <strong class="text-cyan">${posList.length}件 / ${Number(live.active_open_orders_count || 0)}本</strong> <span class="text-muted">(含み ${fmtUsd(unrealized, 2)})</span></div>
@@ -1472,6 +1559,8 @@ docker compose --profile hl up -d --build</div>
     let lpLiveConfigSynced = false;
     let tradeLiveConfigSynced = false;
     let hlLiveConfigSynced = false;
+    let hlSimConfigSynced = false;
+    let hlPresetModeKey = "";
 
     async function postLpModePayload(payload) {
       if (!selectedLpTab) return null;
@@ -1966,8 +2055,36 @@ docker compose --profile hl up -d --build</div>
       return data;
     }
 
+    function syncHlPresetOptions(strategyMode, currentPreset) {
+      const preSel = document.getElementById("hlPresetSelect");
+      if (!preSel) return;
+      const modeKey = strategyMode === "mm" ? "mm" : (strategyMode === "market_neutral" ? "market_neutral" : "grid");
+      if (hlPresetModeKey !== modeKey) {
+        const opts = modeKey === "mm"
+          ? [
+            { value: "mm_std", label: "標準 MM (±0.25%・バランス)" },
+            { value: "mm_defensive", label: "防御 MM (±0.35%・強スキュー＋急変回避)" }
+          ]
+          : modeKey === "market_neutral"
+            ? [
+              { value: "mn_24h", label: "24h リバランス (推奨・バランス)" },
+              { value: "mn_48h", label: "48h リバランス (超低回転)" }
+            ]
+            : [
+              { value: "grid_tight", label: "狭め (±4% / 8本)" },
+              { value: "grid_std", label: "標準 (±7% / 10本)" }
+            ];
+        preSel.innerHTML = opts.map(o => `<option value="${o.value}">${escapeHtml(o.label)}</option>`).join("");
+        hlPresetModeKey = modeKey;
+      }
+      if (currentPreset && [...preSel.options].some(o => o.value === currentPreset)) {
+        preSel.value = currentPreset;
+      }
+    }
+
     async function setHlConfig() {
       const strategy_mode = document.getElementById("hlStrategySelect")?.value;
+      syncHlPresetOptions(strategy_mode, null);
       const symbol = document.getElementById("hlSymbolSelect")?.value;
       const leverage = Number(document.getElementById("hlLeverageSelect")?.value ?? 2);
       const budget_usd = Number(document.getElementById("hlBudgetSelect")?.value ?? 50);
@@ -1975,16 +2092,51 @@ docker compose --profile hl up -d --build</div>
       await postHlModePayload({ strategy_mode, symbol, leverage, budget_usd, preset_id });
     }
 
+    async function quickSetHlSimCapital(amount) {
+      const inp = document.getElementById("hlSimCapitalInput");
+      if (inp) inp.value = String(amount);
+      await applyHlSimConfig();
+    }
+
+    async function applyHlSimConfig() {
+      const cap = Number(document.getElementById("hlSimCapitalInput")?.value ?? 50);
+      if (!isFinite(cap) || cap < 10 || cap > 100000) {
+        alert("シミュレーション元本は $10 〜 $100,000 の範囲で入力してください");
+        return;
+      }
+      const sim_symbol = document.getElementById("hlSimSymbolSelect")?.value || "SOL";
+      const sim_mm_leverage = Number(document.getElementById("hlSimMmLevSelect")?.value ?? 5);
+      const sim_mn_leverage = Number(document.getElementById("hlSimMnLevSelect")?.value ?? 2);
+      const btn = document.getElementById("hlBtnApplySim");
+      if (btn) btn.disabled = true;
+      try {
+        hlSimConfigSynced = false;
+        await postHlModePayload({
+          action: "update_sim",
+          sim_capital_usd: cap,
+          sim_symbol,
+          sim_mm_leverage,
+          sim_mn_leverage
+        });
+      } finally {
+        if (btn) btn.disabled = false;
+      }
+    }
+
     async function setHlMode(mode) {
       if (mode === "live") {
+        const stratVal = document.getElementById("hlStrategySelect")?.value || "grid";
         const stratText = document.getElementById("hlStrategySelect")?.selectedOptions?.[0]?.textContent || "低レバ Perp グリッド";
         const symText = document.getElementById("hlSymbolSelect")?.value || "SOL";
         const levVal = Number(document.getElementById("hlLeverageSelect")?.value ?? 2);
         const budVal = Number(document.getElementById("hlBudgetSelect")?.value ?? 50);
-        const highLevWarn = levVal >= 6
-          ? `\n⚠ 警告: ${levVal}x の高レバレッジです（銘柄の取引所上限を超える場合は自動調整 / FRモードは最大2x）。急変時に短時間で強制損切り・清算されるリスクが非常に高いです。`
+        const targetText = stratVal === "market_neutral"
+          ? `12超メジャー銘柄自動選定 (2L/2S〜3L/3S) / 実効レバ最大 ${Math.min(levVal, 3)}x`
+          : `${symText}-PERP / レバレッジ ${levVal}x`;
+        const highLevWarn = (levVal >= 6 && stratVal !== "market_neutral" && stratVal !== "funding")
+          ? `\n⚠ 警告: ${levVal}x の高レバレッジです（銘柄の取引所上限を超える場合は自動調整）。急変時に短時間で強制損切り・清算されるリスクが非常に高いです。`
           : "";
-        if (!confirm(`Hyperliquid で本番先物自動運用 (LIVE) を開始しますか？\n戦略: ${stratText}\n対象: ${symText}-PERP / レバレッジ ${levVal}x / 証拠金上限 $${budVal}${highLevWarn}\n※ 自動損切りサーキットブレーカーが有効です。`)) {
+        if (!confirm(`Hyperliquid で本番先物自動運用 (LIVE) を開始しますか？\n戦略: ${stratText}\n対象: ${targetText} / 証拠金上限 $${budVal}${highLevWarn}\n※ 自動損切りサーキットブレーカー (-12% 2連続確認) が有効です。`)) {
           return;
         }
       }
@@ -2058,7 +2210,7 @@ docker compose --profile hl up -d --build</div>
         budSel.value = bStr;
       }
       if (preSel && live.preset_id && (!hlLiveConfigSynced || isLive || document.activeElement !== preSel)) {
-        preSel.value = live.preset_id;
+        syncHlPresetOptions(live.strategy_mode || "grid", live.preset_id);
       }
       hlLiveConfigSynced = true;
 
@@ -2073,9 +2225,28 @@ docker compose --profile hl up -d --build</div>
         : "建玉なし";
       document.getElementById("hlLivePosValue").textContent =
         `建玉 ${posList.length}件 / 買${Number(live.open_buy_orders || 0)}・売${Number(live.open_sell_orders || 0)}`;
-      document.getElementById("hlLivePosSub").textContent = live.grid_lower_usd && live.grid_upper_usd
-        ? `レンジ ${fmtHlPrice(live.grid_lower_usd)}〜${fmtHlPrice(live.grid_upper_usd)} | ${posSummary}`
-        : `${posSummary} (FR閾値 ≥ ${Number(live.fr_min_apr_pct || 25).toFixed(0)}%)`;
+      if (live.strategy_mode === "mm") {
+        const bStr = live.mm_bid_usd ? fmtHlPrice(live.mm_bid_usd) : "休止";
+        const aStr = live.mm_ask_usd ? fmtHlPrice(live.mm_ask_usd) : "休止";
+        const invPct = (Number(live.mm_inventory_ratio || 0) * 100).toFixed(0);
+        document.getElementById("hlLivePosSub").textContent =
+          `目標 Bid ${bStr} / Ask ${aStr} (幅±${Number(live.mm_half_spread_pct || 0).toFixed(2)}% / 在庫${Number(invPct) >= 0 ? "+" : ""}${invPct}% / ボラ${Number(live.mm_vol_pct || 0).toFixed(2)}%) | ${posSummary}`;
+      } else if (live.strategy_mode === "market_neutral") {
+        const lArr = Array.isArray(live.mn_target_longs) ? live.mn_target_longs : [];
+        const sArr = Array.isArray(live.mn_target_shorts) ? live.mn_target_shorts : [];
+        const nextStr = live.mn_next_rebal_secs !== null && live.mn_next_rebal_secs !== undefined
+          ? `次回 ${fmtDuration(live.mn_next_rebal_secs)}後`
+          : "次回: LIVE開始時";
+        const basketStr = (lArr.length > 0 || sArr.length > 0)
+          ? `L:[${lArr.join(",")}] / S:[${sArr.join(",")}]`
+          : (live.mn_preview_summary || "12銘柄スキャン中");
+        document.getElementById("hlLivePosSub").textContent =
+          `${basketStr} | ${nextStr} | ${posSummary}`;
+      } else {
+        document.getElementById("hlLivePosSub").textContent = live.grid_lower_usd && live.grid_upper_usd
+          ? `レンジ ${fmtHlPrice(live.grid_lower_usd)}〜${fmtHlPrice(live.grid_upper_usd)} | ${posSummary}`
+          : `${posSummary} (FR閾値 ≥ ${Number(live.fr_min_apr_pct || 25).toFixed(0)}%)`;
+      }
 
       document.getElementById("hlLiveFillsValue").textContent =
         `${Number(live.live_fills_count || 0)}回 / ${Number(live.live_realized_pnl_usd || 0) >= 0 ? "+" : ""}${fmtUsd(live.live_realized_pnl_usd || 0, 2)}`;
@@ -2085,18 +2256,23 @@ docker compose --profile hl up -d --build</div>
 
       document.getElementById("hlLiveSafetyValue").textContent =
         `損切 -${Number(live.stop_loss_pct || 12).toFixed(0)}% | 発注 ${Number(live.daily_orders_placed || 0)}/${Number(live.max_daily_orders || 120)}`;
+      const effLevDisp = live.strategy_mode === "market_neutral"
+        ? `実効最大 ${Math.min(Number(live.leverage || 2), 3)}x`
+        : live.strategy_mode === "funding"
+          ? `実効最大 ${Math.min(Number(live.leverage || 2), 2)}x`
+          : `レバ上限 ${Number(live.leverage || 2)}x`;
       document.getElementById("hlLiveSafetySub").textContent = live.circuit_breaker_tripped
         ? `停止: ${live.circuit_breaker_reason || "自動損切り発動"}`
-        : `レバ上限 ${Number(live.leverage || 2)}x | 証拠金上限 ${fmtUsd(live.budget_usd || 50, 0)} | 正常`;
+        : `${effLevDisp} | 証拠金上限 ${fmtUsd(live.budget_usd || 50, 0)} | 正常`;
 
       document.getElementById("hlLiveDetailLine").textContent =
         live.last_status_message || "DRY_RUN 待機中";
 
       if (stratSel) stratSel.disabled = isLive;
-      if (symSel) symSel.disabled = isLive;
+      if (symSel) symSel.disabled = isLive || (live.strategy_mode === "market_neutral");
       if (levSel) levSel.disabled = isLive;
       if (budSel) budSel.disabled = isLive;
-      if (preSel) preSel.disabled = isLive || (live.strategy_mode !== "grid");
+      if (preSel) preSel.disabled = isLive || !["grid", "mm", "market_neutral"].includes(live.strategy_mode || "grid");
 
       const btnDry = document.getElementById("hlBtnDryRun");
       const btnVer = document.getElementById("hlBtnVerify");
@@ -2108,6 +2284,60 @@ docker compose --profile hl up -d --build</div>
       if (btnLive) btnLive.disabled = (!live.can_go_live || isLive);
       if (btnCls) btnCls.disabled = !live.can_go_live;
       if (btnRst) btnRst.classList.toggle("hidden", !live.circuit_breaker_tripped);
+    }
+
+    function renderHlSimPanel(data, jpyRate) {
+      const sim = data.sim;
+      if (!sim) return;
+
+      const capInp = document.getElementById("hlSimCapitalInput");
+      const symSel = document.getElementById("hlSimSymbolSelect");
+      const mmLevSel = document.getElementById("hlSimMmLevSelect");
+      const mnLevSel = document.getElementById("hlSimMnLevSelect");
+      if (capInp && (!hlSimConfigSynced || document.activeElement !== capInp)) {
+        capInp.value = String(Math.round(Number(sim.capital_usd || 50)));
+      }
+      if (symSel && sim.symbol && (!hlSimConfigSynced || document.activeElement !== symSel)) {
+        symSel.value = sim.symbol;
+      }
+      if (mmLevSel && sim.mm_leverage && (!hlSimConfigSynced || document.activeElement !== mmLevSel)) {
+        mmLevSel.value = String(sim.mm_leverage);
+      }
+      if (mnLevSel && sim.mn_leverage && (!hlSimConfigSynced || document.activeElement !== mnLevSel)) {
+        mnLevSel.value = String(sim.mn_leverage);
+      }
+      hlSimConfigSynced = true;
+
+      const cap = Number(sim.capital_usd || 50);
+      document.getElementById("hlSimSummaryLine").textContent =
+        `仮想元本 ${fmtUsd(cap, 0)} (${fmtJpy(cap, jpyRate, false)}) | 計測経過 ${fmtDuration(sim.elapsed_secs || 0)} | 対象 ${sim.symbol || "SOL"} (MM/Grid ${sim.mm_leverage || 5}x / MN ${sim.mn_leverage || 2}x) | 本番口座への影響: なし ($0)`;
+
+      const tbody = document.getElementById("hlSimTbody");
+      if (!tbody) return;
+      const lanes = Array.isArray(sim.lanes) ? sim.lanes : [];
+      if (lanes.length === 0) {
+        tbody.innerHTML = `<tr><td colspan="7" class="empty-msg">仮想シミュレーション準備中...</td></tr>`;
+        return;
+      }
+      const bestId = lanes.slice().sort((a, b) => Number(b.pnl_pct || 0) - Number(a.pnl_pct || 0))[0]?.id;
+      tbody.innerHTML = lanes.map(lane => {
+        const pnl = Number(lane.pnl_usd || 0);
+        const pct = Number(lane.pnl_pct || 0);
+        const pnlClass = pnl > 0.0001 ? "text-green" : (pnl < -0.0001 ? "text-red" : "text-muted");
+        const isBest = lane.id === bestId && pnl > 0;
+        const unitLabel = lane.id === "market_neutral" ? "回リバランス" : "回約定";
+        return `
+          <tr class="${isBest ? "row-live" : ""}">
+            <td><strong>${escapeHtml(lane.name)}</strong> ${isBest ? `<span class="pill pill-profit">TOP</span>` : ""}</td>
+            <td class="num mono"><strong>${fmtUsd(lane.equity_usd, 2)}</strong><span class="dex-sub">${fmtJpy(lane.equity_usd, jpyRate, false)}</span></td>
+            <td class="num mono ${pnlClass}"><strong>${pnl >= 0 ? "+" : ""}${fmtUsd(pnl, 2)} (${pct >= 0 ? "+" : ""}${pct.toFixed(2)}%)</strong><span class="dex-sub">${fmtJpy(pnl, jpyRate, true)}</span></td>
+            <td class="num mono">${Number(lane.realized_pnl_usd || 0) >= 0 ? "+" : ""}${fmtUsd(lane.realized_pnl_usd, 2)}<span class="dex-sub">手数料 ${fmtUsd(lane.fees_usd, 3)}</span></td>
+            <td class="num mono">${Number(lane.fills_count || 0)}${unitLabel}</td>
+            <td class="num mono">-${Number(lane.max_drawdown_pct || 0).toFixed(2)}%<span class="dex-sub">損切 ${Number(lane.stop_loss_count || 0)}回</span></td>
+            <td class="mono">${escapeHtml(lane.position_summary || "-")} <span class="text-muted">| ${escapeHtml(lane.quote_summary || "-")}</span><span class="dex-sub">${escapeHtml(lane.status_note || "")}</span></td>
+          </tr>
+        `;
+      }).join("");
     }
 
     function renderHlView(overview) {
@@ -2157,8 +2387,9 @@ docker compose --profile hl up -d --build</div>
       `;
       tabBar.innerHTML = tabHtml;
 
-      document.getElementById("contextBadge").textContent =
-        `先物: ${String(data.exchange || "HYPERLIQUID").toUpperCase()} (${live.selected_symbol || "SOL"} ${live.leverage || 2}x)`;
+      document.getElementById("contextBadge").textContent = live.strategy_mode === "market_neutral"
+        ? `先物: ${String(data.exchange || "HYPERLIQUID").toUpperCase()} (MN 12銘柄 最大${Math.min(Number(live.leverage || 2), 3)}x)`
+        : `先物: ${String(data.exchange || "HYPERLIQUID").toUpperCase()} (${live.selected_symbol || "SOL"} ${live.leverage || 2}x)`;
       document.getElementById("uptimeText").textContent = fmtDuration(data.uptime_secs);
       setHealthHeader(data.status || "INITIALIZING", data.status_detail || "Hyperliquid 低レバ / FR 自動運用");
       document.getElementById("bannerRightText").textContent =
@@ -2195,6 +2426,8 @@ docker compose --profile hl up -d --build</div>
         `DD -${Number(live.current_drawdown_pct || 0).toFixed(1)}% / 損切 -${Number(live.stop_loss_pct || 12).toFixed(0)}% | 発注 ${Number(live.daily_orders_placed || 0)}/${Number(live.max_daily_orders || 120)}`;
 
       renderHlLivePanel(data);
+      const jpyRate = Number(overview.lp_bots?.[0]?.usd_jpy_rate || 155);
+      renderHlSimPanel(data, jpyRate);
 
       const tbody = document.getElementById("hlMarketsTbody");
       if (tbody) {

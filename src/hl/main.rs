@@ -2,6 +2,8 @@ mod client;
 mod config;
 mod dashboard;
 mod live;
+mod simulator;
+mod strategies;
 
 use std::{
     collections::HashMap,
@@ -64,10 +66,12 @@ async fn main() -> Result<()> {
         .context("Failed to initialize HTTP client for Hyperliquid")?;
 
     let mut live_mgr = HlLiveManager::initialize(http_client, &config)?;
+    let empty_markets: HashMap<String, HlAssetMarket> = HashMap::new();
     let mut initial_snap = HlDashboardSnapshot::initializing(
         &config,
         "Hyperliquid マーケットへ接続中...",
         live_mgr.build_telemetry(&config),
+        live_mgr.build_sim_snapshot(&empty_markets),
     );
     if !initial_enabled {
         initial_snap.status = "PAUSED".to_string();
@@ -269,14 +273,24 @@ fn publish_dashboard(
         "HEALTHY"
     };
     let live = live_mgr.build_telemetry(config);
+    let sim = live_mgr.build_sim_snapshot(markets);
     let monitored: Vec<HlAssetMarket> = MONITORED_HL_COINS
         .iter()
         .filter_map(|c| markets.get(*c).cloned())
         .collect();
-    let detail = format!(
-        "Hyperliquid {} ({} {}x / 予算 ${:.0})",
-        live.strategy_label, live.selected_symbol, live.leverage, live.budget_usd
-    );
+    let detail = if live.strategy_mode == "market_neutral" {
+        format!(
+            "Hyperliquid {} (最大{}x / 予算 ${:.0})",
+            live.strategy_label,
+            live.leverage.min(config::MAX_HL_MN_LEVERAGE),
+            live.budget_usd
+        )
+    } else {
+        format!(
+            "Hyperliquid {} ({} {}x / 予算 ${:.0})",
+            live.strategy_label, live.selected_symbol, live.leverage, live.budget_usd
+        )
+    };
     let snap = HlDashboardSnapshot {
         exchange: "hyperliquid".to_string(),
         status: status.to_string(),
@@ -286,6 +300,7 @@ fn publish_dashboard(
         last_poll_age_secs: age,
         markets: monitored,
         live,
+        sim,
     };
     dash_tx.send_replace(Arc::new(snap));
 }

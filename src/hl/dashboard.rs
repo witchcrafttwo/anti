@@ -46,6 +46,14 @@ struct HlModeRequest {
     budget_usd: Option<f64>,
     #[serde(default)]
     preset_id: Option<String>,
+    #[serde(default)]
+    sim_capital_usd: Option<f64>,
+    #[serde(default)]
+    sim_symbol: Option<String>,
+    #[serde(default)]
+    sim_mm_leverage: Option<u32>,
+    #[serde(default)]
+    sim_mn_leverage: Option<u32>,
 }
 
 #[derive(Clone)]
@@ -170,6 +178,23 @@ async fn mode_handler(
             "verify" => HlControlAction::Verify,
             "close_all" => HlControlAction::CloseAll,
             "reset_breaker" => HlControlAction::ResetBreaker,
+            "update_sim" => {
+                let Some(cap) = req.sim_capital_usd else {
+                    return (
+                        StatusCode::BAD_REQUEST,
+                        Json(serde_json::json!({
+                            "ok": false,
+                            "error": "sim_capital_usd (シミュレーション元本) を指定してください",
+                        })),
+                    );
+                };
+                HlControlAction::UpdateSim {
+                    capital_usd: cap,
+                    symbol: req.sim_symbol,
+                    mm_leverage: req.sim_mm_leverage,
+                    mn_leverage: req.sim_mn_leverage,
+                }
+            }
             other => {
                 return (
                     StatusCode::BAD_REQUEST,
