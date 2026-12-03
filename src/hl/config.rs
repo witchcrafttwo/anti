@@ -159,7 +159,7 @@ impl HlBotConfig {
         let preset_id = normalize_hl_preset_id(&preset_raw, strategy_mode);
         let stop_loss_pct = parse_env("HL_STOP_LOSS_PCT", 12.0f64)?.clamp(3.0, 35.0);
         let fr_min_apr_pct = parse_env("HL_FR_MIN_APR_PCT", 25.0f64)?.clamp(5.0, 200.0);
-        let max_daily_orders = parse_env("HL_MAX_DAILY_ORDERS", 80u32)?.max(10);
+        let max_daily_orders = parse_env("HL_MAX_DAILY_ORDERS", 300u32)?.clamp(20, 2000);
 
         Ok(Self {
             scan_interval_secs,

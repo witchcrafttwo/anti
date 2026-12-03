@@ -1041,6 +1041,16 @@ docker compose --profile hl up -d --build</div>
             </label>
           </div>
 
+          <div class="exec-toolbar" style="margin-bottom: 8px; padding-top: 8px; border-top: 1px solid rgba(37, 51, 82, 0.55);">
+            <span class="text-muted" style="font-size:0.78rem;">日次発注上限 (回/日・LIVE中も無停止変更可):</span>
+            <input id="hlMaxDailyOrdersInput" type="number" class="form-input" style="width:76px;" min="20" max="2000" step="10" value="300" />
+            <button class="btn-chip" onclick="quickSetHlMaxDailyOrders(150)">150</button>
+            <button class="btn-chip" onclick="quickSetHlMaxDailyOrders(300)">300 (推奨)</button>
+            <button class="btn-chip" onclick="quickSetHlMaxDailyOrders(500)">500</button>
+            <button class="btn-chip" onclick="quickSetHlMaxDailyOrders(1000)">1000</button>
+            <button id="hlBtnResetDailyOrders" class="btn-ghost" style="padding:4px 10px; font-size:0.76rem;" onclick="resetHlDailyOrders()">本日カウントを0に戻す</button>
+          </div>
+
           <div class="exec-toolbar" style="padding-top: 8px; border-top: 1px solid rgba(37, 51, 82, 0.55);">
             <span class="text-muted" style="font-size:0.78rem;">将来 2戦略並列プリセット（現在: 単一稼働固定 / いつでも移行可）:</span>
             <select id="hlPortfolioPrimarySelect" class="form-select" onchange="saveHlAutomation()">
@@ -2576,7 +2586,27 @@ docker compose --profile hl up -d --build</div>
       syncInput("hlPortfolioPrimarySelect", pf.primary_strategy || "grid");
       syncInput("hlPortfolioSecondarySelect", pf.secondary_strategy || "market_neutral");
       syncInput("hlPortfolioAllocSelect", String(Number(pf.primary_alloc_pct || 60)));
+      syncInput("hlMaxDailyOrdersInput", Number(live.max_daily_orders || 300));
       hlAutoConfigSynced = true;
+    }
+
+    async function quickSetHlMaxDailyOrders(limit) {
+      const inp = document.getElementById("hlMaxDailyOrdersInput");
+      if (inp) inp.value = String(limit);
+      await saveHlAutomation();
+    }
+
+    async function resetHlDailyOrders() {
+      const btn = document.getElementById("hlBtnResetDailyOrders");
+      if (btn) btn.disabled = true;
+      try {
+        await postHlModePayload({
+          action: "update_automation",
+          reset_daily_orders: true,
+        });
+      } finally {
+        if (btn) btn.disabled = false;
+      }
     }
 
     async function saveHlAutomation() {
@@ -2595,6 +2625,7 @@ docker compose --profile hl up -d --build</div>
           portfolio_primary_strategy: document.getElementById("hlPortfolioPrimarySelect")?.value || "grid",
           portfolio_secondary_strategy: document.getElementById("hlPortfolioSecondarySelect")?.value || "market_neutral",
           portfolio_primary_alloc_pct: Number(document.getElementById("hlPortfolioAllocSelect")?.value || 60),
+          max_daily_orders: Number(document.getElementById("hlMaxDailyOrdersInput")?.value || 300),
         };
         await postHlModePayload(payload);
         hlAutoConfigSynced = false;

@@ -87,6 +87,8 @@ struct HlLiveDiskState {
     auto_regime_allow_mn: bool,
     #[serde(default)]
     portfolio_config: PortfolioConfig,
+    #[serde(default)]
+    max_daily_orders_override: Option<u32>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -226,6 +228,8 @@ pub enum HlControlAction {
         portfolio_primary_strategy: Option<String>,
         portfolio_secondary_strategy: Option<String>,
         portfolio_primary_alloc_pct: Option<u32>,
+        max_daily_orders: Option<u32>,
+        reset_daily_orders: Option<bool>,
     },
 }
 
@@ -309,6 +313,7 @@ pub struct HlLiveManager {
     auto_regime_switches: u64,
     // Future-ready Multi-Strategy Portfolio Config
     portfolio_config: PortfolioConfig,
+    max_daily_orders_override: Option<u32>,
 }
 
 impl HlLiveManager {
@@ -423,6 +428,7 @@ impl HlLiveManager {
             last_regime_switch_unix: 0,
             auto_regime_switches: 0,
             portfolio_config: PortfolioConfig::default(),
+            max_daily_orders_override: None,
         };
 
         let _ = mgr.load_from_disk(&config.live_state_path);
@@ -469,6 +475,20 @@ impl HlLiveManager {
         &self.symbol
     }
 
+    fn effective_max_daily_orders(&self, config: &HlBotConfig) -> u32 {
+        match self.max_daily_orders_override {
+            Some(v) => v.clamp(20, 2000),
+            None => {
+                let base = config.max_daily_orders.max(300).clamp(20, 2000);
+                if self.strategy_mode == HlStrategyMode::DynamicMm {
+                    base.max(400)
+                } else {
+                    base
+                }
+            }
+        }
+    }
+
     pub fn build_sim_snapshot(&self, markets: &HashMap<String, HlAssetMarket>) -> HlSimSnapshot {
         self.simulator.build_snapshot(unix_now_secs(), markets)
     }
@@ -500,11 +520,7 @@ impl HlLiveManager {
                 self.last_open_orders.iter().filter(|o| o.side != "B").count(),
             ),
         };
-        let effective_max_daily = if self.strategy_mode == HlStrategyMode::DynamicMm {
-            config.max_daily_orders.max(240)
-        } else {
-            config.max_daily_orders
-        };
+        let effective_max_daily = self.effective_max_daily_orders(config);
         let mn_next_rebal_secs = if self.strategy_mode == HlStrategyMode::MarketNeutral
             && self.mn_last_rebal_unix > 0
         {
@@ -772,6 +788,8 @@ impl HlLiveManager {
                 portfolio_primary_strategy,
                 portfolio_secondary_strategy,
                 portfolio_primary_alloc_pct,
+                max_daily_orders,
+                reset_daily_orders,
             } => {
                 // Allowed even during LIVE without stopping trading or cancelling orders.
                 if let Some(en) = crash_shield_enabled {
@@ -829,11 +847,18 @@ impl HlLiveManager {
                 if let Some(pct) = portfolio_primary_alloc_pct {
                     self.portfolio_config.primary_alloc_pct = pct.clamp(20, 80);
                 }
+                if let Some(limit) = max_daily_orders {
+                    self.max_daily_orders_override = Some(limit.clamp(20, 2000));
+                }
+                if reset_daily_orders.unwrap_or(false) {
+                    self.daily_orders_placed = 0;
+                }
                 // Keep parallel_enabled false until multi-lane execution is explicitly activated
                 self.portfolio_config.parallel_enabled = false;
 
+                let eff_daily = self.effective_max_daily_orders(config);
                 self.last_status_message = Some(format!(
-                    "高度防御・最適化を更新: 急落買停止={} | WS={} | 自動切替={}{}",
+                    "高度防御・最適化を更新: 急落買停止={} | WS={} | 自動切替={}{} | 発注上限 {}/日",
                     if self.crash_shield_config.enabled { "ON" } else { "OFF" },
                     if self.ws_enabled { "ON" } else { "OFF" },
                     if self.auto_regime_enabled { "ON" } else { "OFF" },
@@ -841,7 +866,8 @@ impl HlLiveManager {
                         "(MN許可)"
                     } else {
                         ""
-                    }
+                    },
+                    eff_daily
                 ));
                 let _ = self.save_to_disk(&config.live_state_path);
                 Ok(self.build_telemetry(config))
@@ -856,7 +882,7 @@ impl HlLiveManager {
                 let eq_now = self.last_account.account_value_usd;
                 self.initial_equity_usd = if eq_now > 0.0 { Some(eq_now) } else { None };
                 self.peak_equity_usd = eq_now;
-                if self.daily_orders_placed >= config.max_daily_orders {
+                if self.daily_orders_placed >= self.effective_max_daily_orders(config) {
                     self.daily_orders_placed = 0;
                 }
                 self.mode = HlExecutionMode::DryRun;
@@ -1547,7 +1573,7 @@ impl HlLiveManager {
         let mut last_err: Option<String> = None;
 
         for (lvl_idx, px) in levels {
-            if self.daily_orders_placed >= config.max_daily_orders {
+            if self.daily_orders_placed >= self.effective_max_daily_orders(config) {
                 break;
             }
             let is_buy = px < mkt.mid_px * 0.999;
@@ -1694,7 +1720,7 @@ impl HlLiveManager {
                 let levels = build_hl_grid_levels(lo, hi, self.grid_count, mkt.mid_px);
                 let sz_str = format_hl_size(self.order_size, mkt.sz_decimals);
                 for (lvl_idx, px) in levels {
-                    if self.daily_orders_placed >= config.max_daily_orders {
+                    if self.daily_orders_placed >= self.effective_max_daily_orders(config) {
                         break;
                     }
                     if px >= mkt.mid_px * 0.9985 || self.tracked_orders.contains_key(&lvl_idx) {
@@ -1742,7 +1768,7 @@ impl HlLiveManager {
             changed = true;
             self.live_fills_count += 1;
 
-            if self.daily_orders_placed >= config.max_daily_orders {
+            if self.daily_orders_placed >= self.effective_max_daily_orders(config) {
                 continue;
             }
             let (counter_lvl, counter_is_buy) = if old_ord.is_buy {
@@ -1833,7 +1859,7 @@ impl HlLiveManager {
         let broke_down = mkt.mid_px < lo * 0.985;
         let broke_up = mkt.mid_px > hi * 1.015;
         if ((broke_down && !pause_buys) || broke_up)
-            && self.daily_orders_placed.saturating_add(self.grid_count as u32) <= config.max_daily_orders
+            && self.daily_orders_placed.saturating_add(self.grid_count as u32) <= self.effective_max_daily_orders(config)
         {
             let (half_pct, grid_count, preset_name) = hl_preset_spec(&self.preset_id);
             let new_lo = mkt.mid_px * (1.0 - half_pct / 100.0);
@@ -1935,7 +1961,7 @@ impl HlLiveManager {
         self.mm_half_spread_pct = dec.half_spread_pct;
         self.mm_vol_pct = dec.vol_1m_pct;
 
-        let mm_daily_limit = config.max_daily_orders.max(240);
+        let mm_daily_limit = self.effective_max_daily_orders(config);
         let sz_str = format_hl_size(order_sz, mkt.sz_decimals);
 
         // Update Bid side if drifted beyond deadband or missing
@@ -2226,7 +2252,7 @@ impl HlLiveManager {
         }
 
         for leg in ordered_legs {
-            if self.daily_orders_placed >= config.max_daily_orders {
+            if self.daily_orders_placed >= self.effective_max_daily_orders(config) {
                 break;
             }
             let Some(mkt) = markets.get(&leg.coin) else {
@@ -2496,7 +2522,7 @@ impl HlLiveManager {
                     let safe_lev = self.leverage.clamp(1, 2);
                     let notional = (self.budget_usd * safe_lev as f64)
                         .min(self.last_account.account_value_usd * safe_lev as f64 * 0.90);
-                    if notional >= 10.5 && self.daily_orders_placed < config.max_daily_orders {
+                    if notional >= 10.5 && self.daily_orders_placed < self.effective_max_daily_orders(config) {
                         let sz = notional / mkt.mark_px;
                         let sz_str = format_hl_size(sz, mkt.sz_decimals);
                         if sz_str != "0" {
@@ -2620,7 +2646,7 @@ impl HlLiveManager {
                         .min(mkt.max_leverage.max(1));
                     let notional = (self.budget_usd.min(self.last_account.account_value_usd * 0.90))
                         * (safe_lev as f64);
-                    if notional >= 10.5 && self.daily_orders_placed < config.max_daily_orders {
+                    if notional >= 10.5 && self.daily_orders_placed < self.effective_max_daily_orders(config) {
                         let sz = notional / mkt.mark_px;
                         let sz_str = format_hl_size(sz, mkt.sz_decimals);
                         if sz_str != "0" {
@@ -2863,6 +2889,7 @@ impl HlLiveManager {
         self.auto_regime_allow_mn = d.auto_regime_allow_mn;
         self.portfolio_config = d.portfolio_config;
         self.portfolio_config.parallel_enabled = false;
+        self.max_daily_orders_override = d.max_daily_orders_override;
         Ok(true)
     }
 
@@ -2901,6 +2928,7 @@ impl HlLiveManager {
             auto_regime_enabled: self.auto_regime_enabled,
             auto_regime_allow_mn: self.auto_regime_allow_mn,
             portfolio_config: self.portfolio_config.clone(),
+            max_daily_orders_override: self.max_daily_orders_override,
         };
         let json = serde_json::to_string_pretty(&payload)?;
         let tmp = path.with_extension("json.tmp");
