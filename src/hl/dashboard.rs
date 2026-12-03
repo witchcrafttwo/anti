@@ -54,6 +54,10 @@ struct HlModeRequest {
     sim_mm_leverage: Option<u32>,
     #[serde(default)]
     sim_mn_leverage: Option<u32>,
+    #[serde(default)]
+    initial_equity_usd: Option<f64>,
+    #[serde(default)]
+    reset_pnl_stats: Option<bool>,
 }
 
 #[derive(Clone)]
@@ -195,6 +199,10 @@ async fn mode_handler(
                     mn_leverage: req.sim_mn_leverage,
                 }
             }
+            "set_initial_equity" => HlControlAction::SetInitialEquity {
+                initial_equity_usd: req.initial_equity_usd,
+                reset_pnl_stats: req.reset_pnl_stats.unwrap_or(false),
+            },
             other => {
                 return (
                     StatusCode::BAD_REQUEST,

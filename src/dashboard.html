@@ -924,6 +924,16 @@ docker compose --profile hl up -d --build</div>
             </div>
           </div>
           <div class="card-sub mono" id="hlLiveDetailLine">DRY_RUN 待機中（.env.hl に HL_PRIVATE_KEY (取引専用 API Wallet 推奨) を設定すると即本番切替できます）</div>
+          <div class="exec-toolbar" style="margin-top: 10px; padding-top: 10px; border-top: 1px solid rgba(37, 51, 82, 0.6);">
+            <span class="text-muted" style="font-size:0.8rem;">開始時元本・初期値 ($ / LIVE中も無停止で変更可):</span>
+            <input id="hlInitialEquityInput" type="number" class="form-input" min="1" max="10000000" step="0.01" placeholder="203.11" />
+            <label class="toggle" style="font-size:0.78rem; color:var(--muted);">
+              <input type="checkbox" id="hlResetPnlCheckbox" />
+              <span>約定・確定益も 0 に戻す</span>
+            </label>
+            <button id="hlBtnSetInitEq" class="btn-chip" onclick="setHlInitialEquity(false)">初期値を登録</button>
+            <button id="hlBtnSetInitEqNow" class="btn-chip" onclick="setHlInitialEquity(true)">現在残高を初期値に</button>
+          </div>
         </div>
 
         <div class="section" id="hlSimSection">
@@ -1560,6 +1570,7 @@ docker compose --profile hl up -d --build</div>
     let tradeLiveConfigSynced = false;
     let hlLiveConfigSynced = false;
     let hlSimConfigSynced = false;
+    let hlInitialEqSynced = false;
     let hlPresetModeKey = "";
 
     async function postLpModePayload(payload) {
@@ -2149,6 +2160,37 @@ docker compose --profile hl up -d --build</div>
       }
     }
 
+    async function setHlInitialEquity(useCurrent) {
+      const reset_pnl_stats = Boolean(document.getElementById("hlResetPnlCheckbox")?.checked);
+      let payload = { action: "set_initial_equity", reset_pnl_stats };
+      if (!useCurrent) {
+        const val = Number(document.getElementById("hlInitialEquityInput")?.value);
+        if (!isFinite(val) || val < 1 || val > 10000000) {
+          alert("初期値（開始時元本）は $1 〜 $10,000,000 の範囲で入力してください");
+          return;
+        }
+        payload.initial_equity_usd = val;
+      }
+      if (reset_pnl_stats && !confirm("初期値を更新し、約定回数・累計確定益も 0 にリセットしますか？\n※ 稼働中の注文やポジションには一切影響しません。")) {
+        return;
+      }
+      const btn1 = document.getElementById("hlBtnSetInitEq");
+      const btn2 = document.getElementById("hlBtnSetInitEqNow");
+      if (btn1) btn1.disabled = true;
+      if (btn2) btn2.disabled = true;
+      try {
+        hlInitialEqSynced = false;
+        const res = await postHlModePayload(payload);
+        if (res && reset_pnl_stats) {
+          const cb = document.getElementById("hlResetPnlCheckbox");
+          if (cb) cb.checked = false;
+        }
+      } finally {
+        if (btn1) btn1.disabled = false;
+        if (btn2) btn2.disabled = false;
+      }
+    }
+
     async function hlAction(action) {
       if (action === "close_all") {
         if (!confirm("Hyperliquid のすべてのオープン注文をキャンセルし、保有中の建玉をすべて成行決済して DRY_RUN へ停止しますか？")) {
@@ -2250,9 +2292,25 @@ docker compose --profile hl up -d --build</div>
 
       document.getElementById("hlLiveFillsValue").textContent =
         `${Number(live.live_fills_count || 0)}回 / ${Number(live.live_realized_pnl_usd || 0) >= 0 ? "+" : ""}${fmtUsd(live.live_realized_pnl_usd || 0, 2)}`;
-      document.getElementById("hlLiveFillsSub").textContent = live.initial_equity_usd
-        ? `開始時 ${fmtUsd(live.initial_equity_usd, 2)} → 現在 ${fmtUsd(live.account_value_usd || 0, 2)} (DD -${Number(live.current_drawdown_pct || 0).toFixed(1)}%)`
-        : "開始後に損益・ドローダウンを自動計測";
+      const initEq = Number(live.initial_equity_usd || 0);
+      const curEq = Number(live.account_value_usd || 0);
+      if (initEq > 0) {
+        const diff = curEq - initEq;
+        const pct = (diff / initEq) * 100;
+        const sign = diff >= 0 ? "+" : "";
+        document.getElementById("hlLiveFillsSub").textContent =
+          `開始時 ${fmtUsd(initEq, 2)} → 現在 ${fmtUsd(curEq, 2)} (${sign}${fmtUsd(diff, 2)} / ${sign}${pct.toFixed(2)}% | DD -${Number(live.current_drawdown_pct || 0).toFixed(1)}%)`;
+      } else {
+        document.getElementById("hlLiveFillsSub").textContent = "開始後に損益・ドローダウンを自動計測";
+      }
+      const initInp = document.getElementById("hlInitialEquityInput");
+      if (initInp && !hlInitialEqSynced) {
+        const showVal = initEq > 0 ? initEq : curEq;
+        if (showVal > 0) {
+          initInp.value = showVal.toFixed(2);
+          hlInitialEqSynced = true;
+        }
+      }
 
       document.getElementById("hlLiveSafetyValue").textContent =
         `損切 -${Number(live.stop_loss_pct || 12).toFixed(0)}% | 発注 ${Number(live.daily_orders_placed || 0)}/${Number(live.max_daily_orders || 120)}`;

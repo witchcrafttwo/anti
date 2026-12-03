@@ -168,6 +168,10 @@ pub enum HlControlAction {
         mm_leverage: Option<u32>,
         mn_leverage: Option<u32>,
     },
+    SetInitialEquity {
+        initial_equity_usd: Option<f64>,
+        reset_pnl_stats: bool,
+    },
 }
 
 #[derive(Debug)]
@@ -550,6 +554,55 @@ impl HlLiveManager {
                     .on_tick(now_unix, markets, vol_1m, mom_10m, &self.mn_candles);
                 let _ = self.simulator.save_to_disk(&self.sim_state_path);
                 self.last_sim_save_at = Instant::now();
+                Ok(self.build_telemetry(config))
+            }
+            HlControlAction::SetInitialEquity {
+                initial_equity_usd,
+                reset_pnl_stats,
+            } => {
+                // Allowed even during LIVE without cancelling orders or touching positions.
+                // Never raise peak_equity_usd above live account balance so manual initial-value input
+                // cannot accidentally trip the -12% stop-loss breaker.
+                let eq_now = self.last_account.account_value_usd;
+                let target = match initial_equity_usd {
+                    Some(v) => {
+                        if !v.is_finite() || !(1.0..=10_000_000.0).contains(&v) {
+                            return Err(
+                                "初期値（開始時元本）は $1 〜 $10,000,000 の範囲で入力してください"
+                                    .to_string(),
+                            );
+                        }
+                        v
+                    }
+                    None => {
+                        if eq_now > 0.0 {
+                            eq_now
+                        } else {
+                            return Err(
+                                "現在の口座評価額を取得できていません。金額を手入力してください"
+                                    .to_string(),
+                            );
+                        }
+                    }
+                };
+                self.initial_equity_usd = Some(target);
+                if reset_pnl_stats {
+                    self.live_fills_count = 0;
+                    self.live_realized_pnl_usd = 0.0;
+                    if eq_now > 0.0 {
+                        self.peak_equity_usd = eq_now;
+                    }
+                }
+                self.last_status_message = Some(format!(
+                    "開始時元本（初期値）を ${:.2} に登録しました{}",
+                    target,
+                    if reset_pnl_stats {
+                        "（約定回数・累計確定益も 0 にリセット済み）"
+                    } else {
+                        ""
+                    }
+                ));
+                let _ = self.save_to_disk(&config.live_state_path);
                 Ok(self.build_telemetry(config))
             }
             HlControlAction::ResetBreaker => {
