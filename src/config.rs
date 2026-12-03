@@ -31,6 +31,7 @@ pub struct HubConfig {
     pub lp_peers: Vec<DashboardPeer>,
     pub trade_peers: Vec<DashboardPeer>,
     pub hl_peers: Vec<DashboardPeer>,
+    pub discord_webhook_url: Option<String>,
 }
 
 impl HubConfig {
@@ -40,6 +41,12 @@ impl HubConfig {
         let lp_peers = parse_dashboard_peers(&env_or_default("DASHBOARD_LP_PEERS", ""));
         let trade_peers = parse_dashboard_peers(&env_or_default("DASHBOARD_TRADE_PEERS", ""));
         let hl_peers = parse_dashboard_peers(&env_or_default("DASHBOARD_HL_PEERS", ""));
+        let discord_raw = env_or_default("DISCORD_WEBHOOK_URL", "");
+        let discord_webhook_url = if discord_raw.is_empty() {
+            None
+        } else {
+            Some(discord_raw)
+        };
 
         Ok(Self {
             dashboard_bind,
@@ -47,6 +54,7 @@ impl HubConfig {
             lp_peers,
             trade_peers,
             hl_peers,
+            discord_webhook_url,
         })
     }
 }

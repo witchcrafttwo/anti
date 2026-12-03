@@ -12,7 +12,10 @@ use futures_util::future::join_all;
 use serde::{Deserialize, Serialize};
 use tracing::{error, info};
 
-use crate::config::DashboardPeer;
+use crate::{
+    config::DashboardPeer,
+    discord::{DiscordConfigUpdateRequest, DiscordNotifier},
+};
 
 const DASHBOARD_HTML: &str = include_str!("dashboard.html");
 
@@ -35,6 +38,7 @@ struct DashboardAppState {
     trade_peers: Vec<DashboardPeer>,
     hl_peers: Vec<DashboardPeer>,
     http_client: reqwest::Client,
+    discord: DiscordNotifier,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -61,6 +65,7 @@ pub async fn spawn_dashboard_server(
     lp_peers: Vec<DashboardPeer>,
     trade_peers: Vec<DashboardPeer>,
     hl_peers: Vec<DashboardPeer>,
+    discord: DiscordNotifier,
     started_at: Instant,
 ) -> Result<tokio::task::JoinHandle<()>> {
     let listener = tokio::net::TcpListener::bind(&bind_addr)
@@ -90,11 +95,28 @@ pub async fn spawn_dashboard_server(
         trade_peers,
         hl_peers,
         http_client,
+        discord,
     };
+
+    // Background 30-second watcher for Discord crash/risk alerts & periodic reports
+    let monitor_state = app_state.clone();
+    tokio::spawn(async move {
+        let mut tick = tokio::time::interval(Duration::from_secs(30));
+        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        loop {
+            tick.tick().await;
+            let snap = collect_overview_value(&monitor_state).await;
+            monitor_state.discord.evaluate_overview_tick(&snap).await;
+        }
+    });
 
     let app = Router::new()
         .route("/", get(index_handler))
         .route("/api/overview", get(overview_handler))
+        .route("/api/discord/status", get(discord_status_handler))
+        .route("/api/discord/config", post(discord_config_handler))
+        .route("/api/discord/test", post(discord_test_handler))
+        .route("/api/discord/report", post(discord_report_handler))
         .route("/api/bot/{kind}/{target}/power", post(bot_power_proxy_handler))
         .route("/api/bot/{kind}/power-all", post(bot_power_all_proxy_handler))
         .route("/api/lp/{peer}/reset", post(lp_reset_proxy_handler))
@@ -143,18 +165,74 @@ async fn fetch_json_peers(
     join_all(futs).await
 }
 
-async fn overview_handler(State(state): State<DashboardAppState>) -> impl IntoResponse {
+async fn collect_overview_snapshot(state: &DashboardAppState) -> OverviewSnapshot {
     let (lp_results, trade_results, hl_results) = tokio::join!(
         fetch_json_peers(&state.lp_peers, &state.http_client),
         fetch_json_peers(&state.trade_peers, &state.http_client),
         fetch_json_peers(&state.hl_peers, &state.http_client)
     );
-    Json(build_overview_snapshot(
+    build_overview_snapshot(
         state.started_at.elapsed().as_secs(),
         lp_results,
         trade_results,
         hl_results,
-    ))
+    )
+}
+
+async fn collect_overview_value(state: &DashboardAppState) -> serde_json::Value {
+    serde_json::to_value(collect_overview_snapshot(state).await).unwrap_or(serde_json::Value::Null)
+}
+
+async fn overview_handler(State(state): State<DashboardAppState>) -> impl IntoResponse {
+    Json(collect_overview_snapshot(&state).await)
+}
+
+async fn discord_status_handler(State(state): State<DashboardAppState>) -> impl IntoResponse {
+    let status = state.discord.status().await;
+    Json(serde_json::json!({ "ok": true, "discord": status }))
+}
+
+async fn discord_config_handler(
+    State(state): State<DashboardAppState>,
+    Json(req): Json<DiscordConfigUpdateRequest>,
+) -> impl IntoResponse {
+    match state.discord.update_config(req).await {
+        Ok(status) => (
+            StatusCode::OK,
+            Json(serde_json::json!({ "ok": true, "discord": status })),
+        ),
+        Err(err) => (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "ok": false, "error": err })),
+        ),
+    }
+}
+
+async fn discord_test_handler(State(state): State<DashboardAppState>) -> impl IntoResponse {
+    match state.discord.send_test().await {
+        Ok(status) => (
+            StatusCode::OK,
+            Json(serde_json::json!({ "ok": true, "discord": status })),
+        ),
+        Err(err) => (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "ok": false, "error": err })),
+        ),
+    }
+}
+
+async fn discord_report_handler(State(state): State<DashboardAppState>) -> impl IntoResponse {
+    let snap = collect_overview_value(&state).await;
+    match state.discord.send_manual_report(&snap).await {
+        Ok(status) => (
+            StatusCode::OK,
+            Json(serde_json::json!({ "ok": true, "discord": status })),
+        ),
+        Err(err) => (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "ok": false, "error": err })),
+        ),
+    }
 }
 
 async fn post_peer_power(

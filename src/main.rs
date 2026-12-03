@@ -1,5 +1,6 @@
 mod config;
 mod dashboard;
+mod discord;
 
 use std::time::Instant;
 
@@ -10,6 +11,7 @@ use tracing_subscriber::{fmt, EnvFilter};
 use crate::{
     config::{HubConfig, LogFormat},
     dashboard::spawn_dashboard_server,
+    discord::DiscordNotifier,
 };
 
 #[tokio::main]
@@ -27,12 +29,14 @@ async fn main() -> Result<()> {
         "Starting Crypto Bot Unified Dashboard Hub (Zero-RPC Aggregator)"
     );
 
+    let discord = DiscordNotifier::initialize(config.discord_webhook_url.clone())?;
     let started_at = Instant::now();
     let _dashboard_handle = spawn_dashboard_server(
         config.dashboard_bind.clone(),
         config.lp_peers.clone(),
         config.trade_peers.clone(),
         config.hl_peers.clone(),
+        discord,
         started_at,
     )
     .await?;

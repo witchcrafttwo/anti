@@ -575,6 +575,49 @@
         </div>
       </div>
 
+      <div class="section" id="discordNotifySection" style="padding: 14px 18px;">
+        <div class="section-header" style="margin-bottom: 10px;">
+          <div>
+            <h2 class="section-title">Discord 通知アラート（暴落予兆 / グリッド危険 / 定期ステータス報告）</h2>
+            <div class="text-muted" style="font-size:0.78rem; margin-top:2px;">Discord チャンネルの Webhook URL を貼るだけで 30 秒監視・即時スマホ通知（URL はローカル保存のみ）</div>
+          </div>
+          <div class="exec-toolbar">
+            <span id="discordStatusBadge" class="pill pill-unknown">未設定</span>
+            <button id="discordBtnTest" class="btn-ghost" onclick="sendDiscordTest()">テスト通知</button>
+            <button id="discordBtnReport" class="btn-sim" onclick="sendDiscordReport()">今すぐ状況レポート送信</button>
+          </div>
+        </div>
+        <div class="exec-toolbar" style="margin-bottom: 8px;">
+          <input id="discordWebhookInput" type="text" class="form-input" style="width: 340px; max-width: 100%;" placeholder="https://discord.com/api/webhooks/..." />
+          <label class="toggle" style="font-size:0.8rem;">
+            <input type="checkbox" id="discordEnabledCheck" checked />
+            <span>通知 ON</span>
+          </label>
+          <label class="toggle" style="font-size:0.8rem;">
+            <input type="checkbox" id="discordCrashCheck" checked />
+            <span>暴落・急変予兆</span>
+          </label>
+          <label class="toggle" style="font-size:0.8rem;">
+            <input type="checkbox" id="discordRiskCheck" checked />
+            <span>レンジ端・DD・異常</span>
+          </label>
+          <select id="discordIntervalSelect" class="form-select">
+            <option value="0">定期報告 OFF</option>
+            <option value="1">1時間ごと</option>
+            <option value="3">3時間ごと</option>
+            <option value="6" selected>6時間ごと (推奨)</option>
+            <option value="12">12時間ごと</option>
+            <option value="24">24時間ごと</option>
+          </select>
+          <span class="text-muted" style="font-size:0.78rem;">15分急変(%)</span>
+          <input id="discordDrop15mInput" type="number" class="form-input" style="width: 68px;" min="0.5" max="15" step="0.1" value="1.8" />
+          <span class="text-muted" style="font-size:0.78rem;">1h急変(%)</span>
+          <input id="discordDrop1hInput" type="number" class="form-input" style="width: 68px;" min="1" max="25" step="0.2" value="3.2" />
+          <button id="discordBtnSave" class="btn-live" onclick="saveDiscordConfig()">設定を保存</button>
+        </div>
+        <div class="card-sub mono" id="discordDetailLine">Discord 設定を読み込み中...</div>
+      </div>
+
       <div class="section">
         <div class="section-header">
           <h2 class="section-title">LP 自動管理 Bot（Base Uniswap v3・追証ゼロ / クリックで本番操作へ）</h2>
@@ -2564,12 +2607,144 @@ docker compose --profile hl up -d --build</div>
       countdown -= 1;
       if (countdown <= 0) {
         fetchOverview(false);
+        fetchDiscordStatus();
       } else {
         document.getElementById("countdownText").textContent = String(countdown);
       }
     }, 1000);
 
+    let discordConfigSynced = false;
+
+    function renderDiscordStatus(st) {
+      if (!st) return;
+      const badge = document.getElementById("discordStatusBadge");
+      if (badge) {
+        if (!st.configured) {
+          badge.textContent = "未設定";
+          badge.className = "pill pill-unknown";
+        } else if (st.enabled) {
+          badge.textContent = "通知 ON";
+          badge.className = "badge badge-live";
+        } else {
+          badge.textContent = "通知 OFF";
+          badge.className = "pill pill-rejected";
+        }
+      }
+      const urlInp = document.getElementById("discordWebhookInput");
+      if (urlInp && st.configured && st.webhook_masked) {
+        urlInp.placeholder = `設定済み: ${st.webhook_masked}（変更時のみ入力）`;
+      }
+      if (!discordConfigSynced) {
+        const en = document.getElementById("discordEnabledCheck");
+        const cr = document.getElementById("discordCrashCheck");
+        const rk = document.getElementById("discordRiskCheck");
+        const iv = document.getElementById("discordIntervalSelect");
+        const d15 = document.getElementById("discordDrop15mInput");
+        const d1h = document.getElementById("discordDrop1hInput");
+        if (en) en.checked = Boolean(st.enabled);
+        if (cr) cr.checked = Boolean(st.crash_alerts_enabled);
+        if (rk) rk.checked = Boolean(st.risk_alerts_enabled);
+        if (iv) iv.value = String(st.report_interval_hours ?? 6);
+        if (d15) d15.value = String(st.drop_15m_threshold_pct ?? 1.8);
+        if (d1h) d1h.value = String(st.drop_1h_threshold_pct ?? 3.2);
+        discordConfigSynced = true;
+      }
+      const btnTest = document.getElementById("discordBtnTest");
+      const btnRep = document.getElementById("discordBtnReport");
+      if (btnTest) btnTest.disabled = !st.configured;
+      if (btnRep) btnRep.disabled = !st.configured;
+
+      const lastTime = st.last_sent_unix
+        ? new Date(Number(st.last_sent_unix) * 1000).toLocaleTimeString("ja-JP", { hour12: false })
+        : "-";
+      const line = document.getElementById("discordDetailLine");
+      if (line) {
+        line.textContent = `${st.last_message || "-"} | 送信計 ${Number(st.sent_count || 0)}回 (最終 ${lastTime}) | 蓄積価格サンプル ${Number(st.tracked_price_samples || 0)}点`;
+      }
+    }
+
+    async function fetchDiscordStatus() {
+      try {
+        const res = await fetch("/api/discord/status", { cache: "no-store" });
+        if (!res.ok) return;
+        const data = await res.json();
+        if (data.ok && data.discord) renderDiscordStatus(data.discord);
+      } catch (_) {}
+    }
+
+    async function saveDiscordConfig() {
+      const btn = document.getElementById("discordBtnSave");
+      if (btn) btn.disabled = true;
+      try {
+        const webhook_url = (document.getElementById("discordWebhookInput")?.value || "").trim();
+        const payload = {
+          enabled: Boolean(document.getElementById("discordEnabledCheck")?.checked),
+          crash_alerts_enabled: Boolean(document.getElementById("discordCrashCheck")?.checked),
+          risk_alerts_enabled: Boolean(document.getElementById("discordRiskCheck")?.checked),
+          report_interval_hours: Number(document.getElementById("discordIntervalSelect")?.value ?? 6),
+          drop_15m_threshold_pct: Number(document.getElementById("discordDrop15mInput")?.value ?? 1.8),
+          drop_1h_threshold_pct: Number(document.getElementById("discordDrop1hInput")?.value ?? 3.2)
+        };
+        if (webhook_url) payload.webhook_url = webhook_url;
+        const res = await fetch("/api/discord/config", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify(payload)
+        });
+        const data = await res.json();
+        if (!res.ok || !data.ok) {
+          alert(`Discord 設定エラー: ${data.error || ("HTTP " + res.status)}`);
+        } else {
+          const urlInp = document.getElementById("discordWebhookInput");
+          if (urlInp) urlInp.value = "";
+          discordConfigSynced = false;
+          renderDiscordStatus(data.discord);
+        }
+      } catch (err) {
+        alert(`通信エラー: ${err.message}`);
+      } finally {
+        if (btn) btn.disabled = false;
+      }
+    }
+
+    async function sendDiscordTest() {
+      const btn = document.getElementById("discordBtnTest");
+      if (btn) btn.disabled = true;
+      try {
+        const res = await fetch("/api/discord/test", { method: "POST" });
+        const data = await res.json();
+        if (!res.ok || !data.ok) {
+          alert(`テスト通知エラー: ${data.error || ("HTTP " + res.status)}`);
+        } else {
+          renderDiscordStatus(data.discord);
+        }
+      } catch (err) {
+        alert(`通信エラー: ${err.message}`);
+      } finally {
+        if (btn) btn.disabled = false;
+      }
+    }
+
+    async function sendDiscordReport() {
+      const btn = document.getElementById("discordBtnReport");
+      if (btn) btn.disabled = true;
+      try {
+        const res = await fetch("/api/discord/report", { method: "POST" });
+        const data = await res.json();
+        if (!res.ok || !data.ok) {
+          alert(`レポート送信エラー: ${data.error || ("HTTP " + res.status)}`);
+        } else {
+          renderDiscordStatus(data.discord);
+        }
+      } catch (err) {
+        alert(`通信エラー: ${err.message}`);
+      } finally {
+        if (btn) btn.disabled = false;
+      }
+    }
+
     fetchOverview(false);
+    fetchDiscordStatus();
   </script>
 </body>
 </html>
