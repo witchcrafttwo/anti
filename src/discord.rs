@@ -122,6 +122,7 @@ struct DiscordRuntimeState {
     last_alert_sent: HashMap<String, u64>,
     last_dd_tier: u8,
     last_range_edge_alerted: bool,
+    last_crash_shield_active: bool,
     last_breaker_tripped: bool,
     last_unhealthy_status: Option<String>,
     last_report_unix: u64,
@@ -490,10 +491,10 @@ fn record_overview_prices(
         }
         let ring = history
             .entry(coin.to_string())
-            .or_insert_with(|| VecDeque::with_capacity(160));
+            .or_insert_with(|| VecDeque::with_capacity(470));
         ring.push_back((now, px));
-        // Keep ~75 minutes of 30s samples
-        while ring.len() > 155 {
+        // Keep ~76 minutes of 10s samples
+        while ring.len() > 460 {
             ring.pop_front();
         }
     }
@@ -788,12 +789,44 @@ fn collect_risk_alerts(
         st.last_dd_tier = tier;
     }
 
-    // 4. Grid range edge warning (only 0 or 1 buy/sell orders remaining)
+    // 3b. Crash-Buy-Pause Shield activation alert (during LIVE)
+    let crash_shield_active = live
+        .get("crash_shield_active")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+    if crash_shield_active && !st.last_crash_shield_active {
+        let cs_reason = live
+            .get("crash_shield_reason")
+            .and_then(|v| v.as_str())
+            .unwrap_or("急落検知");
+        let regime_id = live
+            .get("regime_id")
+            .and_then(|v| v.as_str())
+            .unwrap_or("VOLATILE_CRASH");
+        out.push(AlertMessage {
+            key: "hl_crash_shield_active".to_string(),
+            cooldown_secs: 1800,
+            title: format!("🛡️ {sym} 急落買停止ガード発動（新規買いを一時停止）"),
+            description: format!(
+                "急落を検知したため、**買い指値のみ一時停止し、上の売り利確は維持**しています（理由: {cs_reason}）。"
+            ),
+            color: 0xF97316,
+            fields: vec![
+                ("評価額 / DD".to_string(), format!("${eq:.2} (-{dd:.1}%)"), true),
+                ("相場レジーム".to_string(), regime_id.to_string(), true),
+            ],
+        });
+    }
+    st.last_crash_shield_active = crash_shield_active;
+
+    // 4. Grid range edge warning (only 0 or 1 buy/sell orders remaining; ignore intentional buy-pause)
     if strat == "grid" {
         let buys = live.get("open_buy_orders").and_then(|v| v.as_u64()).unwrap_or(0);
         let sells = live.get("open_sell_orders").and_then(|v| v.as_u64()).unwrap_or(0);
         let total = buys + sells;
-        let at_edge = total >= 4 && (buys <= 1 || sells <= 1);
+        let low_edge = buys <= 1 && !crash_shield_active;
+        let high_edge = sells <= 1;
+        let at_edge = total >= 4 && (low_edge || high_edge);
         if at_edge && !st.last_range_edge_alerted {
             let side_msg = if buys <= 1 {
                 "下限（買い残り 1 本以下）"
@@ -895,10 +928,34 @@ fn build_status_report_embed(
                 })
                 .unwrap_or_else(|| "なし".to_string());
 
+            let ws_state = live
+                .pointer("/ws/state")
+                .and_then(|v| v.as_str())
+                .unwrap_or("-");
+            let shield_str = if !live
+                .get("crash_shield_enabled")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(true)
+            {
+                "OFF"
+            } else if live
+                .get("crash_shield_active")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false)
+            {
+                "発動中"
+            } else {
+                "監視中"
+            };
+            let regime_id = live
+                .get("regime_id")
+                .and_then(|v| v.as_str())
+                .unwrap_or("-");
+
             fields.push((
                 format!("⚡ Hyperliquid ({mode} / {status})"),
                 format!(
-                    "設定: **{sym} {lev}x** ({strat_label})\n評価額: **${eq:.2}** (約 {:.0}円)\n開始比: **{diff_str}** | DD: -{dd:.2}%\n注文網: 買{buys}・売{sells} | 約定 {fills}回 (確定 {realized:+.2}$)\n建玉: {pos_str}",
+                    "設定: **{sym} {lev}x** ({strat_label})\n評価額: **${eq:.2}** (約 {:.0}円)\n開始比: **{diff_str}** | DD: -{dd:.2}%\n注文網: 買{buys}・売{sells} | 約定 {fills}回 (確定 {realized:+.2}$)\n防御: WS={ws_state} / 買停止={shield_str} / レジーム={regime_id}\n建玉: {pos_str}",
                     eq * jpy_rate
                 ),
                 false,

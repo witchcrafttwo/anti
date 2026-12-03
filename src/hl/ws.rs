@@ -47,6 +47,7 @@ impl Default for HlWsTelemetry {
 pub enum HlWsEvent {
     AllMids(HashMap<String, f64>),
     AccountOrderOrFill { summary: String },
+    StatusUpdated,
 }
 
 #[derive(Clone)]
@@ -56,7 +57,18 @@ pub struct HlWsHandle {
 }
 
 impl HlWsHandle {
-    pub fn set_enabled(&self, enabled: bool) {
+    pub async fn set_enabled(&self, enabled: bool) {
+        {
+            let mut t = self.telemetry.write().await;
+            t.enabled = enabled;
+            if !enabled {
+                t.connected = false;
+                t.state = "DISABLED".to_string();
+                t.last_error = None;
+            } else if !t.connected {
+                t.state = "CONNECTING".to_string();
+            }
+        }
         let _ = self.enabled_tx.send(enabled);
     }
 
@@ -110,6 +122,7 @@ pub fn spawn_hyperliquid_ws(
                         "DISABLED".to_string()
                     };
                 }
+                let _ = event_tx.try_send(HlWsEvent::StatusUpdated);
                 tokio::select! {
                     res = enabled_rx.changed() => {
                         if res.is_err() { break; }
@@ -156,6 +169,7 @@ pub fn spawn_hyperliquid_ws(
                         t.state = "RECONNECTING".to_string();
                         t.last_error = Some(err_str);
                     }
+                    let _ = event_tx.try_send(HlWsEvent::StatusUpdated);
                     tokio::select! {
                         _ = tokio::time::sleep(Duration::from_secs(backoff_secs)) => {}
                         res = enabled_rx.changed() => {
@@ -237,6 +251,7 @@ async fn run_ws_session(
         t.state = "CONNECTED".to_string();
         t.last_error = None;
     }
+    let _ = event_tx.try_send(HlWsEvent::StatusUpdated);
 
     let mut ping_tick = tokio::time::interval(Duration::from_secs(WS_PING_INTERVAL_SECS));
     ping_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -301,6 +316,9 @@ async fn run_ws_session(
                                         return Ok(WsExitReason::ChannelClosed);
                                     }
                                 }
+                                HlWsEvent::StatusUpdated => {
+                                    let _ = event_tx.try_send(evt);
+                                }
                             }
                         }
                     }
@@ -360,9 +378,10 @@ pub fn parse_ws_text_frame(text: &str, tracked_coins: &HashSet<String>) -> Optio
                     .get("status")
                     .and_then(|v| v.as_str())
                     .unwrap_or("");
+                // Exclude routine user "canceled" so our own requotes/shield cancels don't trigger redundant syncs.
                 if matches!(
                     status,
-                    "filled" | "canceled" | "marginCanceled" | "reduceOnlyCanceled"
+                    "filled" | "marginCanceled" | "reduceOnlyCanceled"
                 ) {
                     let coin = item
                         .get("order")
@@ -451,6 +470,15 @@ mod tests {
 
         let raw_open = r#"{"channel":"orderUpdates","data":[{"order":{"coin":"ETH","side":"B"},"status":"open"}]}"#;
         assert!(parse_ws_text_frame(raw_open, &tracked).is_none());
+
+        let raw_cancel = r#"{"channel":"orderUpdates","data":[{"order":{"coin":"ETH","side":"B"},"status":"canceled"}]}"#;
+        assert!(parse_ws_text_frame(raw_cancel, &tracked).is_none());
+
+        let raw_margin = r#"{"channel":"orderUpdates","data":[{"order":{"coin":"ETH","side":"B"},"status":"marginCanceled"}]}"#;
+        assert!(matches!(
+            parse_ws_text_frame(raw_margin, &tracked),
+            Some(HlWsEvent::AccountOrderOrFill { .. })
+        ));
 
         let raw_fill = r#"{"channel":"userEvents","data":{"fills":[{"coin":"ETH","px":"1620.0","sz":"0.04"}]}}"#;
         let evt2 = parse_ws_text_frame(raw_fill, &tracked).expect("should parse userEvents fill");

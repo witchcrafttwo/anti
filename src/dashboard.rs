@@ -98,10 +98,10 @@ pub async fn spawn_dashboard_server(
         discord,
     };
 
-    // Background 30-second watcher for Discord crash/risk alerts & periodic reports
+    // Background 10-second watcher for fast Discord crash/risk alerts & periodic reports
     let monitor_state = app_state.clone();
     tokio::spawn(async move {
-        let mut tick = tokio::time::interval(Duration::from_secs(30));
+        let mut tick = tokio::time::interval(Duration::from_secs(10));
         tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         loop {
             tick.tick().await;

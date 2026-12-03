@@ -285,10 +285,12 @@ pub struct HlLiveManager {
     mn_preview_summary: Option<String>,
     mn_candles: HashMap<String, Vec<HlCandle>>,
     last_mn_candles_at: Instant,
+    last_active_candles_at: Instant,
     // Parallel real-time paper simulator
     simulator: HlPaperSimulator,
     sim_state_path: PathBuf,
     last_sim_save_at: Instant,
+    last_ws_sim_tick_at: Instant,
     // Feature 1: Crash-Buy-Pause Shield
     crash_shield_config: CrashShieldConfig,
     crash_shield_eval: CrashShieldEval,
@@ -384,9 +386,11 @@ impl HlLiveManager {
             mn_preview_summary: None,
             mn_candles: HashMap::new(),
             last_mn_candles_at: Instant::now() - Duration::from_secs(7200),
+            last_active_candles_at: Instant::now() - Duration::from_secs(600),
             simulator,
             sim_state_path: sim_path,
             last_sim_save_at: Instant::now(),
+            last_ws_sim_tick_at: Instant::now() - Duration::from_secs(10),
             crash_shield_config: CrashShieldConfig::default(),
             crash_shield_eval: CrashShieldEval {
                 active: false,
@@ -928,13 +932,28 @@ impl HlLiveManager {
     }
 
     /// Called when Hyperliquid WebSocket delivers live `allMids` updates.
-    /// Returns `true` if a sharp move or newly activated crash shield warrants an immediate fast tick.
+    /// Records 5s high-resolution samples, ticks the 4-lane simulator every 3s, and
+    /// returns `true` if a newly activated crash shield warrants an immediate fast tick.
     pub fn on_ws_mids_update(&mut self, markets: &HashMap<String, HlAssetMarket>) -> bool {
         let now_unix = unix_now_secs();
         self.record_price_samples(now_unix, markets);
         let prev_active = self.crash_shield_config.enabled && self.crash_shield_eval.active;
         self.evaluate_guards_and_regime(now_unix, markets);
         let now_active = self.crash_shield_config.enabled && self.crash_shield_eval.active;
+
+        // Tick 4-lane real-time paper simulator every 3s on live WS prices so rapid wicks are captured
+        if self.last_ws_sim_tick_at.elapsed() >= Duration::from_secs(3) {
+            self.last_ws_sim_tick_at = Instant::now();
+            let sim_sym = self.simulator.config.symbol.clone();
+            let (sim_vol, sim_mom) = self.short_vol_and_mom(&sim_sym);
+            let sim_changed =
+                self.simulator
+                    .on_tick(now_unix, markets, sim_vol, sim_mom, &self.mn_candles);
+            if sim_changed || self.last_sim_save_at.elapsed() >= Duration::from_secs(60) {
+                let _ = self.simulator.save_to_disk(&self.sim_state_path);
+                self.last_sim_save_at = Instant::now();
+            }
+        }
 
         // Trigger immediate live reaction if Crash Shield JUST engaged while LIVE!
         if self.is_live() && !prev_active && now_active {
@@ -944,15 +963,17 @@ impl HlLiveManager {
     }
 
     /// Event-driven fast tick invoked by WebSocket fills/orderUpdates or sudden crash triggers.
-    /// Throttled to at most once every `min_gap_secs` so we never spam account REST calls.
+    /// Throttled to at most once every `min_gap_ms` milliseconds so we stay responsive without spamming REST.
     pub async fn on_fast_ws_tick(
         &mut self,
         config: &HlBotConfig,
         markets: &HashMap<String, HlAssetMarket>,
         reason: &str,
-        min_gap_secs: u64,
+        min_gap_ms: u64,
     ) -> bool {
-        if !self.is_live() || self.last_ws_fast_tick_at.elapsed() < Duration::from_secs(min_gap_secs) {
+        if !self.is_live()
+            || self.last_ws_fast_tick_at.elapsed() < Duration::from_millis(min_gap_ms)
+        {
             return false;
         }
         self.last_ws_fast_tick_at = Instant::now();
@@ -971,6 +992,7 @@ impl HlLiveManager {
         let now_unix = unix_now_secs();
         self.record_price_samples(now_unix, markets);
         self.refresh_mn_candles_if_needed(false).await;
+        self.refresh_active_candles_if_needed().await;
         self.evaluate_guards_and_regime(now_unix, markets);
 
         let sim_sym = self.simulator.config.symbol.clone();
@@ -1185,11 +1207,40 @@ impl HlLiveManager {
         match (self.strategy_mode, target_mode) {
             (HlStrategyMode::Grid, HlStrategyMode::DynamicMm)
             | (HlStrategyMode::DynamicMm, HlStrategyMode::DynamicMm) => {
+                let Some(mkt) = markets.get(&self.symbol).cloned() else {
+                    return;
+                };
+                let safe_lev = self
+                    .leverage
+                    .clamp(1, MAX_HL_LEVERAGE)
+                    .min(mkt.max_leverage.max(1));
+                let effective_budget =
+                    self.budget_usd.min(self.last_account.account_value_usd * 0.90);
+                // Validate MM feasibility BEFORE cancelling existing grid orders
+                if validate_hl_mm_order_size(
+                    &mkt.coin,
+                    effective_budget,
+                    safe_lev,
+                    mkt.mark_px,
+                    mkt.sz_decimals,
+                )
+                .is_err()
+                {
+                    return;
+                }
                 let _ = self.cancel_all_open_orders(markets).await;
+                if let Some(signer) = self.signer.clone() {
+                    let _ = self
+                        .client
+                        .update_leverage(&signer, mkt.asset_index, true, safe_lev)
+                        .await;
+                }
                 self.strategy_mode = HlStrategyMode::DynamicMm;
                 self.preset_id = target_preset;
                 self.grid_lower_usd = None;
                 self.grid_upper_usd = None;
+                self.mm_bid_order = None;
+                self.mm_ask_order = None;
                 self.crash_shield_cancelled_buys = false;
                 self.last_regime_switch_unix = now_unix;
                 self.auto_regime_switches = self.auto_regime_switches.saturating_add(1);
@@ -1264,8 +1315,21 @@ impl HlLiveManager {
                 let _ = self.sync_account().await;
                 self.strategy_mode = target_mode;
                 self.preset_id = target_preset;
+                self.mm_bid_order = None;
+                self.mm_ask_order = None;
                 if target_mode == HlStrategyMode::Grid {
                     let _ = self.start_live_strategy(config, markets).await;
+                } else if let (Some(signer), Some(mkt)) =
+                    (self.signer.clone(), markets.get(&self.symbol))
+                {
+                    let safe_lev = self
+                        .leverage
+                        .clamp(1, MAX_HL_LEVERAGE)
+                        .min(mkt.max_leverage.max(1));
+                    let _ = self
+                        .client
+                        .update_leverage(&signer, mkt.asset_index, true, safe_lev)
+                        .await;
                 }
                 self.last_regime_switch_unix = now_unix;
                 self.auto_regime_switches = self.auto_regime_switches.saturating_add(1);
@@ -2260,17 +2324,49 @@ impl HlLiveManager {
             let ring = self
                 .price_history
                 .entry(coin.to_string())
-                .or_insert_with(|| VecDeque::with_capacity(384));
-            // Keep ~12s spacing even when WS delivers sub-second allMids frames so 380 samples span ~76m
+                .or_insert_with(|| VecDeque::with_capacity(910));
+            // Keep high-resolution 5s spacing on WS frames so 900 samples span ~75 full minutes
             if let Some(&(last_ts, _)) = ring.back() {
-                if now_unix.saturating_sub(last_ts) < 12 {
+                if now_unix.saturating_sub(last_ts) < 5 {
                     continue;
                 }
             }
             ring.push_back((now_unix, mkt.mid_px));
-            while ring.len() > 380 {
+            while ring.len() > 900 {
                 ring.pop_front();
             }
+        }
+    }
+
+    /// Keeps 1h candles for the active symbol (including HYPE) and BTC fresh within 5 minutes
+    /// so 1h / 4h / 24h Crash Shield and Regime evaluations never rely on hour-old bars.
+    async fn refresh_active_candles_if_needed(&mut self) {
+        let missing_active = !self.mn_candles.contains_key(&self.symbol);
+        if !missing_active && self.last_active_candles_at.elapsed() < Duration::from_secs(300) {
+            return;
+        }
+        let targets: Vec<String> = if self.symbol == "BTC" {
+            vec!["BTC".to_string()]
+        } else {
+            vec![self.symbol.clone(), "BTC".to_string()]
+        };
+        let mut ok_any = false;
+        for coin in targets {
+            let fetch_bars = if MN_UNIVERSE_COINS.contains(&coin.as_str()) {
+                360
+            } else {
+                48
+            };
+            if let Ok(bars) = self.client.fetch_candles_1h(&coin, fetch_bars).await {
+                if bars.len() >= 26 {
+                    self.mn_candles.insert(coin, bars);
+                    ok_any = true;
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(60)).await;
+        }
+        if ok_any {
+            self.last_active_candles_at = Instant::now();
         }
     }
 

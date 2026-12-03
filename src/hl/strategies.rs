@@ -689,8 +689,10 @@ pub fn evaluate_crash_shield(
         trigger_reason = Some(format!("{active_coin} 15分急落 ({coin_chg_15m:+.2}%)"));
     } else if coin_chg_1h <= -cfg.coin_drop_1h_pct {
         trigger_reason = Some(format!("{active_coin} 1時間下落 ({coin_chg_1h:+.2}%)"));
-    } else if coin_chg_4h <= -cfg.coin_drop_4h_pct {
-        trigger_reason = Some(format!("{active_coin} 4時間下落 ({coin_chg_4h:+.2}%)"));
+    } else if coin_chg_4h <= -cfg.coin_drop_4h_pct && coin_chg_1h <= -0.5 {
+        trigger_reason = Some(format!(
+            "{active_coin} 4時間続落 ({coin_chg_4h:+.2}% / 1h {coin_chg_1h:+.2}%)"
+        ));
     } else if broad_drop_count >= 5 {
         trigger_reason = Some(format!("全面安 {broad_drop_count}/7 銘柄 (-1.0%超/15分)"));
     }
