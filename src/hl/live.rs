@@ -24,10 +24,17 @@ use crate::{
     },
     simulator::{HlPaperSimulator, HlSimConfig, HlSimSnapshot},
     strategies::{
-        compute_mm_quote, compute_mn_plan, compute_short_vol_and_mom, mm_preset_spec,
-        mn_preset_spec, needs_requote, validate_hl_mm_order_size,
+        compute_mm_quote, compute_mn_plan, compute_short_vol_and_mom, evaluate_crash_shield,
+        evaluate_market_regime, evaluate_portfolio_readiness, mm_preset_spec, mn_preset_spec,
+        needs_requote, validate_hl_mm_order_size, CrashShieldConfig, CrashShieldEval, MarketRegime,
+        PortfolioConfig, PortfolioReadinessTelemetry, RegimeAssessment,
     },
+    ws::HlWsTelemetry,
 };
+
+fn default_true_live() -> bool {
+    true
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct HlTrackedOrder {
@@ -70,6 +77,16 @@ struct HlLiveDiskState {
     mn_target_longs: Vec<String>,
     #[serde(default)]
     mn_target_shorts: Vec<String>,
+    #[serde(default)]
+    crash_shield_config: CrashShieldConfig,
+    #[serde(default = "default_true_live")]
+    ws_enabled: bool,
+    #[serde(default)]
+    auto_regime_enabled: bool,
+    #[serde(default)]
+    auto_regime_allow_mn: bool,
+    #[serde(default)]
+    portfolio_config: PortfolioConfig,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -113,6 +130,32 @@ pub struct HlLiveTelemetry {
     pub mn_target_shorts: Vec<String>,
     pub mn_next_rebal_secs: Option<u64>,
     pub mn_preview_summary: Option<String>,
+    // Feature 1: Crash-Buy-Pause Shield
+    pub crash_shield_enabled: bool,
+    pub crash_shield_active: bool,
+    pub crash_shield_reason: Option<String>,
+    pub crash_shield_btc_15m_pct: f64,
+    pub crash_shield_coin_15m_pct: f64,
+    pub crash_shield_coin_1h_pct: f64,
+    pub crash_shield_coin_4h_pct: f64,
+    pub crash_shield_broad_drops: usize,
+    pub crash_shield_activations: u64,
+    pub crash_btc_15m_threshold_pct: f64,
+    pub crash_coin_15m_threshold_pct: f64,
+    pub crash_coin_1h_threshold_pct: f64,
+    // Feature 2: Hyperliquid WebSocket
+    pub ws: HlWsTelemetry,
+    // Feature 3: Market Regime & Auto-Switch
+    pub auto_regime_enabled: bool,
+    pub auto_regime_allow_mn: bool,
+    pub regime_id: String,
+    pub regime_label: String,
+    pub regime_recommended_strategy: String,
+    pub regime_recommended_preset: String,
+    pub regime_reason: String,
+    pub auto_regime_switches: u64,
+    // Future-ready Multi-Strategy Portfolio Config
+    pub portfolio: PortfolioReadinessTelemetry,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -171,6 +214,18 @@ pub enum HlControlAction {
     SetInitialEquity {
         initial_equity_usd: Option<f64>,
         reset_pnl_stats: bool,
+    },
+    UpdateAutomation {
+        crash_shield_enabled: Option<bool>,
+        crash_btc_15m_pct: Option<f64>,
+        crash_coin_15m_pct: Option<f64>,
+        crash_coin_1h_pct: Option<f64>,
+        ws_enabled: Option<bool>,
+        auto_regime_enabled: Option<bool>,
+        auto_regime_allow_mn: Option<bool>,
+        portfolio_primary_strategy: Option<String>,
+        portfolio_secondary_strategy: Option<String>,
+        portfolio_primary_alloc_pct: Option<u32>,
     },
 }
 
@@ -234,6 +289,24 @@ pub struct HlLiveManager {
     simulator: HlPaperSimulator,
     sim_state_path: PathBuf,
     last_sim_save_at: Instant,
+    // Feature 1: Crash-Buy-Pause Shield
+    crash_shield_config: CrashShieldConfig,
+    crash_shield_eval: CrashShieldEval,
+    crash_shield_activations: u64,
+    crash_shield_cancelled_buys: bool,
+    // Feature 2: Hyperliquid WebSocket
+    ws_enabled: bool,
+    ws_telemetry: HlWsTelemetry,
+    last_ws_fast_tick_at: Instant,
+    // Feature 3: Market Regime & Auto-Switch
+    auto_regime_enabled: bool,
+    auto_regime_allow_mn: bool,
+    current_regime: MarketRegime,
+    last_regime_eval: RegimeAssessment,
+    last_regime_switch_unix: u64,
+    auto_regime_switches: u64,
+    // Future-ready Multi-Strategy Portfolio Config
+    portfolio_config: PortfolioConfig,
 }
 
 impl HlLiveManager {
@@ -314,6 +387,38 @@ impl HlLiveManager {
             simulator,
             sim_state_path: sim_path,
             last_sim_save_at: Instant::now(),
+            crash_shield_config: CrashShieldConfig::default(),
+            crash_shield_eval: CrashShieldEval {
+                active: false,
+                active_until_unix: 0,
+                reason: None,
+                btc_chg_15m_pct: 0.0,
+                coin_chg_15m_pct: 0.0,
+                coin_chg_1h_pct: 0.0,
+                coin_chg_4h_pct: 0.0,
+                broad_drop_count: 0,
+            },
+            crash_shield_activations: 0,
+            crash_shield_cancelled_buys: false,
+            ws_enabled: true,
+            ws_telemetry: HlWsTelemetry::default(),
+            last_ws_fast_tick_at: Instant::now() - Duration::from_secs(30),
+            auto_regime_enabled: false,
+            auto_regime_allow_mn: false,
+            current_regime: MarketRegime::Range,
+            last_regime_eval: RegimeAssessment {
+                regime: MarketRegime::Range,
+                regime_id: MarketRegime::Range.id().to_string(),
+                regime_label: MarketRegime::Range.label().to_string(),
+                recommended_strategy: HlStrategyMode::Grid.id().to_string(),
+                recommended_preset: "grid_std".to_string(),
+                reason: "価格データ収集中...".to_string(),
+                coin_chg_24h_pct: 0.0,
+                vol_1m_pct: 0.2,
+            },
+            last_regime_switch_unix: 0,
+            auto_regime_switches: 0,
+            portfolio_config: PortfolioConfig::default(),
         };
 
         let _ = mgr.load_from_disk(&config.live_state_path);
@@ -338,6 +443,26 @@ impl HlLiveManager {
 
     pub fn client(&self) -> &HyperliquidClient {
         &self.client
+    }
+
+    pub fn account_address(&self) -> Option<Address> {
+        self.account_address
+    }
+
+    pub fn ws_enabled(&self) -> bool {
+        self.ws_enabled
+    }
+
+    pub fn set_ws_telemetry(&mut self, telemetry: HlWsTelemetry) {
+        self.ws_telemetry = telemetry;
+    }
+
+    pub fn is_live(&self) -> bool {
+        self.mode == HlExecutionMode::Live && !self.circuit_breaker_tripped
+    }
+
+    pub fn selected_symbol(&self) -> &str {
+        &self.symbol
     }
 
     pub fn build_sim_snapshot(&self, markets: &HashMap<String, HlAssetMarket>) -> HlSimSnapshot {
@@ -437,6 +562,33 @@ impl HlLiveManager {
             mn_target_shorts: self.mn_target_shorts.clone(),
             mn_next_rebal_secs,
             mn_preview_summary: self.mn_preview_summary.clone(),
+            crash_shield_enabled: self.crash_shield_config.enabled,
+            crash_shield_active: self.crash_shield_config.enabled && self.crash_shield_eval.active,
+            crash_shield_reason: self.crash_shield_eval.reason.clone(),
+            crash_shield_btc_15m_pct: self.crash_shield_eval.btc_chg_15m_pct,
+            crash_shield_coin_15m_pct: self.crash_shield_eval.coin_chg_15m_pct,
+            crash_shield_coin_1h_pct: self.crash_shield_eval.coin_chg_1h_pct,
+            crash_shield_coin_4h_pct: self.crash_shield_eval.coin_chg_4h_pct,
+            crash_shield_broad_drops: self.crash_shield_eval.broad_drop_count,
+            crash_shield_activations: self.crash_shield_activations,
+            crash_btc_15m_threshold_pct: self.crash_shield_config.btc_drop_15m_pct,
+            crash_coin_15m_threshold_pct: self.crash_shield_config.coin_drop_15m_pct,
+            crash_coin_1h_threshold_pct: self.crash_shield_config.coin_drop_1h_pct,
+            ws: self.ws_telemetry.clone(),
+            auto_regime_enabled: self.auto_regime_enabled,
+            auto_regime_allow_mn: self.auto_regime_allow_mn,
+            regime_id: self.last_regime_eval.regime_id.clone(),
+            regime_label: self.last_regime_eval.regime_label.clone(),
+            regime_recommended_strategy: self.last_regime_eval.recommended_strategy.clone(),
+            regime_recommended_preset: self.last_regime_eval.recommended_preset.clone(),
+            regime_reason: self.last_regime_eval.reason.clone(),
+            auto_regime_switches: self.auto_regime_switches,
+            portfolio: evaluate_portfolio_readiness(
+                &self.portfolio_config,
+                self.budget_usd,
+                self.leverage,
+                self.leverage.min(MAX_HL_MN_LEVERAGE),
+            ),
         }
     }
 
@@ -605,6 +757,91 @@ impl HlLiveManager {
                 let _ = self.save_to_disk(&config.live_state_path);
                 Ok(self.build_telemetry(config))
             }
+            HlControlAction::UpdateAutomation {
+                crash_shield_enabled,
+                crash_btc_15m_pct,
+                crash_coin_15m_pct,
+                crash_coin_1h_pct,
+                ws_enabled,
+                auto_regime_enabled,
+                auto_regime_allow_mn,
+                portfolio_primary_strategy,
+                portfolio_secondary_strategy,
+                portfolio_primary_alloc_pct,
+            } => {
+                // Allowed even during LIVE without stopping trading or cancelling orders.
+                if let Some(en) = crash_shield_enabled {
+                    self.crash_shield_config.enabled = en;
+                    if !en {
+                        self.crash_shield_eval.active = false;
+                        self.crash_shield_eval.active_until_unix = 0;
+                        self.crash_shield_eval.reason = None;
+                    }
+                }
+                if let Some(v) = crash_btc_15m_pct {
+                    if v.is_finite() {
+                        self.crash_shield_config.btc_drop_15m_pct = v.clamp(0.5, 10.0);
+                    }
+                }
+                if let Some(v) = crash_coin_15m_pct {
+                    if v.is_finite() {
+                        self.crash_shield_config.coin_drop_15m_pct = v.clamp(0.5, 15.0);
+                    }
+                }
+                if let Some(v) = crash_coin_1h_pct {
+                    if v.is_finite() {
+                        self.crash_shield_config.coin_drop_1h_pct = v.clamp(1.0, 20.0);
+                    }
+                }
+                if let Some(en) = ws_enabled {
+                    self.ws_enabled = en;
+                    self.ws_telemetry.enabled = en;
+                    if !en {
+                        self.ws_telemetry.connected = false;
+                        self.ws_telemetry.state = "DISABLED".to_string();
+                    }
+                }
+                if let Some(en) = auto_regime_enabled {
+                    self.auto_regime_enabled = en;
+                }
+                if let Some(en) = auto_regime_allow_mn {
+                    self.auto_regime_allow_mn = en;
+                }
+                if let Some(p) = portfolio_primary_strategy {
+                    let norm = match p.trim().to_ascii_lowercase().as_str() {
+                        "mm" | "dynamic_mm" => "mm",
+                        _ => "grid",
+                    };
+                    self.portfolio_config.primary_strategy = norm.to_string();
+                }
+                if let Some(s) = portfolio_secondary_strategy {
+                    let norm = match s.trim().to_ascii_lowercase().as_str() {
+                        "mm" | "dynamic_mm" => "mm",
+                        "funding" => "funding",
+                        _ => "market_neutral",
+                    };
+                    self.portfolio_config.secondary_strategy = norm.to_string();
+                }
+                if let Some(pct) = portfolio_primary_alloc_pct {
+                    self.portfolio_config.primary_alloc_pct = pct.clamp(20, 80);
+                }
+                // Keep parallel_enabled false until multi-lane execution is explicitly activated
+                self.portfolio_config.parallel_enabled = false;
+
+                self.last_status_message = Some(format!(
+                    "高度防御・最適化を更新: 急落買停止={} | WS={} | 自動切替={}{}",
+                    if self.crash_shield_config.enabled { "ON" } else { "OFF" },
+                    if self.ws_enabled { "ON" } else { "OFF" },
+                    if self.auto_regime_enabled { "ON" } else { "OFF" },
+                    if self.auto_regime_enabled && self.auto_regime_allow_mn {
+                        "(MN許可)"
+                    } else {
+                        ""
+                    }
+                ));
+                let _ = self.save_to_disk(&config.live_state_path);
+                Ok(self.build_telemetry(config))
+            }
             HlControlAction::ResetBreaker => {
                 self.circuit_breaker_tripped = false;
                 self.circuit_breaker_reason = None;
@@ -690,6 +927,42 @@ impl HlLiveManager {
         }
     }
 
+    /// Called when Hyperliquid WebSocket delivers live `allMids` updates.
+    /// Returns `true` if a sharp move or newly activated crash shield warrants an immediate fast tick.
+    pub fn on_ws_mids_update(&mut self, markets: &HashMap<String, HlAssetMarket>) -> bool {
+        let now_unix = unix_now_secs();
+        self.record_price_samples(now_unix, markets);
+        let prev_active = self.crash_shield_config.enabled && self.crash_shield_eval.active;
+        self.evaluate_guards_and_regime(now_unix, markets);
+        let now_active = self.crash_shield_config.enabled && self.crash_shield_eval.active;
+
+        // Trigger immediate live reaction if Crash Shield JUST engaged while LIVE!
+        if self.is_live() && !prev_active && now_active {
+            return true;
+        }
+        false
+    }
+
+    /// Event-driven fast tick invoked by WebSocket fills/orderUpdates or sudden crash triggers.
+    /// Throttled to at most once every `min_gap_secs` so we never spam account REST calls.
+    pub async fn on_fast_ws_tick(
+        &mut self,
+        config: &HlBotConfig,
+        markets: &HashMap<String, HlAssetMarket>,
+        reason: &str,
+        min_gap_secs: u64,
+    ) -> bool {
+        if !self.is_live() || self.last_ws_fast_tick_at.elapsed() < Duration::from_secs(min_gap_secs) {
+            return false;
+        }
+        self.last_ws_fast_tick_at = Instant::now();
+        // Force fresh account sync by bypassing the 12s REST throttle
+        self.last_sync_at = Instant::now() - Duration::from_secs(60);
+        tracing::info!(reason, symbol = %self.symbol, "Hyperliquid WS fast-tick triggered");
+        self.on_tick(config, markets).await;
+        true
+    }
+
     pub async fn on_tick(
         &mut self,
         config: &HlBotConfig,
@@ -698,6 +971,7 @@ impl HlLiveManager {
         let now_unix = unix_now_secs();
         self.record_price_samples(now_unix, markets);
         self.refresh_mn_candles_if_needed(false).await;
+        self.evaluate_guards_and_regime(now_unix, markets);
 
         let sim_sym = self.simulator.config.symbol.clone();
         let (sim_vol, sim_mom) = self.short_vol_and_mom(&sim_sym);
@@ -779,6 +1053,9 @@ impl HlLiveManager {
             }
         }
 
+        // Feature 3: Optional Auto-Regime strategy switch (only active when user explicitly enabled it)
+        self.maybe_auto_switch_regime(now_unix, config, markets).await;
+
         let res = match self.strategy_mode {
             HlStrategyMode::Grid => self.tick_live_grid(config, markets).await,
             HlStrategyMode::DynamicMm => self.tick_live_dynamic_mm(config, markets).await,
@@ -803,6 +1080,202 @@ impl HlLiveManager {
             }
         } else {
             self.consecutive_errors = 0;
+        }
+    }
+
+    fn evaluate_guards_and_regime(
+        &mut self,
+        now_unix: u64,
+        markets: &HashMap<String, HlAssetMarket>,
+    ) {
+        let current_px = markets
+            .get(&self.symbol)
+            .map(|m| m.mid_px)
+            .unwrap_or(0.0);
+        let active_candles = self.mn_candles.get(&self.symbol).map(|v| v.as_slice());
+
+        let prev_active = self.crash_shield_eval.active;
+        let eval = evaluate_crash_shield(
+            &self.crash_shield_config,
+            now_unix,
+            &self.symbol,
+            current_px,
+            &self.price_history,
+            active_candles,
+            prev_active,
+            self.crash_shield_eval.active_until_unix,
+        );
+        if self.crash_shield_config.enabled && !prev_active && eval.active {
+            self.crash_shield_activations = self.crash_shield_activations.saturating_add(1);
+        }
+        self.crash_shield_eval = eval;
+
+        let (vol_1m, _) = self.short_vol_and_mom(&self.symbol);
+        let safe_mn_lev = self.leverage.clamp(1, MAX_HL_MN_LEVERAGE);
+        let base_eq = if self.last_account.account_value_usd > 0.0 {
+            self.budget_usd.min(self.last_account.account_value_usd * 0.90)
+        } else {
+            self.budget_usd
+        };
+        let mn_feasible = base_eq * (safe_mn_lev as f64) >= 48.0 && self.mn_candles.len() >= 8;
+
+        let assessment = evaluate_market_regime(
+            self.current_regime,
+            &self.crash_shield_eval,
+            vol_1m * 100.0,
+            current_px,
+            active_candles,
+            self.auto_regime_allow_mn,
+            mn_feasible,
+        );
+        self.current_regime = assessment.regime;
+        self.last_regime_eval = assessment;
+    }
+
+    fn crash_buy_pause_effective(&self, pos_szi: f64) -> bool {
+        // Short-aware rule: NEVER block buy orders when holding a short (those buys are take-profit!)
+        self.crash_shield_config.enabled && self.crash_shield_eval.active && pos_szi >= -1e-12
+    }
+
+    async fn maybe_auto_switch_regime(
+        &mut self,
+        now_unix: u64,
+        config: &HlBotConfig,
+        markets: &HashMap<String, HlAssetMarket>,
+    ) {
+        if !self.auto_regime_enabled || self.mode != HlExecutionMode::Live {
+            return;
+        }
+        // Only auto-manage Grid / DynamicMm / MarketNeutral (never override manual Funding or Trend)
+        if !matches!(
+            self.strategy_mode,
+            HlStrategyMode::Grid | HlStrategyMode::DynamicMm | HlStrategyMode::MarketNeutral
+        ) {
+            return;
+        }
+        let target_mode = HlStrategyMode::from_str_loose(&self.last_regime_eval.recommended_strategy);
+        let target_preset = self.last_regime_eval.recommended_preset.clone();
+        if target_mode == self.strategy_mode
+            && (target_mode != HlStrategyMode::DynamicMm || self.preset_id == target_preset)
+        {
+            return;
+        }
+
+        let elapsed = now_unix.saturating_sub(self.last_regime_switch_unix);
+        // Hysteresis cooldowns:
+        // - Moving INTO defensive MM during crash: 5 min anti-flap
+        // - Moving OUT of MarketNeutral: 6 hours minimum hold to prevent 6-leg churn
+        // - Moving back to Grid or into MN: 60 min cooldown
+        let required_cooldown = if self.strategy_mode == HlStrategyMode::MarketNeutral {
+            21_600
+        } else if target_mode == HlStrategyMode::DynamicMm {
+            300
+        } else {
+            3_600
+        };
+        if self.last_regime_switch_unix > 0 && elapsed < required_cooldown {
+            return;
+        }
+        if target_mode == HlStrategyMode::MarketNeutral && !self.auto_regime_allow_mn {
+            return;
+        }
+
+        // Transition safely without panic-closing single-coin inventory between Grid <-> DynamicMm!
+        let reason = self.last_regime_eval.reason.clone();
+        match (self.strategy_mode, target_mode) {
+            (HlStrategyMode::Grid, HlStrategyMode::DynamicMm)
+            | (HlStrategyMode::DynamicMm, HlStrategyMode::DynamicMm) => {
+                let _ = self.cancel_all_open_orders(markets).await;
+                self.strategy_mode = HlStrategyMode::DynamicMm;
+                self.preset_id = target_preset;
+                self.grid_lower_usd = None;
+                self.grid_upper_usd = None;
+                self.crash_shield_cancelled_buys = false;
+                self.last_regime_switch_unix = now_unix;
+                self.auto_regime_switches = self.auto_regime_switches.saturating_add(1);
+                let _ = self.sync_account().await;
+                self.last_status_message = Some(format!(
+                    "[自動レジーム切替 → 防御 MM] 既存建玉を保持したまま動的防御へ移行 ({reason})"
+                ));
+                let _ = self.save_to_disk(&config.live_state_path);
+            }
+            (HlStrategyMode::DynamicMm, HlStrategyMode::Grid) => {
+                let Some(mkt) = markets.get(&self.symbol).cloned() else {
+                    return;
+                };
+                let safe_lev = self
+                    .leverage
+                    .clamp(1, MAX_HL_LEVERAGE)
+                    .min(mkt.max_leverage.max(1));
+                let effective_budget =
+                    self.budget_usd.min(self.last_account.account_value_usd * 0.90);
+                let (half_pct, grid_count, _) = hl_preset_spec(&target_preset);
+                if let Ok(order_sz) = validate_hl_grid_feasibility(
+                    &mkt.coin,
+                    effective_budget,
+                    safe_lev,
+                    grid_count,
+                    half_pct,
+                    mkt.mark_px,
+                    mkt.sz_decimals,
+                ) {
+                    let _ = self.cancel_all_open_orders(markets).await;
+                    let lo = mkt.mark_px * (1.0 - half_pct / 100.0);
+                    let hi = mkt.mark_px * (1.0 + half_pct / 100.0);
+                    self.strategy_mode = HlStrategyMode::Grid;
+                    self.preset_id = target_preset;
+                    self.grid_lower_usd = Some(lo);
+                    self.grid_upper_usd = Some(hi);
+                    self.grid_count = grid_count;
+                    self.order_size = order_sz;
+                    self.crash_shield_cancelled_buys = false;
+                    let _ = self
+                        .populate_grid_orders(config, &mkt, lo, hi, grid_count, order_sz)
+                        .await;
+                    let _ = self.sync_account().await;
+                    self.last_regime_switch_unix = now_unix;
+                    self.auto_regime_switches = self.auto_regime_switches.saturating_add(1);
+                    self.last_status_message = Some(format!(
+                        "[自動レジーム切替 → 固定グリッド] レンジ安定を検知し標準グリッドへ復帰 ({reason})"
+                    ));
+                    let _ = self.save_to_disk(&config.live_state_path);
+                }
+            }
+            (_, HlStrategyMode::MarketNeutral) => {
+                // Only reached when auto_regime_allow_mn == true
+                let _ = self.cancel_all_open_orders(markets).await;
+                self.strategy_mode = HlStrategyMode::MarketNeutral;
+                self.preset_id = "mn_24h".to_string();
+                self.grid_lower_usd = None;
+                self.grid_upper_usd = None;
+                self.mn_last_rebal_unix = 0;
+                self.last_regime_switch_unix = now_unix;
+                self.auto_regime_switches = self.auto_regime_switches.saturating_add(1);
+                self.last_status_message = Some(format!(
+                    "[自動レジーム切替 → マーケットニュートラル] 持続下落相場を検知し12銘柄MNへ移行 ({reason})"
+                ));
+                let _ = self.save_to_disk(&config.live_state_path);
+            }
+            (HlStrategyMode::MarketNeutral, HlStrategyMode::DynamicMm | HlStrategyMode::Grid) => {
+                if !self.auto_regime_allow_mn {
+                    return;
+                }
+                let _ = self.close_all_orders_and_positions(markets).await;
+                let _ = self.sync_account().await;
+                self.strategy_mode = target_mode;
+                self.preset_id = target_preset;
+                if target_mode == HlStrategyMode::Grid {
+                    let _ = self.start_live_strategy(config, markets).await;
+                }
+                self.last_regime_switch_unix = now_unix;
+                self.auto_regime_switches = self.auto_regime_switches.saturating_add(1);
+                self.last_status_message = Some(format!(
+                    "[自動レジーム切替] MN から {} へ移行 ({reason})",
+                    target_mode.label()
+                ));
+                let _ = self.save_to_disk(&config.live_state_path);
+            }
+            _ => {}
         }
     }
 
@@ -1003,6 +1476,7 @@ impl HlLiveManager {
             * (safe_lev as f64);
         let at_max_long = cur_pos_szi > 0.0 && (cur_pos_szi * mkt.mid_px) >= max_notional * 0.85;
         let at_max_short = cur_pos_szi < 0.0 && (cur_pos_szi.abs() * mkt.mid_px) >= max_notional * 0.85;
+        let pause_buys = self.crash_buy_pause_effective(cur_pos_szi);
 
         let mut buys = 0usize;
         let mut sells = 0usize;
@@ -1017,8 +1491,11 @@ impl HlLiveManager {
             if !is_buy && !is_sell {
                 continue;
             }
-            // Enforce strict max exposure cap: never add to a maxed-out directional position
-            if (is_buy && at_max_long) || (is_sell && at_max_short) {
+            // Enforce strict max exposure cap & Crash-Buy-Pause Shield
+            if (is_buy && (at_max_long || pause_buys)) || (is_sell && at_max_short) {
+                if is_buy && pause_buys {
+                    self.crash_shield_cancelled_buys = true;
+                }
                 continue;
             }
             let wire = HlOrderWire {
@@ -1091,6 +1568,110 @@ impl HlLiveManager {
             return Ok(());
         };
         let step = (hi - lo) / self.grid_count.max(1) as f64;
+        let pos_szi = self
+            .last_account
+            .positions
+            .iter()
+            .find(|p| p.coin.eq_ignore_ascii_case(&mkt.coin))
+            .map(|p| p.szi)
+            .unwrap_or(0.0);
+        let pause_buys = self.crash_buy_pause_effective(pos_szi);
+
+        // Feature 1: Crash-Buy-Pause Shield — cancel resting BUY rungs while keeping SELL take-profits intact
+        if pause_buys {
+            let buy_rungs: Vec<(usize, HlTrackedOrder)> = self
+                .tracked_orders
+                .iter()
+                .filter(|(_, o)| o.is_buy)
+                .map(|(lvl, o)| (*lvl, o.clone()))
+                .collect();
+            if !buy_rungs.is_empty() {
+                let mut cancelled_cnt = 0usize;
+                for (lvl_idx, ord) in buy_rungs {
+                    let mut res = self.client.cancel_order(&signer, mkt.asset_index, ord.oid).await;
+                    if res.is_err() {
+                        tokio::time::sleep(Duration::from_millis(200)).await;
+                        res = self.client.cancel_order(&signer, mkt.asset_index, ord.oid).await;
+                    }
+                    if res.is_ok() || !open_oids.contains(&ord.oid) {
+                        self.tracked_orders.remove(&lvl_idx);
+                        cancelled_cnt += 1;
+                    }
+                    tokio::time::sleep(Duration::from_millis(90)).await;
+                }
+                if cancelled_cnt > 0 {
+                    self.crash_shield_cancelled_buys = true;
+                    changed = true;
+                    let reason = self
+                        .crash_shield_eval
+                        .reason
+                        .as_deref()
+                        .unwrap_or("急落検知");
+                    let sell_left = self.tracked_orders.values().filter(|o| !o.is_buy).count();
+                    self.last_status_message = Some(format!(
+                        "[急落買停止ガード発動] {} 買指値 {}本を一時取消（売利確 {}本は維持）| 理由: {reason}",
+                        mkt.coin, cancelled_cnt, sell_left
+                    ));
+                }
+            }
+        } else if self.crash_shield_cancelled_buys && mkt.mid_px >= lo && mkt.mid_px <= hi {
+            // Crash shield cleared — restore missing BUY rungs cleanly below current mid
+            let safe_lev = self
+                .leverage
+                .clamp(1, MAX_HL_LEVERAGE)
+                .min(mkt.max_leverage.max(1));
+            let max_notional = self
+                .budget_usd
+                .min(self.last_account.account_value_usd * 0.90)
+                * (safe_lev as f64);
+            let at_max_long = pos_szi > 0.0 && (pos_szi * mkt.mid_px) >= max_notional * 0.85;
+            let mut restored = 0usize;
+            if !at_max_long && self.order_size > 0.0 {
+                let levels = build_hl_grid_levels(lo, hi, self.grid_count, mkt.mid_px);
+                let sz_str = format_hl_size(self.order_size, mkt.sz_decimals);
+                for (lvl_idx, px) in levels {
+                    if self.daily_orders_placed >= config.max_daily_orders {
+                        break;
+                    }
+                    if px >= mkt.mid_px * 0.9985 || self.tracked_orders.contains_key(&lvl_idx) {
+                        continue;
+                    }
+                    let wire = HlOrderWire {
+                        asset: mkt.asset_index,
+                        is_buy: true,
+                        price: format_hl_price(px, mkt.sz_decimals),
+                        size: sz_str.clone(),
+                        reduce_only: false,
+                        tif: "Alo",
+                    };
+                    if let Ok(HlOrderResult::Resting { oid }) =
+                        self.client.place_order(&signer, &wire).await
+                    {
+                        self.daily_orders_placed += 1;
+                        self.tracked_orders.insert(
+                            lvl_idx,
+                            HlTrackedOrder {
+                                oid,
+                                level_idx: lvl_idx,
+                                is_buy: true,
+                                price_usd: px,
+                                size: self.order_size,
+                            },
+                        );
+                        restored += 1;
+                    }
+                    tokio::time::sleep(Duration::from_millis(90)).await;
+                }
+            }
+            self.crash_shield_cancelled_buys = false;
+            if restored > 0 {
+                changed = true;
+                self.last_status_message = Some(format!(
+                    "[急落買停止解除] {} の下げ止まり確認 → 買指値 {}本を自動復旧しました",
+                    mkt.coin, restored
+                ));
+            }
+        }
 
         for (lvl_idx, old_ord) in missing {
             self.tracked_orders.remove(&lvl_idx);
@@ -1108,6 +1689,10 @@ impl HlLiveManager {
             } else {
                 continue;
             };
+            if counter_is_buy && pause_buys {
+                self.crash_shield_cancelled_buys = true;
+                continue;
+            }
             if counter_lvl > self.grid_count || self.tracked_orders.contains_key(&counter_lvl) {
                 continue;
             }
@@ -1179,8 +1764,11 @@ impl HlLiveManager {
             }
         }
 
-        // Auto-recenter grid if price broke > 1.5% past the outer edge and daily order budget allows
-        if (mkt.mid_px < lo * 0.985 || mkt.mid_px > hi * 1.015)
+        // Auto-recenter grid if price broke > 1.5% past the outer edge and daily order budget allows.
+        // Suppress downward recentering while Crash-Buy-Pause Shield is active so we don't chase a crash lower.
+        let broke_down = mkt.mid_px < lo * 0.985;
+        let broke_up = mkt.mid_px > hi * 1.015;
+        if ((broke_down && !pause_buys) || broke_up)
             && self.daily_orders_placed.saturating_add(self.grid_count as u32) <= config.max_daily_orders
         {
             let (half_pct, grid_count, preset_name) = hl_preset_spec(&self.preset_id);
@@ -1271,7 +1859,12 @@ impl HlLiveManager {
         }
 
         let (vol_1m, mom_10m) = self.short_vol_and_mom(&mkt.coin);
-        let dec = compute_mm_quote(spec, mkt.mid_px, pos_szi, max_notional, vol_1m, mom_10m);
+        let mut dec = compute_mm_quote(spec, mkt.mid_px, pos_szi, max_notional, vol_1m, mom_10m);
+        // Apply Feature 1 Crash-Buy-Pause Shield to Dynamic MM as well (short-aware)
+        if self.crash_buy_pause_effective(pos_szi) {
+            dec.bid_px = None;
+            dec.paused_buy = true;
+        }
         self.mm_preview_bid_usd = dec.bid_px;
         self.mm_preview_ask_usd = dec.ask_px;
         self.mm_inventory_ratio = dec.inventory_ratio;
@@ -1667,9 +2260,15 @@ impl HlLiveManager {
             let ring = self
                 .price_history
                 .entry(coin.to_string())
-                .or_insert_with(|| VecDeque::with_capacity(96));
+                .or_insert_with(|| VecDeque::with_capacity(384));
+            // Keep ~12s spacing even when WS delivers sub-second allMids frames so 380 samples span ~76m
+            if let Some(&(last_ts, _)) = ring.back() {
+                if now_unix.saturating_sub(last_ts) < 12 {
+                    continue;
+                }
+            }
             ring.push_back((now_unix, mkt.mid_px));
-            while ring.len() > 80 {
+            while ring.len() > 380 {
                 ring.pop_front();
             }
         }
@@ -2161,6 +2760,13 @@ impl HlLiveManager {
         self.mn_last_rebal_unix = d.mn_last_rebal_unix;
         self.mn_target_longs = d.mn_target_longs;
         self.mn_target_shorts = d.mn_target_shorts;
+        self.crash_shield_config = d.crash_shield_config;
+        self.ws_enabled = d.ws_enabled;
+        self.ws_telemetry.enabled = d.ws_enabled;
+        self.auto_regime_enabled = d.auto_regime_enabled;
+        self.auto_regime_allow_mn = d.auto_regime_allow_mn;
+        self.portfolio_config = d.portfolio_config;
+        self.portfolio_config.parallel_enabled = false;
         Ok(true)
     }
 
@@ -2194,6 +2800,11 @@ impl HlLiveManager {
             mn_last_rebal_unix: self.mn_last_rebal_unix,
             mn_target_longs: self.mn_target_longs.clone(),
             mn_target_shorts: self.mn_target_shorts.clone(),
+            crash_shield_config: self.crash_shield_config.clone(),
+            ws_enabled: self.ws_enabled,
+            auto_regime_enabled: self.auto_regime_enabled,
+            auto_regime_allow_mn: self.auto_regime_allow_mn,
+            portfolio_config: self.portfolio_config.clone(),
         };
         let json = serde_json::to_string_pretty(&payload)?;
         let tmp = path.with_extension("json.tmp");

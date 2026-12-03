@@ -58,6 +58,26 @@ struct HlModeRequest {
     initial_equity_usd: Option<f64>,
     #[serde(default)]
     reset_pnl_stats: Option<bool>,
+    #[serde(default)]
+    crash_shield_enabled: Option<bool>,
+    #[serde(default)]
+    crash_btc_15m_pct: Option<f64>,
+    #[serde(default)]
+    crash_coin_15m_pct: Option<f64>,
+    #[serde(default)]
+    crash_coin_1h_pct: Option<f64>,
+    #[serde(default)]
+    ws_enabled: Option<bool>,
+    #[serde(default)]
+    auto_regime_enabled: Option<bool>,
+    #[serde(default)]
+    auto_regime_allow_mn: Option<bool>,
+    #[serde(default)]
+    portfolio_primary_strategy: Option<String>,
+    #[serde(default)]
+    portfolio_secondary_strategy: Option<String>,
+    #[serde(default)]
+    portfolio_primary_alloc_pct: Option<u32>,
 }
 
 #[derive(Clone)]
@@ -202,6 +222,18 @@ async fn mode_handler(
             "set_initial_equity" => HlControlAction::SetInitialEquity {
                 initial_equity_usd: req.initial_equity_usd,
                 reset_pnl_stats: req.reset_pnl_stats.unwrap_or(false),
+            },
+            "update_automation" => HlControlAction::UpdateAutomation {
+                crash_shield_enabled: req.crash_shield_enabled,
+                crash_btc_15m_pct: req.crash_btc_15m_pct,
+                crash_coin_15m_pct: req.crash_coin_15m_pct,
+                crash_coin_1h_pct: req.crash_coin_1h_pct,
+                ws_enabled: req.ws_enabled,
+                auto_regime_enabled: req.auto_regime_enabled,
+                auto_regime_allow_mn: req.auto_regime_allow_mn,
+                portfolio_primary_strategy: req.portfolio_primary_strategy,
+                portfolio_secondary_strategy: req.portfolio_secondary_strategy,
+                portfolio_primary_alloc_pct: req.portfolio_primary_alloc_pct,
             },
             other => {
                 return (

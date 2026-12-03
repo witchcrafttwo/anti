@@ -979,6 +979,88 @@ docker compose --profile hl up -d --build</div>
           </div>
         </div>
 
+        <div class="section" id="hlAutomationSection">
+          <div class="section-header" style="margin-bottom: 10px;">
+            <div>
+              <h2 class="section-title">高度防御・最適化コントロール（①急落買停止 / ②WebSocket / ③自動レジーム切替 / 将来2戦略枠）</h2>
+              <div class="text-muted" style="font-size:0.78rem; margin-top:2px;">すべての ON / OFF は LIVE 稼働中でも無停止・即反映され、再起動後も記憶されます</div>
+            </div>
+            <div class="exec-toolbar">
+              <span id="hlWsBadge" class="pill pill-unknown">WS 確認中</span>
+              <span id="hlCrashBadge" class="pill pill-cold">買停止ガード 監視中</span>
+              <span id="hlRegimeBadge" class="pill pill-chain">レジーム: RANGE</span>
+              <button id="hlBtnSaveAuto" class="btn-live" onclick="saveHlAutomation()">最適化設定を保存</button>
+            </div>
+          </div>
+
+          <div class="grid-4" style="margin-bottom: 10px;">
+            <div class="tier-box">
+              <div class="tier-name">① 急落買停止ガード (Crash Shield)</div>
+              <div class="tier-count mono" id="hlCrashStateValue">ON / 待機中</div>
+              <div class="card-sub mono" id="hlCrashStateSub">BTC15m / 銘柄15m・1h 監視中</div>
+            </div>
+            <div class="tier-box">
+              <div class="tier-name">② WebSocket リアルタイム接続</div>
+              <div class="tier-count text-cyan mono" id="hlWsStateValue">CONNECTING</div>
+              <div class="card-sub mono" id="hlWsStateSub">受信 0 / 約定検知 0</div>
+            </div>
+            <div class="tier-box">
+              <div class="tier-name">③ 相場レジーム判定 &amp; 自動切替</div>
+              <div class="tier-count mono" id="hlRegimeStateValue">RANGE (自動OFF)</div>
+              <div class="card-sub" id="hlRegimeStateSub">推奨戦略を計算中...</div>
+            </div>
+            <div class="tier-box">
+              <div class="tier-name">将来用: 2戦略 同時稼働枠 (準備済み)</div>
+              <div class="tier-count mono" id="hlPortfolioStateValue">単一運用中 (60/40)</div>
+              <div class="card-sub" id="hlPortfolioStateSub">配分シミュレーション確認中...</div>
+            </div>
+          </div>
+
+          <div class="exec-toolbar" style="margin-bottom: 8px;">
+            <label class="toggle" style="font-size:0.8rem;">
+              <input type="checkbox" id="hlCrashShieldCheck" checked onchange="saveHlAutomation()" />
+              <span>① 急落買停止 ON</span>
+            </label>
+            <span class="text-muted" style="font-size:0.76rem;">BTC15m(%)</span>
+            <input id="hlCrashBtc15Input" type="number" class="form-input" style="width:62px;" min="0.5" max="10" step="0.1" value="1.2" />
+            <span class="text-muted" style="font-size:0.76rem;">銘柄15m(%)</span>
+            <input id="hlCrashCoin15Input" type="number" class="form-input" style="width:62px;" min="0.5" max="15" step="0.1" value="1.5" />
+            <span class="text-muted" style="font-size:0.76rem;">1h(%)</span>
+            <input id="hlCrashCoin1hInput" type="number" class="form-input" style="width:62px;" min="1" max="20" step="0.2" value="2.5" />
+            <label class="toggle" style="font-size:0.8rem; margin-left:6px;">
+              <input type="checkbox" id="hlWsEnabledCheck" checked onchange="saveHlAutomation()" />
+              <span>② WebSocket ON</span>
+            </label>
+            <label class="toggle" style="font-size:0.8rem; margin-left:6px;">
+              <input type="checkbox" id="hlAutoRegimeCheck" onchange="saveHlAutomation()" />
+              <span>③ 自動レジーム切替 ON</span>
+            </label>
+            <label class="toggle" style="font-size:0.78rem; color:var(--muted);">
+              <input type="checkbox" id="hlAutoRegimeMnCheck" onchange="saveHlAutomation()" />
+              <span>持続下落時はMN移行も許可</span>
+            </label>
+          </div>
+
+          <div class="exec-toolbar" style="padding-top: 8px; border-top: 1px solid rgba(37, 51, 82, 0.55);">
+            <span class="text-muted" style="font-size:0.78rem;">将来 2戦略並列プリセット（現在: 単一稼働固定 / いつでも移行可）:</span>
+            <select id="hlPortfolioPrimarySelect" class="form-select" onchange="saveHlAutomation()">
+              <option value="grid">主レーン: 固定グリッド</option>
+              <option value="mm">主レーン: 在庫スキュー動的 MM</option>
+            </select>
+            <select id="hlPortfolioSecondarySelect" class="form-select" onchange="saveHlAutomation()">
+              <option value="market_neutral">副レーン: マーケットニュートラル (12銘柄)</option>
+              <option value="mm">副レーン: 在庫スキュー動的 MM</option>
+              <option value="funding">副レーン: FR 金利獲得ショート</option>
+            </select>
+            <select id="hlPortfolioAllocSelect" class="form-select" onchange="saveHlAutomation()">
+              <option value="50">配分 50% / 50%</option>
+              <option value="60" selected>配分 60% / 40%</option>
+              <option value="70">配分 70% / 30%</option>
+            </select>
+            <span class="card-sub mono" id="hlPortfolioDetailLine" style="margin-left:auto;">単一運用モード中</span>
+          </div>
+        </div>
+
         <div class="section" id="hlSimSection">
           <div class="section-header">
             <div>
@@ -2385,6 +2467,140 @@ docker compose --profile hl up -d --build</div>
       if (btnLive) btnLive.disabled = (!live.can_go_live || isLive);
       if (btnCls) btnCls.disabled = !live.can_go_live;
       if (btnRst) btnRst.classList.toggle("hidden", !live.circuit_breaker_tripped);
+
+      renderHlAutomationPanel(live);
+    }
+
+    let hlAutoConfigSynced = false;
+
+    function renderHlAutomationPanel(live) {
+      const ws = live.ws || {};
+      const wsEnabled = ws.enabled !== false;
+      const wsConnected = Boolean(ws.connected);
+      const wsState = String(ws.state || (wsEnabled ? "CONNECTING" : "DISABLED"));
+
+      const wsBadge = document.getElementById("hlWsBadge");
+      if (wsBadge) {
+        wsBadge.textContent = wsConnected ? "WS 接続中 (リアルタイム)" : (wsEnabled ? `WS ${wsState}` : "WS OFF (REST)");
+        wsBadge.className = wsConnected ? "pill pill-cold" : (wsEnabled ? "pill pill-warm" : "pill pill-unknown");
+      }
+      const wsVal = document.getElementById("hlWsStateValue");
+      if (wsVal) {
+        wsVal.textContent = wsConnected ? "CONNECTED" : wsState;
+        wsVal.className = "tier-count mono " + (wsConnected ? "text-green" : (wsEnabled ? "text-yellow" : "text-muted"));
+      }
+      const wsSub = document.getElementById("hlWsStateSub");
+      if (wsSub) {
+        const msgCnt = Number(ws.messages_received || 0);
+        const fillCnt = Number(ws.fill_events_received || 0);
+        wsSub.textContent = ws.last_error
+          ? `再接続中: ${String(ws.last_error).slice(0, 48)}`
+          : `受信 ${msgCnt}件 / 約定・注文イベント ${fillCnt}件`;
+      }
+
+      const csEnabled = live.crash_shield_enabled !== false;
+      const csActive = Boolean(live.crash_shield_active);
+      const csBadge = document.getElementById("hlCrashBadge");
+      if (csBadge) {
+        csBadge.textContent = !csEnabled ? "買停止ガード OFF" : (csActive ? "買停止ガード 発動中" : "買停止ガード 監視中");
+        csBadge.className = !csEnabled ? "pill pill-unknown" : (csActive ? "pill pill-hot" : "pill pill-cold");
+      }
+      const csVal = document.getElementById("hlCrashStateValue");
+      if (csVal) {
+        csVal.textContent = !csEnabled ? "OFF" : (csActive ? "発動中 (新規買停止)" : `ON / 待機 (${Number(live.crash_shield_activations || 0)}回)`);
+        csVal.className = "tier-count mono " + (!csEnabled ? "text-muted" : (csActive ? "text-red" : "text-green"));
+      }
+      const csSub = document.getElementById("hlCrashStateSub");
+      if (csSub) {
+        const b15 = Number(live.crash_shield_btc_15m_pct || 0);
+        const c15 = Number(live.crash_shield_coin_15m_pct || 0);
+        const c1h = Number(live.crash_shield_coin_1h_pct || 0);
+        const brd = Number(live.crash_shield_broad_drops || 0);
+        csSub.textContent = csActive && live.crash_shield_reason
+          ? `${live.crash_shield_reason} | BTC15m ${b15 >= 0 ? "+" : ""}${b15.toFixed(2)}%`
+          : `BTC15m ${b15 >= 0 ? "+" : ""}${b15.toFixed(2)}% | ${live.selected_symbol || "ETH"} 15m ${c15 >= 0 ? "+" : ""}${c15.toFixed(2)}% / 1h ${c1h >= 0 ? "+" : ""}${c1h.toFixed(2)}% | 全面安 ${brd}/7`;
+      }
+
+      const arEnabled = Boolean(live.auto_regime_enabled);
+      const regId = String(live.regime_id || "RANGE");
+      const regBadge = document.getElementById("hlRegimeBadge");
+      if (regBadge) {
+        regBadge.textContent = `レジーム: ${regId}`;
+        regBadge.className = regId === "VOLATILE_CRASH" ? "pill pill-hot" : (regId === "SUSTAINED_TREND" ? "pill pill-warm" : "pill pill-chain");
+      }
+      const regVal = document.getElementById("hlRegimeStateValue");
+      if (regVal) {
+        regVal.textContent = `${regId} (${arEnabled ? `自動ON・${Number(live.auto_regime_switches || 0)}回` : "監視のみ"})`;
+        regVal.className = "tier-count mono " + (regId === "VOLATILE_CRASH" ? "text-red" : (regId === "SUSTAINED_TREND" ? "text-orange" : "text-cyan"));
+      }
+      const regSub = document.getElementById("hlRegimeStateSub");
+      if (regSub) {
+        regSub.textContent = `${live.regime_label || "レンジ安定"} | 推奨: ${live.regime_recommended_strategy || "grid"} (${live.regime_reason || "-"})`;
+      }
+
+      const pf = live.portfolio || {};
+      const pfVal = document.getElementById("hlPortfolioStateValue");
+      if (pfVal) {
+        pfVal.textContent = `単一稼働 (${Number(pf.primary_alloc_pct || 60)}% / ${Number(pf.secondary_alloc_pct || 40)}%)`;
+        pfVal.className = "tier-count mono " + (pf.ready_for_parallel ? "text-green" : "text-muted");
+      }
+      const pfSub = document.getElementById("hlPortfolioStateSub");
+      if (pfSub) {
+        pfSub.textContent = pf.ready_for_parallel
+          ? `資金条件OK: 主 ${fmtUsd(pf.primary_budget_usd || 0, 0)} + 副 ${fmtUsd(pf.secondary_budget_usd || 0, 0)}`
+          : `推奨予算 ${fmtUsd(pf.min_recommended_budget_usd || 200, 0)}+ (主 ${fmtUsd(pf.primary_budget_usd || 0, 0)} / 副 ${fmtUsd(pf.secondary_budget_usd || 0, 0)})`;
+      }
+      const pfLine = document.getElementById("hlPortfolioDetailLine");
+      if (pfLine && pf.status_note) {
+        pfLine.textContent = pf.status_note;
+      }
+
+      // Sync input values cleanly without overwriting active edits
+      const syncCheck = (id, val) => {
+        const el = document.getElementById(id);
+        if (el && (!hlAutoConfigSynced || document.activeElement !== el)) el.checked = Boolean(val);
+      };
+      const syncInput = (id, val) => {
+        const el = document.getElementById(id);
+        if (el && val !== undefined && val !== null && (!hlAutoConfigSynced || document.activeElement !== el)) {
+          el.value = String(val);
+        }
+      };
+      syncCheck("hlCrashShieldCheck", csEnabled);
+      syncCheck("hlWsEnabledCheck", wsEnabled);
+      syncCheck("hlAutoRegimeCheck", arEnabled);
+      syncCheck("hlAutoRegimeMnCheck", Boolean(live.auto_regime_allow_mn));
+      syncInput("hlCrashBtc15Input", Number(live.crash_btc_15m_threshold_pct || 1.2));
+      syncInput("hlCrashCoin15Input", Number(live.crash_coin_15m_threshold_pct || 1.5));
+      syncInput("hlCrashCoin1hInput", Number(live.crash_coin_1h_threshold_pct || 2.5));
+      syncInput("hlPortfolioPrimarySelect", pf.primary_strategy || "grid");
+      syncInput("hlPortfolioSecondarySelect", pf.secondary_strategy || "market_neutral");
+      syncInput("hlPortfolioAllocSelect", String(Number(pf.primary_alloc_pct || 60)));
+      hlAutoConfigSynced = true;
+    }
+
+    async function saveHlAutomation() {
+      const btn = document.getElementById("hlBtnSaveAuto");
+      if (btn) btn.disabled = true;
+      try {
+        const payload = {
+          action: "update_automation",
+          crash_shield_enabled: Boolean(document.getElementById("hlCrashShieldCheck")?.checked),
+          crash_btc_15m_pct: Number(document.getElementById("hlCrashBtc15Input")?.value || 1.2),
+          crash_coin_15m_pct: Number(document.getElementById("hlCrashCoin15Input")?.value || 1.5),
+          crash_coin_1h_pct: Number(document.getElementById("hlCrashCoin1hInput")?.value || 2.5),
+          ws_enabled: Boolean(document.getElementById("hlWsEnabledCheck")?.checked),
+          auto_regime_enabled: Boolean(document.getElementById("hlAutoRegimeCheck")?.checked),
+          auto_regime_allow_mn: Boolean(document.getElementById("hlAutoRegimeMnCheck")?.checked),
+          portfolio_primary_strategy: document.getElementById("hlPortfolioPrimarySelect")?.value || "grid",
+          portfolio_secondary_strategy: document.getElementById("hlPortfolioSecondarySelect")?.value || "market_neutral",
+          portfolio_primary_alloc_pct: Number(document.getElementById("hlPortfolioAllocSelect")?.value || 60),
+        };
+        await postHlModePayload(payload);
+        hlAutoConfigSynced = false;
+      } finally {
+        if (btn) btn.disabled = false;
+      }
     }
 
     function renderHlSimPanel(data, jpyRate) {

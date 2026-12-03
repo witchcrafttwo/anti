@@ -4,6 +4,7 @@ mod dashboard;
 mod live;
 mod simulator;
 mod strategies;
+mod ws;
 
 use std::{
     collections::HashMap,
@@ -27,6 +28,7 @@ use crate::{
         PAUSED_STATUS_DETAIL,
     },
     live::{HlDashboardSnapshot, HlLiveManager, HlModeCommand},
+    ws::{spawn_hyperliquid_ws, HlWsEvent, HlWsHandle},
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -66,6 +68,15 @@ async fn main() -> Result<()> {
         .context("Failed to initialize HTTP client for Hyperliquid")?;
 
     let mut live_mgr = HlLiveManager::initialize(http_client, &config)?;
+    let (ws_event_tx, mut ws_event_rx) = mpsc::channel::<HlWsEvent>(64);
+    let ws_handle = spawn_hyperliquid_ws(
+        live_mgr.ws_enabled(),
+        live_mgr.account_address(),
+        power_tx.subscribe(),
+        ws_event_tx,
+    );
+    live_mgr.set_ws_telemetry(ws_handle.snapshot().await);
+
     let empty_markets: HashMap<String, HlAssetMarket> = HashMap::new();
     let mut initial_snap = HlDashboardSnapshot::initializing(
         &config,
@@ -125,6 +136,8 @@ async fn main() -> Result<()> {
             &mut mode_rx,
             &mut live_mgr,
             &mut power_rx,
+            &ws_handle,
+            &mut ws_event_rx,
         )
         .await
         {
@@ -178,11 +191,20 @@ async fn run_session(
     mode_rx: &mut mpsc::UnboundedReceiver<HlModeCommand>,
     live_mgr: &mut HlLiveManager,
     power_rx: &mut watch::Receiver<bool>,
+    ws_handle: &HlWsHandle,
+    ws_event_rx: &mut mpsc::Receiver<HlWsEvent>,
 ) -> Result<SessionOutcome> {
     let mut markets: HashMap<String, HlAssetMarket> = HashMap::new();
 
     poll_markets_once(live_mgr, &mut markets).await?;
     let mut last_poll_at = Instant::now();
+    let mut last_ws_dash_publish = Instant::now() - Duration::from_secs(10);
+    let mut last_active_px = markets
+        .get(live_mgr.selected_symbol())
+        .map(|m| m.mid_px)
+        .unwrap_or(0.0);
+
+    live_mgr.set_ws_telemetry(ws_handle.snapshot().await);
     live_mgr.on_tick(config, &markets).await;
     publish_dashboard(config, started_at, last_poll_at, &markets, live_mgr, dash_tx);
 
@@ -210,14 +232,72 @@ async fn run_session(
             }
             Some(cmd) = mode_rx.recv() => {
                 let res = live_mgr.handle_control_command(config, &markets, cmd.action).await;
+                if ws_handle.is_enabled() != live_mgr.ws_enabled() {
+                    ws_handle.set_enabled(live_mgr.ws_enabled());
+                }
+                live_mgr.set_ws_telemetry(ws_handle.snapshot().await);
                 publish_dashboard(config, started_at, last_poll_at, &markets, live_mgr, dash_tx);
                 let _ = cmd.reply_tx.send(res);
+            }
+            Some(ws_evt) = ws_event_rx.recv() => {
+                live_mgr.set_ws_telemetry(ws_handle.snapshot().await);
+                match ws_evt {
+                    HlWsEvent::AllMids(mids) => {
+                        for (coin, px) in mids {
+                            if let Some(mkt) = markets.get_mut(&coin) {
+                                mkt.mid_px = px;
+                                // Keep mark_px closely synced for UI & fast checks between REST meta polls
+                                mkt.mark_px = px;
+                            }
+                        }
+                        last_poll_at = Instant::now();
+                        let crash_just_triggered = live_mgr.on_ws_mids_update(&markets);
+                        let cur_active_px = markets
+                            .get(live_mgr.selected_symbol())
+                            .map(|m| m.mid_px)
+                            .unwrap_or(0.0);
+                        let moved_sharply = last_active_px > 0.0
+                            && cur_active_px > 0.0
+                            && ((cur_active_px - last_active_px).abs() / last_active_px) >= 0.0035;
+
+                        if crash_just_triggered {
+                            if live_mgr.on_fast_ws_tick(config, &markets, "crash_shield_triggered", 1).await {
+                                last_active_px = cur_active_px;
+                            }
+                            publish_dashboard(config, started_at, last_poll_at, &markets, live_mgr, dash_tx);
+                            last_ws_dash_publish = Instant::now();
+                        } else if moved_sharply && live_mgr.is_live() {
+                            if live_mgr.on_fast_ws_tick(config, &markets, "price_move_0.35pct", 3).await {
+                                last_active_px = cur_active_px;
+                            }
+                            publish_dashboard(config, started_at, last_poll_at, &markets, live_mgr, dash_tx);
+                            last_ws_dash_publish = Instant::now();
+                        } else if last_ws_dash_publish.elapsed() >= Duration::from_millis(1500) {
+                            publish_dashboard(config, started_at, last_poll_at, &markets, live_mgr, dash_tx);
+                            last_ws_dash_publish = Instant::now();
+                        }
+                    }
+                    HlWsEvent::AccountOrderOrFill { summary } => {
+                        let _ = live_mgr.on_fast_ws_tick(config, &markets, &summary, 1).await;
+                        last_active_px = markets
+                            .get(live_mgr.selected_symbol())
+                            .map(|m| m.mid_px)
+                            .unwrap_or(last_active_px);
+                        publish_dashboard(config, started_at, last_poll_at, &markets, live_mgr, dash_tx);
+                        last_ws_dash_publish = Instant::now();
+                    }
+                }
             }
             _ = scan_tick.tick() => {
                 match poll_markets_once(live_mgr, &mut markets).await {
                     Ok(()) => {
                         last_poll_at = Instant::now();
+                        live_mgr.set_ws_telemetry(ws_handle.snapshot().await);
                         live_mgr.on_tick(config, &markets).await;
+                        last_active_px = markets
+                            .get(live_mgr.selected_symbol())
+                            .map(|m| m.mid_px)
+                            .unwrap_or(last_active_px);
                         publish_dashboard(config, started_at, last_poll_at, &markets, live_mgr, dash_tx);
                     }
                     Err(err) => {
@@ -231,6 +311,7 @@ async fn run_session(
                 }
             }
             _ = heartbeat_tick.tick() => {
+                live_mgr.set_ws_telemetry(ws_handle.snapshot().await);
                 let live = live_mgr.build_telemetry(config);
                 info!(
                     mode = %live.mode,
@@ -240,6 +321,9 @@ async fn run_session(
                     equity_usd = format!("{:.2}", live.account_value_usd),
                     positions = live.open_positions.len(),
                     open_orders = live.active_open_orders_count,
+                    ws_state = %live.ws.state,
+                    crash_shield = live.crash_shield_active,
+                    regime = %live.regime_id,
                     "Hyperliquid perp bot heartbeat"
                 );
             }
