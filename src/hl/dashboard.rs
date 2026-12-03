@@ -82,6 +82,8 @@ struct HlModeRequest {
     max_daily_orders: Option<u32>,
     #[serde(default)]
     reset_daily_orders: Option<bool>,
+    #[serde(default)]
+    auto_resume_live: Option<bool>,
 }
 
 #[derive(Clone)]
@@ -240,6 +242,7 @@ async fn mode_handler(
                 portfolio_primary_alloc_pct: req.portfolio_primary_alloc_pct,
                 max_daily_orders: req.max_daily_orders,
                 reset_daily_orders: req.reset_daily_orders,
+                auto_resume_live: req.auto_resume_live,
             },
             other => {
                 return (

@@ -89,6 +89,12 @@ struct HlLiveDiskState {
     portfolio_config: PortfolioConfig,
     #[serde(default)]
     max_daily_orders_override: Option<u32>,
+    #[serde(default)]
+    auto_resume_live: bool,
+    #[serde(default)]
+    was_live: bool,
+    #[serde(default)]
+    last_breaker_tripped: bool,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -158,6 +164,8 @@ pub struct HlLiveTelemetry {
     pub auto_regime_switches: u64,
     // Future-ready Multi-Strategy Portfolio Config
     pub portfolio: PortfolioReadinessTelemetry,
+    // Auto-Resume LIVE after container/PC restart
+    pub auto_resume_live: bool,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -230,6 +238,7 @@ pub enum HlControlAction {
         portfolio_primary_alloc_pct: Option<u32>,
         max_daily_orders: Option<u32>,
         reset_daily_orders: Option<bool>,
+        auto_resume_live: Option<bool>,
     },
 }
 
@@ -314,6 +323,9 @@ pub struct HlLiveManager {
     // Future-ready Multi-Strategy Portfolio Config
     portfolio_config: PortfolioConfig,
     max_daily_orders_override: Option<u32>,
+    auto_resume_live: bool,
+    was_live: bool,
+    pending_auto_resume: bool,
 }
 
 impl HlLiveManager {
@@ -429,6 +441,9 @@ impl HlLiveManager {
             auto_regime_switches: 0,
             portfolio_config: PortfolioConfig::default(),
             max_daily_orders_override: None,
+            auto_resume_live: false,
+            was_live: false,
+            pending_auto_resume: false,
         };
 
         let _ = mgr.load_from_disk(&config.live_state_path);
@@ -437,6 +452,19 @@ impl HlLiveManager {
             mgr.last_status_message = Some(
                 "未設定: .env.hl に HL_PRIVATE_KEY (取引専用 API Wallet 推奨) を設定するとワンボタンで Hyperliquid 本番運用ができます".to_string(),
             );
+        } else if should_auto_resume_live(
+            mgr.auto_resume_live,
+            mgr.was_live,
+            mgr.circuit_breaker_tripped,
+        ) {
+            mgr.mode = HlExecutionMode::Live;
+            mgr.pending_auto_resume = true;
+            mgr.last_status_message = Some(format!(
+                "[自動LIVE復帰] 再起動前の本番運用 ({} / {} {}x) を自動再開中...",
+                mgr.strategy_mode.label(),
+                mgr.symbol,
+                mgr.leverage
+            ));
         } else {
             mgr.last_status_message = Some(match mgr.mode {
                 HlExecutionMode::Live => format!(
@@ -609,6 +637,7 @@ impl HlLiveManager {
                 self.leverage,
                 self.leverage.min(MAX_HL_MN_LEVERAGE),
             ),
+            auto_resume_live: self.auto_resume_live,
         }
     }
 
@@ -790,6 +819,7 @@ impl HlLiveManager {
                 portfolio_primary_alloc_pct,
                 max_daily_orders,
                 reset_daily_orders,
+                auto_resume_live,
             } => {
                 // Allowed even during LIVE without stopping trading or cancelling orders.
                 if let Some(en) = crash_shield_enabled {
@@ -853,12 +883,15 @@ impl HlLiveManager {
                 if reset_daily_orders.unwrap_or(false) {
                     self.daily_orders_placed = 0;
                 }
+                if let Some(en) = auto_resume_live {
+                    self.auto_resume_live = en;
+                }
                 // Keep parallel_enabled false until multi-lane execution is explicitly activated
                 self.portfolio_config.parallel_enabled = false;
 
                 let eff_daily = self.effective_max_daily_orders(config);
                 self.last_status_message = Some(format!(
-                    "高度防御・最適化を更新: 急落買停止={} | WS={} | 自動切替={}{} | 発注上限 {}/日",
+                    "高度防御・最適化を更新: 急落買停止={} | WS={} | 自動切替={}{} | 再起動復帰={} | 発注上限 {}/日",
                     if self.crash_shield_config.enabled { "ON" } else { "OFF" },
                     if self.ws_enabled { "ON" } else { "OFF" },
                     if self.auto_regime_enabled { "ON" } else { "OFF" },
@@ -867,6 +900,7 @@ impl HlLiveManager {
                     } else {
                         ""
                     },
+                    if self.auto_resume_live { "ON" } else { "OFF" },
                     eff_daily
                 ));
                 let _ = self.save_to_disk(&config.live_state_path);
@@ -1057,6 +1091,35 @@ impl HlLiveManager {
         if self.mode != HlExecutionMode::Live || self.circuit_breaker_tripped {
             self.refresh_dry_run_preview(markets);
             return;
+        }
+
+        // Complete seamless LIVE auto-resume after container/PC restart (preserving existing exchange orders!)
+        if self.pending_auto_resume {
+            self.pending_auto_resume = false;
+            let needs_grid_init = self.strategy_mode == HlStrategyMode::Grid
+                && (self.grid_lower_usd.is_none()
+                    || self.grid_upper_usd.is_none()
+                    || (self.tracked_orders.is_empty() && self.last_open_orders.is_empty()));
+            if needs_grid_init {
+                if let Err(err) = self.start_live_strategy(config, markets).await {
+                    warn!(error = %err, "Auto-resume start_live_strategy failed; falling back to DRY_RUN");
+                    self.mode = HlExecutionMode::DryRun;
+                    self.last_status_message = Some(format!(
+                        "[自動LIVE復帰失敗 → DRY_RUN] {err:#}"
+                    ));
+                    let _ = self.save_to_disk(&config.live_state_path);
+                    return;
+                }
+            } else {
+                self.last_status_message = Some(format!(
+                    "[自動LIVE復帰完了] 再起動前の {} ({} {}x / 既存注文 {}件) を無停止で引き継ぎました",
+                    self.strategy_mode.label(),
+                    self.symbol,
+                    self.leverage,
+                    self.last_open_orders.len()
+                ));
+            }
+            let _ = self.save_to_disk(&config.live_state_path);
         }
 
         let equity = self.last_account.account_value_usd;
@@ -2890,6 +2953,9 @@ impl HlLiveManager {
         self.portfolio_config = d.portfolio_config;
         self.portfolio_config.parallel_enabled = false;
         self.max_daily_orders_override = d.max_daily_orders_override;
+        self.auto_resume_live = d.auto_resume_live;
+        // Never auto-resume if the previous session stopped due to circuit breaker
+        self.was_live = d.was_live && !d.last_breaker_tripped;
         Ok(true)
     }
 
@@ -2929,6 +2995,9 @@ impl HlLiveManager {
             auto_regime_allow_mn: self.auto_regime_allow_mn,
             portfolio_config: self.portfolio_config.clone(),
             max_daily_orders_override: self.max_daily_orders_override,
+            auto_resume_live: self.auto_resume_live,
+            was_live: self.mode == HlExecutionMode::Live && !self.circuit_breaker_tripped,
+            last_breaker_tripped: self.circuit_breaker_tripped,
         };
         let json = serde_json::to_string_pretty(&payload)?;
         let tmp = path.with_extension("json.tmp");
@@ -2938,6 +3007,14 @@ impl HlLiveManager {
         }
         Ok(())
     }
+}
+
+pub fn should_auto_resume_live(
+    auto_resume_live: bool,
+    was_live: bool,
+    breaker_tripped: bool,
+) -> bool {
+    auto_resume_live && was_live && !breaker_tripped
 }
 
 pub fn hl_preset_spec(id: &str) -> (f64, usize, &'static str) {
@@ -3164,5 +3241,13 @@ mod tests {
         let (exit_sl, reason_s, _, _) = check_trend_exit(true, 72.5, 72.5, 70.5);
         assert!(exit_sl);
         assert!(reason_s.contains("損切"));
+    }
+
+    #[test]
+    fn auto_resume_live_guards_against_manual_stop_and_breaker() {
+        assert!(should_auto_resume_live(true, true, false));
+        assert!(!should_auto_resume_live(false, true, false));
+        assert!(!should_auto_resume_live(true, false, false));
+        assert!(!should_auto_resume_live(true, true, true));
     }
 }
