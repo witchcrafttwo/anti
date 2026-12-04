@@ -1087,11 +1087,12 @@ fn build_status_report_embed(
             }
         }
 
-        // Parallel 4-strategy paper simulator summary
+        // Parallel multi-lane paper simulator summary (cap to 8 lines for Discord 1024-char field limit)
         if let Some(lanes) = hl.pointer("/sim/lanes").and_then(|v| v.as_array()) {
-            let cap = hl.pointer("/sim/capital_usd").and_then(|v| v.as_f64()).unwrap_or(100.0);
-            let lines: Vec<String> = lanes
+            let total_lanes = lanes.len();
+            let mut lines: Vec<String> = lanes
                 .iter()
+                .take(8)
                 .filter_map(|l| {
                     let name = l.get("name")?.as_str()?;
                     let pnl = l.get("pnl_usd")?.as_f64()?;
@@ -1100,9 +1101,12 @@ fn build_status_report_embed(
                     Some(format!("{name}: **{pnl:+.2}$ ({pct:+.2}%)** [{fills}回]"))
                 })
                 .collect();
+            if total_lanes > 8 {
+                lines.push(format!("…他 {} レーン稼働中", total_lanes - 8));
+            }
             if !lines.is_empty() {
                 fields.push((
-                    format!("🧪 仮想シミュレーター (元本 ${cap:.0})"),
+                    format!("🧪 仮想シミュレーター ({total_lanes}レーン稼働中)"),
                     lines.join("\n"),
                     false,
                 ));

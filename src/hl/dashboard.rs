@@ -55,6 +55,16 @@ struct HlModeRequest {
     #[serde(default)]
     sim_mn_leverage: Option<u32>,
     #[serde(default)]
+    sim_lane_id: Option<String>,
+    #[serde(default)]
+    sim_strategy: Option<String>,
+    #[serde(default)]
+    sim_leverage: Option<u32>,
+    #[serde(default)]
+    sim_shields_enabled: Option<bool>,
+    #[serde(default)]
+    sim_label: Option<String>,
+    #[serde(default)]
     initial_equity_usd: Option<f64>,
     #[serde(default)]
     reset_pnl_stats: Option<bool>,
@@ -230,6 +240,58 @@ async fn mode_handler(
                     mm_leverage: req.sim_mm_leverage,
                     mn_leverage: req.sim_mn_leverage,
                 }
+            }
+            "sim_add_lane" => HlControlAction::SimAddLane {
+                strategy: req.sim_strategy.unwrap_or_else(|| "grid_std".to_string()),
+                symbol: req.sim_symbol.unwrap_or_else(|| "BTC".to_string()),
+                capital_usd: req.sim_capital_usd.unwrap_or(100.0),
+                leverage: req.sim_leverage.unwrap_or(2),
+                shields_enabled: req.sim_shields_enabled.unwrap_or(true),
+                custom_name: req.sim_label,
+            },
+            "sim_update_lane" => {
+                let Some(lane_id) = req.sim_lane_id else {
+                    return (
+                        StatusCode::BAD_REQUEST,
+                        Json(serde_json::json!({
+                            "ok": false,
+                            "error": "sim_lane_id を指定してください",
+                        })),
+                    );
+                };
+                HlControlAction::SimUpdateLane {
+                    lane_id,
+                    strategy: req.sim_strategy,
+                    symbol: req.sim_symbol,
+                    capital_usd: req.sim_capital_usd,
+                    leverage: req.sim_leverage,
+                    shields_enabled: req.sim_shields_enabled,
+                    custom_name: req.sim_label,
+                }
+            }
+            "sim_reset_lane" => {
+                let Some(lane_id) = req.sim_lane_id else {
+                    return (
+                        StatusCode::BAD_REQUEST,
+                        Json(serde_json::json!({
+                            "ok": false,
+                            "error": "sim_lane_id を指定してください",
+                        })),
+                    );
+                };
+                HlControlAction::SimResetLane { lane_id }
+            }
+            "sim_remove_lane" => {
+                let Some(lane_id) = req.sim_lane_id else {
+                    return (
+                        StatusCode::BAD_REQUEST,
+                        Json(serde_json::json!({
+                            "ok": false,
+                            "error": "sim_lane_id を指定してください",
+                        })),
+                    );
+                };
+                HlControlAction::SimRemoveLane { lane_id }
             }
             "set_initial_equity" => HlControlAction::SetInitialEquity {
                 initial_equity_usd: req.initial_equity_usd,

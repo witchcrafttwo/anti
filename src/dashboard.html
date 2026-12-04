@@ -1160,42 +1160,62 @@ docker compose --profile hl up -d --build</div>
         <div class="section" id="hlSimSection">
           <div class="section-header">
             <div>
-              <h2 class="section-title">リアルタイム仮想シミュレーション（本番稼働と並行比較 / 資金リスク $0）</h2>
-              <div class="text-muted" style="font-size:0.78rem; margin-top:2px;">管理画面からシミュレーション元本・銘柄・レバレッジを自由調整し、4 戦略を同じ実相場で同時比較できます（手数料 Maker 0.015% / Taker 0.045% 控除）</div>
+              <h2 class="section-title">リアルタイム仮想シミュレーション（1レーンずつ自由カスタム＆何個でも追加 / 資金リスク $0）</h2>
+              <div class="text-muted" style="font-size:0.78rem; margin-top:2px;">戦略・銘柄・レバレッジ・元本・急変ガードをレーンごとに自由設定して最大 24 レーンまで同時比較できます（Maker 0.015% / Taker 0.045% 控除）</div>
             </div>
             <div class="exec-toolbar">
-              <span class="text-muted" style="font-size:0.8rem;">仮想元本 ($)</span>
-              <input id="hlSimCapitalInput" type="number" class="form-input" min="10" max="100000" step="10" value="50" />
-              <button class="btn-chip" onclick="quickSetHlSimCapital(30)">$30</button>
-              <button class="btn-chip" onclick="quickSetHlSimCapital(50)">$50</button>
-              <button class="btn-chip" onclick="quickSetHlSimCapital(100)">$100</button>
-              <button class="btn-chip" onclick="quickSetHlSimCapital(500)">$500</button>
-              <button class="btn-chip" onclick="quickSetHlSimCapital(1000)">$1,000</button>
-              <select id="hlSimSymbolSelect" class="form-select">
-                <option value="SOL">SOL</option>
+              <button class="btn-ghost" style="font-size:0.76rem; padding:5px 10px;" onclick="resetHlSimDefaultFour()">標準4レーンに初期化</button>
+            </div>
+          </div>
+
+          <div class="modal-group" id="hlSimBuilderBox" style="margin-bottom: 10px; padding: 10px 12px;">
+            <div class="exec-toolbar" style="gap: 6px;">
+              <span id="hlSimEditBadge" class="pill pill-warm hidden">編集中</span>
+              <select id="hlSimAddStrategy" class="form-select" onchange="onHlSimBuilderStrategyChange()">
+                <option value="trend" selected>トレンド順張り (20hブレイク)</option>
+                <option value="grid_std">標準グリッド ±7% (10本)</option>
+                <option value="grid_tight">固定グリッド ±4% (8本)</option>
+                <option value="grid_wide">広幅グリッド ±12% (10本)</option>
+                <option value="mm_defensive">動的 MM 防御 (±0.35%)</option>
+                <option value="mm_std">動的 MM 標準 (±0.25%)</option>
+                <option value="market_neutral">マーケットニュートラル (12銘柄 24h)</option>
+                <option value="funding">FR 金利ショート (最大2x)</option>
+              </select>
+              <select id="hlSimAddSymbol" class="form-select">
+                <option value="BTC" selected>BTC</option>
                 <option value="ETH">ETH</option>
-                <option value="BTC">BTC</option>
+                <option value="SOL">SOL</option>
                 <option value="DOGE">DOGE</option>
                 <option value="XRP">XRP</option>
                 <option value="SUI">SUI</option>
                 <option value="HYPE">HYPE</option>
               </select>
-              <select id="hlSimMmLevSelect" class="form-select">
-                <option value="1">MM/Grid 1x</option>
-                <option value="2">MM/Grid 2x</option>
-                <option value="3">MM/Grid 3x</option>
-                <option value="5" selected>MM/Grid 5x</option>
-                <option value="7">MM/Grid 7x</option>
-                <option value="10">MM/Grid 10x</option>
+              <select id="hlSimAddLev" class="form-select">
+                <option value="1">1x</option>
+                <option value="2" selected>2x</option>
+                <option value="3">3x</option>
+                <option value="5">5x</option>
+                <option value="7">7x</option>
+                <option value="10">10x</option>
+                <option value="15">15x</option>
+                <option value="20">20x</option>
               </select>
-              <select id="hlSimMnLevSelect" class="form-select">
-                <option value="1">MN 1x</option>
-                <option value="2" selected>MN 2x</option>
-                <option value="3">MN 3x</option>
-              </select>
-              <button id="hlBtnApplySim" class="btn-sim" onclick="applyHlSimConfig()">金額を反映してリセット開始</button>
+              <span class="text-muted" style="font-size:0.78rem;">元本($)</span>
+              <input id="hlSimAddCapital" type="number" class="form-input" style="width:74px;" min="10" max="100000" step="10" value="100" />
+              <button class="btn-chip" onclick="setHlSimBuilderCapital(50)">$50</button>
+              <button class="btn-chip" onclick="setHlSimBuilderCapital(100)">$100</button>
+              <button class="btn-chip" onclick="setHlSimBuilderCapital(200)">$200</button>
+              <button class="btn-chip" onclick="setHlSimBuilderCapital(500)">$500</button>
+              <label class="toggle" id="hlSimAddShieldWrap" style="font-size:0.78rem;">
+                <input type="checkbox" id="hlSimAddShieldCheck" checked />
+                <span>急変ガード</span>
+              </label>
+              <input id="hlSimAddLabel" type="text" class="form-input" style="width:128px;" maxlength="48" placeholder="任意ラベル (空欄可)" />
+              <button id="hlBtnSimSubmit" class="btn-live" onclick="submitHlSimLane()">+ レーン追加</button>
+              <button id="hlBtnSimCancelEdit" class="btn-ghost hidden" onclick="cancelEditHlSimLane()">キャンセル</button>
             </div>
           </div>
+
           <div class="card-sub mono" id="hlSimSummaryLine" style="margin-bottom:10px;">仮想シミュレーション読み込み中...</div>
           <div class="table-wrap">
             <table>
@@ -1208,10 +1228,11 @@ docker compose --profile hl up -d --build</div>
                   <th class="num">約定・再配分</th>
                   <th class="num">最大 DD (損切)</th>
                   <th>仮想建玉 / 指値・状態</th>
+                  <th class="num">操作</th>
                 </tr>
               </thead>
               <tbody id="hlSimTbody">
-                <tr><td colspan="7" class="empty-msg">仮想シミュレーション準備中...</td></tr>
+                <tr><td colspan="8" class="empty-msg">仮想シミュレーション準備中...</td></tr>
               </tbody>
             </table>
           </div>
@@ -2324,35 +2345,140 @@ docker compose --profile hl up -d --build</div>
       await postHlModePayload({ strategy_mode, symbol, leverage, budget_usd, preset_id });
     }
 
-    async function quickSetHlSimCapital(amount) {
-      const inp = document.getElementById("hlSimCapitalInput");
+    let hlSimEditingLaneId = null;
+
+    function setHlSimBuilderCapital(amount) {
+      const inp = document.getElementById("hlSimAddCapital");
       if (inp) inp.value = String(amount);
-      await applyHlSimConfig();
     }
 
-    async function applyHlSimConfig() {
-      const cap = Number(document.getElementById("hlSimCapitalInput")?.value ?? 50);
+    function onHlSimBuilderStrategyChange() {
+      const strat = document.getElementById("hlSimAddStrategy")?.value || "grid_std";
+      const symSel = document.getElementById("hlSimAddSymbol");
+      const levSel = document.getElementById("hlSimAddLev");
+      const shWrap = document.getElementById("hlSimAddShieldWrap");
+      const shChk = document.getElementById("hlSimAddShieldCheck");
+      const isMn = strat === "market_neutral";
+      const isFr = strat === "funding";
+      const supportsShield = ["grid_tight", "grid_std", "grid_wide", "mm_std", "mm_defensive"].includes(strat);
+      if (symSel) symSel.disabled = isMn;
+      if (shChk) shChk.disabled = !supportsShield;
+      if (shWrap) shWrap.style.opacity = supportsShield ? "1" : "0.45";
+      if (levSel) {
+        const curLev = Number(levSel.value || 2);
+        if (isMn && curLev > 3) levSel.value = "2";
+        if (isFr && curLev > 2) levSel.value = "2";
+      }
+    }
+
+    function editHlSimLane(laneId) {
+      const hl = (latestOverview?.hl_bots || []).find(b => b.name === selectedHlTab);
+      const lane = (hl?.sim?.lanes || []).find(l => l.id === laneId);
+      if (!lane) return;
+      hlSimEditingLaneId = laneId;
+      const stratSel = document.getElementById("hlSimAddStrategy");
+      const symSel = document.getElementById("hlSimAddSymbol");
+      const levSel = document.getElementById("hlSimAddLev");
+      const capInp = document.getElementById("hlSimAddCapital");
+      const shChk = document.getElementById("hlSimAddShieldCheck");
+      const lblInp = document.getElementById("hlSimAddLabel");
+      if (stratSel) stratSel.value = lane.strategy || "grid_std";
+      if (symSel && lane.symbol && lane.symbol !== "12銘柄") symSel.value = lane.symbol;
+      if (levSel) {
+        const lv = String(lane.leverage || 2);
+        if ([...levSel.options].some(o => o.value === lv)) levSel.value = lv;
+      }
+      if (capInp) capInp.value = String(Math.round(Number(lane.capital_usd || 100)));
+      if (shChk) shChk.checked = Boolean(lane.shields_enabled);
+      if (lblInp) lblInp.value = "";
+      onHlSimBuilderStrategyChange();
+      const badge = document.getElementById("hlSimEditBadge");
+      const btnSub = document.getElementById("hlBtnSimSubmit");
+      const btnCan = document.getElementById("hlBtnSimCancelEdit");
+      if (badge) {
+        badge.textContent = `編集中: ${lane.name}`;
+        badge.classList.remove("hidden");
+      }
+      if (btnSub) btnSub.textContent = "変更を保存して再開始";
+      if (btnCan) btnCan.classList.remove("hidden");
+      document.getElementById("hlSimBuilderBox")?.scrollIntoView({ behavior: "smooth", block: "nearest" });
+    }
+
+    function cancelEditHlSimLane() {
+      hlSimEditingLaneId = null;
+      const badge = document.getElementById("hlSimEditBadge");
+      const btnSub = document.getElementById("hlBtnSimSubmit");
+      const btnCan = document.getElementById("hlBtnSimCancelEdit");
+      if (badge) badge.classList.add("hidden");
+      if (btnSub) btnSub.textContent = "+ レーン追加";
+      if (btnCan) btnCan.classList.add("hidden");
+    }
+
+    async function submitHlSimLane() {
+      const cap = Number(document.getElementById("hlSimAddCapital")?.value ?? 100);
       if (!isFinite(cap) || cap < 10 || cap > 100000) {
         alert("シミュレーション元本は $10 〜 $100,000 の範囲で入力してください");
         return;
       }
-      const sim_symbol = document.getElementById("hlSimSymbolSelect")?.value || "SOL";
-      const sim_mm_leverage = Number(document.getElementById("hlSimMmLevSelect")?.value ?? 5);
-      const sim_mn_leverage = Number(document.getElementById("hlSimMnLevSelect")?.value ?? 2);
-      const btn = document.getElementById("hlBtnApplySim");
+      const sim_strategy = document.getElementById("hlSimAddStrategy")?.value || "grid_std";
+      const sim_symbol = document.getElementById("hlSimAddSymbol")?.value || "BTC";
+      const sim_leverage = Number(document.getElementById("hlSimAddLev")?.value ?? 2);
+      const sim_shields_enabled = Boolean(document.getElementById("hlSimAddShieldCheck")?.checked);
+      const rawLabel = (document.getElementById("hlSimAddLabel")?.value || "").trim();
+      const btn = document.getElementById("hlBtnSimSubmit");
       if (btn) btn.disabled = true;
       try {
-        hlSimConfigSynced = false;
-        await postHlModePayload({
-          action: "update_sim",
-          sim_capital_usd: cap,
-          sim_symbol,
-          sim_mm_leverage,
-          sim_mn_leverage
-        });
+        if (hlSimEditingLaneId) {
+          await postHlModePayload({
+            action: "sim_update_lane",
+            sim_lane_id: hlSimEditingLaneId,
+            sim_strategy,
+            sim_symbol,
+            sim_capital_usd: cap,
+            sim_leverage,
+            sim_shields_enabled,
+            sim_label: rawLabel,
+          });
+          cancelEditHlSimLane();
+        } else {
+          await postHlModePayload({
+            action: "sim_add_lane",
+            sim_strategy,
+            sim_symbol,
+            sim_capital_usd: cap,
+            sim_leverage,
+            sim_shields_enabled,
+            sim_label: rawLabel || null,
+          });
+          const lblInp = document.getElementById("hlSimAddLabel");
+          if (lblInp) lblInp.value = "";
+        }
       } finally {
         if (btn) btn.disabled = false;
       }
+    }
+
+    async function resetHlSimLane(laneId) {
+      await postHlModePayload({ action: "sim_reset_lane", sim_lane_id: laneId });
+    }
+
+    async function removeHlSimLane(laneId) {
+      if (hlSimEditingLaneId === laneId) cancelEditHlSimLane();
+      await postHlModePayload({ action: "sim_remove_lane", sim_lane_id: laneId });
+    }
+
+    async function resetHlSimDefaultFour() {
+      if (!confirm("現在のカスタムレーンをすべて消去し、標準4レーン ($100 / SOL 3x / MN 2x) に初期化しますか？")) {
+        return;
+      }
+      cancelEditHlSimLane();
+      await postHlModePayload({
+        action: "update_sim",
+        sim_capital_usd: 100,
+        sim_symbol: "SOL",
+        sim_mm_leverage: 3,
+        sim_mn_leverage: 2,
+      });
     }
 
     async function setHlMode(mode) {
@@ -2799,33 +2925,20 @@ docker compose --profile hl up -d --build</div>
       const sim = data.sim;
       if (!sim) return;
 
-      const capInp = document.getElementById("hlSimCapitalInput");
-      const symSel = document.getElementById("hlSimSymbolSelect");
-      const mmLevSel = document.getElementById("hlSimMmLevSelect");
-      const mnLevSel = document.getElementById("hlSimMnLevSelect");
-      if (capInp && (!hlSimConfigSynced || document.activeElement !== capInp)) {
-        capInp.value = String(Math.round(Number(sim.capital_usd || 50)));
+      if (!hlSimConfigSynced) {
+        onHlSimBuilderStrategyChange();
+        hlSimConfigSynced = true;
       }
-      if (symSel && sim.symbol && (!hlSimConfigSynced || document.activeElement !== symSel)) {
-        symSel.value = sim.symbol;
-      }
-      if (mmLevSel && sim.mm_leverage && (!hlSimConfigSynced || document.activeElement !== mmLevSel)) {
-        mmLevSel.value = String(sim.mm_leverage);
-      }
-      if (mnLevSel && sim.mn_leverage && (!hlSimConfigSynced || document.activeElement !== mnLevSel)) {
-        mnLevSel.value = String(sim.mn_leverage);
-      }
-      hlSimConfigSynced = true;
 
-      const cap = Number(sim.capital_usd || 50);
+      const lanes = Array.isArray(sim.lanes) ? sim.lanes : [];
+      const maxLanes = Number(sim.max_lanes || 24);
       document.getElementById("hlSimSummaryLine").textContent =
-        `仮想元本 ${fmtUsd(cap, 0)} (${fmtJpy(cap, jpyRate, false)}) | 計測経過 ${fmtDuration(sim.elapsed_secs || 0)} | 対象 ${sim.symbol || "SOL"} (MM/Grid ${sim.mm_leverage || 5}x / MN ${sim.mn_leverage || 2}x) | 本番口座への影響: なし ($0)`;
+        `稼働中 ${lanes.length} / ${maxLanes} レーン | 上のフォームから戦略・銘柄・レバ・元本・ガードを自由カスタムして何個でも追加可 | 本番口座への影響: なし ($0)`;
 
       const tbody = document.getElementById("hlSimTbody");
       if (!tbody) return;
-      const lanes = Array.isArray(sim.lanes) ? sim.lanes : [];
       if (lanes.length === 0) {
-        tbody.innerHTML = `<tr><td colspan="7" class="empty-msg">仮想シミュレーション準備中...</td></tr>`;
+        tbody.innerHTML = `<tr><td colspan="8" class="empty-msg">レーンがありません。上の「+ レーン追加」から好きな戦略を追加してください。</td></tr>`;
         return;
       }
       const bestId = lanes.slice().sort((a, b) => Number(b.pnl_pct || 0) - Number(a.pnl_pct || 0))[0]?.id;
@@ -2834,16 +2947,28 @@ docker compose --profile hl up -d --build</div>
         const pct = Number(lane.pnl_pct || 0);
         const pnlClass = pnl > 0.0001 ? "text-green" : (pnl < -0.0001 ? "text-red" : "text-muted");
         const isBest = lane.id === bestId && pnl > 0;
-        const unitLabel = lane.id === "market_neutral" ? "回リバランス" : "回約定";
+        const unitLabel = lane.strategy === "market_neutral" ? "回リバランス" : "回約定";
+        const guardTag = ["grid_tight", "grid_std", "grid_wide", "mm_std", "mm_defensive"].includes(lane.strategy)
+          ? (lane.shields_enabled ? " / ガードON" : " / ガードOFF")
+          : "";
+        const safeId = escapeHtml(lane.id);
         return `
           <tr class="${isBest ? "row-live" : ""}">
-            <td><strong>${escapeHtml(lane.name)}</strong> ${isBest ? `<span class="pill pill-profit">TOP</span>` : ""}</td>
+            <td>
+              <strong>${escapeHtml(lane.name)}</strong> ${isBest ? `<span class="pill pill-profit">TOP</span>` : ""}
+              <span class="dex-sub">元本 ${fmtUsd(lane.capital_usd || sim.capital_usd || 100, 0)} / ${escapeHtml(lane.symbol || "-")} ${Number(lane.leverage || 2)}x${guardTag} | 経過 ${fmtDuration(lane.elapsed_secs || 0)}</span>
+            </td>
             <td class="num mono"><strong>${fmtUsd(lane.equity_usd, 2)}</strong><span class="dex-sub">${fmtJpy(lane.equity_usd, jpyRate, false)}</span></td>
             <td class="num mono ${pnlClass}"><strong>${pnl >= 0 ? "+" : ""}${fmtUsd(pnl, 2)} (${pct >= 0 ? "+" : ""}${pct.toFixed(2)}%)</strong><span class="dex-sub">${fmtJpy(pnl, jpyRate, true)}</span></td>
             <td class="num mono">${Number(lane.realized_pnl_usd || 0) >= 0 ? "+" : ""}${fmtUsd(lane.realized_pnl_usd, 2)}<span class="dex-sub">手数料 ${fmtUsd(lane.fees_usd, 3)}</span></td>
             <td class="num mono">${Number(lane.fills_count || 0)}${unitLabel}</td>
             <td class="num mono">-${Number(lane.max_drawdown_pct || 0).toFixed(2)}%<span class="dex-sub">損切 ${Number(lane.stop_loss_count || 0)}回</span></td>
             <td class="mono">${escapeHtml(lane.position_summary || "-")} <span class="text-muted">| ${escapeHtml(lane.quote_summary || "-")}</span><span class="dex-sub">${escapeHtml(lane.status_note || "")}</span></td>
+            <td class="num" style="white-space:nowrap;">
+              <button class="btn-chip" onclick="editHlSimLane('${safeId}')">編集</button>
+              <button class="btn-chip" title="このレーンだけリセット" onclick="resetHlSimLane('${safeId}')">↺</button>
+              <button class="btn-chip" title="このレーンを削除" style="color:#fca5a5;" onclick="removeHlSimLane('${safeId}')">✕</button>
+            </td>
           </tr>
         `;
       }).join("");

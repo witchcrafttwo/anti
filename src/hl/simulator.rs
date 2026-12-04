@@ -1,22 +1,40 @@
 use std::{
-    collections::{BTreeMap, HashMap},
+    collections::{BTreeMap, HashMap, VecDeque},
     fs,
     path::Path,
 };
 
-use anyhow::Result;
+use anyhow::{anyhow, Result};
 use serde::{Deserialize, Serialize};
 
 use crate::{
     client::{HlAssetMarket, HlCandle},
     config::{MAX_HL_MN_LEVERAGE, MONITORED_HL_COINS},
-    strategies::{compute_mm_quote, compute_mn_plan, mm_preset_spec, needs_requote},
+    live::{check_trend_exit, evaluate_trend_breakout},
+    strategies::{
+        compute_mm_quote, compute_mn_plan, evaluate_crash_shield, mm_preset_spec, needs_requote,
+        CrashShieldConfig,
+    },
 };
 
 const SIM_MAKER_FEE: f64 = 0.00015; // 0.015% Hyperliquid base maker
 const SIM_TAKER_FEE: f64 = 0.00045; // 0.045% Hyperliquid base taker
 const SIM_MN_SLIPPAGE: f64 = 0.0002; // 0.02% conservative slippage on MN rebalance
 const SIM_STOP_LOSS_DD_PCT: f64 = 12.0;
+pub const MAX_SIM_LANES: usize = 24;
+
+fn default_true_sim() -> bool {
+    true
+}
+fn default_grid_half_pct() -> f64 {
+    4.0
+}
+fn default_grid_rungs() -> usize {
+    8
+}
+fn default_next_seq() -> u64 {
+    10
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct HlSimConfig {
@@ -33,6 +51,118 @@ impl Default for HlSimConfig {
             symbol: "SOL".to_string(),
             mm_leverage: 5,
             mn_leverage: 2,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SimStrategyKind {
+    GridTight,
+    GridStd,
+    GridWide,
+    MmStd,
+    MmDefensive,
+    MarketNeutral,
+    Trend,
+    Funding,
+}
+
+impl SimStrategyKind {
+    pub fn from_str_loose(s: &str) -> Self {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "grid_tight" | "tight" => Self::GridTight,
+            "grid_std" | "grid" | "std" => Self::GridStd,
+            "grid_wide" | "wide" => Self::GridWide,
+            "mm_std" | "mm" => Self::MmStd,
+            "mm_defensive" | "mm_def" | "defensive" => Self::MmDefensive,
+            "market_neutral" | "mn" | "mn_24h" => Self::MarketNeutral,
+            "trend" | "breakout" => Self::Trend,
+            "funding" | "fr" => Self::Funding,
+            _ => Self::GridStd,
+        }
+    }
+
+    pub fn id(self) -> &'static str {
+        match self {
+            Self::GridTight => "grid_tight",
+            Self::GridStd => "grid_std",
+            Self::GridWide => "grid_wide",
+            Self::MmStd => "mm_std",
+            Self::MmDefensive => "mm_defensive",
+            Self::MarketNeutral => "market_neutral",
+            Self::Trend => "trend",
+            Self::Funding => "funding",
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::GridTight => "固定グリッド ±4%",
+            Self::GridStd => "標準グリッド ±7%",
+            Self::GridWide => "広幅グリッド ±12%",
+            Self::MmStd => "動的 MM 標準",
+            Self::MmDefensive => "動的 MM 防御",
+            Self::MarketNeutral => "マーケットニュートラル 12銘柄",
+            Self::Trend => "トレンド順張り (20h)",
+            Self::Funding => "FR 金利ショート",
+        }
+    }
+
+    pub fn max_leverage(self) -> u32 {
+        match self {
+            Self::MarketNeutral => MAX_HL_MN_LEVERAGE,
+            Self::Funding => 2,
+            _ => 20,
+        }
+    }
+
+    pub fn supports_shields(self) -> bool {
+        matches!(
+            self,
+            Self::GridTight | Self::GridStd | Self::GridWide | Self::MmStd | Self::MmDefensive
+        )
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SimLaneSpec {
+    pub id: String,
+    #[serde(default)]
+    pub custom_name: Option<String>,
+    pub strategy: String,
+    pub symbol: String,
+    pub capital_usd: f64,
+    pub leverage: u32,
+    #[serde(default = "default_true_sim")]
+    pub shields_enabled: bool,
+    pub started_at_unix: u64,
+}
+
+impl SimLaneSpec {
+    pub fn display_name(&self) -> String {
+        if let Some(lbl) = self.custom_name.as_deref() {
+            let trimmed = lbl.trim();
+            if !trimmed.is_empty() {
+                return trimmed.to_string();
+            }
+        }
+        let kind = SimStrategyKind::from_str_loose(&self.strategy);
+        let guard_suffix = if kind.supports_shields() && !self.shields_enabled {
+            "・ガードOFF"
+        } else {
+            ""
+        };
+        if kind == SimStrategyKind::MarketNeutral {
+            format!("{} ({}x / ${:.0})", kind.label(), self.leverage, self.capital_usd)
+        } else {
+            format!(
+                "{} ({} {}x / ${:.0}{})",
+                kind.label(),
+                self.symbol,
+                self.leverage,
+                self.capital_usd,
+                guard_suffix
+            )
         }
     }
 }
@@ -152,6 +282,10 @@ impl SimSingleAssetAccount {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct SimGridLane {
     acc: SimSingleAssetAccount,
+    #[serde(default = "default_grid_half_pct")]
+    half_pct: f64,
+    #[serde(default = "default_grid_rungs")]
+    rungs: usize,
     lower_usd: Option<f64>,
     upper_usd: Option<f64>,
     step_usd: f64,
@@ -161,9 +295,11 @@ struct SimGridLane {
 }
 
 impl SimGridLane {
-    fn new(capital_usd: f64) -> Self {
+    fn new(capital_usd: f64, half_pct: f64, rungs: usize) -> Self {
         Self {
             acc: SimSingleAssetAccount::new(capital_usd),
+            half_pct: half_pct.clamp(2.0, 25.0),
+            rungs: rungs.clamp(4, 20),
             lower_usd: None,
             upper_usd: None,
             step_usd: 0.0,
@@ -174,18 +310,21 @@ impl SimGridLane {
     }
 
     fn init_grid(&mut self, mid_px: f64, capital_usd: f64, leverage: u32) {
+        let rungs = self.rungs.max(4);
         let max_ntl = (capital_usd * 0.90) * (leverage as f64);
-        let order_usd = (max_ntl / 8.0).max(10.50);
+        let order_usd = (max_ntl / (rungs as f64)).max(10.50);
         if max_ntl < 21.0 {
             self.note = format!("元本×レバ ${max_ntl:.0} < 最小 $21 (増額すると稼働)");
             return;
         }
-        let lo = mid_px * 0.96;
-        let hi = mid_px * 1.04;
-        let step = (hi - lo) / 8.0;
-        let anchor = ((mid_px - lo) / step).round().clamp(0.0, 8.0) as usize;
+        let lo = mid_px * (1.0 - self.half_pct / 100.0);
+        let hi = mid_px * (1.0 + self.half_pct / 100.0);
+        let step = (hi - lo) / (rungs as f64);
+        let anchor = ((mid_px - lo) / step)
+            .round()
+            .clamp(0.0, rungs as f64) as usize;
         let mut orders = BTreeMap::new();
-        for lvl in 0..=8usize {
+        for lvl in 0..=rungs {
             if lvl == anchor {
                 continue;
             }
@@ -203,10 +342,17 @@ impl SimGridLane {
         self.step_usd = step;
         self.order_usd = order_usd;
         self.orders = orders;
-        self.note = format!("±4% / 8本 (1本 ${order_usd:.1})");
+        self.note = format!("±{:.0}% / {}本 (1本 ${order_usd:.1})", self.half_pct, rungs);
     }
 
-    fn on_price(&mut self, mid_px: f64, capital_usd: f64, leverage: u32) -> bool {
+    fn on_price(
+        &mut self,
+        mid_px: f64,
+        capital_usd: f64,
+        leverage: u32,
+        crash_pause: bool,
+        squeeze_pause: bool,
+    ) -> bool {
         if mid_px <= 0.0 {
             return false;
         }
@@ -218,10 +364,14 @@ impl SimGridLane {
         if max_ntl < 21.0 {
             return false;
         }
+        let rungs = self.rungs.max(4);
+        let block_buy = crash_pause && self.acc.qty >= -1e-12;
+        let block_sell = squeeze_pause && self.acc.qty <= 1e-12;
         let mut changed = false;
         let mut filled: Vec<(usize, SimGridOrder)> = Vec::new();
         for (&lvl, ord) in &self.orders {
-            let hit = (ord.is_buy && mid_px <= ord.px) || (!ord.is_buy && mid_px >= ord.px);
+            let hit = (ord.is_buy && !block_buy && mid_px <= ord.px)
+                || (!ord.is_buy && !block_sell && mid_px >= ord.px);
             if hit {
                 filled.push((lvl, ord.clone()));
             }
@@ -247,7 +397,7 @@ impl SimGridLane {
             } else {
                 continue;
             };
-            if next_lvl <= 8 && !self.orders.contains_key(&next_lvl) {
+            if next_lvl <= rungs && !self.orders.contains_key(&next_lvl) {
                 if let Some(lo) = self.lower_usd {
                     let px = lo + self.step_usd * (next_lvl as f64);
                     self.orders.insert(
@@ -271,6 +421,17 @@ impl SimGridLane {
         if self.acc.mark_and_check_sl(mid_px) {
             changed = true;
         }
+        let guard_tag = if block_buy {
+            " | 急落買停止中"
+        } else if block_sell {
+            " | 急騰売停止中"
+        } else {
+            ""
+        };
+        self.note = format!(
+            "±{:.0}% / {}本 (1本 ${:.1}){guard_tag}",
+            self.half_pct, rungs, self.order_usd
+        );
         changed
     }
 }
@@ -305,6 +466,8 @@ impl SimMmLane {
         leverage: u32,
         vol_1m: f64,
         mom_10m: f64,
+        crash_pause: bool,
+        squeeze_pause: bool,
     ) -> bool {
         if mid_px <= 0.0 {
             return false;
@@ -320,9 +483,12 @@ impl SimMmLane {
         let order_usd = (max_ntl / 8.0).max(10.50);
         let mut changed = false;
 
+        let block_buy = crash_pause && self.acc.qty >= -1e-12;
+        let block_sell = squeeze_pause && self.acc.qty <= 1e-12;
+
         // 1. Check fills against resting virtual quotes
         if let Some(bid) = self.bid_px {
-            if mid_px <= bid {
+            if !block_buy && mid_px <= bid {
                 let cur_ntl = self.acc.qty * mid_px;
                 if cur_ntl + order_usd <= max_ntl * 0.85 || cur_ntl < 0.0 {
                     self.acc.fill(true, order_usd / bid, bid, false);
@@ -332,7 +498,7 @@ impl SimMmLane {
             }
         }
         if let Some(ask) = self.ask_px {
-            if mid_px >= ask {
+            if !block_sell && mid_px >= ask {
                 let cur_ntl = self.acc.qty * mid_px;
                 if -(cur_ntl - order_usd) <= max_ntl * 0.85 || cur_ntl > 0.0 {
                     self.acc.fill(false, order_usd / ask, ask, false);
@@ -349,7 +515,15 @@ impl SimMmLane {
         }
 
         // 2. Recompute skewed quotes using shared production strategy function
-        let q = compute_mm_quote(spec, mid_px, self.acc.qty, max_ntl, vol_1m, mom_10m);
+        let mut q = compute_mm_quote(spec, mid_px, self.acc.qty, max_ntl, vol_1m, mom_10m);
+        if block_buy {
+            q.bid_px = None;
+            q.paused_buy = true;
+        }
+        if block_sell {
+            q.ask_px = None;
+            q.paused_sell = true;
+        }
         self.last_inv_ratio = q.inventory_ratio;
         self.last_half_spread_pct = q.half_spread_pct;
 
@@ -372,6 +546,208 @@ impl SimMmLane {
             q.half_spread_pct,
             q.inventory_ratio * 100.0
         );
+        changed
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct SimTrendLane {
+    acc: SimSingleAssetAccount,
+    peak_px: f64,
+    last_exit_unix: u64,
+    last_funding_unix: u64,
+    funding_pnl_usd: f64,
+    last_high_20h: f64,
+    last_low_20h: f64,
+    note: String,
+}
+
+impl SimTrendLane {
+    fn new(capital_usd: f64) -> Self {
+        Self {
+            acc: SimSingleAssetAccount::new(capital_usd),
+            peak_px: 0.0,
+            last_exit_unix: 0,
+            last_funding_unix: 0,
+            funding_pnl_usd: 0.0,
+            last_high_20h: 0.0,
+            last_low_20h: 0.0,
+            note: "1h足20本データ待機中".to_string(),
+        }
+    }
+
+    fn on_tick(
+        &mut self,
+        now_unix: u64,
+        mkt: &HlAssetMarket,
+        leverage: u32,
+        candles_1h: Option<&[HlCandle]>,
+    ) -> bool {
+        let px = mkt.mark_px;
+        if px <= 0.0 {
+            return false;
+        }
+        // Accrue hourly funding while holding a position
+        if self.acc.qty.abs() > 1e-12 {
+            if self.last_funding_unix == 0 {
+                self.last_funding_unix = now_unix;
+            } else {
+                let elapsed = now_unix.saturating_sub(self.last_funding_unix);
+                if elapsed >= 3600 {
+                    let hours = (elapsed / 3600) as f64;
+                    self.last_funding_unix += (elapsed / 3600) * 3600;
+                    let fr_delta = -(self.acc.qty * px) * mkt.funding_1h * hours;
+                    self.acc.cash_usd += fr_delta;
+                    self.funding_pnl_usd += fr_delta;
+                }
+            }
+        } else {
+            self.last_funding_unix = now_unix;
+        }
+
+        let mut changed = false;
+        if self.acc.qty.abs() < 1e-12 {
+            self.peak_px = 0.0;
+            let Some(candles) = candles_1h else {
+                self.note = "1h足データ取得待ち...".to_string();
+                return false;
+            };
+            let Some(sig) = evaluate_trend_breakout(candles, px) else {
+                self.note = "1h足20本データ待機中".to_string();
+                return false;
+            };
+            self.last_high_20h = sig.high_20h;
+            self.last_low_20h = sig.low_20h;
+
+            let cd = 3600u64.saturating_sub(now_unix.saturating_sub(self.last_exit_unix));
+            if cd > 0 {
+                self.note = format!("冷却中 (残り{}分) | 上>${:.2} / 下<${:.2}", (cd + 59) / 60, sig.high_20h, sig.low_20h);
+                return false;
+            }
+            if let Some(is_long) = sig.entry_is_long {
+                let ntl = self.acc.equity_at(px).max(0.0) * 0.90 * (leverage as f64);
+                if ntl >= 10.5 {
+                    self.acc.fill(is_long, ntl / px, px, true);
+                    self.peak_px = px;
+                    self.note = format!(
+                        "{}突入 @ ${:.3} | トレール 3% / 損切 2.5%",
+                        if is_long { "ロング" } else { "ショート" },
+                        px
+                    );
+                    changed = true;
+                }
+            } else {
+                self.note = format!(
+                    "監視中 | 上抜>${:.2} / 下抜<${:.2}",
+                    sig.high_20h, sig.low_20h
+                );
+            }
+        } else {
+            let is_long = self.acc.qty > 0.0;
+            if self.peak_px <= 0.0 {
+                self.peak_px = px;
+            } else if is_long && px > self.peak_px {
+                self.peak_px = px;
+            } else if !is_long && px < self.peak_px {
+                self.peak_px = px;
+            }
+            let (should_exit, reason, trail_px, hard_px) =
+                check_trend_exit(is_long, self.acc.avg_entry, self.peak_px, px);
+            if should_exit {
+                self.acc.fill(!is_long, self.acc.qty.abs(), px, true);
+                self.peak_px = 0.0;
+                self.last_exit_unix = now_unix;
+                self.note = format!("決済 ({reason}) @ ${px:.3} → 1h冷却");
+                changed = true;
+            } else {
+                self.note = format!(
+                    "{}保有 | 利確 ${:.2} / 損切 ${:.2}",
+                    if is_long { "L" } else { "S" },
+                    trail_px,
+                    hard_px
+                );
+            }
+        }
+
+        if self.acc.mark_and_check_sl(px) {
+            self.peak_px = 0.0;
+            self.last_exit_unix = now_unix;
+            changed = true;
+        }
+        changed
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct SimFundingLane {
+    acc: SimSingleAssetAccount,
+    last_funding_unix: u64,
+    funding_pnl_usd: f64,
+    note: String,
+}
+
+impl SimFundingLane {
+    fn new(capital_usd: f64) -> Self {
+        Self {
+            acc: SimSingleAssetAccount::new(capital_usd),
+            last_funding_unix: 0,
+            funding_pnl_usd: 0.0,
+            note: "FR年率 ≥ +25% 待機中".to_string(),
+        }
+    }
+
+    fn on_tick(&mut self, now_unix: u64, mkt: &HlAssetMarket, leverage: u32) -> bool {
+        let px = mkt.mark_px;
+        if px <= 0.0 {
+            return false;
+        }
+        let safe_lev = leverage.clamp(1, 2);
+        let mut changed = false;
+
+        if self.acc.qty.abs() > 1e-12 {
+            if self.last_funding_unix == 0 {
+                self.last_funding_unix = now_unix;
+            } else {
+                let elapsed = now_unix.saturating_sub(self.last_funding_unix);
+                if elapsed >= 3600 {
+                    let hours = (elapsed / 3600) as f64;
+                    self.last_funding_unix += (elapsed / 3600) * 3600;
+                    let fr_delta = -(self.acc.qty * px) * mkt.funding_1h * hours;
+                    self.acc.cash_usd += fr_delta;
+                    self.funding_pnl_usd += fr_delta;
+                    changed = true;
+                }
+            }
+            if mkt.funding_apr_pct < 5.0 {
+                self.acc.fill(true, self.acc.qty.abs(), px, true);
+                self.note = format!("FR低下 ({:+.1}%) のため決済待機", mkt.funding_apr_pct);
+                changed = true;
+            } else {
+                self.note = format!(
+                    "FR受取中 ({:+.1}% / 累計FR {:+.2}$)",
+                    mkt.funding_apr_pct, self.funding_pnl_usd
+                );
+            }
+        } else {
+            self.last_funding_unix = now_unix;
+            if mkt.funding_apr_pct >= 25.0 {
+                let ntl = self.acc.equity_at(px).max(0.0) * 0.90 * (safe_lev as f64);
+                if ntl >= 10.5 {
+                    self.acc.fill(false, ntl / px, px, true);
+                    self.note = format!("FR {:+.1}% でショート開始", mkt.funding_apr_pct);
+                    changed = true;
+                }
+            } else {
+                self.note = format!(
+                    "待機中 (現在FR {:+.1}% < +25% / 累計FR {:+.2}$)",
+                    mkt.funding_apr_pct, self.funding_pnl_usd
+                );
+            }
+        }
+
+        if self.acc.mark_and_check_sl(px) {
+            changed = true;
+        }
         changed
     }
 }
@@ -454,7 +830,6 @@ impl SimMnLane {
         let mut fr_delta = 0.0;
         for (coin, pos) in &self.positions {
             if let Some(mkt) = markets.get(coin) {
-                // Positive funding_1h: longs pay, shorts receive
                 let notional_signed = pos.qty * mkt.mark_px;
                 fr_delta += -notional_signed * mkt.funding_1h * hours;
             }
@@ -472,7 +847,6 @@ impl SimMnLane {
     ) -> bool {
         self.apply_hourly_funding(now_unix, markets);
 
-        // Mark to market & check -12% 2-tick stop-loss
         let eq = self.equity_at(markets);
         if eq > self.peak_equity_usd {
             self.peak_equity_usd = eq;
@@ -500,8 +874,8 @@ impl SimMnLane {
             self.dd_streak = 0;
         }
 
-        // Rebalance every 24h (or immediately on first run once candles are ready)
-        let due = self.last_rebal_unix == 0 || now_unix.saturating_sub(self.last_rebal_unix) >= 86_400;
+        let due =
+            self.last_rebal_unix == 0 || now_unix.saturating_sub(self.last_rebal_unix) >= 86_400;
         if !due || candles_by_coin.len() < 8 {
             return false;
         }
@@ -536,7 +910,6 @@ impl SimMnLane {
 
         let cost_rate = SIM_TAKER_FEE + SIM_MN_SLIPPAGE;
 
-        // 1. Close dropped or flipped positions
         let existing_coins: Vec<String> = self.positions.keys().cloned().collect();
         for coin in existing_coins {
             let Some(pos) = self.positions.get(&coin).cloned() else {
@@ -554,7 +927,6 @@ impl SimMnLane {
             }
         }
 
-        // 2. Open / adjust desired positions (skip micro diffs < $5)
         for (coin, target_signed) in &desired {
             let Some(mkt) = markets.get(coin) else {
                 continue;
@@ -634,10 +1006,217 @@ impl SimMnLane {
     }
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+enum SimLaneEngine {
+    Grid(SimGridLane),
+    Mm(SimMmLane),
+    MarketNeutral(SimMnLane),
+    Trend(SimTrendLane),
+    Funding(SimFundingLane),
+}
+
+impl SimLaneEngine {
+    fn from_kind(kind: SimStrategyKind, capital_usd: f64) -> Self {
+        match kind {
+            SimStrategyKind::GridTight => Self::Grid(SimGridLane::new(capital_usd, 4.0, 8)),
+            SimStrategyKind::GridStd => Self::Grid(SimGridLane::new(capital_usd, 7.0, 10)),
+            SimStrategyKind::GridWide => Self::Grid(SimGridLane::new(capital_usd, 12.0, 10)),
+            SimStrategyKind::MmStd => Self::Mm(SimMmLane::new("mm_std", capital_usd)),
+            SimStrategyKind::MmDefensive => Self::Mm(SimMmLane::new("mm_defensive", capital_usd)),
+            SimStrategyKind::MarketNeutral => Self::MarketNeutral(SimMnLane::new(capital_usd)),
+            SimStrategyKind::Trend => Self::Trend(SimTrendLane::new(capital_usd)),
+            SimStrategyKind::Funding => Self::Funding(SimFundingLane::new(capital_usd)),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct SimCustomLane {
+    spec: SimLaneSpec,
+    engine: SimLaneEngine,
+}
+
+impl SimCustomLane {
+    fn new(spec: SimLaneSpec) -> Self {
+        let kind = SimStrategyKind::from_str_loose(&spec.strategy);
+        let engine = SimLaneEngine::from_kind(kind, spec.capital_usd);
+        Self { spec, engine }
+    }
+
+    fn reset(&mut self, now_unix: u64) {
+        self.spec.started_at_unix = now_unix;
+        let kind = SimStrategyKind::from_str_loose(&self.spec.strategy);
+        self.engine = SimLaneEngine::from_kind(kind, self.spec.capital_usd);
+    }
+
+    fn build_telemetry(
+        &self,
+        now_unix: u64,
+        markets: &HashMap<String, HlAssetMarket>,
+    ) -> HlSimLaneTelemetry {
+        let cap = self.spec.capital_usd.max(1.0);
+        let sym = &self.spec.symbol;
+        let sym_px = markets.get(sym).map(|m| m.mid_px).unwrap_or(0.0);
+        let elapsed_secs = now_unix.saturating_sub(self.spec.started_at_unix);
+        let name = self.spec.display_name();
+
+        let make_single =
+            |acc: &SimSingleAssetAccount, quote_summary: String, note: &str| -> HlSimLaneTelemetry {
+                let eq = if sym_px > 0.0 {
+                    acc.equity_at(sym_px)
+                } else {
+                    acc.cash_usd
+                };
+                let upnl = acc.unrealized_pnl(sym_px);
+                let pnl = eq - cap;
+                let pos_summary = if acc.qty.abs() < 1e-8 {
+                    "建玉なし".to_string()
+                } else {
+                    format!(
+                        "{} {} {:.3} (${:.1})",
+                        sym,
+                        if acc.qty > 0.0 { "L" } else { "S" },
+                        acc.qty.abs(),
+                        acc.qty.abs() * sym_px
+                    )
+                };
+                HlSimLaneTelemetry {
+                    id: self.spec.id.clone(),
+                    name: name.clone(),
+                    strategy: self.spec.strategy.clone(),
+                    symbol: sym.clone(),
+                    capital_usd: self.spec.capital_usd,
+                    leverage: self.spec.leverage,
+                    shields_enabled: self.spec.shields_enabled,
+                    elapsed_secs,
+                    equity_usd: eq,
+                    pnl_usd: pnl,
+                    pnl_pct: (pnl / cap) * 100.0,
+                    realized_pnl_usd: acc.realized_pnl_usd,
+                    unrealized_pnl_usd: upnl,
+                    fees_usd: acc.fees_usd,
+                    fills_count: acc.fills_count,
+                    max_drawdown_pct: acc.max_drawdown_pct,
+                    stop_loss_count: acc.stop_loss_count,
+                    position_summary: pos_summary,
+                    quote_summary,
+                    status_note: note.to_string(),
+                }
+            };
+
+        match &self.engine {
+            SimLaneEngine::Grid(g) => {
+                let q = match (g.lower_usd, g.upper_usd) {
+                    (Some(lo), Some(hi)) => {
+                        let buys = g.orders.values().filter(|o| o.is_buy).count();
+                        let sells = g.orders.values().filter(|o| !o.is_buy).count();
+                        format!("${lo:.2}〜${hi:.2} (買{buys}/売{sells})")
+                    }
+                    _ => "未配置".to_string(),
+                };
+                make_single(&g.acc, q, &g.note)
+            }
+            SimLaneEngine::Mm(m) => {
+                let b = m
+                    .bid_px
+                    .map(|p| format!("${p:.3}"))
+                    .unwrap_or_else(|| "停止".to_string());
+                let a = m
+                    .ask_px
+                    .map(|p| format!("${p:.3}"))
+                    .unwrap_or_else(|| "停止".to_string());
+                make_single(&m.acc, format!("Bid {b} / Ask {a}"), &m.note)
+            }
+            SimLaneEngine::Trend(t) => {
+                let q = if t.last_high_20h > 0.0 && t.last_low_20h > 0.0 {
+                    format!("20h高 ${:.2} / 安 ${:.2}", t.last_high_20h, t.last_low_20h)
+                } else {
+                    "20hチャネル計算中".to_string()
+                };
+                make_single(&t.acc, q, &t.note)
+            }
+            SimLaneEngine::Funding(f) => {
+                let fr = markets
+                    .get(sym)
+                    .map(|m| m.funding_apr_pct)
+                    .unwrap_or(0.0);
+                make_single(
+                    &f.acc,
+                    format!("現在FR {:+.1}% (累計 {:+.2}$)", fr, f.funding_pnl_usd),
+                    &f.note,
+                )
+            }
+            SimLaneEngine::MarketNeutral(mn) => {
+                let eq = mn.equity_at(markets);
+                let upnl = mn.unrealized_pnl(markets);
+                let pnl = eq - cap;
+                let pos_summary = if mn.positions.is_empty() {
+                    "建玉なし".to_string()
+                } else {
+                    let longs: Vec<String> = mn
+                        .positions
+                        .iter()
+                        .filter(|(_, p)| p.qty > 0.0)
+                        .map(|(c, _)| c.clone())
+                        .collect();
+                    let shorts: Vec<String> = mn
+                        .positions
+                        .iter()
+                        .filter(|(_, p)| p.qty < 0.0)
+                        .map(|(c, _)| c.clone())
+                        .collect();
+                    format!("L:[{}] / S:[{}]", longs.join(","), shorts.join(","))
+                };
+                let quote_summary = if mn.last_rebal_unix > 0 {
+                    let next_in =
+                        86_400u64.saturating_sub(now_unix.saturating_sub(mn.last_rebal_unix));
+                    format!(
+                        "次回リバランス {}h{}m後 (FR {:+.2}$)",
+                        next_in / 3600,
+                        (next_in % 3600) / 60,
+                        mn.funding_pnl_usd
+                    )
+                } else {
+                    "初回スキャン待ち".to_string()
+                };
+                HlSimLaneTelemetry {
+                    id: self.spec.id.clone(),
+                    name,
+                    strategy: self.spec.strategy.clone(),
+                    symbol: "12銘柄".to_string(),
+                    capital_usd: self.spec.capital_usd,
+                    leverage: self.spec.leverage,
+                    shields_enabled: false,
+                    elapsed_secs,
+                    equity_usd: eq,
+                    pnl_usd: pnl,
+                    pnl_pct: (pnl / cap) * 100.0,
+                    realized_pnl_usd: mn.realized_pnl_usd,
+                    unrealized_pnl_usd: upnl,
+                    fees_usd: mn.fees_usd,
+                    fills_count: mn.rebalance_count,
+                    max_drawdown_pct: mn.max_drawdown_pct,
+                    stop_loss_count: mn.stop_loss_count,
+                    position_summary: pos_summary,
+                    quote_summary,
+                    status_note: mn.note.clone(),
+                }
+            }
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize)]
 pub struct HlSimLaneTelemetry {
     pub id: String,
     pub name: String,
+    pub strategy: String,
+    pub symbol: String,
+    pub capital_usd: f64,
+    pub leverage: u32,
+    pub shields_enabled: bool,
+    pub elapsed_secs: u64,
     pub equity_usd: f64,
     pub pnl_usd: f64,
     pub pnl_pct: f64,
@@ -660,12 +1239,14 @@ pub struct HlSimSnapshot {
     pub mn_leverage: u32,
     pub started_at_unix: u64,
     pub elapsed_secs: u64,
+    pub max_lanes: usize,
     pub lanes: Vec<HlSimLaneTelemetry>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct HlPaperSimulator {
-    pub config: HlSimConfig,
+/// Legacy 4-lane disk layout for seamless migration without losing active simulation state.
+#[derive(Debug, Deserialize)]
+struct LegacyHlPaperSimulator {
+    config: HlSimConfig,
     started_at_unix: u64,
     grid: SimGridLane,
     mm_std: SimMmLane,
@@ -673,26 +1254,78 @@ pub struct HlPaperSimulator {
     mn: SimMnLane,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct HlPaperSimulator {
+    pub config: HlSimConfig,
+    started_at_unix: u64,
+    #[serde(default = "default_next_seq")]
+    next_lane_seq: u64,
+    lanes: Vec<SimCustomLane>,
+}
+
 impl HlPaperSimulator {
     pub fn new(config: HlSimConfig, now_unix: u64) -> Self {
         let cap = config.capital_usd.clamp(10.0, 100_000.0);
+        let sym = if MONITORED_HL_COINS.contains(&config.symbol.as_str()) {
+            config.symbol
+        } else {
+            "SOL".to_string()
+        };
+        let mm_lev = config.mm_leverage.clamp(1, 20);
+        let mn_lev = config.mn_leverage.clamp(1, MAX_HL_MN_LEVERAGE);
         let cfg = HlSimConfig {
             capital_usd: cap,
-            symbol: if MONITORED_HL_COINS.contains(&config.symbol.as_str()) {
-                config.symbol
-            } else {
-                "SOL".to_string()
-            },
-            mm_leverage: config.mm_leverage.clamp(1, 10),
-            mn_leverage: config.mn_leverage.clamp(1, MAX_HL_MN_LEVERAGE),
+            symbol: sym.clone(),
+            mm_leverage: mm_lev,
+            mn_leverage: mn_lev,
         };
+        let default_lanes = vec![
+            SimCustomLane::new(SimLaneSpec {
+                id: "lane_1".to_string(),
+                custom_name: None,
+                strategy: SimStrategyKind::GridTight.id().to_string(),
+                symbol: sym.clone(),
+                capital_usd: cap,
+                leverage: mm_lev,
+                shields_enabled: false,
+                started_at_unix: now_unix,
+            }),
+            SimCustomLane::new(SimLaneSpec {
+                id: "lane_2".to_string(),
+                custom_name: None,
+                strategy: SimStrategyKind::MmStd.id().to_string(),
+                symbol: sym.clone(),
+                capital_usd: cap,
+                leverage: mm_lev,
+                shields_enabled: true,
+                started_at_unix: now_unix,
+            }),
+            SimCustomLane::new(SimLaneSpec {
+                id: "lane_3".to_string(),
+                custom_name: None,
+                strategy: SimStrategyKind::MmDefensive.id().to_string(),
+                symbol: sym,
+                capital_usd: cap,
+                leverage: mm_lev,
+                shields_enabled: true,
+                started_at_unix: now_unix,
+            }),
+            SimCustomLane::new(SimLaneSpec {
+                id: "lane_4".to_string(),
+                custom_name: None,
+                strategy: SimStrategyKind::MarketNeutral.id().to_string(),
+                symbol: "BTC".to_string(),
+                capital_usd: cap,
+                leverage: mn_lev,
+                shields_enabled: false,
+                started_at_unix: now_unix,
+            }),
+        ];
         Self {
-            grid: SimGridLane::new(cap),
-            mm_std: SimMmLane::new("mm_std", cap),
-            mm_def: SimMmLane::new("mm_defensive", cap),
-            mn: SimMnLane::new(cap),
             config: cfg,
             started_at_unix: now_unix,
+            next_lane_seq: 5,
+            lanes: default_lanes,
         }
     }
 
@@ -700,6 +1333,76 @@ impl HlPaperSimulator {
         if let Ok(raw) = fs::read_to_string(path) {
             if let Ok(sim) = serde_json::from_str::<Self>(&raw) {
                 return sim;
+            }
+            // Migrate legacy 4-lane state seamlessly without losing live positions/PnL!
+            if let Ok(legacy) = serde_json::from_str::<LegacyHlPaperSimulator>(&raw) {
+                let cap = legacy.config.capital_usd.clamp(10.0, 100_000.0);
+                let sym = legacy.config.symbol.clone();
+                let mm_lev = legacy.config.mm_leverage.clamp(1, 20);
+                let mn_lev = legacy.config.mn_leverage.clamp(1, MAX_HL_MN_LEVERAGE);
+                let ts = legacy.started_at_unix;
+                let mut g = legacy.grid;
+                g.half_pct = 4.0;
+                g.rungs = 8;
+                return Self {
+                    config: legacy.config,
+                    started_at_unix: ts,
+                    next_lane_seq: 5,
+                    lanes: vec![
+                        SimCustomLane {
+                            spec: SimLaneSpec {
+                                id: "lane_1".to_string(),
+                                custom_name: None,
+                                strategy: SimStrategyKind::GridTight.id().to_string(),
+                                symbol: sym.clone(),
+                                capital_usd: cap,
+                                leverage: mm_lev,
+                                shields_enabled: false,
+                                started_at_unix: ts,
+                            },
+                            engine: SimLaneEngine::Grid(g),
+                        },
+                        SimCustomLane {
+                            spec: SimLaneSpec {
+                                id: "lane_2".to_string(),
+                                custom_name: None,
+                                strategy: SimStrategyKind::MmStd.id().to_string(),
+                                symbol: sym.clone(),
+                                capital_usd: cap,
+                                leverage: mm_lev,
+                                shields_enabled: true,
+                                started_at_unix: ts,
+                            },
+                            engine: SimLaneEngine::Mm(legacy.mm_std),
+                        },
+                        SimCustomLane {
+                            spec: SimLaneSpec {
+                                id: "lane_3".to_string(),
+                                custom_name: None,
+                                strategy: SimStrategyKind::MmDefensive.id().to_string(),
+                                symbol: sym,
+                                capital_usd: cap,
+                                leverage: mm_lev,
+                                shields_enabled: true,
+                                started_at_unix: ts,
+                            },
+                            engine: SimLaneEngine::Mm(legacy.mm_def),
+                        },
+                        SimCustomLane {
+                            spec: SimLaneSpec {
+                                id: "lane_4".to_string(),
+                                custom_name: None,
+                                strategy: SimStrategyKind::MarketNeutral.id().to_string(),
+                                symbol: "BTC".to_string(),
+                                capital_usd: cap,
+                                leverage: mn_lev,
+                                shields_enabled: false,
+                                started_at_unix: ts,
+                            },
+                            engine: SimLaneEngine::MarketNeutral(legacy.mn),
+                        },
+                    ],
+                };
             }
         }
         Self::new(default_cfg, now_unix)
@@ -724,41 +1427,242 @@ impl HlPaperSimulator {
         *self = Self::new(cfg, now_unix);
     }
 
+    #[allow(clippy::too_many_arguments)]
+    pub fn add_lane(
+        &mut self,
+        strategy: &str,
+        symbol: &str,
+        capital_usd: f64,
+        leverage: u32,
+        shields_enabled: bool,
+        custom_name: Option<String>,
+        now_unix: u64,
+    ) -> Result<String> {
+        if self.lanes.len() >= MAX_SIM_LANES {
+            return Err(anyhow!(
+                "シミュレーターのレーン上限 ({MAX_SIM_LANES}個) に達しています。不要なレーンを削除してから追加してください。"
+            ));
+        }
+        if !capital_usd.is_finite() || !(10.0..=100_000.0).contains(&capital_usd) {
+            return Err(anyhow!(
+                "仮想元本は $10 〜 $100,000 の範囲で指定してください"
+            ));
+        }
+        let kind = SimStrategyKind::from_str_loose(strategy);
+        let sym_up = symbol.trim().to_ascii_uppercase();
+        let norm_sym = if kind == SimStrategyKind::MarketNeutral {
+            "BTC".to_string()
+        } else if MONITORED_HL_COINS.contains(&sym_up.as_str()) {
+            sym_up
+        } else {
+            return Err(anyhow!("未対応の銘柄です: {symbol}"));
+        };
+        let safe_lev = leverage.clamp(1, kind.max_leverage());
+        let id = format!("lane_{}", self.next_lane_seq);
+        self.next_lane_seq = self.next_lane_seq.saturating_add(1);
+        let clean_name = custom_name
+            .map(|s| s.trim().chars().take(48).collect::<String>())
+            .filter(|s| !s.is_empty());
+
+        let lane = SimCustomLane::new(SimLaneSpec {
+            id: id.clone(),
+            custom_name: clean_name,
+            strategy: kind.id().to_string(),
+            symbol: norm_sym,
+            capital_usd,
+            leverage: safe_lev,
+            shields_enabled: kind.supports_shields() && shields_enabled,
+            started_at_unix: now_unix,
+        });
+        self.lanes.push(lane);
+        Ok(id)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn update_lane(
+        &mut self,
+        lane_id: &str,
+        strategy: Option<String>,
+        symbol: Option<String>,
+        capital_usd: Option<f64>,
+        leverage: Option<u32>,
+        shields_enabled: Option<bool>,
+        custom_name: Option<String>,
+        now_unix: u64,
+    ) -> Result<()> {
+        let Some(lane) = self.lanes.iter_mut().find(|l| l.spec.id == lane_id) else {
+            return Err(anyhow!("指定されたレーン ({lane_id}) が見つかりません"));
+        };
+        let kind = strategy
+            .as_deref()
+            .map(SimStrategyKind::from_str_loose)
+            .unwrap_or_else(|| SimStrategyKind::from_str_loose(&lane.spec.strategy));
+        let sym = if let Some(s) = symbol {
+            let up = s.trim().to_ascii_uppercase();
+            if kind == SimStrategyKind::MarketNeutral {
+                "BTC".to_string()
+            } else if MONITORED_HL_COINS.contains(&up.as_str()) {
+                up
+            } else {
+                return Err(anyhow!("未対応の銘柄です: {s}"));
+            }
+        } else {
+            lane.spec.symbol.clone()
+        };
+        let cap = if let Some(c) = capital_usd {
+            if !c.is_finite() || !(10.0..=100_000.0).contains(&c) {
+                return Err(anyhow!(
+                    "仮想元本は $10 〜 $100,000 の範囲で指定してください"
+                ));
+            }
+            c
+        } else {
+            lane.spec.capital_usd
+        };
+        let lev = leverage
+            .unwrap_or(lane.spec.leverage)
+            .clamp(1, kind.max_leverage());
+        let sh = shields_enabled.unwrap_or(lane.spec.shields_enabled);
+
+        lane.spec.strategy = kind.id().to_string();
+        lane.spec.symbol = sym;
+        lane.spec.capital_usd = cap;
+        lane.spec.leverage = lev;
+        lane.spec.shields_enabled = kind.supports_shields() && sh;
+        if let Some(raw_name) = custom_name {
+            let trimmed: String = raw_name.trim().chars().take(48).collect();
+            lane.spec.custom_name = if trimmed.is_empty() {
+                None
+            } else {
+                Some(trimmed)
+            };
+        }
+        lane.reset(now_unix);
+        Ok(())
+    }
+
+    pub fn reset_lane(&mut self, lane_id: &str, now_unix: u64) -> Result<()> {
+        let Some(lane) = self.lanes.iter_mut().find(|l| l.spec.id == lane_id) else {
+            return Err(anyhow!("指定されたレーン ({lane_id}) が見つかりません"));
+        };
+        lane.reset(now_unix);
+        Ok(())
+    }
+
+    pub fn remove_lane(&mut self, lane_id: &str) -> Result<()> {
+        let before = self.lanes.len();
+        self.lanes.retain(|l| l.spec.id != lane_id);
+        if self.lanes.len() == before {
+            return Err(anyhow!("指定されたレーン ({lane_id}) が見つかりません"));
+        }
+        Ok(())
+    }
+
+    pub fn required_candle_coins(&self) -> Vec<String> {
+        let mut out = Vec::new();
+        for lane in &self.lanes {
+            let sym = &lane.spec.symbol;
+            if MONITORED_HL_COINS.contains(&sym.as_str()) && !out.contains(sym) {
+                out.push(sym.clone());
+            }
+        }
+        out
+    }
+
     pub fn on_tick(
         &mut self,
         now_unix: u64,
         markets: &HashMap<String, HlAssetMarket>,
-        vol_1m: f64,
-        mom_10m: f64,
+        vol_mom_by_coin: &HashMap<String, (f64, f64)>,
+        price_history: &HashMap<String, VecDeque<(u64, f64)>>,
+        shield_cfg: &CrashShieldConfig,
         mn_candles: &HashMap<String, Vec<HlCandle>>,
     ) -> bool {
         let mut changed = false;
-        if let Some(mkt) = markets.get(&self.config.symbol) {
-            let px = mkt.mid_px;
-            if self
-                .grid
-                .on_price(px, self.config.capital_usd, self.config.mm_leverage)
-            {
-                changed = true;
+        let mut shield_cache: HashMap<String, (bool, bool)> = HashMap::new();
+
+        for lane in &mut self.lanes {
+            let sym = lane.spec.symbol.clone();
+            let cap = lane.spec.capital_usd;
+            let lev = lane.spec.leverage;
+            let shields_on = lane.spec.shields_enabled;
+
+            match &mut lane.engine {
+                SimLaneEngine::Grid(g) => {
+                    if let Some(mkt) = markets.get(&sym) {
+                        let (crash_p, squeeze_p) = if shields_on {
+                            *shield_cache.entry(sym.clone()).or_insert_with(|| {
+                                let ev = evaluate_crash_shield(
+                                    shield_cfg,
+                                    now_unix,
+                                    &sym,
+                                    mkt.mid_px,
+                                    price_history,
+                                    mn_candles.get(&sym).map(|v| v.as_slice()),
+                                    false,
+                                    0,
+                                    false,
+                                    0,
+                                );
+                                (ev.active, ev.squeeze_active)
+                            })
+                        } else {
+                            (false, false)
+                        };
+                        if g.on_price(mkt.mid_px, cap, lev, crash_p, squeeze_p) {
+                            changed = true;
+                        }
+                    }
+                }
+                SimLaneEngine::Mm(m) => {
+                    if let Some(mkt) = markets.get(&sym) {
+                        let (vol_1m, mom_10m) =
+                            vol_mom_by_coin.get(&sym).copied().unwrap_or((0.002, 0.0));
+                        let (crash_p, squeeze_p) = if shields_on {
+                            *shield_cache.entry(sym.clone()).or_insert_with(|| {
+                                let ev = evaluate_crash_shield(
+                                    shield_cfg,
+                                    now_unix,
+                                    &sym,
+                                    mkt.mid_px,
+                                    price_history,
+                                    mn_candles.get(&sym).map(|v| v.as_slice()),
+                                    false,
+                                    0,
+                                    false,
+                                    0,
+                                );
+                                (ev.active, ev.squeeze_active)
+                            })
+                        } else {
+                            (false, false)
+                        };
+                        if m.on_price(mkt.mid_px, lev, vol_1m, mom_10m, crash_p, squeeze_p) {
+                            changed = true;
+                        }
+                    }
+                }
+                SimLaneEngine::MarketNeutral(mn) => {
+                    if mn.on_tick(now_unix, lev, markets, mn_candles) {
+                        changed = true;
+                    }
+                }
+                SimLaneEngine::Trend(t) => {
+                    if let Some(mkt) = markets.get(&sym) {
+                        let c1h = mn_candles.get(&sym).map(|v| v.as_slice());
+                        if t.on_tick(now_unix, mkt, lev, c1h) {
+                            changed = true;
+                        }
+                    }
+                }
+                SimLaneEngine::Funding(f) => {
+                    if let Some(mkt) = markets.get(&sym) {
+                        if f.on_tick(now_unix, mkt, lev) {
+                            changed = true;
+                        }
+                    }
+                }
             }
-            if self
-                .mm_std
-                .on_price(px, self.config.mm_leverage, vol_1m, mom_10m)
-            {
-                changed = true;
-            }
-            if self
-                .mm_def
-                .on_price(px, self.config.mm_leverage, vol_1m, mom_10m)
-            {
-                changed = true;
-            }
-        }
-        if self
-            .mn
-            .on_tick(now_unix, self.config.mn_leverage, markets, mn_candles)
-        {
-            changed = true;
         }
         changed
     }
@@ -768,155 +1672,11 @@ impl HlPaperSimulator {
         now_unix: u64,
         markets: &HashMap<String, HlAssetMarket>,
     ) -> HlSimSnapshot {
-        let cap = self.config.capital_usd.max(1.0);
-        let sym_px = markets
-            .get(&self.config.symbol)
-            .map(|m| m.mid_px)
-            .unwrap_or(0.0);
-
-        let build_single =
-            |id: &str, name: String, acc: &SimSingleAssetAccount, quote_summary: String, note: &str| {
-                let eq = if sym_px > 0.0 {
-                    acc.equity_at(sym_px)
-                } else {
-                    acc.cash_usd
-                };
-                let upnl = acc.unrealized_pnl(sym_px);
-                let pnl = eq - cap;
-                let pos_summary = if acc.qty.abs() < 1e-8 {
-                    "建玉なし".to_string()
-                } else {
-                    format!(
-                        "{} {} {:.3} (${:.1})",
-                        self.config.symbol,
-                        if acc.qty > 0.0 { "L" } else { "S" },
-                        acc.qty.abs(),
-                        acc.qty.abs() * sym_px
-                    )
-                };
-                HlSimLaneTelemetry {
-                    id: id.to_string(),
-                    name,
-                    equity_usd: eq,
-                    pnl_usd: pnl,
-                    pnl_pct: (pnl / cap) * 100.0,
-                    realized_pnl_usd: acc.realized_pnl_usd,
-                    unrealized_pnl_usd: upnl,
-                    fees_usd: acc.fees_usd,
-                    fills_count: acc.fills_count,
-                    max_drawdown_pct: acc.max_drawdown_pct,
-                    stop_loss_count: acc.stop_loss_count,
-                    position_summary: pos_summary,
-                    quote_summary,
-                    status_note: note.to_string(),
-                }
-            };
-
-        let grid_quote = match (self.grid.lower_usd, self.grid.upper_usd) {
-            (Some(lo), Some(hi)) => {
-                let buys = self.grid.orders.values().filter(|o| o.is_buy).count();
-                let sells = self.grid.orders.values().filter(|o| !o.is_buy).count();
-                format!("${lo:.2}〜${hi:.2} (買{buys}/売{sells})")
-            }
-            _ => "未配置".to_string(),
-        };
-        let fmt_mm_quote = |lane: &SimMmLane| -> String {
-            let b = lane
-                .bid_px
-                .map(|p| format!("${p:.3}"))
-                .unwrap_or_else(|| "停止".to_string());
-            let a = lane
-                .ask_px
-                .map(|p| format!("${p:.3}"))
-                .unwrap_or_else(|| "停止".to_string());
-            format!("Bid {b} / Ask {a}")
-        };
-
-        let mn_eq = self.mn.equity_at(markets);
-        let mn_upnl = self.mn.unrealized_pnl(markets);
-        let mn_pnl = mn_eq - cap;
-        let mn_pos = if self.mn.positions.is_empty() {
-            "建玉なし".to_string()
-        } else {
-            let longs: Vec<String> = self
-                .mn
-                .positions
-                .iter()
-                .filter(|(_, p)| p.qty > 0.0)
-                .map(|(c, _)| c.clone())
-                .collect();
-            let shorts: Vec<String> = self
-                .mn
-                .positions
-                .iter()
-                .filter(|(_, p)| p.qty < 0.0)
-                .map(|(c, _)| c.clone())
-                .collect();
-            format!("L:[{}] / S:[{}]", longs.join(","), shorts.join(","))
-        };
-        let mn_quote = if self.mn.last_rebal_unix > 0 {
-            let next_in = 86_400u64.saturating_sub(now_unix.saturating_sub(self.mn.last_rebal_unix));
-            format!(
-                "次回リバランス {}h{}m後 (FR {:+.2}$)",
-                next_in / 3600,
-                (next_in % 3600) / 60,
-                self.mn.funding_pnl_usd
-            )
-        } else {
-            "初回スキャン待ち".to_string()
-        };
-
-        let lanes = vec![
-            build_single(
-                "grid_tight",
-                format!(
-                    "① 固定グリッド ±4% ({} {}x)",
-                    self.config.symbol, self.config.mm_leverage
-                ),
-                &self.grid.acc,
-                grid_quote,
-                &self.grid.note,
-            ),
-            build_single(
-                "mm_std",
-                format!(
-                    "② 在庫スキュー動的 MM 標準 ({} {}x)",
-                    self.config.symbol, self.config.mm_leverage
-                ),
-                &self.mm_std.acc,
-                fmt_mm_quote(&self.mm_std),
-                &self.mm_std.note,
-            ),
-            build_single(
-                "mm_defensive",
-                format!(
-                    "③ 在庫スキュー動的 MM 防御 ({} {}x)",
-                    self.config.symbol, self.config.mm_leverage
-                ),
-                &self.mm_def.acc,
-                fmt_mm_quote(&self.mm_def),
-                &self.mm_def.note,
-            ),
-            HlSimLaneTelemetry {
-                id: "market_neutral".to_string(),
-                name: format!(
-                    "④ マーケットニュートラル 12銘柄 ({}x)",
-                    self.config.mn_leverage
-                ),
-                equity_usd: mn_eq,
-                pnl_usd: mn_pnl,
-                pnl_pct: (mn_pnl / cap) * 100.0,
-                realized_pnl_usd: self.mn.realized_pnl_usd,
-                unrealized_pnl_usd: mn_upnl,
-                fees_usd: self.mn.fees_usd,
-                fills_count: self.mn.rebalance_count,
-                max_drawdown_pct: self.mn.max_drawdown_pct,
-                stop_loss_count: self.mn.stop_loss_count,
-                position_summary: mn_pos,
-                quote_summary: mn_quote,
-                status_note: self.mn.note.clone(),
-            },
-        ];
+        let lanes: Vec<HlSimLaneTelemetry> = self
+            .lanes
+            .iter()
+            .map(|l| l.build_telemetry(now_unix, markets))
+            .collect();
 
         HlSimSnapshot {
             capital_usd: self.config.capital_usd,
@@ -925,6 +1685,7 @@ impl HlPaperSimulator {
             mn_leverage: self.config.mn_leverage,
             started_at_unix: self.started_at_unix,
             elapsed_secs: now_unix.saturating_sub(self.started_at_unix),
+            max_lanes: MAX_SIM_LANES,
             lanes,
         }
     }
@@ -960,17 +1721,27 @@ mod tests {
             1_000_000,
         );
         let empty_candles = HashMap::new();
+        let empty_hist = HashMap::new();
+        let shield_cfg = CrashShieldConfig::default();
+        let mut vm = HashMap::new();
+        vm.insert("SOL".to_string(), (0.002, 0.0));
         let prices = [100.0, 99.5, 100.0, 100.5, 100.0, 99.5, 100.0];
         for (i, &px) in prices.iter().enumerate() {
             let mut m = HashMap::new();
             m.insert("SOL".to_string(), mk_market("SOL", px));
-            sim.on_tick(1_000_000 + (i as u64) * 60, &m, 0.002, 0.0, &empty_candles);
+            sim.on_tick(
+                1_000_000 + (i as u64) * 60,
+                &m,
+                &vm,
+                &empty_hist,
+                &shield_cfg,
+                &empty_candles,
+            );
         }
         let mut m = HashMap::new();
         m.insert("SOL".to_string(), mk_market("SOL", 100.0));
         let snap = sim.build_snapshot(1_000_600, &m);
         assert_eq!(snap.lanes.len(), 4);
-        // MM Std should have captured fills and realized positive spread profit
         let mm_std = &snap.lanes[1];
         assert!(mm_std.fills_count >= 2);
         assert!(mm_std.realized_pnl_usd > 0.0);
@@ -994,5 +1765,80 @@ mod tests {
         assert_eq!(snap.symbol, "ETH");
         assert_eq!(snap.mm_leverage, 3);
         assert!((snap.lanes[0].equity_usd - 250.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn custom_lanes_support_add_update_reset_delete_and_trend_execution() {
+        let mut sim = HlPaperSimulator::new(HlSimConfig::default(), 10_000);
+        assert_eq!(sim.build_snapshot(10_000, &HashMap::new()).lanes.len(), 4);
+
+        // Add custom BTC Trend Breakout lane + ETH Wide Grid lane
+        let trend_id = sim
+            .add_lane("trend", "BTC", 200.0, 2, false, Some("BTC順張り".to_string()), 10_010)
+            .unwrap();
+        let grid_id = sim
+            .add_lane("grid_wide", "ETH", 300.0, 2, true, None, 10_020)
+            .unwrap();
+        let snap = sim.build_snapshot(10_020, &HashMap::new());
+        assert_eq!(snap.lanes.len(), 6);
+        assert_eq!(snap.lanes[4].name, "BTC順張り");
+        assert_eq!(snap.lanes[5].strategy, "grid_wide");
+
+        // Feed 1h candles + breakout price so custom Trend lane enters LONG!
+        let mut candles_map = HashMap::new();
+        let mut btc_bars = Vec::new();
+        for _ in 0..25 {
+            btc_bars.push(HlCandle {
+                high: 53_000.0,
+                low: 51_000.0,
+                close: 52_000.0,
+            });
+        }
+        candles_map.insert("BTC".to_string(), btc_bars);
+        let mut mkts = HashMap::new();
+        mkts.insert("BTC".to_string(), mk_market("BTC", 53_500.0));
+        mkts.insert("ETH".to_string(), mk_market("ETH", 1_600.0));
+        sim.on_tick(
+            10_030,
+            &mkts,
+            &HashMap::new(),
+            &HashMap::new(),
+            &CrashShieldConfig::default(),
+            &candles_map,
+        );
+        let snap2 = sim.build_snapshot(10_030, &mkts);
+        let t_lane = snap2.lanes.iter().find(|l| l.id == trend_id).unwrap();
+        assert_eq!(t_lane.fills_count, 1);
+        assert!(t_lane.position_summary.contains("BTC L"));
+
+        // Reset ONLY trend lane -> other lanes stay untouched
+        sim.reset_lane(&trend_id, 10_100).unwrap();
+        let snap3 = sim.build_snapshot(10_100, &mkts);
+        let t_reset = snap3.lanes.iter().find(|l| l.id == trend_id).unwrap();
+        assert_eq!(t_reset.fills_count, 0);
+        assert!((t_reset.equity_usd - 200.0).abs() < 1e-6);
+
+        // Update ETH grid lane to SOL mm_defensive $150 3x
+        sim.update_lane(
+            &grid_id,
+            Some("mm_defensive".to_string()),
+            Some("SOL".to_string()),
+            Some(150.0),
+            Some(3),
+            Some(true),
+            Some("SOL防御テスト".to_string()),
+            10_200,
+        )
+        .unwrap();
+        let snap4 = sim.build_snapshot(10_200, &mkts);
+        let edited = snap4.lanes.iter().find(|l| l.id == grid_id).unwrap();
+        assert_eq!(edited.name, "SOL防御テスト");
+        assert_eq!(edited.symbol, "SOL");
+        assert_eq!(edited.leverage, 3);
+        assert!((edited.capital_usd - 150.0).abs() < 1e-6);
+
+        // Remove lane cleanly
+        sim.remove_lane(&grid_id).unwrap();
+        assert_eq!(sim.build_snapshot(10_200, &mkts).lanes.len(), 5);
     }
 }

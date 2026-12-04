@@ -239,6 +239,29 @@ pub enum HlControlAction {
         mm_leverage: Option<u32>,
         mn_leverage: Option<u32>,
     },
+    SimAddLane {
+        strategy: String,
+        symbol: String,
+        capital_usd: f64,
+        leverage: u32,
+        shields_enabled: bool,
+        custom_name: Option<String>,
+    },
+    SimUpdateLane {
+        lane_id: String,
+        strategy: Option<String>,
+        symbol: Option<String>,
+        capital_usd: Option<f64>,
+        leverage: Option<u32>,
+        shields_enabled: Option<bool>,
+        custom_name: Option<String>,
+    },
+    SimResetLane {
+        lane_id: String,
+    },
+    SimRemoveLane {
+        lane_id: String,
+    },
     SetInitialEquity {
         initial_equity_usd: Option<f64>,
         reset_pnl_stats: bool,
@@ -786,7 +809,7 @@ impl HlLiveManager {
                 };
                 let mm_lev = mm_leverage
                     .unwrap_or(self.simulator.config.mm_leverage)
-                    .clamp(1, 10);
+                    .clamp(1, 20);
                 let mn_lev = mn_leverage
                     .unwrap_or(self.simulator.config.mn_leverage)
                     .clamp(1, MAX_HL_MN_LEVERAGE);
@@ -794,16 +817,85 @@ impl HlLiveManager {
                 self.simulator.reset_with(
                     HlSimConfig {
                         capital_usd,
-                        symbol: sym.clone(),
+                        symbol: sym,
                         mm_leverage: mm_lev,
                         mn_leverage: mn_lev,
                     },
                     now_unix,
                 );
-                let (vol_1m, mom_10m) = self.short_vol_and_mom(&sym);
-                let _ = self
-                    .simulator
-                    .on_tick(now_unix, markets, vol_1m, mom_10m, &self.mn_candles);
+                let _ = self.tick_simulator(now_unix, markets);
+                let _ = self.simulator.save_to_disk(&self.sim_state_path);
+                self.last_sim_save_at = Instant::now();
+                Ok(self.build_telemetry(config))
+            }
+            HlControlAction::SimAddLane {
+                strategy,
+                symbol,
+                capital_usd,
+                leverage,
+                shields_enabled,
+                custom_name,
+            } => {
+                let now_unix = unix_now_secs();
+                self.simulator
+                    .add_lane(
+                        &strategy,
+                        &symbol,
+                        capital_usd,
+                        leverage,
+                        shields_enabled,
+                        custom_name,
+                        now_unix,
+                    )
+                    .map_err(|e| format!("{e:#}"))?;
+                self.refresh_active_candles_if_needed().await;
+                let _ = self.tick_simulator(now_unix, markets);
+                let _ = self.simulator.save_to_disk(&self.sim_state_path);
+                self.last_sim_save_at = Instant::now();
+                Ok(self.build_telemetry(config))
+            }
+            HlControlAction::SimUpdateLane {
+                lane_id,
+                strategy,
+                symbol,
+                capital_usd,
+                leverage,
+                shields_enabled,
+                custom_name,
+            } => {
+                let now_unix = unix_now_secs();
+                self.simulator
+                    .update_lane(
+                        &lane_id,
+                        strategy,
+                        symbol,
+                        capital_usd,
+                        leverage,
+                        shields_enabled,
+                        custom_name,
+                        now_unix,
+                    )
+                    .map_err(|e| format!("{e:#}"))?;
+                self.refresh_active_candles_if_needed().await;
+                let _ = self.tick_simulator(now_unix, markets);
+                let _ = self.simulator.save_to_disk(&self.sim_state_path);
+                self.last_sim_save_at = Instant::now();
+                Ok(self.build_telemetry(config))
+            }
+            HlControlAction::SimResetLane { lane_id } => {
+                let now_unix = unix_now_secs();
+                self.simulator
+                    .reset_lane(&lane_id, now_unix)
+                    .map_err(|e| format!("{e:#}"))?;
+                let _ = self.tick_simulator(now_unix, markets);
+                let _ = self.simulator.save_to_disk(&self.sim_state_path);
+                self.last_sim_save_at = Instant::now();
+                Ok(self.build_telemetry(config))
+            }
+            HlControlAction::SimRemoveLane { lane_id } => {
+                self.simulator
+                    .remove_lane(&lane_id)
+                    .map_err(|e| format!("{e:#}"))?;
                 let _ = self.simulator.save_to_disk(&self.sim_state_path);
                 self.last_sim_save_at = Instant::now();
                 Ok(self.build_telemetry(config))
@@ -1077,14 +1169,10 @@ impl HlLiveManager {
         let now_squeeze =
             self.crash_shield_config.squeeze_enabled && self.crash_shield_eval.squeeze_active;
 
-        // Tick 4-lane real-time paper simulator every 3s on live WS prices so rapid wicks are captured
+        // Tick multi-lane real-time paper simulator every 3s on live WS prices so rapid wicks are captured
         if self.last_ws_sim_tick_at.elapsed() >= Duration::from_secs(3) {
             self.last_ws_sim_tick_at = Instant::now();
-            let sim_sym = self.simulator.config.symbol.clone();
-            let (sim_vol, sim_mom) = self.short_vol_and_mom(&sim_sym);
-            let sim_changed =
-                self.simulator
-                    .on_tick(now_unix, markets, sim_vol, sim_mom, &self.mn_candles);
+            let sim_changed = self.tick_simulator(now_unix, markets);
             if sim_changed || self.last_sim_save_at.elapsed() >= Duration::from_secs(60) {
                 let _ = self.simulator.save_to_disk(&self.sim_state_path);
                 self.last_sim_save_at = Instant::now();
@@ -1131,11 +1219,7 @@ impl HlLiveManager {
         self.refresh_active_candles_if_needed().await;
         self.evaluate_guards_and_regime(now_unix, markets);
 
-        let sim_sym = self.simulator.config.symbol.clone();
-        let (sim_vol, sim_mom) = self.short_vol_and_mom(&sim_sym);
-        let sim_changed =
-            self.simulator
-                .on_tick(now_unix, markets, sim_vol, sim_mom, &self.mn_candles);
+        let sim_changed = self.tick_simulator(now_unix, markets);
         if sim_changed || self.last_sim_save_at.elapsed() >= Duration::from_secs(60) {
             let _ = self.simulator.save_to_disk(&self.sim_state_path);
             self.last_sim_save_at = Instant::now();
@@ -2675,18 +2759,41 @@ impl HlLiveManager {
         }
     }
 
-    /// Keeps 1h candles for the active symbol (including HYPE) and BTC fresh within 5 minutes
-    /// so 1h / 4h / 24h Crash Shield and Regime evaluations never rely on hour-old bars.
+    fn tick_simulator(
+        &mut self,
+        now_unix: u64,
+        markets: &HashMap<String, HlAssetMarket>,
+    ) -> bool {
+        let mut vol_mom_by_coin = HashMap::new();
+        for &coin in MONITORED_HL_COINS {
+            vol_mom_by_coin.insert(coin.to_string(), self.short_vol_and_mom(coin));
+        }
+        self.simulator.on_tick(
+            now_unix,
+            markets,
+            &vol_mom_by_coin,
+            &self.price_history,
+            &self.crash_shield_config,
+            &self.mn_candles,
+        )
+    }
+
+    /// Keeps 1h candles for the active symbol (including HYPE), BTC, and any custom simulator coins
+    /// fresh within 5 minutes so Crash Shield, Regime, and Trend lanes always have up-to-date bars.
     async fn refresh_active_candles_if_needed(&mut self) {
-        let missing_active = !self.mn_candles.contains_key(&self.symbol);
-        if !missing_active && self.last_active_candles_at.elapsed() < Duration::from_secs(300) {
+        let mut targets: Vec<String> = vec![self.symbol.clone()];
+        if !targets.iter().any(|c| c == "BTC") {
+            targets.push("BTC".to_string());
+        }
+        for coin in self.simulator.required_candle_coins() {
+            if !targets.iter().any(|c| c == &coin) {
+                targets.push(coin);
+            }
+        }
+        let missing_any = targets.iter().any(|c| !self.mn_candles.contains_key(c));
+        if !missing_any && self.last_active_candles_at.elapsed() < Duration::from_secs(300) {
             return;
         }
-        let targets: Vec<String> = if self.symbol == "BTC" {
-            vec!["BTC".to_string()]
-        } else {
-            vec![self.symbol.clone(), "BTC".to_string()]
-        };
         let mut ok_any = false;
         for coin in targets {
             let fetch_bars = if MN_UNIVERSE_COINS.contains(&coin.as_str()) {
