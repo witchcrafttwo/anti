@@ -475,39 +475,69 @@ pub fn compute_mn_plan(
         }
     }
 
-    // 4. Inverse-volatility risk-parity weighting with strict $10.50 floor per leg
-    let side_usd = target_gross_usd / 2.0;
-    let allocate_side = |coins: &[String], is_long: bool| -> Vec<MnTargetAllocation> {
-        let floor_usd = 10.50;
-        let k = coins.len();
-        let excess = (side_usd - floor_usd * k as f64).max(0.0);
-        let inv_vols: Vec<f64> = coins
+    // 4. Volatility-neutral L/S Risk Parity (40%..60% clamped) + within-side inverse-vol weighting
+    //    with strict $10.50 floor per leg. Solves high-vol alt Long vs low-vol major Short beta drag.
+    let floor_usd = 10.50;
+    let side_weighted_vol = |coins: &[String]| -> f64 {
+        let inv_vols: Vec<(f64, f64)> = coins
             .iter()
             .map(|c| {
-                let idx = rank_index[c];
-                1.0 / ranked[idx].vol_48h.max(0.002)
+                let v = ranked[rank_index[c]].vol_48h.max(0.002);
+                (1.0 / v, v)
             })
             .collect();
-        let inv_sum: f64 = inv_vols.iter().sum::<f64>().max(1e-9);
-        coins
+        let inv_sum: f64 = inv_vols.iter().map(|(iv, _)| *iv).sum::<f64>().max(1e-9);
+        inv_vols
             .iter()
-            .enumerate()
-            .map(|(i, c)| {
-                let idx = rank_index[c];
-                let ntl = floor_usd + excess * (inv_vols[i] / inv_sum);
-                MnTargetAllocation {
-                    coin: c.clone(),
-                    is_long,
-                    target_notional_usd: ntl,
-                    score: ranked[idx].score,
-                }
-            })
-            .collect()
+            .map(|(iv, v)| (*iv / inv_sum) * *v)
+            .sum::<f64>()
     };
+    let vol_long = side_weighted_vol(&chosen_longs);
+    let vol_short = side_weighted_vol(&chosen_shorts);
+    let min_side_frac = (floor_usd * (top_k as f64) / target_gross_usd).clamp(0.40, 0.50);
+    let max_side_frac = 1.0 - min_side_frac;
+    let raw_long_frac = if vol_long + vol_short > 1e-12 {
+        vol_short / (vol_long + vol_short)
+    } else {
+        0.5
+    };
+    let long_frac = raw_long_frac.clamp(min_side_frac, max_side_frac);
+    let long_side_usd = target_gross_usd * long_frac;
+    let short_side_usd = target_gross_usd * (1.0 - long_frac);
 
-    let longs = allocate_side(&chosen_longs, true);
-    let shorts = allocate_side(&chosen_shorts, false);
+    let allocate_side =
+        |coins: &[String], is_long: bool, side_usd: f64| -> Vec<MnTargetAllocation> {
+            let k = coins.len();
+            let excess = (side_usd - floor_usd * k as f64).max(0.0);
+            let inv_vols: Vec<f64> = coins
+                .iter()
+                .map(|c| {
+                    let idx = rank_index[c];
+                    1.0 / ranked[idx].vol_48h.max(0.002)
+                })
+                .collect();
+            let inv_sum: f64 = inv_vols.iter().sum::<f64>().max(1e-9);
+            coins
+                .iter()
+                .enumerate()
+                .map(|(i, c)| {
+                    let idx = rank_index[c];
+                    let ntl = floor_usd + excess * (inv_vols[i] / inv_sum);
+                    MnTargetAllocation {
+                        coin: c.clone(),
+                        is_long,
+                        target_notional_usd: ntl,
+                        score: ranked[idx].score,
+                    }
+                })
+                .collect()
+        };
 
+    let longs = allocate_side(&chosen_longs, true, long_side_usd);
+    let shorts = allocate_side(&chosen_shorts, false, short_side_usd);
+
+    let l_pct = (long_frac * 100.0).round() as u32;
+    let s_pct = 100u32.saturating_sub(l_pct);
     let l_str = longs
         .iter()
         .map(|a| format!("{}({:+.2})", a.coin, a.score))
@@ -518,7 +548,7 @@ pub fn compute_mn_plan(
         .map(|a| format!("{}({:+.2})", a.coin, a.score))
         .collect::<Vec<_>>()
         .join(", ");
-    let summary_line = format!("LONG: {l_str} | SHORT: {s_str}");
+    let summary_line = format!("LONG({l_pct}%): {l_str} | SHORT({s_pct}%): {s_str}");
 
     Ok(MnPlan {
         top_k,
@@ -1382,6 +1412,47 @@ mod tests {
 
         // Under $46 gross => clean error
         assert!(compute_mn_plan(&candles_by_coin, &fr_map, &HashMap::new(), 30.0, 2).is_err());
+    }
+
+    #[test]
+    fn mn_plan_balances_volatile_longs_vs_calm_shorts_within_40_60_risk_parity() {
+        let mut candles_by_coin = HashMap::new();
+        let mut fr_map = HashMap::new();
+        for (idx, &coin) in MN_UNIVERSE_COINS.iter().enumerate() {
+            // Top coins (longs) have positive drift AND 3x higher volatility than bottom coins (shorts)
+            let is_top = idx >= 6;
+            let drift = (idx as f64 - 5.5) * 0.0015;
+            let amp = if is_top { 0.015 } else { 0.004 };
+            let mut px = 100.0;
+            let mut vec = Vec::with_capacity(360);
+            for step in 0..360 {
+                let osc = if step % 2 == 0 { amp } else { -amp };
+                px *= 1.0 + drift + osc;
+                vec.push(HlCandle {
+                    high: px * (1.0 + amp),
+                    low: px * (1.0 - amp),
+                    close: px,
+                });
+            }
+            candles_by_coin.insert(coin.to_string(), vec);
+            fr_map.insert(coin.to_string(), 10.0);
+        }
+
+        // $350 gross (3L/3S): high-vol longs should be scaled down to 40% ($140), calm shorts up to 60% ($210)
+        let plan = compute_mn_plan(&candles_by_coin, &fr_map, &HashMap::new(), 350.0, 2).unwrap();
+        let sum_l: f64 = plan.longs.iter().map(|a| a.target_notional_usd).sum();
+        let sum_s: f64 = plan.shorts.iter().map(|a| a.target_notional_usd).sum();
+        assert!((sum_l + sum_s - 350.0).abs() < 1e-6);
+        assert!(sum_l < sum_s);
+        assert!(sum_l >= 350.0 * 0.399 && sum_l <= 350.0 * 0.45);
+        assert!(sum_s >= 350.0 * 0.55 && sum_s <= 350.0 * 0.601);
+        assert!(plan.longs.iter().all(|a| a.target_notional_usd >= 10.50));
+        assert!(plan.shorts.iter().all(|a| a.target_notional_usd >= 10.50));
+
+        // Small $48 gross (2L/2S): respects strict $10.50 floor per leg even under vol skew
+        let plan_sm = compute_mn_plan(&candles_by_coin, &fr_map, &HashMap::new(), 48.0, 2).unwrap();
+        assert!(plan_sm.longs.iter().all(|a| a.target_notional_usd >= 10.50 - 1e-9));
+        assert!(plan_sm.shorts.iter().all(|a| a.target_notional_usd >= 10.50 - 1e-9));
     }
 
     #[test]
