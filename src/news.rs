@@ -105,6 +105,12 @@ pub struct NewsAggregator {
     cache: Arc<RwLock<Option<NewsFeedSnapshot>>>,
 }
 
+impl Default for NewsAggregator {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl NewsAggregator {
     pub fn new() -> Self {
         let client = reqwest::Client::builder()
@@ -158,7 +164,7 @@ impl NewsAggregator {
 
         let mut sources_ok = 0usize;
         let mut all_items: Vec<NewsItem> = Vec::new();
-        for (src, res) in NEWS_SOURCES.iter().zip(feed_results.into_iter()) {
+        for (src, res) in NEWS_SOURCES.iter().zip(feed_results) {
             match res {
                 Ok(items) => {
                     sources_ok += 1;
@@ -300,7 +306,7 @@ pub fn parse_feed_xml(
         let Some(raw_title) = extract_tag_text(block, "title") else {
             continue;
         };
-        let title = clean_xml_text(&raw_title);
+        let title = clean_xml_text(raw_title);
         if title.is_empty() {
             continue;
         }
@@ -309,7 +315,7 @@ pub fn parse_feed_xml(
             .filter(|s| !s.trim().is_empty())
             .or_else(|| extract_atom_link_href(block))
             .unwrap_or_default();
-        let link = sanitize_http_url(&clean_xml_text(&raw_link));
+        let link = sanitize_http_url(&clean_xml_text(raw_link));
         if link.is_empty() {
             continue;
         }
@@ -319,7 +325,7 @@ pub fn parse_feed_xml(
             .or_else(|| extract_tag_text(block, "published"))
             .or_else(|| extract_tag_text(block, "updated"))
             .unwrap_or_default();
-        let published_unix = parse_feed_date(&clean_xml_text(&raw_date)).unwrap_or(0);
+        let published_unix = parse_feed_date(&clean_xml_text(raw_date)).unwrap_or(0);
         let published_jst = if published_unix > 0 {
             // Trim seconds to compact "YYYY-MM-DD HH:MM"
             let full = format_unix_ms_jst(published_unix * 1000);
@@ -374,7 +380,7 @@ fn extract_blocks<'a>(xml: &'a str, tag: &str) -> Vec<&'a str> {
     out
 }
 
-fn extract_tag_text(block: &str, tag: &str) -> Option<String> {
+fn extract_tag_text<'a>(block: &'a str, tag: &str) -> Option<&'a str> {
     let open = format!("<{tag}");
     let close = format!("</{tag}>");
     let mut cursor = 0usize;
@@ -394,12 +400,12 @@ fn extract_tag_text(block: &str, tag: &str) -> Option<String> {
         }
         let body_start = after + gt_rel + 1;
         let end_rel = block[body_start..].find(&close)?;
-        return Some(block[body_start..body_start + end_rel].to_string());
+        return Some(&block[body_start..body_start + end_rel]);
     }
     None
 }
 
-fn extract_atom_link_href(block: &str) -> Option<String> {
+fn extract_atom_link_href(block: &str) -> Option<&str> {
     let mut cursor = 0usize;
     while let Some(rel) = block[cursor..].find("<link") {
         let start = cursor + rel;
@@ -411,7 +417,7 @@ fn extract_atom_link_href(block: &str) -> Option<String> {
             if quote == b'"' || quote == b'\'' {
                 let inner = &rest[1..];
                 if let Some(end_q) = inner.find(quote as char) {
-                    return Some(inner[..end_q].to_string());
+                    return Some(&inner[..end_q]);
                 }
             }
         }
@@ -543,7 +549,7 @@ fn classify_impact(title: &str, source: &str) -> (bool, Vec<String>) {
     {
         add("米マクロ");
     }
-    if contains_ascii_word(&lc, "etf") || title.contains("ETF") || contains_ascii_word(&lc, "sec") {
+    if contains_ascii_word(&lc, "etf") || contains_ascii_word(&lc, "sec") {
         add("ETF/規制");
     }
     if title.contains("清算")
@@ -799,5 +805,11 @@ mod tests {
         assert!(items[1].impact_tags.iter().any(|t| t == "米マクロ"));
         assert!(items[1].impact_tags.iter().any(|t| t == "ETF/規制"));
         assert_eq!(items[1].published_jst, "2026-12-04 19:00");
+
+        // Japanese adjacent ASCII ("ビットコインETF承認") matches word boundary while "SETF" does not
+        let (hit_ja_etf, tags_ja_etf) = classify_impact("ビットコインETF承認で資金流入", "CoinPost");
+        assert!(hit_ja_etf && tags_ja_etf.iter().any(|t| t == "ETF/規制"));
+        let (hit_false, _) = classify_impact("SETF unrelated ticker", "CoinDesk");
+        assert!(!hit_false);
     }
 }

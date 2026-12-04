@@ -687,6 +687,7 @@ impl TradeLiveManager {
         Ok(())
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn populate_grid_orders(
         &mut self,
         config: &TradeBotConfig,

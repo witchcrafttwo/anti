@@ -13,15 +13,14 @@ use crate::{
     config::{MAX_HL_MN_LEVERAGE, MONITORED_HL_COINS},
     live::{check_trend_exit, evaluate_trend_breakout},
     strategies::{
-        compute_mm_quote, compute_mn_plan, compute_mn_vol_brake, evaluate_crash_shield,
-        mm_preset_spec, needs_requote, CrashShieldConfig,
+        compute_mm_quote, compute_mn_plan_with_vol_brake, evaluate_crash_shield, mm_preset_spec,
+        needs_requote, CrashShieldConfig, MnVolBrakeOpts, DEFAULT_MN_VOL_BRAKE_THRESHOLD_ANN_PCT,
     },
 };
 
 const SIM_MAKER_FEE: f64 = 0.00015; // 0.015% Hyperliquid base maker
 const SIM_TAKER_FEE: f64 = 0.00045; // 0.045% Hyperliquid base taker
 const SIM_MN_MAKER_CHASE_COST: f64 = 0.00020; // 0.015% maker + 0.005% chase adverse selection
-const SIM_MN_VOL_BRAKE_ANN_PCT: f64 = 35.0;
 const SIM_STOP_LOSS_DD_PCT: f64 = 12.0;
 pub const MAX_SIM_LANES: usize = 24;
 
@@ -659,7 +658,7 @@ impl SimTrendLane {
 
             let cd = 3600u64.saturating_sub(now_unix.saturating_sub(self.last_exit_unix));
             if cd > 0 {
-                self.note = format!("冷却中 (残り{}分) | 上>${:.2} / 下<${:.2}", (cd + 59) / 60, sig.high_20h, sig.low_20h);
+                self.note = format!("冷却中 (残り{}分) | 上>${:.2} / 下<${:.2}", cd.div_ceil(60), sig.high_20h, sig.low_20h);
                 return false;
             }
             if let Some(is_long) = sig.entry_is_long {
@@ -682,11 +681,10 @@ impl SimTrendLane {
             }
         } else {
             let is_long = self.acc.qty > 0.0;
-            if self.peak_px <= 0.0 {
-                self.peak_px = px;
-            } else if is_long && px > self.peak_px {
-                self.peak_px = px;
-            } else if !is_long && px < self.peak_px {
+            if self.peak_px <= 0.0
+                || (is_long && px > self.peak_px)
+                || (!is_long && px < self.peak_px)
+            {
                 self.peak_px = px;
             }
             let (should_exit, reason, trail_px, hard_px) =
@@ -930,33 +928,25 @@ impl SimMnLane {
             .map(|(k, p)| (k.clone(), p.qty))
             .collect();
 
-        let base_plan = match compute_mn_plan(
+        let braked = match compute_mn_plan_with_vol_brake(
             candles_by_coin,
             &fr_map,
             &cur_signed,
             base_target_gross,
             2,
+            MnVolBrakeOpts {
+                enabled: true,
+                base_leverage: safe_lev as f64,
+                threshold_ann_vol_pct: DEFAULT_MN_VOL_BRAKE_THRESHOLD_ANN_PCT,
+            },
         ) {
-            Ok(p) => p,
+            Ok(b) => b,
             Err(err) => {
                 self.note = err.to_string();
                 return false;
             }
         };
-        let vb = compute_mn_vol_brake(
-            candles_by_coin,
-            &base_plan,
-            base_target_gross,
-            safe_lev as f64,
-            SIM_MN_VOL_BRAKE_ANN_PCT,
-        );
-        let plan = if vb.active {
-            let braked_gross = (base_target_gross * vb.scale).max(48.0);
-            compute_mn_plan(candles_by_coin, &fr_map, &cur_signed, braked_gross, 2)
-                .unwrap_or(base_plan)
-        } else {
-            base_plan
-        };
+        let plan = braked.plan;
 
         let mut desired: HashMap<String, f64> = HashMap::new();
         for a in &plan.longs {
@@ -1043,7 +1033,7 @@ impl SimMnLane {
         self.last_rebal_unix = now_unix;
         self.note = format!(
             "{}L/{}S 稼働 | {}",
-            plan.top_k, plan.top_k, plan.summary_line
+            plan.top_k, plan.top_k, braked.summary_with_brake
         );
         true
     }

@@ -11,7 +11,6 @@ const path = require('path');
 
 const CORE_12 = ['BTC', 'ETH', 'SOL', 'XRP', 'DOGE', 'SUI', 'LINK', 'ADA', 'AAVE', 'BNB', 'UNI', 'NEAR'];
 const MAKER_CHASE_COST = 0.000146 + 0.00005; // 1.96 bps verified real HL maker + minor chase
-const TAKER_COST = 0.000432 + 0.00025;       // 6.82 bps verified real HL taker + slip
 const OVERVIEW_URL = process.env.OVERVIEW_URL || 'http://localhost:18080/api/overview';
 const REVIEWS_DIR = path.resolve(__dirname, '..', 'data', 'reviews');
 
@@ -441,26 +440,22 @@ async function main() {
     }
   }
 
-  // 3. Audit Real Hyperliquid Fills (7-day & cumulative Maker/Taker fee attribution)
+  // 3. Audit Real Hyperliquid Fills (7-day Maker/Taker fee attribution)
   const fillStats = {
     count7d: 0, vol7d: 0, pnl7d: 0, fee7d: 0, makerVol7d: 0, takerVol7d: 0,
-    countAll: 0, volAll: 0, pnlAll: 0, feeAll: 0, makerVolAll: 0, takerVolAll: 0,
   };
   if (accountAddr) {
     try {
       const fills = await hlPost({ type: 'userFills', user: accountAddr });
       const cutoff7d = nowMs - 7 * 86400 * 1000;
       for (const f of Array.isArray(fills) ? fills : []) {
+        if (+f.time < cutoff7d) continue;
         const ntl = Math.abs(+f.sz * +f.px);
         const fee = +f.fee;
         const pnl = +f.closedPnl;
         const isTaker = Boolean(f.crossed);
-        fillStats.countAll++; fillStats.volAll += ntl; fillStats.pnlAll += pnl; fillStats.feeAll += fee;
-        if (isTaker) fillStats.takerVolAll += ntl; else fillStats.makerVolAll += ntl;
-        if (+f.time >= cutoff7d) {
-          fillStats.count7d++; fillStats.vol7d += ntl; fillStats.pnl7d += pnl; fillStats.fee7d += fee;
-          if (isTaker) fillStats.takerVol7d += ntl; else fillStats.makerVol7d += ntl;
-        }
+        fillStats.count7d++; fillStats.vol7d += ntl; fillStats.pnl7d += pnl; fillStats.fee7d += fee;
+        if (isTaker) fillStats.takerVol7d += ntl; else fillStats.makerVol7d += ntl;
       }
     } catch (err) {
       alerts.push(`Hyperliquid userFills 取得エラー: ${err.message}`);

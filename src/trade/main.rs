@@ -192,6 +192,7 @@ async fn main() -> Result<()> {
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn run_session(
     client: &reqwest::Client,
     config: &TradeBotConfig,

@@ -460,6 +460,87 @@ pub fn compute_mn_vol_brake(
     }
 }
 
+/// Ex-ante 7-day annualized basket volatility threshold above which the MN Vol-Brake dials down leverage.
+pub const DEFAULT_MN_VOL_BRAKE_THRESHOLD_ANN_PCT: f64 = 35.0;
+
+#[derive(Debug, Clone, Copy)]
+pub struct MnVolBrakeOpts {
+    pub enabled: bool,
+    pub base_leverage: f64,
+    pub threshold_ann_vol_pct: f64,
+}
+
+#[derive(Debug, Clone)]
+pub struct BrakedMnPlan {
+    pub plan: MnPlan,
+    pub vol_brake: MnVolBrakeEval,
+    pub brake_active: bool,
+    pub effective_leverage: f64,
+    pub summary_with_brake: String,
+}
+
+/// Evaluates `compute_mn_plan` and applies the asymmetric 7-day basket Vol-Brake in a single shared
+/// path used by both Live MN (`live.rs`) and Paper Simulator MN (`simulator.rs`).
+pub fn compute_mn_plan_with_vol_brake(
+    candles_by_coin: &HashMap<String, Vec<HlCandle>>,
+    funding_apr_by_coin: &HashMap<String, f64>,
+    current_positions_signed: &HashMap<String, f64>,
+    base_target_gross_usd: f64,
+    buffer_k: usize,
+    brake: MnVolBrakeOpts,
+) -> Result<BrakedMnPlan> {
+    let base_lev = brake.base_leverage.max(1.0);
+    let base_plan = compute_mn_plan(
+        candles_by_coin,
+        funding_apr_by_coin,
+        current_positions_signed,
+        base_target_gross_usd,
+        buffer_k,
+    )?;
+    let vol_brake = compute_mn_vol_brake(
+        candles_by_coin,
+        &base_plan,
+        base_target_gross_usd,
+        base_lev,
+        brake.threshold_ann_vol_pct,
+    );
+    let brake_active = brake.enabled && vol_brake.active;
+    let effective_leverage = if brake.enabled {
+        vol_brake.effective_leverage
+    } else {
+        base_lev
+    };
+    let plan = if brake_active {
+        let braked_gross = (base_target_gross_usd * vol_brake.scale).max(48.0);
+        compute_mn_plan(
+            candles_by_coin,
+            funding_apr_by_coin,
+            current_positions_signed,
+            braked_gross,
+            buffer_k,
+        )
+        .unwrap_or(base_plan)
+    } else {
+        base_plan
+    };
+    let summary_with_brake = if brake_active {
+        format!(
+            "{} | ⚡ボラ減速 {:.2}x (7dボラ {:.0}%)",
+            plan.summary_line, effective_leverage, vol_brake.realized_ann_vol_pct
+        )
+    } else {
+        plan.summary_line.clone()
+    };
+
+    Ok(BrakedMnPlan {
+        plan,
+        vol_brake,
+        brake_active,
+        effective_leverage,
+        summary_with_brake,
+    })
+}
+
 /// Computes a volatility-neutral Multi-Factor Market Neutral basket plan across the 12 core liquid coins.
 ///
 /// - Uses completed 1h candles only (excludes last forming candle).
@@ -647,7 +728,7 @@ pub fn compute_mn_plan(
         }
     }
     existing_long_candidates.sort_by_key(|(idx, _)| *idx);
-    existing_short_candidates.sort_by(|a, b| b.0.cmp(&a.0));
+    existing_short_candidates.sort_by_key(|a| std::cmp::Reverse(a.0));
 
     for (_, c) in existing_long_candidates {
         if chosen_longs.len() < top_k && used.insert(c.clone()) {
@@ -977,7 +1058,7 @@ pub fn evaluate_crash_shield(
     } else if currently_active {
         let stabilized = btc_chg_15m >= -0.3 && coin_chg_15m >= -0.3 && coin_chg_1h >= -1.0;
         if now_unix < current_until_unix {
-            let rem_min = (current_until_unix.saturating_sub(now_unix) + 59) / 60;
+            let rem_min = current_until_unix.saturating_sub(now_unix).div_ceil(60);
             (
                 true,
                 current_until_unix,
@@ -1023,7 +1104,7 @@ pub fn evaluate_crash_shield(
     } else if currently_squeeze_active {
         let cooled = btc_chg_15m <= 0.3 && coin_chg_15m <= 0.3 && coin_chg_1h <= 1.0;
         if now_unix < current_squeeze_until_unix {
-            let rem_min = (current_squeeze_until_unix.saturating_sub(now_unix) + 59) / 60;
+            let rem_min = current_squeeze_until_unix.saturating_sub(now_unix).div_ceil(60);
             (
                 true,
                 current_squeeze_until_unix,
@@ -1089,19 +1170,14 @@ impl MarketRegime {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum VolatileAction {
     PauseOnly,
+    #[default]
     MmDefensive,
     MarketNeutral,
     CloseAndWait,
-}
-
-impl Default for VolatileAction {
-    fn default() -> Self {
-        Self::MmDefensive
-    }
 }
 
 impl VolatileAction {
@@ -1142,17 +1218,12 @@ impl VolatileAction {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum RangeReturnAction {
+    #[default]
     GridStd,
     StayCurrent,
-}
-
-impl Default for RangeReturnAction {
-    fn default() -> Self {
-        Self::GridStd
-    }
 }
 
 impl RangeReturnAction {
@@ -1230,6 +1301,16 @@ pub fn decide_auto_regime_switch(
         };
     }
 
+    let switch_to_mm_defensive = || {
+        let already_defensive =
+            current_strategy == HlStrategyMode::DynamicMm && current_preset == "mm_defensive";
+        if already_defensive || elapsed_since_last_switch_secs.is_some_and(|e| e < 300) {
+            RegimeSwitchDecision::NoChange
+        } else {
+            RegimeSwitchDecision::SwitchToMmDefensive
+        }
+    };
+
     match regime {
         MarketRegime::VolatileCrash => match volatile_action {
             VolatileAction::PauseOnly => RegimeSwitchDecision::NoChange,
@@ -1243,27 +1324,11 @@ pub fn decide_auto_regime_switch(
                             from_volatile: true,
                         }
                     }
-                } else if current_strategy == HlStrategyMode::DynamicMm
-                    && current_preset == "mm_defensive"
-                {
-                    RegimeSwitchDecision::NoChange
-                } else if elapsed_since_last_switch_secs.is_some_and(|e| e < 300) {
-                    RegimeSwitchDecision::NoChange
                 } else {
-                    RegimeSwitchDecision::SwitchToMmDefensive
+                    switch_to_mm_defensive()
                 }
             }
-            VolatileAction::MmDefensive => {
-                if current_strategy == HlStrategyMode::DynamicMm
-                    && current_preset == "mm_defensive"
-                {
-                    RegimeSwitchDecision::NoChange
-                } else if elapsed_since_last_switch_secs.is_some_and(|e| e < 300) {
-                    RegimeSwitchDecision::NoChange
-                } else {
-                    RegimeSwitchDecision::SwitchToMmDefensive
-                }
-            }
+            VolatileAction::MmDefensive => switch_to_mm_defensive(),
         },
         MarketRegime::SustainedTrend => {
             if (allow_mn || volatile_action == VolatileAction::MarketNeutral) && mn_feasible {
@@ -1276,14 +1341,8 @@ pub fn decide_auto_regime_switch(
                 }
             } else if volatile_action == VolatileAction::PauseOnly {
                 RegimeSwitchDecision::NoChange
-            } else if current_strategy == HlStrategyMode::DynamicMm
-                && current_preset == "mm_defensive"
-            {
-                RegimeSwitchDecision::NoChange
-            } else if elapsed_since_last_switch_secs.is_some_and(|e| e < 300) {
-                RegimeSwitchDecision::NoChange
             } else {
-                RegimeSwitchDecision::SwitchToMmDefensive
+                switch_to_mm_defensive()
             }
         }
         MarketRegime::Range => {
@@ -1670,8 +1729,8 @@ mod tests {
         let sum_s: f64 = plan.shorts.iter().map(|a| a.target_notional_usd).sum();
         assert!((sum_l + sum_s - 350.0).abs() < 1e-6);
         assert!(sum_l < sum_s);
-        assert!(sum_l >= 350.0 * 0.399 && sum_l <= 350.0 * 0.45);
-        assert!(sum_s >= 350.0 * 0.55 && sum_s <= 350.0 * 0.601);
+        assert!((350.0 * 0.399..=350.0 * 0.45).contains(&sum_l));
+        assert!((350.0 * 0.55..=350.0 * 0.601).contains(&sum_s));
         assert!(plan.longs.iter().all(|a| a.target_notional_usd >= 10.50));
         assert!(plan.shorts.iter().all(|a| a.target_notional_usd >= 10.50));
 
@@ -1736,7 +1795,8 @@ mod tests {
             let mut vec = Vec::with_capacity(360);
             for step in 0..360 {
                 let shock = if step % 2 == 0 { 0.014 * sign } else { -0.014 * sign };
-                px *= 1.0 + shock;
+                let drift = 0.0020 * sign;
+                px *= 1.0 + drift + shock;
                 vec.push(HlCandle {
                     high: px * 1.02,
                     low: px * 0.98,
@@ -1750,6 +1810,49 @@ mod tests {
         assert!(vb_storm.realized_ann_vol_pct > 35.0);
         assert!(vb_storm.scale >= 0.5 && vb_storm.scale < 0.95);
         assert!(vb_storm.effective_leverage >= 1.0 - 1e-9 && vb_storm.effective_leverage < 2.0);
+
+        // Unified wrapper: enabled=true scales gross down & decorates summary; enabled=false preserves vol telemetry without braking
+        let braked_on = compute_mn_plan_with_vol_brake(
+            &storm_candles,
+            &fr_map,
+            &HashMap::new(),
+            350.0,
+            2,
+            MnVolBrakeOpts {
+                enabled: true,
+                base_leverage: 2.0,
+                threshold_ann_vol_pct: DEFAULT_MN_VOL_BRAKE_THRESHOLD_ANN_PCT,
+            },
+        )
+        .unwrap();
+        assert!(braked_on.brake_active);
+        assert!(braked_on.effective_leverage < 2.0);
+        assert!(braked_on.summary_with_brake.contains("ボラ減速"));
+        let gross_on: f64 = braked_on
+            .plan
+            .longs
+            .iter()
+            .chain(braked_on.plan.shorts.iter())
+            .map(|l| l.target_notional_usd)
+            .sum();
+        assert!(gross_on < 340.0);
+
+        let braked_off = compute_mn_plan_with_vol_brake(
+            &storm_candles,
+            &fr_map,
+            &HashMap::new(),
+            350.0,
+            2,
+            MnVolBrakeOpts {
+                enabled: false,
+                base_leverage: 2.0,
+                threshold_ann_vol_pct: DEFAULT_MN_VOL_BRAKE_THRESHOLD_ANN_PCT,
+            },
+        )
+        .unwrap();
+        assert!(!braked_off.brake_active);
+        assert!((braked_off.effective_leverage - 2.0).abs() < 1e-9);
+        assert!(braked_off.vol_brake.realized_ann_vol_pct > 35.0);
     }
 
     #[test]

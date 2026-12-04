@@ -24,17 +24,17 @@ use crate::{
     },
     simulator::{HlPaperSimulator, HlSimConfig, HlSimSnapshot},
     strategies::{
-        compute_mm_quote, compute_mn_plan, compute_mn_vol_brake, compute_short_vol_and_mom,
-        decide_auto_regime_switch, evaluate_crash_shield, evaluate_market_regime,
-        evaluate_portfolio_readiness, mm_preset_spec, mn_preset_spec, needs_requote,
-        validate_hl_mm_order_size, CrashShieldConfig, CrashShieldEval, MarketRegime,
-        PortfolioConfig, PortfolioReadinessTelemetry, RangeReturnAction, RegimeAssessment,
-        RegimeSwitchDecision, VolatileAction,
+        compute_mm_quote, compute_mn_plan, compute_mn_plan_with_vol_brake,
+        compute_short_vol_and_mom, decide_auto_regime_switch, evaluate_crash_shield,
+        evaluate_market_regime, evaluate_portfolio_readiness, mm_preset_spec, mn_preset_spec,
+        needs_requote, validate_hl_mm_order_size, BrakedMnPlan, CrashShieldConfig, CrashShieldEval,
+        MarketRegime, MnVolBrakeOpts, PortfolioConfig, PortfolioReadinessTelemetry,
+        RangeReturnAction, RegimeAssessment, RegimeSwitchDecision, VolatileAction,
+        DEFAULT_MN_VOL_BRAKE_THRESHOLD_ANN_PCT,
     },
     ws::HlWsTelemetry,
 };
 
-const MN_VOL_BRAKE_THRESHOLD_ANN_PCT: f64 = 35.0;
 const MN_REBAL_DEADBAND_PCT: f64 = 0.10;
 const MN_MAKER_MAX_ATTEMPTS: usize = 3;
 const MN_MAKER_WAIT_MS: u64 = 4_500;
@@ -1257,10 +1257,7 @@ impl HlLiveManager {
         }
 
         // Trigger immediate live reaction if Crash Shield OR Squeeze Shield JUST engaged while LIVE!
-        if self.is_live() && ((!prev_active && now_active) || (!prev_squeeze && now_squeeze)) {
-            return true;
-        }
-        false
+        self.is_live() && ((!prev_active && now_active) || (!prev_squeeze && now_squeeze))
     }
 
     /// Event-driven fast tick invoked by WebSocket fills/orderUpdates or sudden crash triggers.
@@ -1784,16 +1781,7 @@ impl HlLiveManager {
             let effective_budget = self.budget_usd.min(equity * 0.90);
             let target_gross = effective_budget * (safe_lev as f64);
             let (_, buffer_k, _) = mn_preset_spec(&self.preset_id);
-            let fr_map: HashMap<String, f64> = markets
-                .iter()
-                .map(|(k, m)| (k.clone(), m.funding_apr_pct))
-                .collect();
-            let cur_pos: HashMap<String, f64> = self
-                .last_account
-                .positions
-                .iter()
-                .map(|p| (p.coin.clone(), p.szi))
-                .collect();
+            let (fr_map, cur_pos) = self.build_mn_inputs(markets);
             // Validate feasibility BEFORE switching to LIVE
             let _ = compute_mn_plan(&self.mn_candles, &fr_map, &cur_pos, target_gross, buffer_k)?;
 
@@ -2780,6 +2768,50 @@ impl HlLiveManager {
         })
     }
 
+    fn build_mn_inputs(
+        &self,
+        markets: &HashMap<String, HlAssetMarket>,
+    ) -> (HashMap<String, f64>, HashMap<String, f64>) {
+        let fr_map = markets
+            .iter()
+            .map(|(k, m)| (k.clone(), m.funding_apr_pct))
+            .collect();
+        let cur_signed = self
+            .last_account
+            .positions
+            .iter()
+            .map(|p| (p.coin.clone(), p.szi))
+            .collect();
+        (fr_map, cur_signed)
+    }
+
+    fn evaluate_and_apply_mn_plan(
+        &mut self,
+        markets: &HashMap<String, HlAssetMarket>,
+        base_target_gross: f64,
+        safe_lev: u32,
+        buffer_k: usize,
+    ) -> Result<BrakedMnPlan> {
+        let (fr_map, cur_signed) = self.build_mn_inputs(markets);
+        let braked = compute_mn_plan_with_vol_brake(
+            &self.mn_candles,
+            &fr_map,
+            &cur_signed,
+            base_target_gross,
+            buffer_k,
+            MnVolBrakeOpts {
+                enabled: self.mn_vol_brake_enabled,
+                base_leverage: safe_lev as f64,
+                threshold_ann_vol_pct: DEFAULT_MN_VOL_BRAKE_THRESHOLD_ANN_PCT,
+            },
+        )?;
+        self.mn_basket_ann_vol_pct = braked.vol_brake.realized_ann_vol_pct;
+        self.mn_vol_brake_active = braked.brake_active;
+        self.mn_effective_leverage = braked.effective_leverage;
+        self.mn_preview_summary = Some(braked.summary_with_brake.clone());
+        Ok(braked)
+    }
+
     async fn tick_live_market_neutral(
         &mut self,
         config: &HlBotConfig,
@@ -2804,44 +2836,7 @@ impl HlLiveManager {
                     .min(self.last_account.account_value_usd * 0.90)
                     .max(10.0);
                 let target_gross = (base_eq * safe_lev as f64).max(48.0);
-                let fr_map: HashMap<String, f64> = markets
-                    .iter()
-                    .map(|(k, m)| (k.clone(), m.funding_apr_pct))
-                    .collect();
-                let cur_signed: HashMap<String, f64> = self
-                    .last_account
-                    .positions
-                    .iter()
-                    .map(|p| (p.coin.clone(), p.szi))
-                    .collect();
-                if let Ok(preview_plan) =
-                    compute_mn_plan(&self.mn_candles, &fr_map, &cur_signed, target_gross, buffer_k)
-                {
-                    let vb = compute_mn_vol_brake(
-                        &self.mn_candles,
-                        &preview_plan,
-                        target_gross,
-                        safe_lev as f64,
-                        MN_VOL_BRAKE_THRESHOLD_ANN_PCT,
-                    );
-                    self.mn_basket_ann_vol_pct = vb.realized_ann_vol_pct;
-                    self.mn_vol_brake_active = self.mn_vol_brake_enabled && vb.active;
-                    self.mn_effective_leverage = if self.mn_vol_brake_enabled {
-                        vb.effective_leverage
-                    } else {
-                        safe_lev as f64
-                    };
-                    self.mn_preview_summary = Some(if self.mn_vol_brake_active {
-                        format!(
-                            "{} | ⚡ボラ減速 {:.2}x (7dボラ {:.0}%)",
-                            preview_plan.summary_line,
-                            self.mn_effective_leverage,
-                            self.mn_basket_ann_vol_pct
-                        )
-                    } else {
-                        preview_plan.summary_line
-                    });
-                }
+                let _ = self.evaluate_and_apply_mn_plan(markets, target_gross, safe_lev, buffer_k);
             }
             let rem = rebal_secs.saturating_sub(now_unix.saturating_sub(self.mn_last_rebal_unix));
             let pos_count = self.last_account.positions.len();
@@ -2881,51 +2876,10 @@ impl HlLiveManager {
         let effective_budget = self.budget_usd.min(equity * 0.90);
         let base_target_gross = effective_budget * (safe_lev as f64);
 
-        let fr_map: HashMap<String, f64> = markets
-            .iter()
-            .map(|(k, m)| (k.clone(), m.funding_apr_pct))
-            .collect();
-        let cur_signed: HashMap<String, f64> = self
-            .last_account
-            .positions
-            .iter()
-            .map(|p| (p.coin.clone(), p.szi))
-            .collect();
-
-        let base_plan =
-            compute_mn_plan(&self.mn_candles, &fr_map, &cur_signed, base_target_gross, buffer_k)?;
-        let vb = compute_mn_vol_brake(
-            &self.mn_candles,
-            &base_plan,
-            base_target_gross,
-            safe_lev as f64,
-            MN_VOL_BRAKE_THRESHOLD_ANN_PCT,
-        );
-        self.mn_basket_ann_vol_pct = vb.realized_ann_vol_pct;
-        self.mn_vol_brake_active = self.mn_vol_brake_enabled && vb.active;
-        self.mn_effective_leverage = if self.mn_vol_brake_enabled {
-            vb.effective_leverage
-        } else {
-            safe_lev as f64
-        };
-
-        let plan = if self.mn_vol_brake_active {
-            let braked_gross = (base_target_gross * vb.scale).max(48.0);
-            compute_mn_plan(&self.mn_candles, &fr_map, &cur_signed, braked_gross, buffer_k)
-                .unwrap_or(base_plan)
-        } else {
-            base_plan
-        };
-
-        let summary_with_brake = if self.mn_vol_brake_active {
-            format!(
-                "{} | ⚡ボラ減速 {:.2}x (7dボラ {:.0}%)",
-                plan.summary_line, self.mn_effective_leverage, self.mn_basket_ann_vol_pct
-            )
-        } else {
-            plan.summary_line.clone()
-        };
-        self.mn_preview_summary = Some(summary_with_brake.clone());
+        let braked =
+            self.evaluate_and_apply_mn_plan(markets, base_target_gross, safe_lev, buffer_k)?;
+        let plan = braked.plan;
+        let summary_with_brake = braked.summary_with_brake;
 
         let mut desired: HashMap<String, f64> = HashMap::new();
         for a in &plan.longs {
@@ -3248,58 +3202,13 @@ impl HlLiveManager {
                 };
                 let target_gross = (base_eq * safe_lev as f64).max(48.0);
                 let (_, buffer_k, _) = mn_preset_spec(&self.preset_id);
-                let fr_map: HashMap<String, f64> = markets
-                    .iter()
-                    .map(|(k, m)| (k.clone(), m.funding_apr_pct))
-                    .collect();
-                let cur_signed: HashMap<String, f64> = self
-                    .last_account
-                    .positions
-                    .iter()
-                    .map(|p| (p.coin.clone(), p.szi))
-                    .collect();
-                if let Ok(base_plan) =
-                    compute_mn_plan(&self.mn_candles, &fr_map, &cur_signed, target_gross, buffer_k)
+                if let Ok(braked) =
+                    self.evaluate_and_apply_mn_plan(markets, target_gross, safe_lev, buffer_k)
                 {
-                    let vb = compute_mn_vol_brake(
-                        &self.mn_candles,
-                        &base_plan,
-                        target_gross,
-                        safe_lev as f64,
-                        MN_VOL_BRAKE_THRESHOLD_ANN_PCT,
-                    );
-                    self.mn_basket_ann_vol_pct = vb.realized_ann_vol_pct;
-                    self.mn_vol_brake_active = self.mn_vol_brake_enabled && vb.active;
-                    self.mn_effective_leverage = if self.mn_vol_brake_enabled {
-                        vb.effective_leverage
-                    } else {
-                        safe_lev as f64
-                    };
-                    let plan = if self.mn_vol_brake_active {
-                        let braked_gross = (target_gross * vb.scale).max(48.0);
-                        compute_mn_plan(
-                            &self.mn_candles,
-                            &fr_map,
-                            &cur_signed,
-                            braked_gross,
-                            buffer_k,
-                        )
-                        .unwrap_or(base_plan)
-                    } else {
-                        base_plan
-                    };
-                    self.mn_target_longs = plan.longs.iter().map(|a| a.coin.clone()).collect();
-                    self.mn_target_shorts = plan.shorts.iter().map(|a| a.coin.clone()).collect();
-                    self.mn_preview_summary = Some(if self.mn_vol_brake_active {
-                        format!(
-                            "{} | ⚡ボラ減速 {:.2}x (7dボラ {:.0}%)",
-                            plan.summary_line,
-                            self.mn_effective_leverage,
-                            self.mn_basket_ann_vol_pct
-                        )
-                    } else {
-                        plan.summary_line
-                    });
+                    self.mn_target_longs =
+                        braked.plan.longs.iter().map(|a| a.coin.clone()).collect();
+                    self.mn_target_shorts =
+                        braked.plan.shorts.iter().map(|a| a.coin.clone()).collect();
                 }
             }
             _ => {}
@@ -3440,7 +3349,7 @@ impl HlLiveManager {
                 if cooldown_left > 0 {
                     self.last_status_message = Some(format!(
                         "[トレンド冷却中 {}分] {} ${:.4} | 上抜 ${:.4} / 下抜 ${:.4}",
-                        (cooldown_left + 59) / 60,
+                        cooldown_left.div_ceil(60),
                         mkt.coin,
                         mkt.mark_px,
                         sig.high_20h,
@@ -3504,10 +3413,9 @@ impl HlLiveManager {
                         self.trend_peak_px = pos.entry_px.min(mkt.mark_px);
                     }
                 }
-                if is_long && mkt.mark_px > self.trend_peak_px {
-                    self.trend_peak_px = mkt.mark_px;
-                    let _ = self.save_to_disk(&config.live_state_path);
-                } else if !is_long && mkt.mark_px < self.trend_peak_px {
+                if (is_long && mkt.mark_px > self.trend_peak_px)
+                    || (!is_long && mkt.mark_px < self.trend_peak_px)
+                {
                     self.trend_peak_px = mkt.mark_px;
                     let _ = self.save_to_disk(&config.live_state_path);
                 }

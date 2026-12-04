@@ -400,13 +400,6 @@
     }
     .section-title { margin: 0; font-size: 1rem; font-weight: 700; }
 
-    .tier-grid {
-      display: grid;
-      grid-template-columns: repeat(5, minmax(0, 1fr));
-      gap: 12px;
-    }
-    @media (max-width: 900px) { .tier-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
-
     .tier-box {
       background: var(--surface-alt);
       border: 1px solid var(--border);
@@ -458,10 +451,8 @@
     .pill-cold { background: var(--green-bg); color: #6ee7b7; }
     .pill-unknown { background: rgba(142, 160, 192, 0.16); color: #cbd5e1; }
     .pill-profit { background: var(--green-bg); color: #6ee7b7; }
-    .pill-loss { background: var(--yellow-bg); color: #fcd34d; }
     .pill-rejected { background: rgba(142, 160, 192, 0.14); color: #94a3b8; }
     .pill-chain { background: var(--blue-bg); color: #93c5fd; }
-    .pill-closed { background: var(--purple-bg); color: #c4b5fd; }
 
     .code-box {
       background: #0a0f1c;
@@ -1046,7 +1037,7 @@ docker compose --profile hl up -d --build</div>
               <select id="hlStrategySelect" class="form-select" onchange="setHlConfig()">
                 <option value="grid">低レバ Perp グリッド (Maker)</option>
                 <option value="mm">在庫スキュー動的 MM (Maker・暴落耐性)</option>
-                <option value="market_neutral">マーケットニュートラル (12銘柄 2L/2S)</option>
+                <option value="market_neutral">マーケットニュートラル (12銘柄 2L/2S〜3L/3S)</option>
                 <option value="funding">FR 金利獲得ショート (Funding・最大2x)</option>
                 <option value="trend">トレンド順張り (20h ブレイク・実験用)</option>
               </select>
@@ -1218,7 +1209,7 @@ docker compose --profile hl up -d --build</div>
                 </select>
               </div>
               <div class="card-sub" style="margin-top:6px;">※ 急変発動時の移行先・レンジ復帰時は「③ 自動レジーム切替 ON」時にグリッド/動的MMで作動します（マーケットニュートラル手動稼働中は両建て中立のため介入しません）。「全決済して USDC 退避」発動時は DRY_RUN へ停止し、手動で再開するまで待機します。</div>
-              <div class="card-sub" style="margin-top:3px;">※ 再起動後の自動 LIVE 復帰を ON にすると、PC や Docker が再起動しても前回 LIVE 中だった注文網を自動で引き継ぎます（手動停止・USDC退避・-12% 強制損切り後は自動再開しません）。</div>
+              <div class="card-sub" style="margin-top:3px;">※ 再起動後の自動 LIVE 復帰を ON にすると、PC や Docker が再起動しても前回 LIVE 中だった注文網を自動で引き継ぎます（手動停止・USDC退避・自動損切り発動後は自動再開しません）。</div>
             </div>
 
             <div class="modal-group">
@@ -2468,7 +2459,7 @@ docker compose --profile hl up -d --build</div>
 
     let hlModeBusy = false;
 
-    async function postHlModePayload(payload) {
+    async function postHlModePayload(payload, { skipRefresh = false } = {}) {
       if (!selectedHlTab) return null;
       try {
         const res = await fetch(`/api/hl/${encodeURIComponent(selectedHlTab)}/mode`, {
@@ -2485,14 +2476,14 @@ docker compose --profile hl up -d --build</div>
         }
         if (!res.ok || !data.ok) {
           alert(`Hyperliquid 操作エラー: ${data.error || ("HTTP " + res.status)}`);
-          await fetchOverview(true);
+          if (!skipRefresh) await fetchOverview(true);
           return null;
         }
-        await fetchOverview(true);
+        if (!skipRefresh) await fetchOverview(true);
         return data;
       } catch (err) {
         alert(`Hyperliquid 通信エラー: ${err?.message || err}`);
-        await fetchOverview(true);
+        if (!skipRefresh) await fetchOverview(true);
         return null;
       }
     }
@@ -2703,7 +2694,7 @@ docker compose --profile hl up -d --build</div>
         btn.textContent = mode === "live" ? "LIVE 切替中..." : "停止中...";
       }
       try {
-        await postHlModePayload({ mode });
+        await postHlModePayload({ mode }, { skipRefresh: true });
       } finally {
         hlModeBusy = false;
         if (btn) btn.textContent = origText;

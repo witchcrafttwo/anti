@@ -809,6 +809,7 @@ fn strategy_id(pair: &str, suffix: &str) -> String {
     format!("{pair}:{suffix}")
 }
 
+#[allow(clippy::too_many_arguments)]
 fn make_grid_strategy(
     spec: &TradePairSpec,
     suffix: &str,
@@ -876,6 +877,7 @@ fn make_grid_strategy(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn make_trend_strategy(
     spec: &TradePairSpec,
     suffix: &str,
@@ -1397,7 +1399,7 @@ fn step_trend_donchian(
             strat.signal_note = format!("ブレイク保有 (撤退ライン {:.0}円)", exit_line);
         }
     } else if now_unix < strat.cooldown_until_unix {
-        let rem_h = (strat.cooldown_until_unix - now_unix + 3599) / 3600;
+        let rem_h = (strat.cooldown_until_unix - now_unix).div_ceil(3600);
         strat.signal_note = format!("冷却待機 (残り約{rem_h}h)");
     } else if last > hi_36 && t.ema_12 >= t.ema_26 * 0.995 {
         if let Some(f) = execute_spot_buy_all(strat, ask, taker_fee_bps, now_unix) {
@@ -1451,7 +1453,7 @@ fn step_trend_rsi_ema(
             );
         }
     } else if now_unix < strat.cooldown_until_unix {
-        let rem_h = (strat.cooldown_until_unix - now_unix + 3599) / 3600;
+        let rem_h = (strat.cooldown_until_unix - now_unix).div_ceil(3600);
         strat.signal_note = format!("冷却待機 (残り約{rem_h}h)");
     } else if last > t.ema_60 && t.prev_closed_rsi_14 <= 42.0 && t.rsi_14 > 42.0 {
         if let Some(f) = execute_spot_buy_all(strat, ask, taker_fee_bps, now_unix) {
