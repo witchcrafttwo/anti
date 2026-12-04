@@ -807,7 +807,13 @@ fn strip_trailing_zeros(mut s: String) -> String {
 }
 
 /// Computes true total equity in Hyperliquid Unified Account mode without double-counting
-/// USDC held from Spot into Perps (`spot_hold` is already reflected inside `perp_account_value`).
+/// or subtracting phantom margin-hold deltas.
+///
+/// In Hyperliquid `unifiedAccount`, `spotClearinghouseState.balances[USDC].total` is the
+/// authoritative unified equity and already reflects live perp unrealized PnL (matching
+/// Hyperliquid's `portfolio` accountValue). Subtracting `spot_hold` and adding back
+/// `perp_account_value` underreports equity whenever `spot_hold` (initial margin used)
+/// exceeds `perp_account_value`.
 pub fn compute_unified_account_equity(
     spot_total: f64,
     spot_hold: f64,
@@ -816,10 +822,18 @@ pub fn compute_unified_account_equity(
     perp_withdrawable: f64,
     perp_margin_used: f64,
 ) -> (f64, f64, f64) {
+    let total_equity = if spot_total > 0.0 {
+        spot_total.max(0.0)
+    } else {
+        perp_account_value.max(0.0)
+    };
     let free_spot = (spot_total - spot_hold).max(0.0);
-    let total_equity = (free_spot + perp_account_value).max(0.0);
-    let withdrawable = spot_avail.max(perp_withdrawable);
-    let margin_used = perp_margin_used.max(spot_hold);
+    let withdrawable = if spot_total > 0.0 {
+        free_spot.min(spot_avail.max(0.0))
+    } else {
+        perp_withdrawable.max(0.0)
+    };
+    let margin_used = perp_margin_used.max(spot_hold).max(0.0);
     (total_equity, withdrawable, margin_used)
 }
 
@@ -942,12 +956,30 @@ mod tests {
         assert!((avail - 38.95).abs() < 1e-6);
 
         // Open orders reserve $29.494626 from Spot -> Perps: true equity must remain $38.95 (not $68.44!)
-        let (eq_flat, _, _) = compute_unified_account_equity(total, hold, avail, 29.494626, 0.29, 0.0);
+        let (eq_flat, wd_flat, margin_flat) =
+            compute_unified_account_equity(total, hold, avail, 29.494626, 0.29, 0.0);
         assert!((eq_flat - 38.95).abs() < 1e-6);
+        assert!((wd_flat - (38.95 - 29.494626)).abs() < 1e-6);
+        assert!((margin_flat - 29.494626).abs() < 1e-6);
 
-        // With +$4 unrealized PnL on Perps: true equity must be $42.95
-        let (eq_up, _, _) = compute_unified_account_equity(total, hold, avail, 33.494626, 0.29, 10.0);
-        assert!((eq_up - 42.95).abs() < 1e-6);
+        // Live unifiedAccount with leveraged positions where spot_hold ($177.78) > perp_account_value ($176.25):
+        // spot_total ($196.15558) already reflects real-time perp uPnL and matches official HL portfolio value!
+        let (eq_lev, wd_lev, margin_lev) = compute_unified_account_equity(
+            196.15558,
+            177.780104,
+            174.59267,
+            176.251687,
+            0.0,
+            177.780104,
+        );
+        assert!((eq_lev - 196.15558).abs() < 1e-6);
+        assert!((wd_lev - (196.15558 - 177.780104)).abs() < 1e-6);
+        assert!((margin_lev - 177.780104).abs() < 1e-6);
+
+        // Fallback when spot_total is zero (non-unified or empty spot)
+        let (eq_fb, wd_fb, _) = compute_unified_account_equity(0.0, 0.0, 0.0, 120.5, 80.0, 40.5);
+        assert!((eq_fb - 120.5).abs() < 1e-6);
+        assert!((wd_fb - 80.0).abs() < 1e-6);
 
         // Cancel msgpack wire key must be "o" (not "oid")
         let cancel_mp = encode_msgpack_cancel(5, 617_424_794_452);
