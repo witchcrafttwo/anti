@@ -18,6 +18,7 @@ use tracing::{error, info};
 use crate::{
     config::DashboardPeer,
     discord::{DiscordConfigUpdateRequest, DiscordNotifier},
+    xlsx::{build_xlsx_workbook, XlsxCell, XlsxSheet},
 };
 
 const DASHBOARD_HTML: &str = include_str!("dashboard.html");
@@ -128,6 +129,7 @@ pub async fn spawn_dashboard_server(
         .route("/api/trade/{peer}/reset", post(trade_reset_proxy_handler))
         .route("/api/trade/{peer}/mode", post(trade_mode_proxy_handler))
         .route("/api/hl/{peer}/mode", post(hl_mode_proxy_handler))
+        .route("/api/export/all.xlsx", get(export_all_xlsx_handler))
         .route("/api/export/hl-fills.csv", get(export_hl_fills_csv_handler))
         .route("/api/export/hl-equity.csv", get(export_hl_equity_csv_handler))
         .route("/api/export/hl-simulator.csv", get(export_hl_simulator_csv_handler))
@@ -936,6 +938,469 @@ pub fn build_summary_csv(overview: &serde_json::Value, now_ms: u64, jpy_rate: f6
     out
 }
 
+fn xlsx_attachment_response(filename: &str, bytes: Vec<u8>) -> Response {
+    let mut resp = Response::new(axum::body::Body::from(bytes));
+    let headers = resp.headers_mut();
+    headers.insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static(
+            "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        ),
+    );
+    if let Ok(val) = HeaderValue::from_str(&format!("attachment; filename=\"{filename}\"")) {
+        headers.insert(header::CONTENT_DISPOSITION, val);
+    }
+    headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    resp
+}
+
+pub fn build_all_xlsx_workbook(
+    overview: &serde_json::Value,
+    fills: &[serde_json::Value],
+    portfolio: &serde_json::Value,
+    now_ms: u64,
+    jpy_rate: f64,
+) -> Vec<u8> {
+    let now_str = format_unix_ms_jst(now_ms);
+    let mut sheets: Vec<XlsxSheet> = Vec::with_capacity(6);
+
+    // Sheet 1: 総合サマリー
+    let mut s_sum = XlsxSheet::new("総合サマリー", vec!["項目", "値", "補足"]);
+    s_sum.push_row(vec![
+        XlsxCell::text("書き出し日時 (JST)"),
+        XlsxCell::text(&now_str),
+        XlsxCell::text("全6シート一括書き出し"),
+    ]);
+    s_sum.push_row(vec![
+        XlsxCell::text("参考為替レート (円/$)"),
+        XlsxCell::num((jpy_rate * 100.0).round() / 100.0),
+        XlsxCell::text("USD/JPY"),
+    ]);
+    if let Some(hl) = overview.pointer("/hl_bots/0") {
+        let status = hl.get("status").and_then(|v| v.as_str()).unwrap_or("-");
+        if let Some(live) = hl.get("live") {
+            let mode = live.get("mode").and_then(|v| v.as_str()).unwrap_or("DRY_RUN");
+            let strat = live
+                .get("strategy_label")
+                .and_then(|v| v.as_str())
+                .unwrap_or("-");
+            let sym = live
+                .get("selected_symbol")
+                .and_then(|v| v.as_str())
+                .unwrap_or("-");
+            let lev = live.get("leverage").and_then(|v| v.as_i64()).unwrap_or(0);
+            let eq = parse_json_f64(live.get("account_value_usd"));
+            let init_eq = parse_json_f64(live.get("initial_equity_usd"));
+            let wd = parse_json_f64(live.get("withdrawable_usd"));
+            let margin = parse_json_f64(live.get("total_margin_used_usd"));
+            let dd = parse_json_f64(live.get("current_drawdown_pct"));
+            let fills_cnt = live
+                .get("live_fills_count")
+                .and_then(|v| v.as_i64())
+                .unwrap_or(0);
+            let realized = parse_json_f64(live.get("live_realized_pnl_usd"));
+            let regime = live.get("regime_id").and_then(|v| v.as_str()).unwrap_or("-");
+            let vol_act = live
+                .get("volatile_action_label")
+                .and_then(|v| v.as_str())
+                .unwrap_or("-");
+            let rng_act = live
+                .get("range_return_action_label")
+                .and_then(|v| v.as_str())
+                .unwrap_or("-");
+            let diff_usd = if init_eq > 0.0 { eq - init_eq } else { 0.0 };
+            let diff_pct = if init_eq > 0.0 {
+                (diff_usd / init_eq) * 100.0
+            } else {
+                0.0
+            };
+
+            s_sum.push_row(vec![
+                XlsxCell::text("Hyperliquid 稼働状態"),
+                XlsxCell::text(format!("{mode} / {status}")),
+                XlsxCell::text(strat),
+            ]);
+            s_sum.push_row(vec![
+                XlsxCell::text("設定銘柄 / レバレッジ"),
+                XlsxCell::text(format!("{sym} ({lev}x)")),
+                XlsxCell::Empty,
+            ]);
+            s_sum.push_row(vec![
+                XlsxCell::text("口座評価額 ($)"),
+                XlsxCell::num((eq * 10000.0).round() / 10000.0),
+                XlsxCell::text(format!("約 {:.0}円", eq * jpy_rate)),
+            ]);
+            s_sum.push_row(vec![
+                XlsxCell::text("開始時元本 ($)"),
+                XlsxCell::num((init_eq * 10000.0).round() / 10000.0),
+                XlsxCell::Empty,
+            ]);
+            s_sum.push_row(vec![
+                XlsxCell::text("開始比損益 ($)"),
+                XlsxCell::num((diff_usd * 10000.0).round() / 10000.0),
+                XlsxCell::text(format!("{diff_pct:+.2}% ({:+.0}円)", diff_usd * jpy_rate)),
+            ]);
+            s_sum.push_row(vec![
+                XlsxCell::text("出金可能 USDC ($)"),
+                XlsxCell::num((wd * 10000.0).round() / 10000.0),
+                XlsxCell::Empty,
+            ]);
+            s_sum.push_row(vec![
+                XlsxCell::text("使用証拠金 ($)"),
+                XlsxCell::num((margin * 10000.0).round() / 10000.0),
+                XlsxCell::Empty,
+            ]);
+            s_sum.push_row(vec![
+                XlsxCell::text("現在ドローダウン (%)"),
+                XlsxCell::num((dd * 100.0).round() / 100.0),
+                XlsxCell::text("自動損切りライン -12%"),
+            ]);
+            s_sum.push_row(vec![
+                XlsxCell::text("累計約定回数"),
+                XlsxCell::int(fills_cnt),
+                XlsxCell::text(format!("累計確定益 {realized:+.2}$")),
+            ]);
+            s_sum.push_row(vec![
+                XlsxCell::text("相場レジーム"),
+                XlsxCell::text(regime),
+                XlsxCell::text(format!("急変時: {vol_act} / 復帰時: {rng_act}")),
+            ]);
+        }
+    }
+    sheets.push(s_sum);
+
+    // Sheet 2: 保有ポジション
+    let mut s_pos = XlsxSheet::new(
+        "保有ポジション",
+        vec![
+            "銘柄",
+            "方向",
+            "数量",
+            "参入価格($)",
+            "建玉評価額($)",
+            "含み損益($)",
+            "含み損益(円)",
+            "レバレッジ",
+            "清算価格($)",
+            "累計FR($)",
+        ],
+    );
+    if let Some(positions) = overview
+        .pointer("/hl_bots/0/live/open_positions")
+        .and_then(|v| v.as_array())
+    {
+        for p in positions {
+            let coin = p.get("coin").and_then(|v| v.as_str()).unwrap_or("");
+            let szi = parse_json_f64(p.get("szi"));
+            let dir = if szi >= 0.0 { "LONG" } else { "SHORT" };
+            let entry = parse_json_f64(p.get("entry_px"));
+            let ntl = parse_json_f64(p.get("position_value_usd"));
+            let upnl = parse_json_f64(p.get("unrealized_pnl_usd"));
+            let p_lev = p.get("leverage_value").and_then(|v| v.as_i64()).unwrap_or(0);
+            let liq_cell = p
+                .get("liquidation_px")
+                .and_then(|v| v.as_f64())
+                .map(XlsxCell::num)
+                .unwrap_or(XlsxCell::Empty);
+            let fr = parse_json_f64(p.get("cum_funding_since_open"));
+            s_pos.push_row(vec![
+                XlsxCell::text(coin),
+                XlsxCell::text(dir),
+                XlsxCell::num(szi.abs()),
+                XlsxCell::num(entry),
+                XlsxCell::num((ntl * 10000.0).round() / 10000.0),
+                XlsxCell::num((upnl * 10000.0).round() / 10000.0),
+                XlsxCell::num((upnl * jpy_rate).round()),
+                XlsxCell::int(p_lev),
+                liq_cell,
+                XlsxCell::num((fr * 10000.0).round() / 10000.0),
+            ]);
+        }
+    }
+    sheets.push(s_pos);
+
+    // Sheet 3: 約定履歴
+    let mut s_fills = XlsxSheet::new(
+        "約定履歴",
+        vec![
+            "日時(JST)",
+            "銘柄",
+            "区分",
+            "売買",
+            "約定価格($)",
+            "数量",
+            "約定金額($)",
+            "確定損益($)",
+            "手数料($)",
+            "純損益($)",
+            "純損益(円)",
+            "注文ID",
+            "取引ハッシュ",
+        ],
+    );
+    for f in fills {
+        let ts_ms = f.get("time").and_then(|v| v.as_u64()).unwrap_or(0);
+        let coin = f.get("coin").and_then(|v| v.as_str()).unwrap_or("");
+        let dir = f.get("dir").and_then(|v| v.as_str()).unwrap_or("");
+        let side = match f.get("side").and_then(|v| v.as_str()).unwrap_or("") {
+            "B" => "買",
+            "A" => "売",
+            other => other,
+        };
+        let px = parse_json_f64(f.get("px"));
+        let sz = parse_json_f64(f.get("sz"));
+        let notional = px * sz;
+        let closed_pnl = parse_json_f64(f.get("closedPnl"));
+        let fee = parse_json_f64(f.get("fee"));
+        let net_pnl = closed_pnl - fee;
+        let oid = f.get("oid").and_then(|v| v.as_u64()).unwrap_or(0);
+        let hash = f.get("hash").and_then(|v| v.as_str()).unwrap_or("");
+        s_fills.push_row(vec![
+            XlsxCell::text(format_unix_ms_jst(ts_ms)),
+            XlsxCell::text(coin),
+            XlsxCell::text(dir),
+            XlsxCell::text(side),
+            XlsxCell::num(px),
+            XlsxCell::num(sz),
+            XlsxCell::num((notional * 10000.0).round() / 10000.0),
+            XlsxCell::num((closed_pnl * 1_000_000.0).round() / 1_000_000.0),
+            XlsxCell::num((fee * 1_000_000.0).round() / 1_000_000.0),
+            XlsxCell::num((net_pnl * 1_000_000.0).round() / 1_000_000.0),
+            XlsxCell::num((net_pnl * jpy_rate * 10.0).round() / 10.0),
+            XlsxCell::text(oid.to_string()),
+            XlsxCell::text(hash),
+        ]);
+    }
+    sheets.push(s_fills);
+
+    // Sheet 4: 資産推移
+    let mut s_eq = XlsxSheet::new(
+        "資産推移",
+        vec![
+            "日時(JST)",
+            "口座評価額($)",
+            "参考円換算(円)",
+            "全期間累計損益($)",
+        ],
+    );
+    let mut eq_by_ts: BTreeMap<u64, f64> = BTreeMap::new();
+    let mut pnl_by_ts: BTreeMap<u64, f64> = BTreeMap::new();
+    if let Some(arr) = portfolio.as_array() {
+        for period in ["allTime", "month", "week", "day"] {
+            if let Some(entry) = arr
+                .iter()
+                .find(|item| item.get(0).and_then(|v| v.as_str()) == Some(period))
+            {
+                if let Some(body) = entry.get(1) {
+                    if let Some(hist) = body.get("accountValueHistory").and_then(|v| v.as_array()) {
+                        for pt in hist {
+                            if let (Some(ts), Some(v)) = (
+                                pt.get(0).and_then(|x| x.as_u64()),
+                                pt.get(1).map(|x| parse_json_f64(Some(x))),
+                            ) {
+                                eq_by_ts.insert(ts, v);
+                            }
+                        }
+                    }
+                    if period == "allTime" {
+                        if let Some(hist) = body.get("pnlHistory").and_then(|v| v.as_array()) {
+                            for pt in hist {
+                                if let (Some(ts), Some(v)) = (
+                                    pt.get(0).and_then(|x| x.as_u64()),
+                                    pt.get(1).map(|x| parse_json_f64(Some(x))),
+                                ) {
+                                    pnl_by_ts.insert(ts, v);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    for (ts, eq) in eq_by_ts {
+        let pnl_cell = pnl_by_ts
+            .get(&ts)
+            .map(|p| XlsxCell::num((*p * 10000.0).round() / 10000.0))
+            .unwrap_or(XlsxCell::Empty);
+        s_eq.push_row(vec![
+            XlsxCell::text(format_unix_ms_jst(ts)),
+            XlsxCell::num((eq * 10000.0).round() / 10000.0),
+            XlsxCell::num((eq * jpy_rate).round()),
+            pnl_cell,
+        ]);
+    }
+    sheets.push(s_eq);
+
+    // Sheet 5: シミュレーター
+    let mut s_sim = XlsxSheet::new(
+        "シミュレーター",
+        vec![
+            "レーンID",
+            "レーン名",
+            "戦略",
+            "銘柄",
+            "レバレッジ",
+            "仮想元本($)",
+            "急変ガード",
+            "経過時間(秒)",
+            "仮想評価額($)",
+            "参考円換算(円)",
+            "純損益($)",
+            "純損益(%)",
+            "確定益($)",
+            "含み損益($)",
+            "手数料($)",
+            "約定・再配分回数",
+            "最大DD(%)",
+            "損切回数",
+            "仮想建玉",
+            "指値・状態",
+            "メモ",
+        ],
+    );
+    if let Some(lanes) = overview
+        .pointer("/hl_bots/0/sim/lanes")
+        .and_then(|v| v.as_array())
+    {
+        for l in lanes {
+            let id = l.get("id").and_then(|v| v.as_str()).unwrap_or("");
+            let name = l.get("name").and_then(|v| v.as_str()).unwrap_or("");
+            let strat = l.get("strategy").and_then(|v| v.as_str()).unwrap_or("");
+            let sym = l.get("symbol").and_then(|v| v.as_str()).unwrap_or("");
+            let lev = l.get("leverage").and_then(|v| v.as_i64()).unwrap_or(0);
+            let cap = parse_json_f64(l.get("capital_usd"));
+            let guard = if l.get("shields_enabled").and_then(|v| v.as_bool()).unwrap_or(false) {
+                "ON"
+            } else {
+                "OFF"
+            };
+            let elapsed = l.get("elapsed_secs").and_then(|v| v.as_i64()).unwrap_or(0);
+            let eq = parse_json_f64(l.get("equity_usd"));
+            let pnl = parse_json_f64(l.get("pnl_usd"));
+            let pnl_pct = parse_json_f64(l.get("pnl_pct"));
+            let realized = parse_json_f64(l.get("realized_pnl_usd"));
+            let upnl = parse_json_f64(l.get("unrealized_pnl_usd"));
+            let fees = parse_json_f64(l.get("fees_usd"));
+            let fills_cnt = l.get("fills_count").and_then(|v| v.as_i64()).unwrap_or(0);
+            let dd = parse_json_f64(l.get("max_drawdown_pct"));
+            let sl = l.get("stop_loss_count").and_then(|v| v.as_i64()).unwrap_or(0);
+            let pos = l.get("position_summary").and_then(|v| v.as_str()).unwrap_or("");
+            let quote = l.get("quote_summary").and_then(|v| v.as_str()).unwrap_or("");
+            let note = l.get("status_note").and_then(|v| v.as_str()).unwrap_or("");
+            s_sim.push_row(vec![
+                XlsxCell::text(id),
+                XlsxCell::text(name),
+                XlsxCell::text(strat),
+                XlsxCell::text(sym),
+                XlsxCell::int(lev),
+                XlsxCell::num((cap * 100.0).round() / 100.0),
+                XlsxCell::text(guard),
+                XlsxCell::int(elapsed),
+                XlsxCell::num((eq * 10000.0).round() / 10000.0),
+                XlsxCell::num((eq * jpy_rate).round()),
+                XlsxCell::num((pnl * 10000.0).round() / 10000.0),
+                XlsxCell::num((pnl_pct * 100.0).round() / 100.0),
+                XlsxCell::num((realized * 10000.0).round() / 10000.0),
+                XlsxCell::num((upnl * 10000.0).round() / 10000.0),
+                XlsxCell::num((fees * 10000.0).round() / 10000.0),
+                XlsxCell::int(fills_cnt),
+                XlsxCell::num((dd * 100.0).round() / 100.0),
+                XlsxCell::int(sl),
+                XlsxCell::text(pos),
+                XlsxCell::text(quote),
+                XlsxCell::text(note),
+            ]);
+        }
+    }
+    sheets.push(s_sim);
+
+    // Sheet 6: 相場FR一覧
+    let mut s_mkt = XlsxSheet::new(
+        "相場FR一覧",
+        vec![
+            "銘柄",
+            "マーク価格($)",
+            "1時間FR(%)",
+            "年利換算FR(%)",
+            "24h出来高($)",
+            "最大レバ",
+        ],
+    );
+    if let Some(markets) = overview
+        .pointer("/hl_bots/0/markets")
+        .and_then(|v| v.as_array())
+    {
+        for m in markets {
+            let coin = m.get("coin").and_then(|v| v.as_str()).unwrap_or("");
+            let px = parse_json_f64(m.get("mark_px"));
+            let f1h = parse_json_f64(m.get("funding_1h")) * 100.0;
+            let fapr = parse_json_f64(m.get("funding_apr_pct"));
+            let vlm = parse_json_f64(m.get("day_ntl_vlm"));
+            let mlev = m.get("max_leverage").and_then(|v| v.as_i64()).unwrap_or(0);
+            s_mkt.push_row(vec![
+                XlsxCell::text(coin),
+                XlsxCell::num(px),
+                XlsxCell::num((f1h * 100_000.0).round() / 100_000.0),
+                XlsxCell::num((fapr * 100.0).round() / 100.0),
+                XlsxCell::num(vlm.round()),
+                XlsxCell::int(mlev),
+            ]);
+        }
+    }
+    sheets.push(s_mkt);
+
+    build_xlsx_workbook(&sheets)
+}
+
+async fn export_all_xlsx_handler(State(state): State<DashboardAppState>) -> Response {
+    let overview = collect_overview_value(&state).await;
+    let (user_opt, jpy_rate) = extract_hl_account_and_jpy(&overview);
+
+    let (fills, portfolio) = if let Some(user) = user_opt {
+        let fills_fut = async {
+            match state
+                .http_client
+                .post(HL_PUBLIC_INFO_URL)
+                .timeout(Duration::from_secs(12))
+                .json(&serde_json::json!({ "type": "userFills", "user": &user }))
+                .send()
+                .await
+            {
+                Ok(r) if r.status().is_success() => r
+                    .json::<Vec<serde_json::Value>>()
+                    .await
+                    .unwrap_or_default(),
+                _ => Vec::new(),
+            }
+        };
+        let port_fut = async {
+            match state
+                .http_client
+                .post(HL_PUBLIC_INFO_URL)
+                .timeout(Duration::from_secs(12))
+                .json(&serde_json::json!({ "type": "portfolio", "user": &user }))
+                .send()
+                .await
+            {
+                Ok(r) if r.status().is_success() => r
+                    .json::<serde_json::Value>()
+                    .await
+                    .unwrap_or(serde_json::Value::Null),
+                _ => serde_json::Value::Null,
+            }
+        };
+        tokio::join!(fills_fut, port_fut)
+    } else {
+        (Vec::new(), serde_json::Value::Null)
+    };
+
+    let now_ms = unix_now_ms();
+    let filename = format!("crypto_bot_all_{}.xlsx", filename_stamp_jst(now_ms));
+    let bytes = build_all_xlsx_workbook(&overview, &fills, &portfolio, now_ms, jpy_rate);
+    xlsx_attachment_response(&filename, bytes)
+}
+
 async fn export_hl_fills_csv_handler(State(state): State<DashboardAppState>) -> Response {
     let overview = collect_overview_value(&state).await;
     let (Some(user), jpy_rate) = extract_hl_account_and_jpy(&overview) else {
@@ -1136,5 +1601,51 @@ mod tests {
         assert!(eq_csv.starts_with('\u{FEFF}'));
         // Later 'day' point overrides same-timestamp 'allTime' cleanly
         assert!(eq_csv.contains("2026-12-04 13:45:12,195.7500"));
+
+        // Combined 6-sheet Excel (.xlsx) workbook builds valid ZIP with all tabs
+        let ov = serde_json::json!({
+            "hl_bots": [{
+                "status": "HEALTHY",
+                "live": {
+                    "mode": "LIVE",
+                    "strategy_label": "マーケットニュートラル",
+                    "selected_symbol": "ETH",
+                    "leverage": 2,
+                    "account_value_usd": 195.75,
+                    "initial_equity_usd": 203.11,
+                    "open_positions": [{
+                        "coin": "BTC", "szi": -0.001, "entry_px": 52000.0,
+                        "position_value_usd": 52.0, "unrealized_pnl_usd": 0.5,
+                        "leverage_value": 2, "cum_funding_since_open": 0.0
+                    }]
+                },
+                "markets": [{
+                    "coin": "BTC", "mark_px": 51900.0, "funding_1h": 0.0000125,
+                    "funding_apr_pct": 10.95, "day_ntl_vlm": 1000000000.0, "max_leverage": 40
+                }],
+                "sim": {
+                    "lanes": [{
+                        "id": "lane_1", "name": "MN 2x", "strategy": "market_neutral",
+                        "symbol": "12銘柄", "leverage": 2, "capital_usd": 100.0,
+                        "shields_enabled": false, "elapsed_secs": 3600,
+                        "equity_usd": 102.0, "pnl_usd": 2.0, "pnl_pct": 2.0,
+                        "realized_pnl_usd": 0.0, "unrealized_pnl_usd": 2.0,
+                        "fees_usd": 0.1, "fills_count": 1, "max_drawdown_pct": 0.5,
+                        "stop_loss_count": 0, "position_summary": "L/S",
+                        "quote_summary": "24h", "status_note": "ok"
+                    }]
+                }
+            }]
+        });
+        let xlsx = build_all_xlsx_workbook(&ov, &fills, &port, ts_ms, 155.0);
+        assert_eq!(&xlsx[0..4], b"PK\x03\x04");
+        let text = String::from_utf8_lossy(&xlsx);
+        assert!(text.contains("xl/worksheets/sheet6.xml"));
+        assert!(text.contains("総合サマリー"));
+        assert!(text.contains("保有ポジション"));
+        assert!(text.contains("約定履歴"));
+        assert!(text.contains("資産推移"));
+        assert!(text.contains("シミュレーター"));
+        assert!(text.contains("相場FR一覧"));
     }
 }

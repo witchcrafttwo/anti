@@ -569,10 +569,11 @@
         </label>
         <button class="btn" id="reloadBtn" onclick="fetchOverview(true)">今すぐ更新</button>
         <select id="globalExcelExportSelect" class="form-select" style="padding:5px 8px; font-size:0.78rem;">
-          <option value="/api/export/hl-fills.csv">📊 HL 約定履歴 (Excel)</option>
-          <option value="/api/export/hl-equity.csv">📈 HL 資産推移 (Excel)</option>
-          <option value="/api/export/hl-simulator.csv">🧪 シミュレーター比較 (Excel)</option>
-          <option value="/api/export/summary.csv">📋 総合まとめ (Excel)</option>
+          <option value="/api/export/all.xlsx" selected>📗 全データ一括 Excel (.xlsx / 6シート)</option>
+          <option value="/api/export/hl-fills.csv">📊 HL 約定履歴のみ (CSV)</option>
+          <option value="/api/export/hl-equity.csv">📈 HL 資産推移のみ (CSV)</option>
+          <option value="/api/export/hl-simulator.csv">🧪 シミュレーターのみ (CSV)</option>
+          <option value="/api/export/summary.csv">📋 総合まとめのみ (CSV)</option>
         </select>
         <button class="btn-chip" style="padding:6px 10px;" onclick="downloadSelectedExcelCsv(this)">📥 Excel書き出し</button>
       </div>
@@ -1025,8 +1026,7 @@ docker compose --profile hl up -d --build</div>
             <span id="hlResumeBadge" class="pill pill-unknown">再起動復帰: OFF</span>
             <span class="card-sub mono" id="hlAutoCompactSummary" style="margin:0;">監視ステータス読込中...</span>
             <div class="exec-toolbar" style="margin-left:auto; gap:6px;">
-              <button class="btn-chip" style="padding:5px 9px;" onclick="downloadExcelCsv('/api/export/hl-fills.csv', this)">📊 約定CSV</button>
-              <button class="btn-chip" style="padding:5px 9px;" onclick="downloadExcelCsv('/api/export/hl-equity.csv', this)">📈 資産推移CSV</button>
+              <button class="btn-chip" style="padding:5px 9px;" onclick="downloadExcelCsv('/api/export/all.xlsx', this)">📗 全データExcel (.xlsx)</button>
               <button id="hlBtnToggleSettings" class="btn-sim" onclick="toggleHlSettingsModal(true)">⚙ 詳細設定・防御 ON/OFF</button>
             </div>
           </div>
@@ -1409,7 +1409,7 @@ docker compose --profile hl up -d --build</div>
     }
 
     async function downloadSelectedExcelCsv(btn) {
-      const url = document.getElementById("globalExcelExportSelect")?.value || "/api/export/hl-fills.csv";
+      const url = document.getElementById("globalExcelExportSelect")?.value || "/api/export/all.xlsx";
       await downloadExcelCsv(url, btn);
     }
 
