@@ -11,6 +11,7 @@
 /data/**/*.json
 /data/**/*.tmp
 /data/**/*.db
+/data/reviews/
 !/data/.gitkeep
 *.log
 
