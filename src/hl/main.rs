@@ -239,6 +239,12 @@ async fn run_session(
                 live_mgr.set_ws_telemetry(ws_handle.snapshot().await);
                 publish_dashboard(config, started_at, last_feed_at, &markets, live_mgr, dash_tx);
                 let _ = cmd.reply_tx.send(res);
+                // Run initial Market Neutral Maker-chase rebalance immediately AFTER returning
+                // the HTTP response so the UI reflects LIVE instantaneously without timing out.
+                if live_mgr.needs_immediate_mn_rebalance() {
+                    live_mgr.on_tick(config, &markets).await;
+                    publish_dashboard(config, started_at, last_feed_at, &markets, live_mgr, dash_tx);
+                }
             }
             Some(ws_evt) = ws_event_rx.recv() => {
                 live_mgr.set_ws_telemetry(ws_handle.snapshot().await);

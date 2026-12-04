@@ -472,7 +472,7 @@ async fn lp_mode_proxy_handler(
         &state.http_client,
         "LP",
         "/api/mode",
-        Duration::from_secs(30),
+        Duration::from_secs(50),
         Some(&body),
     )
     .await
@@ -505,7 +505,7 @@ async fn trade_mode_proxy_handler(
         &state.http_client,
         "現物トレード",
         "/api/mode",
-        Duration::from_secs(30),
+        Duration::from_secs(50),
         Some(&body),
     )
     .await
@@ -522,7 +522,7 @@ async fn hl_mode_proxy_handler(
         &state.http_client,
         "Hyperliquid 先物",
         "/api/mode",
-        Duration::from_secs(30),
+        Duration::from_secs(50),
         Some(&body),
     )
     .await

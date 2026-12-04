@@ -2348,20 +2348,35 @@ docker compose --profile hl up -d --build</div>
       renderTradeLivePanel(data);
     }
 
+    let hlModeBusy = false;
+
     async function postHlModePayload(payload) {
       if (!selectedHlTab) return null;
-      const res = await fetch(`/api/hl/${encodeURIComponent(selectedHlTab)}/mode`, {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify(payload)
-      });
-      const data = await res.json();
-      if (!res.ok || !data.ok) {
-        alert(`Hyperliquid 操作エラー: ${data.error || ("HTTP " + res.status)}`);
+      try {
+        const res = await fetch(`/api/hl/${encodeURIComponent(selectedHlTab)}/mode`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify(payload)
+        });
+        const rawText = await res.text();
+        let data = {};
+        try {
+          data = rawText ? JSON.parse(rawText) : {};
+        } catch (_) {
+          data = { ok: false, error: rawText || ("HTTP " + res.status) };
+        }
+        if (!res.ok || !data.ok) {
+          alert(`Hyperliquid 操作エラー: ${data.error || ("HTTP " + res.status)}`);
+          await fetchOverview(true);
+          return null;
+        }
+        await fetchOverview(true);
+        return data;
+      } catch (err) {
+        alert(`Hyperliquid 通信エラー: ${err?.message || err}`);
+        await fetchOverview(true);
         return null;
       }
-      await fetchOverview(true);
-      return data;
     }
 
     function syncHlPresetOptions(strategyMode, currentPreset) {
@@ -2557,16 +2572,24 @@ docker compose --profile hl up -d --build</div>
           && (stratVal === "grid" || stratVal === "mm"))
           ? "\n⚠ 注意: 現在 急変警戒中 (VOLATILE_CRASH) かつ「急変発動時の移行先 = 全決済して USDC 退避」のため、開始直後に自動退避が作動する場合があります。"
           : "";
-        if (!confirm(`Hyperliquid で本番先物自動運用 (LIVE) を開始しますか？\n戦略: ${stratText}\n対象: ${targetText} / 証拠金上限 $${budVal}${highLevWarn}${evacWarn}\n※ 自動損切りサーキットブレーカー (-12% 2連続確認) が有効です。`)) {
+        const slDisp = Number(curHlLive.stop_loss_pct || 12).toFixed(0);
+        if (!confirm(`Hyperliquid で本番先物自動運用 (LIVE) を開始しますか？\n戦略: ${stratText}\n対象: ${targetText} / 証拠金上限 $${budVal}${highLevWarn}${evacWarn}\n※ 自動損切りサーキットブレーカー (-${slDisp}% 2連続確認) が有効です。`)) {
           return;
         }
       }
       const btn = document.getElementById(mode === "live" ? "hlBtnLive" : "hlBtnDryRun");
-      if (btn) btn.disabled = true;
+      const origText = btn ? btn.textContent : "";
+      hlModeBusy = true;
+      if (btn) {
+        btn.disabled = true;
+        btn.textContent = mode === "live" ? "LIVE 切替中..." : "停止中...";
+      }
       try {
         await postHlModePayload({ mode });
       } finally {
-        if (btn) btn.disabled = false;
+        hlModeBusy = false;
+        if (btn) btn.textContent = origText;
+        await fetchOverview(true);
       }
     }
 
@@ -2757,10 +2780,10 @@ docker compose --profile hl up -d --build</div>
       const btnLive = document.getElementById("hlBtnLive");
       const btnCls = document.getElementById("hlBtnCloseAll");
       const btnRst = document.getElementById("hlBtnResetBreaker");
-      if (btnDry) btnDry.disabled = (modeStr === "DRY_RUN");
+      if (btnDry) btnDry.disabled = hlModeBusy || (modeStr === "DRY_RUN");
       if (btnVer) btnVer.disabled = !live.can_go_live;
-      if (btnLive) btnLive.disabled = (!live.can_go_live || isLive);
-      if (btnCls) btnCls.disabled = !live.can_go_live;
+      if (btnLive) btnLive.disabled = hlModeBusy || (!live.can_go_live || isLive);
+      if (btnCls) btnCls.disabled = hlModeBusy || !live.can_go_live;
       if (btnRst) btnRst.classList.toggle("hidden", !live.circuit_breaker_tripped);
 
       renderHlAutomationPanel(live);

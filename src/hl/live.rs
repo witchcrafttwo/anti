@@ -602,6 +602,12 @@ impl HlLiveManager {
         self.mode == HlExecutionMode::Live && !self.circuit_breaker_tripped
     }
 
+    pub fn needs_immediate_mn_rebalance(&self) -> bool {
+        self.is_live()
+            && self.strategy_mode == HlStrategyMode::MarketNeutral
+            && self.mn_last_rebal_unix == 0
+    }
+
     pub fn selected_symbol(&self) -> &str {
         &self.symbol
     }
@@ -1796,7 +1802,11 @@ impl HlLiveManager {
             self.grid_upper_usd = None;
             self.mn_last_rebal_unix = 0;
             self.mode = HlExecutionMode::Live;
-            self.tick_live_market_neutral(config, markets).await?;
+            self.last_status_message = Some(
+                "[LIVE マーケットニュートラル開始] Post-Only Maker 追従リバランスを実行中..."
+                    .to_string(),
+            );
+            let _ = self.save_to_disk(&config.live_state_path);
             return Ok(());
         }
 

@@ -378,7 +378,7 @@ async fn mode_handler(
         );
     }
 
-    match tokio::time::timeout(std::time::Duration::from_secs(25), reply_rx).await {
+    match tokio::time::timeout(std::time::Duration::from_secs(45), reply_rx).await {
         Ok(Ok(Ok(live))) => (
             StatusCode::OK,
             Json(serde_json::json!({ "ok": true, "live": live })),
