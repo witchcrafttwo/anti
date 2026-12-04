@@ -1103,6 +1103,10 @@ docker compose --profile hl up -d --build</div>
                   <input type="checkbox" id="hlAutoResumeCheck" onchange="saveHlAutomation()" />
                   <span>④ 再起動後の自動 LIVE 復帰 ON</span>
                 </label>
+                <label class="toggle" style="font-size:0.82rem; margin-left:8px;">
+                  <input type="checkbox" id="hlMnVolBrakeCheck" checked onchange="saveHlAutomation()" />
+                  <span>⑤ MN ボラ自動減速ブレーキ ON (7d&gt;35%で減速)</span>
+                </label>
               </div>
               <div class="exec-toolbar" style="margin-top: 8px; padding-top: 8px; border-top: 1px solid rgba(37, 51, 82, 0.55);">
                 <span class="text-muted" style="font-size:0.8rem;">急変発動時の移行先:</span>
@@ -1132,6 +1136,13 @@ docker compose --profile hl up -d --build</div>
                 <button class="btn-chip" onclick="quickSetHlMaxDailyOrders(500)">500</button>
                 <button class="btn-chip" onclick="quickSetHlMaxDailyOrders(1000)">1000</button>
                 <button id="hlBtnResetDailyOrders" class="btn-ghost" style="padding:4px 10px; font-size:0.76rem;" onclick="resetHlDailyOrders()">本日カウントを0に戻す</button>
+              </div>
+              <div class="exec-toolbar" style="margin-bottom: 10px; padding-top: 8px; border-top: 1px solid rgba(37, 51, 82, 0.55);">
+                <span class="text-muted" style="font-size:0.8rem;">自動損切り CB (-%):</span>
+                <input id="hlStopLossPctInput" type="number" class="form-input" style="width:68px;" min="3" max="25" step="1" value="12" />
+                <button class="btn-chip" onclick="quickSetHlStopLoss(12)">-12% (標準)</button>
+                <button class="btn-chip" onclick="quickSetHlStopLoss(15)">-15% (推奨バランス)</button>
+                <button class="btn-chip" onclick="quickSetHlStopLoss(18)">-18% (MN 2x向け)</button>
               </div>
               <div class="exec-toolbar" style="padding-top: 8px; border-top: 1px solid rgba(37, 51, 82, 0.55);">
                 <span class="text-muted" style="font-size:0.8rem;">開始時元本・初期値 ($):</span>
@@ -2681,8 +2692,16 @@ docker compose --profile hl up -d --build</div>
         const basketStr = (lArr.length > 0 || sArr.length > 0)
           ? `L:[${lArr.join(",")}] / S:[${sArr.join(",")}]`
           : (live.mn_preview_summary || "12銘柄スキャン中");
+        const vbStr = live.mn_vol_brake_active
+          ? ` | ⚡減速 ${Number(live.mn_effective_leverage || 1).toFixed(2)}x (7d ${Number(live.mn_basket_ann_vol_pct || 0).toFixed(0)}%)`
+          : (Number(live.mn_basket_ann_vol_pct || 0) > 0
+            ? ` | 7dボラ ${Number(live.mn_basket_ann_vol_pct || 0).toFixed(0)}%`
+            : "");
+        const mkrCnt = Number(live.mn_maker_fills_count || 0);
+        const iocCnt = Number(live.mn_ioc_fills_count || 0);
+        const execStr = (mkrCnt + iocCnt) > 0 ? ` | Maker ${mkrCnt}/IOC ${iocCnt}` : "";
         document.getElementById("hlLivePosSub").textContent =
-          `${basketStr} | ${nextStr} | ${posSummary}`;
+          `${basketStr} | ${nextStr}${vbStr}${execStr} | ${posSummary}`;
       } else {
         document.getElementById("hlLivePosSub").textContent = live.grid_lower_usd && live.grid_upper_usd
           ? `レンジ ${fmtHlPrice(live.grid_lower_usd)}〜${fmtHlPrice(live.grid_upper_usd)} | ${posSummary}`
@@ -2714,7 +2733,9 @@ docker compose --profile hl up -d --build</div>
       document.getElementById("hlLiveSafetyValue").textContent =
         `損切 -${Number(live.stop_loss_pct || 12).toFixed(0)}% | 発注 ${Number(live.daily_orders_placed || 0)}/${Number(live.max_daily_orders || 120)}`;
       const effLevDisp = live.strategy_mode === "market_neutral"
-        ? `実効最大 ${Math.min(Number(live.leverage || 2), 3)}x`
+        ? (live.mn_vol_brake_active
+          ? `⚡ボラ減速中 ${Number(live.mn_effective_leverage || 1).toFixed(2)}x / 上限 ${Math.min(Number(live.leverage || 2), 3)}x`
+          : `実効 ${Number(live.mn_effective_leverage || Math.min(Number(live.leverage || 2), 3)).toFixed(1)}x (最大 ${Math.min(Number(live.leverage || 2), 3)}x)`)
         : live.strategy_mode === "funding"
           ? `実効最大 ${Math.min(Number(live.leverage || 2), 2)}x`
           : `レバ上限 ${Number(live.leverage || 2)}x`;
@@ -2893,6 +2914,7 @@ docker compose --profile hl up -d --build</div>
       syncCheck("hlAutoRegimeCheck", arEnabled);
       syncCheck("hlAutoRegimeMnCheck", Boolean(live.auto_regime_allow_mn));
       syncCheck("hlAutoResumeCheck", autoResume);
+      syncCheck("hlMnVolBrakeCheck", live.mn_vol_brake_enabled !== false);
       syncInput("hlCrashBtc15Input", Number(live.crash_btc_15m_threshold_pct || 1.2));
       syncInput("hlCrashCoin15Input", Number(live.crash_coin_15m_threshold_pct || 1.5));
       syncInput("hlCrashCoin1hInput", Number(live.crash_coin_1h_threshold_pct || 2.5));
@@ -2902,6 +2924,7 @@ docker compose --profile hl up -d --build</div>
       syncInput("hlPortfolioSecondarySelect", pf.secondary_strategy || "market_neutral");
       syncInput("hlPortfolioAllocSelect", String(Number(pf.primary_alloc_pct || 60)));
       syncInput("hlMaxDailyOrdersInput", Number(live.max_daily_orders || 300));
+      syncInput("hlStopLossPctInput", Number(live.stop_loss_pct || 12));
       hlAutoConfigSynced = true;
     }
 
@@ -2921,6 +2944,12 @@ docker compose --profile hl up -d --build</div>
     async function quickSetHlMaxDailyOrders(limit) {
       const inp = document.getElementById("hlMaxDailyOrdersInput");
       if (inp) inp.value = String(limit);
+      await saveHlAutomation();
+    }
+
+    async function quickSetHlStopLoss(pct) {
+      const inp = document.getElementById("hlStopLossPctInput");
+      if (inp) inp.value = String(pct);
       await saveHlAutomation();
     }
 
@@ -2958,6 +2987,8 @@ docker compose --profile hl up -d --build</div>
           portfolio_primary_alloc_pct: Number(document.getElementById("hlPortfolioAllocSelect")?.value || 60),
           max_daily_orders: Number(document.getElementById("hlMaxDailyOrdersInput")?.value || 300),
           auto_resume_live: Boolean(document.getElementById("hlAutoResumeCheck")?.checked),
+          mn_vol_brake_enabled: Boolean(document.getElementById("hlMnVolBrakeCheck")?.checked),
+          stop_loss_pct: Number(document.getElementById("hlStopLossPctInput")?.value || 12),
         };
         await postHlModePayload(payload);
         hlAutoConfigSynced = false;

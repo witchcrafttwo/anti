@@ -448,6 +448,39 @@ impl HyperliquidClient {
         Ok(out)
     }
 
+    /// Fetches top-of-book `(best_bid, best_ask)` from Hyperliquid `l2Book` for Post-Only Maker pricing.
+    pub async fn fetch_l2_best_bid_ask(&self, coin: &str) -> Result<(f64, f64)> {
+        let val: Value = self
+            .http
+            .post(HL_INFO_URL)
+            .json(&json!({
+                "type": "l2Book",
+                "coin": coin,
+            }))
+            .send()
+            .await
+            .context("Hyperliquid l2Book request failed")?
+            .error_for_status()
+            .context("Hyperliquid l2Book HTTP error")?
+            .json()
+            .await
+            .context("Hyperliquid l2Book invalid JSON")?;
+
+        let best_bid = parse_f64(val.pointer("/levels/0/0/px"));
+        let best_ask = parse_f64(val.pointer("/levels/1/0/px"));
+        if !best_bid.is_finite()
+            || !best_ask.is_finite()
+            || best_bid <= 0.0
+            || best_ask <= 0.0
+            || best_ask < best_bid
+        {
+            return Err(anyhow!(
+                "Invalid Hyperliquid l2Book top-of-book for {coin}: bid={best_bid}, ask={best_ask}"
+            ));
+        }
+        Ok((best_bid, best_ask))
+    }
+
     pub async fn update_leverage(
         &self,
         signer: &PrivateKeySigner,

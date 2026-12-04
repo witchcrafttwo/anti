@@ -266,6 +266,14 @@ pub struct MnPlan {
     pub summary_line: String,
 }
 
+#[derive(Debug, Clone, Copy)]
+pub struct MnVolBrakeEval {
+    pub realized_ann_vol_pct: f64,
+    pub scale: f64,
+    pub effective_leverage: f64,
+    pub active: bool,
+}
+
 fn z_normalize(raw: &HashMap<String, f64>) -> HashMap<String, f64> {
     if raw.is_empty() {
         return HashMap::new();
@@ -274,19 +282,193 @@ fn z_normalize(raw: &HashMap<String, f64>) -> HashMap<String, f64> {
     let mean = raw.values().sum::<f64>() / n;
     let var = raw.values().map(|v| (v - mean).powi(2)).sum::<f64>() / n;
     let std = var.sqrt();
-    let denom = if std > 1e-12 { std } else { 1.0 };
+    if std <= 1e-12 {
+        return raw.keys().map(|k| (k.clone(), 0.0)).collect();
+    }
     raw.iter()
-        .map(|(k, v)| (k.clone(), (v - mean) / denom))
+        .map(|(k, v)| (k.clone(), (v - mean) / std))
         .collect()
 }
 
-/// Computes a dollar-neutral Multi-Skip-Momentum basket plan across the 12 core liquid coins.
+fn completed_hourly_returns(candles: &[HlCandle]) -> Vec<f64> {
+    if candles.len() < 3 {
+        return Vec::new();
+    }
+    let comp = &candles[..candles.len() - 1];
+    let mut rets = Vec::with_capacity(comp.len().saturating_sub(1));
+    for w in comp.windows(2) {
+        if w[0].close > 0.0 && w[1].close > 0.0 && w[0].close.is_finite() && w[1].close.is_finite()
+        {
+            rets.push(w[1].close / w[0].close - 1.0);
+        } else {
+            rets.push(f64::NAN);
+        }
+    }
+    rets
+}
+
+/// Computes BTC-beta-stripped idiosyncratic residual momentum over `win` completed hours,
+/// skipping the most recent `skip` hours to avoid short-term reversal noise.
+fn compute_beta_residual_score(
+    coin_rets: &[f64],
+    btc_rets: &[f64],
+    win: usize,
+    skip: usize,
+) -> Option<f64> {
+    let avail = coin_rets.len().min(btc_rets.len());
+    if avail < win || win <= skip + 8 {
+        return None;
+    }
+    let c_slice = &coin_rets[coin_rets.len() - win..];
+    let b_slice = &btc_rets[btc_rets.len() - win..];
+
+    let mut mean_c = 0.0;
+    let mut mean_b = 0.0;
+    let mut cnt = 0usize;
+    for (&rc, &rb) in c_slice.iter().zip(b_slice.iter()) {
+        if rc.is_finite() && rb.is_finite() {
+            mean_c += rc;
+            mean_b += rb;
+            cnt += 1;
+        }
+    }
+    if cnt < (win * 65) / 100 {
+        return None;
+    }
+    mean_c /= cnt as f64;
+    mean_b /= cnt as f64;
+
+    let mut cov = 0.0;
+    let mut var_b = 0.0;
+    for (&rc, &rb) in c_slice.iter().zip(b_slice.iter()) {
+        if rc.is_finite() && rb.is_finite() {
+            let dc = rc - mean_c;
+            let db = rb - mean_b;
+            cov += dc * db;
+            var_b += db * db;
+        }
+    }
+    let beta = if var_b > 1e-12 {
+        (cov / var_b).clamp(0.2, 2.8)
+    } else {
+        1.0
+    };
+
+    let end_idx = win.saturating_sub(skip);
+    let mut resid_sum = 0.0;
+    let mut resid_sq = 0.0;
+    let mut r_cnt = 0usize;
+    for idx in 0..end_idx {
+        let rc = c_slice[idx];
+        let rb = b_slice[idx];
+        if rc.is_finite() && rb.is_finite() {
+            let eps = rc - beta * rb;
+            resid_sum += eps;
+            resid_sq += eps * eps;
+            r_cnt += 1;
+        }
+    }
+    if r_cnt < 8 {
+        return None;
+    }
+    let resid_vol = (resid_sq / r_cnt as f64).sqrt().max(0.002);
+    Some(resid_sum / resid_vol)
+}
+
+/// Evaluates the ex-ante 7-day (168h) realized annualized volatility of a planned MN basket
+/// at `base_leverage`, returning an asymmetric brake scale (`<= 1.0`) that smoothly dials
+/// exposure down toward `1.0x` ONLY during high-volatility storms (`> threshold_ann_vol_pct`).
+pub fn compute_mn_vol_brake(
+    candles_by_coin: &HashMap<String, Vec<HlCandle>>,
+    plan: &MnPlan,
+    target_gross_usd: f64,
+    base_leverage: f64,
+    threshold_ann_vol_pct: f64,
+) -> MnVolBrakeEval {
+    let base_lev = base_leverage.max(1.0);
+    let fallback = MnVolBrakeEval {
+        realized_ann_vol_pct: 0.0,
+        scale: 1.0,
+        effective_leverage: base_lev,
+        active: false,
+    };
+    if target_gross_usd <= 1e-6 || threshold_ann_vol_pct <= 1.0 {
+        return fallback;
+    }
+
+    let mut leg_series: Vec<(f64, Vec<f64>)> = Vec::with_capacity(plan.longs.len() + plan.shorts.len());
+    let mut min_len = usize::MAX;
+    for leg in plan.longs.iter().chain(plan.shorts.iter()) {
+        let Some(bars) = candles_by_coin.get(&leg.coin) else {
+            return fallback;
+        };
+        let rets = completed_hourly_returns(bars);
+        if rets.len() < 48 {
+            return fallback;
+        }
+        min_len = min_len.min(rets.len());
+        let sign = if leg.is_long { 1.0 } else { -1.0 };
+        // Weight as a fraction of equity at `base_leverage` (0.90 matches effective_budget cap)
+        let weight = sign * (leg.target_notional_usd / target_gross_usd) * 0.90 * base_lev;
+        leg_series.push((weight, rets));
+    }
+
+    let win = min_len.min(168);
+    if win < 48 {
+        return fallback;
+    }
+
+    let mut s2_sum = 0.0;
+    let mut cnt = 0usize;
+    for offset in 0..win {
+        let mut port_ret = 0.0;
+        let mut valid_bar = true;
+        for (weight, rets) in &leg_series {
+            let r = rets[rets.len() - win + offset];
+            if !r.is_finite() {
+                valid_bar = false;
+                break;
+            }
+            port_ret += weight * r;
+        }
+        if valid_bar {
+            s2_sum += port_ret * port_ret;
+            cnt += 1;
+        }
+    }
+    if cnt < 24 {
+        return fallback;
+    }
+
+    let realized_ann_vol_pct = (s2_sum / cnt as f64).sqrt() * (8760.0_f64).sqrt() * 100.0;
+    if realized_ann_vol_pct > threshold_ann_vol_pct {
+        let min_scale = (1.0 / base_lev).clamp(0.33, 1.0);
+        let scale = (threshold_ann_vol_pct / realized_ann_vol_pct).clamp(min_scale, 1.0);
+        MnVolBrakeEval {
+            realized_ann_vol_pct,
+            scale,
+            effective_leverage: base_lev * scale,
+            active: scale < 0.999,
+        }
+    } else {
+        MnVolBrakeEval {
+            realized_ann_vol_pct,
+            scale: 1.0,
+            effective_leverage: base_lev,
+            active: false,
+        }
+    }
+}
+
+/// Computes a volatility-neutral Multi-Factor Market Neutral basket plan across the 12 core liquid coins.
 ///
 /// - Uses completed 1h candles only (excludes last forming candle).
-/// - Combines 72h (skip 4h), 168h (skip 12h), and 336h (skip 12h) volatility-adjusted momentum.
+/// - Combines 50% Multi-Skip Momentum (72h/168h/336h), 40% BTC-beta-stripped Residual Momentum
+///   (168h/336h skip 12h), and 10% Low-Volatility Defensive Quality (`-ln(vol_48h)`).
 /// - Filters extreme funding headwinds (> +80% APR for longs, < -80% APR for shorts).
 /// - Applies hysteresis buffer (`buffer_k`) to existing holdings to suppress turnover costs.
-/// - Allocates inverse-volatility weights while guaranteeing >= $10.50 notional per leg.
+/// - Allocates 40%..60% Volatility Risk Parity L/S split + within-side inverse-vol weights
+///   while guaranteeing >= $10.50 notional per leg.
 pub fn compute_mn_plan(
     candles_by_coin: &HashMap<String, Vec<HlCandle>>,
     funding_apr_by_coin: &HashMap<String, f64>,
@@ -301,11 +483,19 @@ pub fn compute_mn_plan(
     }
     let top_k = if target_gross_usd >= 96.0 { 3 } else { 2 };
 
+    let btc_rets = candles_by_coin
+        .get("BTC")
+        .map(|bars| completed_hourly_returns(bars))
+        .unwrap_or_default();
+
     let mut raw_s1: HashMap<String, f64> = HashMap::new();
     let mut raw_s2: HashMap<String, f64> = HashMap::new();
     let mut raw_s3: HashMap<String, f64> = HashMap::new();
+    let mut raw_resid: HashMap<String, f64> = HashMap::new();
+    let mut raw_low_vol: HashMap<String, f64> = HashMap::new();
     let mut vols: HashMap<String, f64> = HashMap::new();
     let mut valid_coins: Vec<String> = Vec::new();
+    let mut has_nonzero_resid = false;
 
     for &coin in MN_UNIVERSE_COINS {
         let Some(candles) = candles_by_coin.get(coin) else {
@@ -351,9 +541,29 @@ pub fn compute_mn_plan(
             s2
         };
 
+        // BTC-beta-stripped idiosyncratic residual momentum (average of 168h & 336h, skip 12h)
+        let resid = if !btc_rets.is_empty() {
+            let coin_rets = completed_hourly_returns(candles);
+            let r168 = compute_beta_residual_score(&coin_rets, &btc_rets, 168, 12);
+            let r336 = compute_beta_residual_score(&coin_rets, &btc_rets, 336, 12);
+            match (r168, r336) {
+                (Some(a), Some(b)) => 0.5 * (a + b),
+                (Some(a), None) => a,
+                (None, Some(b)) => b,
+                (None, None) => 0.0,
+            }
+        } else {
+            0.0
+        };
+        if resid.abs() > 1e-9 {
+            has_nonzero_resid = true;
+        }
+
         raw_s1.insert(coin.to_string(), s1);
         raw_s2.insert(coin.to_string(), s2);
         raw_s3.insert(coin.to_string(), s3);
+        raw_resid.insert(coin.to_string(), resid);
+        raw_low_vol.insert(coin.to_string(), -vol_48h.ln());
         vols.insert(coin.to_string(), vol_48h);
         valid_coins.push(coin.to_string());
     }
@@ -370,11 +580,27 @@ pub fn compute_mn_plan(
     let z2 = z_normalize(&raw_s2);
     let z3 = z_normalize(&raw_s3);
 
-    let mut combined_raw: HashMap<String, f64> = HashMap::new();
+    let mut mom_raw: HashMap<String, f64> = HashMap::new();
     for c in &valid_coins {
         let sc = 0.25 * z1.get(c).copied().unwrap_or(0.0)
             + 0.50 * z2.get(c).copied().unwrap_or(0.0)
             + 0.25 * z3.get(c).copied().unwrap_or(0.0);
+        mom_raw.insert(c.clone(), sc);
+    }
+    let z_mom = z_normalize(&mom_raw);
+    let z_res = z_normalize(&raw_resid);
+    let z_lv = z_normalize(&raw_low_vol);
+
+    let mut combined_raw: HashMap<String, f64> = HashMap::new();
+    for c in &valid_coins {
+        let sc = if has_nonzero_resid {
+            0.50 * z_mom.get(c).copied().unwrap_or(0.0)
+                + 0.40 * z_res.get(c).copied().unwrap_or(0.0)
+                + 0.10 * z_lv.get(c).copied().unwrap_or(0.0)
+        } else {
+            0.90 * z_mom.get(c).copied().unwrap_or(0.0)
+                + 0.10 * z_lv.get(c).copied().unwrap_or(0.0)
+        };
         combined_raw.insert(c.clone(), sc);
     }
     let z_final = z_normalize(&combined_raw);
@@ -1453,6 +1679,77 @@ mod tests {
         let plan_sm = compute_mn_plan(&candles_by_coin, &fr_map, &HashMap::new(), 48.0, 2).unwrap();
         assert!(plan_sm.longs.iter().all(|a| a.target_notional_usd >= 10.50 - 1e-9));
         assert!(plan_sm.shorts.iter().all(|a| a.target_notional_usd >= 10.50 - 1e-9));
+    }
+
+    #[test]
+    fn mn_plan_rewards_btc_beta_residual_alpha_and_vol_brake_triggers_only_in_storms() {
+        let mut candles_by_coin = HashMap::new();
+        let mut fr_map = HashMap::new();
+        // Build BTC with a strong cyclic wave so beta regression is well-conditioned
+        let mut btc_rets = Vec::with_capacity(360);
+        for step in 0..360 {
+            let wave = ((step as f64) * 0.25).sin() * 0.008;
+            btc_rets.push(wave);
+        }
+        for (idx, &coin) in MN_UNIVERSE_COINS.iter().enumerate() {
+            let mut px = 100.0;
+            let mut vec = Vec::with_capacity(360);
+            // Give NEAR strong idiosyncratic alpha (+0.002/h above beta*BTC),
+            // while ADA has strong negative idiosyncratic alpha (-0.002/h below beta*BTC).
+            let (beta, idio) = match coin {
+                "BTC" => (1.0, 0.0),
+                "NEAR" => (1.0, 0.0022),
+                "SOL" => (1.2, 0.0014),
+                "UNI" => (1.1, 0.0010),
+                "ADA" => (1.0, -0.0022),
+                "XRP" => (1.1, -0.0014),
+                "LINK" => (1.0, -0.0010),
+                _ => (1.0, (idx as f64 - 5.5) * 0.0001),
+            };
+            for &rb in &btc_rets {
+                let r = beta * rb + idio;
+                px *= 1.0 + r;
+                vec.push(HlCandle {
+                    high: px * 1.005,
+                    low: px * 0.995,
+                    close: px,
+                });
+            }
+            candles_by_coin.insert(coin.to_string(), vec);
+            fr_map.insert(coin.to_string(), 8.0);
+        }
+
+        let plan = compute_mn_plan(&candles_by_coin, &fr_map, &HashMap::new(), 350.0, 2).unwrap();
+        assert_eq!(plan.longs[0].coin, "NEAR");
+        assert_eq!(plan.shorts[0].coin, "ADA");
+
+        // Calm basket (wave cancels out across L/S) => Vol-Brake must stay inactive (scale == 1.0)
+        let vb_calm = compute_mn_vol_brake(&candles_by_coin, &plan, 350.0, 2.0, 35.0);
+        assert!(!vb_calm.active);
+        assert!((vb_calm.scale - 1.0).abs() < 1e-9);
+        assert!((vb_calm.effective_leverage - 2.0).abs() < 1e-9);
+
+        // Inject extreme diverging storm into NEAR (+3%/-3% opposite to ADA) => Vol-Brake must scale down toward 1.0x
+        let mut storm_candles = candles_by_coin.clone();
+        for (coin, sign) in [("NEAR", 1.0_f64), ("SOL", 1.0), ("UNI", 1.0), ("ADA", -1.0), ("XRP", -1.0), ("LINK", -1.0)] {
+            let mut px = 100.0;
+            let mut vec = Vec::with_capacity(360);
+            for step in 0..360 {
+                let shock = if step % 2 == 0 { 0.014 * sign } else { -0.014 * sign };
+                px *= 1.0 + shock;
+                vec.push(HlCandle {
+                    high: px * 1.02,
+                    low: px * 0.98,
+                    close: px,
+                });
+            }
+            storm_candles.insert(coin.to_string(), vec);
+        }
+        let vb_storm = compute_mn_vol_brake(&storm_candles, &plan, 350.0, 2.0, 35.0);
+        assert!(vb_storm.active);
+        assert!(vb_storm.realized_ann_vol_pct > 35.0);
+        assert!(vb_storm.scale >= 0.5 && vb_storm.scale < 0.95);
+        assert!(vb_storm.effective_leverage >= 1.0 - 1e-9 && vb_storm.effective_leverage < 2.0);
     }
 
     #[test]

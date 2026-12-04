@@ -12,14 +12,15 @@ use crate::{
     config::{MAX_HL_MN_LEVERAGE, MONITORED_HL_COINS},
     live::{check_trend_exit, evaluate_trend_breakout},
     strategies::{
-        compute_mm_quote, compute_mn_plan, evaluate_crash_shield, mm_preset_spec, needs_requote,
-        CrashShieldConfig,
+        compute_mm_quote, compute_mn_plan, compute_mn_vol_brake, evaluate_crash_shield,
+        mm_preset_spec, needs_requote, CrashShieldConfig,
     },
 };
 
 const SIM_MAKER_FEE: f64 = 0.00015; // 0.015% Hyperliquid base maker
 const SIM_TAKER_FEE: f64 = 0.00045; // 0.045% Hyperliquid base taker
-const SIM_MN_SLIPPAGE: f64 = 0.0002; // 0.02% conservative slippage on MN rebalance
+const SIM_MN_MAKER_CHASE_COST: f64 = 0.00020; // 0.015% maker + 0.005% chase adverse selection
+const SIM_MN_VOL_BRAKE_ANN_PCT: f64 = 35.0;
 const SIM_STOP_LOSS_DD_PCT: f64 = 12.0;
 pub const MAX_SIM_LANES: usize = 24;
 
@@ -881,7 +882,7 @@ impl SimMnLane {
         }
 
         let safe_lev = mn_leverage.clamp(1, MAX_HL_MN_LEVERAGE);
-        let target_gross = (eq * 0.90) * (safe_lev as f64);
+        let base_target_gross = (eq * 0.90) * (safe_lev as f64);
         let fr_map: HashMap<String, f64> = markets
             .iter()
             .map(|(k, m)| (k.clone(), m.funding_apr_pct))
@@ -892,12 +893,32 @@ impl SimMnLane {
             .map(|(k, p)| (k.clone(), p.qty))
             .collect();
 
-        let plan = match compute_mn_plan(candles_by_coin, &fr_map, &cur_signed, target_gross, 2) {
+        let base_plan = match compute_mn_plan(
+            candles_by_coin,
+            &fr_map,
+            &cur_signed,
+            base_target_gross,
+            2,
+        ) {
             Ok(p) => p,
             Err(err) => {
                 self.note = err.to_string();
                 return false;
             }
+        };
+        let vb = compute_mn_vol_brake(
+            candles_by_coin,
+            &base_plan,
+            base_target_gross,
+            safe_lev as f64,
+            SIM_MN_VOL_BRAKE_ANN_PCT,
+        );
+        let plan = if vb.active {
+            let braked_gross = (base_target_gross * vb.scale).max(48.0);
+            compute_mn_plan(candles_by_coin, &fr_map, &cur_signed, braked_gross, 2)
+                .unwrap_or(base_plan)
+        } else {
+            base_plan
         };
 
         let mut desired: HashMap<String, f64> = HashMap::new();
@@ -908,7 +929,7 @@ impl SimMnLane {
             desired.insert(a.coin.clone(), -a.target_notional_usd);
         }
 
-        let cost_rate = SIM_TAKER_FEE + SIM_MN_SLIPPAGE;
+        let cost_rate = SIM_MN_MAKER_CHASE_COST;
 
         let existing_coins: Vec<String> = self.positions.keys().cloned().collect();
         for coin in existing_coins {
@@ -941,7 +962,7 @@ impl SimMnLane {
                 .map(|p| p.qty * px)
                 .unwrap_or(0.0);
             let delta = target_signed - cur_ntl;
-            if delta.abs() < 5.0 || (cur_ntl != 0.0 && delta.abs() < target_signed.abs() * 0.20) {
+            if delta.abs() < 5.0 || (cur_ntl != 0.0 && delta.abs() < target_signed.abs() * 0.10) {
                 continue;
             }
             let delta_qty = delta / px;
@@ -991,7 +1012,7 @@ impl SimMnLane {
     }
 
     fn close_all(&mut self, markets: &HashMap<String, HlAssetMarket>) {
-        let cost_rate = SIM_TAKER_FEE + SIM_MN_SLIPPAGE;
+        let cost_rate = SIM_MN_MAKER_CHASE_COST;
         let coins: Vec<String> = self.positions.keys().cloned().collect();
         for coin in coins {
             if let Some(pos) = self.positions.remove(&coin) {

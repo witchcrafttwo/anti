@@ -100,6 +100,10 @@ struct HlModeRequest {
     reset_daily_orders: Option<bool>,
     #[serde(default)]
     auto_resume_live: Option<bool>,
+    #[serde(default)]
+    mn_vol_brake_enabled: Option<bool>,
+    #[serde(default)]
+    stop_loss_pct: Option<f64>,
 }
 
 #[derive(Clone)]
@@ -314,6 +318,8 @@ async fn mode_handler(
                 max_daily_orders: req.max_daily_orders,
                 reset_daily_orders: req.reset_daily_orders,
                 auto_resume_live: req.auto_resume_live,
+                mn_vol_brake_enabled: req.mn_vol_brake_enabled,
+                stop_loss_pct: req.stop_loss_pct,
             },
             other => {
                 return (
