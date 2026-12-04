@@ -568,6 +568,13 @@
           <span>5秒自動更新 (<span id="countdownText">5</span>s)</span>
         </label>
         <button class="btn" id="reloadBtn" onclick="fetchOverview(true)">今すぐ更新</button>
+        <select id="globalExcelExportSelect" class="form-select" style="padding:5px 8px; font-size:0.78rem;">
+          <option value="/api/export/hl-fills.csv">📊 HL 約定履歴 (Excel)</option>
+          <option value="/api/export/hl-equity.csv">📈 HL 資産推移 (Excel)</option>
+          <option value="/api/export/hl-simulator.csv">🧪 シミュレーター比較 (Excel)</option>
+          <option value="/api/export/summary.csv">📋 総合まとめ (Excel)</option>
+        </select>
+        <button class="btn-chip" style="padding:6px 10px;" onclick="downloadSelectedExcelCsv(this)">📥 Excel書き出し</button>
       </div>
     </header>
 
@@ -1017,7 +1024,11 @@ docker compose --profile hl up -d --build</div>
             <span id="hlRegimeBadge" class="pill pill-chain">レジーム: RANGE</span>
             <span id="hlResumeBadge" class="pill pill-unknown">再起動復帰: OFF</span>
             <span class="card-sub mono" id="hlAutoCompactSummary" style="margin:0;">監視ステータス読込中...</span>
-            <button id="hlBtnToggleSettings" class="btn-sim" style="margin-left:auto;" onclick="toggleHlSettingsModal(true)">⚙ 詳細設定・防御 ON/OFF</button>
+            <div class="exec-toolbar" style="margin-left:auto; gap:6px;">
+              <button class="btn-chip" style="padding:5px 9px;" onclick="downloadExcelCsv('/api/export/hl-fills.csv', this)">📊 約定CSV</button>
+              <button class="btn-chip" style="padding:5px 9px;" onclick="downloadExcelCsv('/api/export/hl-equity.csv', this)">📈 資産推移CSV</button>
+              <button id="hlBtnToggleSettings" class="btn-sim" onclick="toggleHlSettingsModal(true)">⚙ 詳細設定・防御 ON/OFF</button>
+            </div>
           </div>
         </div>
 
@@ -1164,6 +1175,7 @@ docker compose --profile hl up -d --build</div>
               <div class="text-muted" style="font-size:0.78rem; margin-top:2px;">戦略・銘柄・レバレッジ・元本・急変ガードをレーンごとに自由設定して最大 24 レーンまで同時比較できます（Maker 0.015% / Taker 0.045% 控除）</div>
             </div>
             <div class="exec-toolbar">
+              <button class="btn-chip" style="padding:5px 10px;" onclick="downloadExcelCsv('/api/export/hl-simulator.csv', this)">📥 シミュレーターCSV書き出し</button>
               <button class="btn-ghost" style="font-size:0.76rem; padding:5px 10px;" onclick="resetHlSimDefaultFour()">標準4レーンに初期化</button>
             </div>
           </div>
@@ -1366,6 +1378,39 @@ docker compose --profile hl up -d --build</div>
       const safeLabel = escapeHtml(label || shortAddr(addr));
       if (!safeExp || !safeAddr) return safeLabel;
       return `<a href="${safeExp}/address/${safeAddr}" target="_blank" rel="noopener noreferrer">${safeLabel}</a>`;
+    }
+
+    async function downloadExcelCsv(url, btn) {
+      if (btn) btn.disabled = true;
+      try {
+        const res = await fetch(url, { cache: "no-store" });
+        if (!res.ok) {
+          const msg = await res.text();
+          alert(`Excel 書き出しエラー: ${msg || ("HTTP " + res.status)}`);
+          return;
+        }
+        const blob = await res.blob();
+        const cd = res.headers.get("Content-Disposition") || "";
+        const match = cd.match(/filename="([^"]+)"/);
+        const filename = match ? match[1] : "crypto_bot_export.csv";
+        const a = document.createElement("a");
+        const objUrl = URL.createObjectURL(blob);
+        a.href = objUrl;
+        a.download = filename;
+        document.body.appendChild(a);
+        a.click();
+        a.remove();
+        setTimeout(() => URL.revokeObjectURL(objUrl), 2000);
+      } catch (err) {
+        alert(`書き出し通信エラー: ${err.message}`);
+      } finally {
+        if (btn) btn.disabled = false;
+      }
+    }
+
+    async function downloadSelectedExcelCsv(btn) {
+      const url = document.getElementById("globalExcelExportSelect")?.value || "/api/export/hl-fills.csv";
+      await downloadExcelCsv(url, btn);
     }
 
     function selectPortal(portal) {
