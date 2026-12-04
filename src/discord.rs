@@ -123,6 +123,7 @@ struct DiscordRuntimeState {
     last_dd_tier: u8,
     last_range_edge_alerted: bool,
     last_crash_shield_active: bool,
+    last_squeeze_shield_active: bool,
     last_breaker_tripped: bool,
     last_unhealthy_status: Option<String>,
     last_report_unix: u64,
@@ -819,13 +820,43 @@ fn collect_risk_alerts(
     }
     st.last_crash_shield_active = crash_shield_active;
 
-    // 4. Grid range edge warning (only 0 or 1 buy/sell orders remaining; ignore intentional buy-pause)
+    // 3c. Upward Squeeze-Sell-Pause Shield activation alert (during LIVE)
+    let squeeze_shield_active = live
+        .get("squeeze_shield_active")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+    if squeeze_shield_active && !st.last_squeeze_shield_active {
+        let sq_reason = live
+            .get("squeeze_shield_reason")
+            .and_then(|v| v.as_str())
+            .unwrap_or("急反発検知");
+        let regime_id = live
+            .get("regime_id")
+            .and_then(|v| v.as_str())
+            .unwrap_or("VOLATILE_CRASH");
+        out.push(AlertMessage {
+            key: "hl_squeeze_shield_active".to_string(),
+            cooldown_secs: 1800,
+            title: format!("🛡️ {sym} 急騰売停止ガード発動（新規売りを一時停止）"),
+            description: format!(
+                "急反発・踏み上げを検知したため、**新規の売り指値のみ一時停止**しています（理由: {sq_reason}）。"
+            ),
+            color: 0xF59E0B,
+            fields: vec![
+                ("評価額 / DD".to_string(), format!("${eq:.2} (-{dd:.1}%)"), true),
+                ("相場レジーム".to_string(), regime_id.to_string(), true),
+            ],
+        });
+    }
+    st.last_squeeze_shield_active = squeeze_shield_active;
+
+    // 4. Grid range edge warning (only 0 or 1 buy/sell orders remaining; ignore intentional buy/sell pause)
     if strat == "grid" {
         let buys = live.get("open_buy_orders").and_then(|v| v.as_u64()).unwrap_or(0);
         let sells = live.get("open_sell_orders").and_then(|v| v.as_u64()).unwrap_or(0);
         let total = buys + sells;
         let low_edge = buys <= 1 && !crash_shield_active;
-        let high_edge = sells <= 1;
+        let high_edge = sells <= 1 && !squeeze_shield_active;
         let at_edge = total >= 4 && (low_edge || high_edge);
         if at_edge && !st.last_range_edge_alerted {
             let side_msg = if buys <= 1 {
@@ -936,6 +967,10 @@ fn build_status_report_embed(
                 .get("crash_shield_enabled")
                 .and_then(|v| v.as_bool())
                 .unwrap_or(true)
+                && !live
+                    .get("squeeze_shield_enabled")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(true)
             {
                 "OFF"
             } else if live
@@ -943,9 +978,15 @@ fn build_status_report_embed(
                 .and_then(|v| v.as_bool())
                 .unwrap_or(false)
             {
-                "発動中"
+                "急落買停止中"
+            } else if live
+                .get("squeeze_shield_active")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false)
+            {
+                "急騰売停止中"
             } else {
-                "監視中"
+                "上下監視中"
             };
             let regime_id = live
                 .get("regime_id")

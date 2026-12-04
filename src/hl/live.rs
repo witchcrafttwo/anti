@@ -138,10 +138,14 @@ pub struct HlLiveTelemetry {
     pub mn_target_shorts: Vec<String>,
     pub mn_next_rebal_secs: Option<u64>,
     pub mn_preview_summary: Option<String>,
-    // Feature 1: Crash-Buy-Pause Shield
+    // Feature 1: Crash-Buy-Pause & Squeeze-Sell-Pause Shield
     pub crash_shield_enabled: bool,
     pub crash_shield_active: bool,
     pub crash_shield_reason: Option<String>,
+    pub squeeze_shield_enabled: bool,
+    pub squeeze_shield_active: bool,
+    pub squeeze_shield_reason: Option<String>,
+    pub squeeze_shield_activations: u64,
     pub crash_shield_btc_15m_pct: f64,
     pub crash_shield_coin_15m_pct: f64,
     pub crash_shield_coin_1h_pct: f64,
@@ -227,6 +231,7 @@ pub enum HlControlAction {
     },
     UpdateAutomation {
         crash_shield_enabled: Option<bool>,
+        squeeze_shield_enabled: Option<bool>,
         crash_btc_15m_pct: Option<f64>,
         crash_coin_15m_pct: Option<f64>,
         crash_coin_1h_pct: Option<f64>,
@@ -304,11 +309,13 @@ pub struct HlLiveManager {
     sim_state_path: PathBuf,
     last_sim_save_at: Instant,
     last_ws_sim_tick_at: Instant,
-    // Feature 1: Crash-Buy-Pause Shield
+    // Feature 1: Crash-Buy-Pause & Squeeze-Sell-Pause Shield
     crash_shield_config: CrashShieldConfig,
     crash_shield_eval: CrashShieldEval,
     crash_shield_activations: u64,
     crash_shield_cancelled_buys: bool,
+    squeeze_shield_activations: u64,
+    squeeze_shield_cancelled_sells: bool,
     // Feature 2: Hyperliquid WebSocket
     ws_enabled: bool,
     ws_telemetry: HlWsTelemetry,
@@ -413,14 +420,20 @@ impl HlLiveManager {
                 active: false,
                 active_until_unix: 0,
                 reason: None,
+                squeeze_active: false,
+                squeeze_until_unix: 0,
+                squeeze_reason: None,
                 btc_chg_15m_pct: 0.0,
                 coin_chg_15m_pct: 0.0,
                 coin_chg_1h_pct: 0.0,
                 coin_chg_4h_pct: 0.0,
                 broad_drop_count: 0,
+                broad_rally_count: 0,
             },
             crash_shield_activations: 0,
             crash_shield_cancelled_buys: false,
+            squeeze_shield_activations: 0,
+            squeeze_shield_cancelled_sells: false,
             ws_enabled: true,
             ws_telemetry: HlWsTelemetry::default(),
             last_ws_fast_tick_at: Instant::now() - Duration::from_secs(30),
@@ -613,6 +626,11 @@ impl HlLiveManager {
             crash_shield_enabled: self.crash_shield_config.enabled,
             crash_shield_active: self.crash_shield_config.enabled && self.crash_shield_eval.active,
             crash_shield_reason: self.crash_shield_eval.reason.clone(),
+            squeeze_shield_enabled: self.crash_shield_config.squeeze_enabled,
+            squeeze_shield_active: self.crash_shield_config.squeeze_enabled
+                && self.crash_shield_eval.squeeze_active,
+            squeeze_shield_reason: self.crash_shield_eval.squeeze_reason.clone(),
+            squeeze_shield_activations: self.squeeze_shield_activations,
             crash_shield_btc_15m_pct: self.crash_shield_eval.btc_chg_15m_pct,
             crash_shield_coin_15m_pct: self.crash_shield_eval.coin_chg_15m_pct,
             crash_shield_coin_1h_pct: self.crash_shield_eval.coin_chg_1h_pct,
@@ -808,6 +826,7 @@ impl HlLiveManager {
             }
             HlControlAction::UpdateAutomation {
                 crash_shield_enabled,
+                squeeze_shield_enabled,
                 crash_btc_15m_pct,
                 crash_coin_15m_pct,
                 crash_coin_1h_pct,
@@ -828,6 +847,14 @@ impl HlLiveManager {
                         self.crash_shield_eval.active = false;
                         self.crash_shield_eval.active_until_unix = 0;
                         self.crash_shield_eval.reason = None;
+                    }
+                }
+                if let Some(en) = squeeze_shield_enabled {
+                    self.crash_shield_config.squeeze_enabled = en;
+                    if !en {
+                        self.crash_shield_eval.squeeze_active = false;
+                        self.crash_shield_eval.squeeze_until_unix = 0;
+                        self.crash_shield_eval.squeeze_reason = None;
                     }
                 }
                 if let Some(v) = crash_btc_15m_pct {
@@ -998,8 +1025,12 @@ impl HlLiveManager {
         let now_unix = unix_now_secs();
         self.record_price_samples(now_unix, markets);
         let prev_active = self.crash_shield_config.enabled && self.crash_shield_eval.active;
+        let prev_squeeze =
+            self.crash_shield_config.squeeze_enabled && self.crash_shield_eval.squeeze_active;
         self.evaluate_guards_and_regime(now_unix, markets);
         let now_active = self.crash_shield_config.enabled && self.crash_shield_eval.active;
+        let now_squeeze =
+            self.crash_shield_config.squeeze_enabled && self.crash_shield_eval.squeeze_active;
 
         // Tick 4-lane real-time paper simulator every 3s on live WS prices so rapid wicks are captured
         if self.last_ws_sim_tick_at.elapsed() >= Duration::from_secs(3) {
@@ -1015,8 +1046,8 @@ impl HlLiveManager {
             }
         }
 
-        // Trigger immediate live reaction if Crash Shield JUST engaged while LIVE!
-        if self.is_live() && !prev_active && now_active {
+        // Trigger immediate live reaction if Crash Shield OR Squeeze Shield JUST engaged while LIVE!
+        if self.is_live() && ((!prev_active && now_active) || (!prev_squeeze && now_squeeze)) {
             return true;
         }
         false
@@ -1206,6 +1237,7 @@ impl HlLiveManager {
         let active_candles = self.mn_candles.get(&self.symbol).map(|v| v.as_slice());
 
         let prev_active = self.crash_shield_eval.active;
+        let prev_squeeze = self.crash_shield_eval.squeeze_active;
         let eval = evaluate_crash_shield(
             &self.crash_shield_config,
             now_unix,
@@ -1215,9 +1247,14 @@ impl HlLiveManager {
             active_candles,
             prev_active,
             self.crash_shield_eval.active_until_unix,
+            prev_squeeze,
+            self.crash_shield_eval.squeeze_until_unix,
         );
         if self.crash_shield_config.enabled && !prev_active && eval.active {
             self.crash_shield_activations = self.crash_shield_activations.saturating_add(1);
+        }
+        if self.crash_shield_config.squeeze_enabled && !prev_squeeze && eval.squeeze_active {
+            self.squeeze_shield_activations = self.squeeze_shield_activations.saturating_add(1);
         }
         self.crash_shield_eval = eval;
 
@@ -1246,6 +1283,13 @@ impl HlLiveManager {
     fn crash_buy_pause_effective(&self, pos_szi: f64) -> bool {
         // Short-aware rule: NEVER block buy orders when holding a short (those buys are take-profit!)
         self.crash_shield_config.enabled && self.crash_shield_eval.active && pos_szi >= -1e-12
+    }
+
+    fn squeeze_sell_pause_effective(&self, pos_szi: f64) -> bool {
+        // Long-aware rule: NEVER block sell orders when holding a long (those sells are take-profit!)
+        self.crash_shield_config.squeeze_enabled
+            && self.crash_shield_eval.squeeze_active
+            && pos_szi <= 1e-12
     }
 
     async fn maybe_auto_switch_regime(
@@ -1383,16 +1427,24 @@ impl HlLiveManager {
             }
             (_, HlStrategyMode::MarketNeutral) => {
                 // Only reached when auto_regime_allow_mn == true
+                let safe_lev = self.leverage.clamp(1, MAX_HL_MN_LEVERAGE);
+                let effective_budget =
+                    self.budget_usd.min(self.last_account.account_value_usd * 0.90);
+                if self.mn_candles.len() < 8 || effective_budget * (safe_lev as f64) < 48.0 {
+                    return;
+                }
                 let _ = self.cancel_all_open_orders(markets).await;
                 self.strategy_mode = HlStrategyMode::MarketNeutral;
                 self.preset_id = "mn_24h".to_string();
                 self.grid_lower_usd = None;
                 self.grid_upper_usd = None;
+                self.crash_shield_cancelled_buys = false;
+                self.squeeze_shield_cancelled_sells = false;
                 self.mn_last_rebal_unix = 0;
                 self.last_regime_switch_unix = now_unix;
                 self.auto_regime_switches = self.auto_regime_switches.saturating_add(1);
                 self.last_status_message = Some(format!(
-                    "[自動レジーム切替 → マーケットニュートラル] 持続下落相場を検知し12銘柄MNへ移行 ({reason})"
+                    "[自動レジーム切替 → マーケットニュートラル] 持続トレンド相場を検知し12銘柄MNへ移行 ({reason})"
                 ));
                 let _ = self.save_to_disk(&config.live_state_path);
             }
@@ -1630,6 +1682,7 @@ impl HlLiveManager {
         let at_max_long = cur_pos_szi > 0.0 && (cur_pos_szi * mkt.mid_px) >= max_notional * 0.85;
         let at_max_short = cur_pos_szi < 0.0 && (cur_pos_szi.abs() * mkt.mid_px) >= max_notional * 0.85;
         let pause_buys = self.crash_buy_pause_effective(cur_pos_szi);
+        let pause_sells = self.squeeze_sell_pause_effective(cur_pos_szi);
 
         let mut buys = 0usize;
         let mut sells = 0usize;
@@ -1644,10 +1697,13 @@ impl HlLiveManager {
             if !is_buy && !is_sell {
                 continue;
             }
-            // Enforce strict max exposure cap & Crash-Buy-Pause Shield
-            if (is_buy && (at_max_long || pause_buys)) || (is_sell && at_max_short) {
+            // Enforce strict max exposure cap & bidirectional Crash/Squeeze Shield
+            if (is_buy && (at_max_long || pause_buys)) || (is_sell && (at_max_short || pause_sells)) {
                 if is_buy && pause_buys {
                     self.crash_shield_cancelled_buys = true;
+                }
+                if is_sell && pause_sells {
+                    self.squeeze_shield_cancelled_sells = true;
                 }
                 continue;
             }
@@ -1729,6 +1785,7 @@ impl HlLiveManager {
             .map(|p| p.szi)
             .unwrap_or(0.0);
         let pause_buys = self.crash_buy_pause_effective(pos_szi);
+        let pause_sells = self.squeeze_sell_pause_effective(pos_szi);
 
         // Feature 1: Crash-Buy-Pause Shield — cancel resting BUY rungs while keeping SELL take-profits intact
         if pause_buys {
@@ -1826,6 +1883,101 @@ impl HlLiveManager {
             }
         }
 
+        // Feature 1b: Upward Squeeze-Sell-Pause Shield — cancel resting SELL rungs when flat/short on V-rebounds
+        if pause_sells {
+            let sell_rungs: Vec<(usize, HlTrackedOrder)> = self
+                .tracked_orders
+                .iter()
+                .filter(|(_, o)| !o.is_buy)
+                .map(|(lvl, o)| (*lvl, o.clone()))
+                .collect();
+            if !sell_rungs.is_empty() {
+                let mut cancelled_cnt = 0usize;
+                for (lvl_idx, ord) in sell_rungs {
+                    let mut res = self.client.cancel_order(&signer, mkt.asset_index, ord.oid).await;
+                    if res.is_err() {
+                        tokio::time::sleep(Duration::from_millis(200)).await;
+                        res = self.client.cancel_order(&signer, mkt.asset_index, ord.oid).await;
+                    }
+                    if res.is_ok() || !open_oids.contains(&ord.oid) {
+                        self.tracked_orders.remove(&lvl_idx);
+                        cancelled_cnt += 1;
+                    }
+                    tokio::time::sleep(Duration::from_millis(90)).await;
+                }
+                if cancelled_cnt > 0 {
+                    self.squeeze_shield_cancelled_sells = true;
+                    changed = true;
+                    let reason = self
+                        .crash_shield_eval
+                        .squeeze_reason
+                        .as_deref()
+                        .unwrap_or("急反発検知");
+                    let buy_left = self.tracked_orders.values().filter(|o| o.is_buy).count();
+                    self.last_status_message = Some(format!(
+                        "[急騰売停止ガード発動] {} 売指値 {}本を一時取消（買指値 {}本は維持）| 理由: {reason}",
+                        mkt.coin, cancelled_cnt, buy_left
+                    ));
+                }
+            }
+        } else if self.squeeze_shield_cancelled_sells && mkt.mid_px >= lo && mkt.mid_px <= hi {
+            let safe_lev = self
+                .leverage
+                .clamp(1, MAX_HL_LEVERAGE)
+                .min(mkt.max_leverage.max(1));
+            let max_notional = self
+                .budget_usd
+                .min(self.last_account.account_value_usd * 0.90)
+                * (safe_lev as f64);
+            let at_max_short = pos_szi < 0.0 && (pos_szi.abs() * mkt.mid_px) >= max_notional * 0.85;
+            let mut restored = 0usize;
+            if !at_max_short && self.order_size > 0.0 {
+                let levels = build_hl_grid_levels(lo, hi, self.grid_count, mkt.mid_px);
+                let sz_str = format_hl_size(self.order_size, mkt.sz_decimals);
+                for (lvl_idx, px) in levels {
+                    if self.daily_orders_placed >= self.effective_max_daily_orders(config) {
+                        break;
+                    }
+                    if px <= mkt.mid_px * 1.0015 || self.tracked_orders.contains_key(&lvl_idx) {
+                        continue;
+                    }
+                    let wire = HlOrderWire {
+                        asset: mkt.asset_index,
+                        is_buy: false,
+                        price: format_hl_price(px, mkt.sz_decimals),
+                        size: sz_str.clone(),
+                        reduce_only: false,
+                        tif: "Alo",
+                    };
+                    if let Ok(HlOrderResult::Resting { oid }) =
+                        self.client.place_order(&signer, &wire).await
+                    {
+                        self.daily_orders_placed += 1;
+                        self.tracked_orders.insert(
+                            lvl_idx,
+                            HlTrackedOrder {
+                                oid,
+                                level_idx: lvl_idx,
+                                is_buy: false,
+                                price_usd: px,
+                                size: self.order_size,
+                            },
+                        );
+                        restored += 1;
+                    }
+                    tokio::time::sleep(Duration::from_millis(90)).await;
+                }
+            }
+            self.squeeze_shield_cancelled_sells = false;
+            if restored > 0 {
+                changed = true;
+                self.last_status_message = Some(format!(
+                    "[急騰売停止解除] {} の急反発一服確認 → 売指値 {}本を自動復旧しました",
+                    mkt.coin, restored
+                ));
+            }
+        }
+
         for (lvl_idx, old_ord) in missing {
             self.tracked_orders.remove(&lvl_idx);
             changed = true;
@@ -1844,6 +1996,10 @@ impl HlLiveManager {
             };
             if counter_is_buy && pause_buys {
                 self.crash_shield_cancelled_buys = true;
+                continue;
+            }
+            if !counter_is_buy && pause_sells {
+                self.squeeze_shield_cancelled_sells = true;
                 continue;
             }
             if counter_lvl > self.grid_count || self.tracked_orders.contains_key(&counter_lvl) {
@@ -1918,10 +2074,10 @@ impl HlLiveManager {
         }
 
         // Auto-recenter grid if price broke > 1.5% past the outer edge and daily order budget allows.
-        // Suppress downward recentering while Crash-Buy-Pause Shield is active so we don't chase a crash lower.
+        // Suppress downward recentering during crash buy-pause & upward recentering during squeeze sell-pause.
         let broke_down = mkt.mid_px < lo * 0.985;
         let broke_up = mkt.mid_px > hi * 1.015;
-        if ((broke_down && !pause_buys) || broke_up)
+        if ((broke_down && !pause_buys) || (broke_up && !pause_sells))
             && self.daily_orders_placed.saturating_add(self.grid_count as u32) <= self.effective_max_daily_orders(config)
         {
             let (half_pct, grid_count, preset_name) = hl_preset_spec(&self.preset_id);
@@ -2013,10 +2169,14 @@ impl HlLiveManager {
 
         let (vol_1m, mom_10m) = self.short_vol_and_mom(&mkt.coin);
         let mut dec = compute_mm_quote(spec, mkt.mid_px, pos_szi, max_notional, vol_1m, mom_10m);
-        // Apply Feature 1 Crash-Buy-Pause Shield to Dynamic MM as well (short-aware)
+        // Apply Feature 1 Crash-Buy-Pause (short-aware) & Squeeze-Sell-Pause (long-aware) to Dynamic MM
         if self.crash_buy_pause_effective(pos_szi) {
             dec.bid_px = None;
             dec.paused_buy = true;
+        }
+        if self.squeeze_sell_pause_effective(pos_szi) {
+            dec.ask_px = None;
+            dec.paused_sell = true;
         }
         self.mm_preview_bid_usd = dec.bid_px;
         self.mm_preview_ask_usd = dec.ask_px;

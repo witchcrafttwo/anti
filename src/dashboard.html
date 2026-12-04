@@ -1036,7 +1036,7 @@ docker compose --profile hl up -d --build</div>
 
             <div class="grid-4" style="margin-bottom: 12px;">
               <div class="tier-box">
-                <div class="tier-name">① 急落買停止ガード</div>
+                <div class="tier-name">① 上下急変ガード (買停止 / 売停止)</div>
                 <div class="tier-count mono" id="hlCrashStateValue">ON / 待機中</div>
                 <div class="card-sub mono" id="hlCrashStateSub">BTC15m / 銘柄15m・1h 監視中</div>
               </div>
@@ -1063,6 +1063,10 @@ docker compose --profile hl up -d --build</div>
                 <label class="toggle" style="font-size:0.82rem;">
                   <input type="checkbox" id="hlCrashShieldCheck" checked onchange="saveHlAutomation()" />
                   <span>① 急落買停止 ON</span>
+                </label>
+                <label class="toggle" style="font-size:0.82rem;">
+                  <input type="checkbox" id="hlSqueezeShieldCheck" checked onchange="saveHlAutomation()" />
+                  <span>急騰売停止 ON</span>
                 </label>
                 <span class="text-muted" style="font-size:0.76rem;">BTC15m(%)</span>
                 <input id="hlCrashBtc15Input" type="number" class="form-input" style="width:62px;" min="0.5" max="10" step="0.1" value="1.2" />
@@ -2577,15 +2581,39 @@ docker compose --profile hl up -d --build</div>
 
       const csEnabled = live.crash_shield_enabled !== false;
       const csActive = Boolean(live.crash_shield_active);
+      const sqEnabled = live.squeeze_shield_enabled !== false;
+      const sqActive = Boolean(live.squeeze_shield_active);
       const csBadge = document.getElementById("hlCrashBadge");
       if (csBadge) {
-        csBadge.textContent = !csEnabled ? "買停止ガード OFF" : (csActive ? "買停止ガード 発動中" : "買停止ガード 監視中");
-        csBadge.className = !csEnabled ? "pill pill-unknown" : (csActive ? "pill pill-hot" : "pill pill-cold");
+        if (!csEnabled && !sqEnabled) {
+          csBadge.textContent = "急変ガード OFF";
+          csBadge.className = "pill pill-unknown";
+        } else if (csActive) {
+          csBadge.textContent = "急落買停止 発動中";
+          csBadge.className = "pill pill-hot";
+        } else if (sqActive) {
+          csBadge.textContent = "急騰売停止 発動中";
+          csBadge.className = "pill pill-warm";
+        } else {
+          csBadge.textContent = "上下急変ガード 監視中";
+          csBadge.className = "pill pill-cold";
+        }
       }
       const csVal = document.getElementById("hlCrashStateValue");
       if (csVal) {
-        csVal.textContent = !csEnabled ? "OFF" : (csActive ? "発動中 (新規買停止)" : `ON / 待機 (${Number(live.crash_shield_activations || 0)}回)`);
-        csVal.className = "tier-count mono " + (!csEnabled ? "text-muted" : (csActive ? "text-red" : "text-green"));
+        if (!csEnabled && !sqEnabled) {
+          csVal.textContent = "OFF";
+          csVal.className = "tier-count mono text-muted";
+        } else if (csActive) {
+          csVal.textContent = "発動中 (新規買停止)";
+          csVal.className = "tier-count mono text-red";
+        } else if (sqActive) {
+          csVal.textContent = "発動中 (新規売停止)";
+          csVal.className = "tier-count mono text-orange";
+        } else {
+          csVal.textContent = `ON / 待機 (落${Number(live.crash_shield_activations || 0)}・騰${Number(live.squeeze_shield_activations || 0)})`;
+          csVal.className = "tier-count mono text-green";
+        }
       }
       const csSub = document.getElementById("hlCrashStateSub");
       if (csSub) {
@@ -2595,7 +2623,9 @@ docker compose --profile hl up -d --build</div>
         const brd = Number(live.crash_shield_broad_drops || 0);
         csSub.textContent = csActive && live.crash_shield_reason
           ? `${live.crash_shield_reason} | BTC15m ${b15 >= 0 ? "+" : ""}${b15.toFixed(2)}%`
-          : `BTC15m ${b15 >= 0 ? "+" : ""}${b15.toFixed(2)}% | ${live.selected_symbol || "ETH"} 15m ${c15 >= 0 ? "+" : ""}${c15.toFixed(2)}% / 1h ${c1h >= 0 ? "+" : ""}${c1h.toFixed(2)}% | 全面安 ${brd}/7`;
+          : (sqActive && live.squeeze_shield_reason
+            ? `${live.squeeze_shield_reason} | BTC15m ${b15 >= 0 ? "+" : ""}${b15.toFixed(2)}%`
+            : `BTC15m ${b15 >= 0 ? "+" : ""}${b15.toFixed(2)}% | ${live.selected_symbol || "ETH"} 15m ${c15 >= 0 ? "+" : ""}${c15.toFixed(2)}% / 1h ${c1h >= 0 ? "+" : ""}${c1h.toFixed(2)}% | 全面安 ${brd}/7`);
       }
 
       const arEnabled = Boolean(live.auto_regime_enabled);
@@ -2656,6 +2686,7 @@ docker compose --profile hl up -d --build</div>
         }
       };
       syncCheck("hlCrashShieldCheck", csEnabled);
+      syncCheck("hlSqueezeShieldCheck", sqEnabled);
       syncCheck("hlWsEnabledCheck", wsEnabled);
       syncCheck("hlAutoRegimeCheck", arEnabled);
       syncCheck("hlAutoRegimeMnCheck", Boolean(live.auto_regime_allow_mn));
@@ -2709,6 +2740,7 @@ docker compose --profile hl up -d --build</div>
         const payload = {
           action: "update_automation",
           crash_shield_enabled: Boolean(document.getElementById("hlCrashShieldCheck")?.checked),
+          squeeze_shield_enabled: Boolean(document.getElementById("hlSqueezeShieldCheck")?.checked),
           crash_btc_15m_pct: Number(document.getElementById("hlCrashBtc15Input")?.value || 1.2),
           crash_coin_15m_pct: Number(document.getElementById("hlCrashCoin15Input")?.value || 1.5),
           crash_coin_1h_pct: Number(document.getElementById("hlCrashCoin1hInput")?.value || 2.5),

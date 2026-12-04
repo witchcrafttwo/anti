@@ -536,6 +536,9 @@ pub fn compute_mn_plan(
 pub struct CrashShieldConfig {
     #[serde(default = "default_true_bool")]
     pub enabled: bool,
+    /// Symmetric upward squeeze sell-pause guard (pauses new SELLs on sharp V-rebounds when flat/short).
+    #[serde(default = "default_true_bool")]
+    pub squeeze_enabled: bool,
     #[serde(default = "default_btc_15m_pct")]
     pub btc_drop_15m_pct: f64,
     #[serde(default = "default_coin_15m_pct")]
@@ -571,6 +574,7 @@ impl Default for CrashShieldConfig {
     fn default() -> Self {
         Self {
             enabled: true,
+            squeeze_enabled: true,
             btc_drop_15m_pct: default_btc_15m_pct(),
             coin_drop_15m_pct: default_coin_15m_pct(),
             coin_drop_1h_pct: default_coin_1h_pct(),
@@ -585,11 +589,15 @@ pub struct CrashShieldEval {
     pub active: bool,
     pub active_until_unix: u64,
     pub reason: Option<String>,
+    pub squeeze_active: bool,
+    pub squeeze_until_unix: u64,
+    pub squeeze_reason: Option<String>,
     pub btc_chg_15m_pct: f64,
     pub coin_chg_15m_pct: f64,
     pub coin_chg_1h_pct: f64,
     pub coin_chg_4h_pct: f64,
     pub broad_drop_count: usize,
+    pub broad_rally_count: usize,
 }
 
 /// Computes percentage price change over `window_secs` from a timestamped ring buffer.
@@ -640,8 +648,9 @@ fn candle_change_pct(candles: &[HlCandle], lookback_hours: usize, current_px: f6
     Some(((current_px - old_px) / old_px) * 100.0)
 }
 
-/// Evaluates whether new BUY orders should be paused due to a fast drop or broad sell-off.
-/// Calibrated on 30-day Hyperliquid crash data + 3.6-day range data.
+/// Evaluates both downward Crash-Buy-Pause Shield and upward Squeeze-Sell-Pause Shield.
+/// Calibrated on 30-day Hyperliquid crash data + 3.6-day range data + live V-rebound squeeze data.
+#[allow(clippy::too_many_arguments)]
 pub fn evaluate_crash_shield(
     cfg: &CrashShieldConfig,
     now_unix: u64,
@@ -651,6 +660,8 @@ pub fn evaluate_crash_shield(
     active_candles_1h: Option<&[HlCandle]>,
     currently_active: bool,
     current_until_unix: u64,
+    currently_squeeze_active: bool,
+    current_squeeze_until_unix: u64,
 ) -> CrashShieldEval {
     let btc_chg_15m = price_history
         .get("BTC")
@@ -671,6 +682,7 @@ pub fn evaluate_crash_shield(
         .unwrap_or(0.0);
 
     let mut broad_drop_count = 0usize;
+    let mut broad_rally_count = 0usize;
     for &c in MONITORED_HL_COINS {
         if let Some(chg) = price_history
             .get(c)
@@ -678,79 +690,117 @@ pub fn evaluate_crash_shield(
         {
             if chg <= -1.0 {
                 broad_drop_count += 1;
+            } else if chg >= 1.0 {
+                broad_rally_count += 1;
             }
         }
     }
 
-    let mut trigger_reason: Option<String> = None;
+    // 1. Downward Crash Shield (buy pause when flat/long)
+    let mut drop_trigger: Option<String> = None;
     if btc_chg_15m <= -cfg.btc_drop_15m_pct {
-        trigger_reason = Some(format!("BTC 15分急落 ({btc_chg_15m:+.2}%)"));
+        drop_trigger = Some(format!("BTC 15分急落 ({btc_chg_15m:+.2}%)"));
     } else if coin_chg_15m <= -cfg.coin_drop_15m_pct {
-        trigger_reason = Some(format!("{active_coin} 15分急落 ({coin_chg_15m:+.2}%)"));
+        drop_trigger = Some(format!("{active_coin} 15分急落 ({coin_chg_15m:+.2}%)"));
     } else if coin_chg_1h <= -cfg.coin_drop_1h_pct {
-        trigger_reason = Some(format!("{active_coin} 1時間下落 ({coin_chg_1h:+.2}%)"));
+        drop_trigger = Some(format!("{active_coin} 1時間下落 ({coin_chg_1h:+.2}%)"));
     } else if coin_chg_4h <= -cfg.coin_drop_4h_pct && coin_chg_1h <= -0.5 {
-        trigger_reason = Some(format!(
+        drop_trigger = Some(format!(
             "{active_coin} 4時間続落 ({coin_chg_4h:+.2}% / 1h {coin_chg_1h:+.2}%)"
         ));
     } else if broad_drop_count >= 5 {
-        trigger_reason = Some(format!("全面安 {broad_drop_count}/7 銘柄 (-1.0%超/15分)"));
+        drop_trigger = Some(format!("全面安 {broad_drop_count}/7 銘柄 (-1.0%超/15分)"));
     }
 
-    if let Some(reason) = trigger_reason {
-        let new_until = current_until_unix.max(now_unix.saturating_add(cfg.hold_secs.max(300)));
-        return CrashShieldEval {
-            active: true,
-            active_until_unix: new_until,
-            reason: Some(reason),
-            btc_chg_15m_pct: btc_chg_15m,
-            coin_chg_15m_pct: coin_chg_15m,
-            coin_chg_1h_pct: coin_chg_1h,
-            coin_chg_4h_pct: coin_chg_4h,
-            broad_drop_count,
-        };
-    }
-
-    if currently_active {
+    let (active, active_until_unix, reason) = if let Some(r) = drop_trigger {
+        (
+            true,
+            current_until_unix.max(now_unix.saturating_add(cfg.hold_secs.max(300))),
+            Some(r),
+        )
+    } else if currently_active {
         let stabilized = btc_chg_15m >= -0.3 && coin_chg_15m >= -0.3 && coin_chg_1h >= -1.0;
         if now_unix < current_until_unix {
             let rem_min = (current_until_unix.saturating_sub(now_unix) + 59) / 60;
-            return CrashShieldEval {
-                active: true,
-                active_until_unix: current_until_unix,
-                reason: Some(format!("急落後クールダウン中 (残り約{rem_min}分)")),
-                btc_chg_15m_pct: btc_chg_15m,
-                coin_chg_15m_pct: coin_chg_15m,
-                coin_chg_1h_pct: coin_chg_1h,
-                coin_chg_4h_pct: coin_chg_4h,
-                broad_drop_count,
-            };
-        }
-        if !stabilized {
-            return CrashShieldEval {
-                active: true,
-                active_until_unix: current_until_unix,
-                reason: Some(format!(
+            (
+                true,
+                current_until_unix,
+                Some(format!("急落後クールダウン中 (残り約{rem_min}分)")),
+            )
+        } else if !stabilized {
+            (
+                true,
+                current_until_unix,
+                Some(format!(
                     "下げ止まり確認待ち (BTC15m {btc_chg_15m:+.2}% / {active_coin}1h {coin_chg_1h:+.2}%)"
                 )),
-                btc_chg_15m_pct: btc_chg_15m,
-                coin_chg_15m_pct: coin_chg_15m,
-                coin_chg_1h_pct: coin_chg_1h,
-                coin_chg_4h_pct: coin_chg_4h,
-                broad_drop_count,
-            };
+            )
+        } else {
+            (false, 0, None)
         }
+    } else {
+        (false, 0, None)
+    };
+
+    // 2. Upward Squeeze Shield (sell pause when flat/short on V-bottom short squeezes)
+    let mut rally_trigger: Option<String> = None;
+    if btc_chg_15m >= cfg.btc_drop_15m_pct {
+        rally_trigger = Some(format!("BTC 15分急騰 ({btc_chg_15m:+.2}%)"));
+    } else if coin_chg_15m >= cfg.coin_drop_15m_pct {
+        rally_trigger = Some(format!("{active_coin} 15分急騰 ({coin_chg_15m:+.2}%)"));
+    } else if coin_chg_1h >= cfg.coin_drop_1h_pct {
+        rally_trigger = Some(format!("{active_coin} 1時間急反発 ({coin_chg_1h:+.2}%)"));
+    } else if coin_chg_4h >= cfg.coin_drop_4h_pct && coin_chg_1h >= 0.5 {
+        rally_trigger = Some(format!(
+            "{active_coin} 4時間続伸 ({coin_chg_4h:+.2}% / 1h {coin_chg_1h:+.2}%)"
+        ));
+    } else if broad_rally_count >= 5 {
+        rally_trigger = Some(format!("全面高 {broad_rally_count}/7 銘柄 (+1.0%超/15分)"));
     }
 
+    let (squeeze_active, squeeze_until_unix, squeeze_reason) = if let Some(r) = rally_trigger {
+        (
+            true,
+            current_squeeze_until_unix.max(now_unix.saturating_add(cfg.hold_secs.max(300))),
+            Some(r),
+        )
+    } else if currently_squeeze_active {
+        let cooled = btc_chg_15m <= 0.3 && coin_chg_15m <= 0.3 && coin_chg_1h <= 1.0;
+        if now_unix < current_squeeze_until_unix {
+            let rem_min = (current_squeeze_until_unix.saturating_sub(now_unix) + 59) / 60;
+            (
+                true,
+                current_squeeze_until_unix,
+                Some(format!("急騰後クールダウン中 (残り約{rem_min}分)")),
+            )
+        } else if !cooled {
+            (
+                true,
+                current_squeeze_until_unix,
+                Some(format!(
+                    "急反発の一服確認待ち (BTC15m {btc_chg_15m:+.2}% / {active_coin}1h {coin_chg_1h:+.2}%)"
+                )),
+            )
+        } else {
+            (false, 0, None)
+        }
+    } else {
+        (false, 0, None)
+    };
+
     CrashShieldEval {
-        active: false,
-        active_until_unix: 0,
-        reason: None,
+        active,
+        active_until_unix,
+        reason,
+        squeeze_active,
+        squeeze_until_unix,
+        squeeze_reason,
         btc_chg_15m_pct: btc_chg_15m,
         coin_chg_15m_pct: coin_chg_15m,
         coin_chg_1h_pct: coin_chg_1h,
         coin_chg_4h_pct: coin_chg_4h,
         broad_drop_count,
+        broad_rally_count,
     }
 }
 
@@ -777,8 +827,8 @@ impl MarketRegime {
     pub fn label(self) -> &'static str {
         match self {
             Self::Range => "レンジ安定 (グリッド向き)",
-            Self::VolatileCrash => "急変・暴落警戒 (防御 MM 向き)",
-            Self::SustainedTrend => "持続トレンド・下落相場 (MN / 防御 MM 向き)",
+            Self::VolatileCrash => "急変・暴落/急騰警戒 (防御 MM 向き)",
+            Self::SustainedTrend => "持続トレンド相場 (MN / 防御 MM 向き)",
         }
     }
 }
@@ -823,30 +873,36 @@ pub fn evaluate_market_regime(
 
     // Determine next regime with deadband hysteresis to prevent whipsaw switching
     let (regime, reason) = if shield.active
-        || shield.btc_chg_15m_pct <= -1.2
-        || shield.coin_chg_1h_pct <= -2.2
+        || shield.squeeze_active
+        || shield.btc_chg_15m_pct.abs() >= 1.2
+        || shield.coin_chg_1h_pct.abs() >= 2.2
         || vol_1m_pct >= 0.45
     {
-        let r = shield.reason.clone().unwrap_or_else(|| {
-            format!(
-                "急変/高ボラ検知 (1h {:+.2}% / ボラ {:.2}%)",
-                shield.coin_chg_1h_pct, vol_1m_pct
-            )
-        });
+        let r = shield
+            .reason
+            .clone()
+            .or_else(|| shield.squeeze_reason.clone())
+            .unwrap_or_else(|| {
+                format!(
+                    "急変/高ボラ検知 (1h {:+.2}% / ボラ {:.2}%)",
+                    shield.coin_chg_1h_pct, vol_1m_pct
+                )
+            });
         (MarketRegime::VolatileCrash, r)
-    } else if coin_chg_24h <= -6.0 || (shield.coin_chg_4h_pct <= -4.2 && below_ema20) {
+    } else if coin_chg_24h.abs() >= 6.0 || (shield.coin_chg_4h_pct <= -4.2 && below_ema20) {
         (
             MarketRegime::SustainedTrend,
             format!(
-                "持続下落トレンド検知 (24h {coin_chg_24h:+.1}% / 4h {:+.1}%)",
+                "持続トレンド検知 (24h {coin_chg_24h:+.1}% / 4h {:+.1}%)",
                 shield.coin_chg_4h_pct
             ),
         )
     } else if shield.coin_chg_1h_pct.abs() < 1.2
         && shield.coin_chg_4h_pct.abs() < 2.5
-        && coin_chg_24h > -4.5
+        && coin_chg_24h.abs() < 4.5
         && vol_1m_pct < 0.28
         && !shield.active
+        && !shield.squeeze_active
     {
         (
             MarketRegime::Range,
@@ -1109,8 +1165,9 @@ mod tests {
         eth.push_back((1900, 1638.0));
         hist.insert("ETH".to_string(), eth);
 
-        let ev = evaluate_crash_shield(&cfg, 1900, "ETH", 1638.0, &hist, None, false, 0);
+        let ev = evaluate_crash_shield(&cfg, 1900, "ETH", 1638.0, &hist, None, false, 0, false, 0);
         assert!(ev.active);
+        assert!(!ev.squeeze_active);
         assert!(ev.active_until_unix >= 1900 + cfg.hold_secs);
         assert!(ev.reason.as_deref().unwrap_or("").contains("BTC"));
 
@@ -1126,6 +1183,8 @@ mod tests {
             None,
             true,
             ev.active_until_unix,
+            false,
+            0,
         );
         assert!(ev_hold.active);
 
@@ -1144,8 +1203,70 @@ mod tests {
             None,
             true,
             ev.active_until_unix,
+            false,
+            0,
         );
         assert!(!ev_resumed.active);
+    }
+
+    #[test]
+    fn squeeze_shield_triggers_on_sharp_rally_and_recovers_cleanly() {
+        let cfg = CrashShieldConfig::default();
+        let mut hist: HashMap<String, VecDeque<(u64, f64)>> = HashMap::new();
+        let mut btc = VecDeque::new();
+        btc.push_back((1000, 52_000.0));
+        btc.push_back((1900, 52_200.0));
+        hist.insert("BTC".to_string(), btc);
+        let mut eth = VecDeque::new();
+        eth.push_back((1000, 1500.0));
+        eth.push_back((1900, 1527.0)); // +1.8% in 15m -> triggers ETH 1.5% squeeze sell-pause
+        hist.insert("ETH".to_string(), eth);
+
+        let ev = evaluate_crash_shield(&cfg, 1900, "ETH", 1527.0, &hist, None, false, 0, false, 0);
+        assert!(!ev.active);
+        assert!(ev.squeeze_active);
+        assert!(ev.squeeze_until_unix >= 1900 + cfg.hold_secs);
+        assert!(ev.squeeze_reason.as_deref().unwrap_or("").contains("ETH"));
+
+        // At +31m, 1h return is still +1.73% (> +1.0%) -> stays protected until 1h momentum cools
+        let mid_ts = ev.squeeze_until_unix + 60;
+        hist.get_mut("BTC").unwrap().push_back((mid_ts - 900, 52_200.0));
+        hist.get_mut("BTC").unwrap().push_back((mid_ts, 52_220.0));
+        hist.get_mut("ETH").unwrap().push_back((mid_ts - 900, 1527.0));
+        hist.get_mut("ETH").unwrap().push_back((mid_ts, 1526.0));
+        let ev_still_hot = evaluate_crash_shield(
+            &cfg,
+            mid_ts,
+            "ETH",
+            1526.0,
+            &hist,
+            None,
+            false,
+            0,
+            true,
+            ev.squeeze_until_unix,
+        );
+        assert!(ev_still_hot.squeeze_active);
+
+        // Once 1h price stabilizes (no longer > +1.0%/1h) -> squeeze clears cleanly
+        let resume_ts = mid_ts + 2200;
+        hist.get_mut("BTC").unwrap().push_back((resume_ts - 900, 52_220.0));
+        hist.get_mut("BTC").unwrap().push_back((resume_ts, 52_230.0));
+        hist.get_mut("ETH").unwrap().push_back((resume_ts - 900, 1526.0));
+        hist.get_mut("ETH").unwrap().push_back((resume_ts, 1525.0));
+        let ev_done = evaluate_crash_shield(
+            &cfg,
+            resume_ts,
+            "ETH",
+            1525.0,
+            &hist,
+            None,
+            false,
+            0,
+            true,
+            ev.squeeze_until_unix,
+        );
+        assert!(!ev_done.squeeze_active);
     }
 
     #[test]
@@ -1154,11 +1275,15 @@ mod tests {
             active: false,
             active_until_unix: 0,
             reason: None,
+            squeeze_active: false,
+            squeeze_until_unix: 0,
+            squeeze_reason: None,
             btc_chg_15m_pct: 0.1,
             coin_chg_15m_pct: 0.2,
             coin_chg_1h_pct: 0.4,
             coin_chg_4h_pct: 0.6,
             broad_drop_count: 0,
+            broad_rally_count: 0,
         };
         let r_calm = evaluate_market_regime(
             MarketRegime::Range,
@@ -1176,11 +1301,15 @@ mod tests {
             active: true,
             active_until_unix: 9999,
             reason: Some("BTC急落".to_string()),
+            squeeze_active: false,
+            squeeze_until_unix: 0,
+            squeeze_reason: None,
             btc_chg_15m_pct: -1.6,
             coin_chg_15m_pct: -2.0,
             coin_chg_1h_pct: -3.0,
             coin_chg_4h_pct: -4.5,
             broad_drop_count: 6,
+            broad_rally_count: 0,
         };
         let r_crash = evaluate_market_regime(
             MarketRegime::Range,

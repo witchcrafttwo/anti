@@ -61,6 +61,8 @@ struct HlModeRequest {
     #[serde(default)]
     crash_shield_enabled: Option<bool>,
     #[serde(default)]
+    squeeze_shield_enabled: Option<bool>,
+    #[serde(default)]
     crash_btc_15m_pct: Option<f64>,
     #[serde(default)]
     crash_coin_15m_pct: Option<f64>,
@@ -231,6 +233,7 @@ async fn mode_handler(
             },
             "update_automation" => HlControlAction::UpdateAutomation {
                 crash_shield_enabled: req.crash_shield_enabled,
+                squeeze_shield_enabled: req.squeeze_shield_enabled,
                 crash_btc_15m_pct: req.crash_btc_15m_pct,
                 crash_coin_15m_pct: req.crash_coin_15m_pct,
                 crash_coin_1h_pct: req.crash_coin_1h_pct,
