@@ -124,6 +124,7 @@ struct DiscordRuntimeState {
     last_range_edge_alerted: bool,
     last_crash_shield_active: bool,
     last_squeeze_shield_active: bool,
+    last_seen_auto_evacuate_unix: u64,
     last_breaker_tripped: bool,
     last_unhealthy_status: Option<String>,
     last_report_unix: u64,
@@ -332,7 +333,7 @@ impl DiscordNotifier {
                 collect_crash_alerts(&st.config, overview, &changes, &mut alerts);
             }
             if st.config.risk_alerts_enabled {
-                collect_risk_alerts(&mut st, overview, &mut alerts);
+                collect_risk_alerts(&mut st, overview, now, &mut alerts);
             }
 
             // Apply per-key cooldown filter
@@ -679,6 +680,7 @@ fn collect_crash_alerts(
 fn collect_risk_alerts(
     st: &mut DiscordRuntimeState,
     overview: &Value,
+    now_unix: u64,
     out: &mut Vec<AlertMessage>,
 ) {
     let Some(hl) = overview.pointer("/hl_bots/0") else {
@@ -718,6 +720,34 @@ fn collect_risk_alerts(
         });
     }
     st.last_breaker_tripped = tripped;
+
+    // 1b. Auto-evacuation to USDC (CloseAndWait volatile action) — fires even though mode switched to DRY_RUN
+    let evac_ts = live
+        .get("last_auto_evacuate_unix")
+        .and_then(|v| v.as_u64())
+        .unwrap_or(0);
+    if evac_ts > 0 && evac_ts != st.last_seen_auto_evacuate_unix {
+        st.last_seen_auto_evacuate_unix = evac_ts;
+        if now_unix.saturating_sub(evac_ts) <= 300 {
+            let evac_reason = live
+                .get("last_auto_evacuate_reason")
+                .and_then(|v| v.as_str())
+                .unwrap_or("急変検知");
+            out.push(AlertMessage {
+                key: "hl_auto_evacuate_usdc".to_string(),
+                cooldown_secs: 300,
+                title: format!("🛡️ {sym} 急変退避完了（全決済・USDC待機）"),
+                description: format!(
+                    "急変時設定「**全決済して USDC 退避**」が作動し、全注文取消・全ポジション決済のうえ `DRY_RUN` へ安全停止しました。\n理由: **{evac_reason}**"
+                ),
+                color: 0xF97316,
+                fields: vec![
+                    ("口座評価額".to_string(), format!("${eq:.2}"), true),
+                    ("現在モード".to_string(), mode.to_string(), true),
+                ],
+            });
+        }
+    }
 
     // 2. Unhealthy status (STALE / RECONNECTING) while LIVE
     if mode == "LIVE" && matches!(status, "STALE" | "RECONNECTING") {
@@ -804,6 +834,14 @@ fn collect_risk_alerts(
             .get("regime_id")
             .and_then(|v| v.as_str())
             .unwrap_or("VOLATILE_CRASH");
+        let vol_action = live
+            .get("volatile_action_label")
+            .and_then(|v| v.as_str())
+            .unwrap_or("防御 MM へ移行 (推奨)");
+        let ar_on = live
+            .get("auto_regime_enabled")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
         out.push(AlertMessage {
             key: "hl_crash_shield_active".to_string(),
             cooldown_secs: 1800,
@@ -815,6 +853,15 @@ fn collect_risk_alerts(
             fields: vec![
                 ("評価額 / DD".to_string(), format!("${eq:.2} (-{dd:.1}%)"), true),
                 ("相場レジーム".to_string(), regime_id.to_string(), true),
+                (
+                    "急変時アクション".to_string(),
+                    if ar_on {
+                        vol_action.to_string()
+                    } else {
+                        "片側停止のみ (自動切替OFF)".to_string()
+                    },
+                    false,
+                ),
             ],
         });
     }
@@ -834,6 +881,14 @@ fn collect_risk_alerts(
             .get("regime_id")
             .and_then(|v| v.as_str())
             .unwrap_or("VOLATILE_CRASH");
+        let vol_action = live
+            .get("volatile_action_label")
+            .and_then(|v| v.as_str())
+            .unwrap_or("防御 MM へ移行 (推奨)");
+        let ar_on = live
+            .get("auto_regime_enabled")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
         out.push(AlertMessage {
             key: "hl_squeeze_shield_active".to_string(),
             cooldown_secs: 1800,
@@ -845,6 +900,15 @@ fn collect_risk_alerts(
             fields: vec![
                 ("評価額 / DD".to_string(), format!("${eq:.2} (-{dd:.1}%)"), true),
                 ("相場レジーム".to_string(), regime_id.to_string(), true),
+                (
+                    "急変時アクション".to_string(),
+                    if ar_on {
+                        vol_action.to_string()
+                    } else {
+                        "片側停止のみ (自動切替OFF)".to_string()
+                    },
+                    false,
+                ),
             ],
         });
     }
@@ -1172,8 +1236,41 @@ mod tests {
 
         let mut st = DiscordRuntimeState::default();
         let mut risk_alerts = Vec::new();
-        collect_risk_alerts(&mut st, &overview, &mut risk_alerts);
+        collect_risk_alerts(&mut st, &overview, t1, &mut risk_alerts);
         assert!(risk_alerts.iter().any(|a| a.key == "hl_dd_tier_1"));
         assert!(risk_alerts.iter().any(|a| a.key == "hl_grid_range_edge"));
+
+        // Verify fresh auto-evacuation alert fires even when mode switched to DRY_RUN,
+        // and stale/duplicate timestamps are ignored.
+        let evac_overview = json!({
+            "hl_bots": [{
+                "status": "HEALTHY",
+                "live": {
+                    "mode": "DRY_RUN",
+                    "strategy_mode": "grid",
+                    "selected_symbol": "ETH",
+                    "account_value_usd": 198.5,
+                    "current_drawdown_pct": 1.2,
+                    "stop_loss_pct": 12.0,
+                    "circuit_breaker_tripped": false,
+                    "last_auto_evacuate_unix": t1 - 20,
+                    "last_auto_evacuate_reason": "BTC 15分急落 (-1.60%)"
+                }
+            }]
+        });
+        let mut evac_alerts = Vec::new();
+        collect_risk_alerts(&mut st, &evac_overview, t1, &mut evac_alerts);
+        assert!(evac_alerts.iter().any(|a| a.key == "hl_auto_evacuate_usdc"));
+
+        // Second tick with same timestamp -> no duplicate
+        let mut evac_dup = Vec::new();
+        collect_risk_alerts(&mut st, &evac_overview, t1 + 10, &mut evac_dup);
+        assert!(evac_dup.is_empty());
+
+        // Stale timestamp (> 300s old after restart) -> ignored cleanly
+        let mut st_restart = DiscordRuntimeState::default();
+        let mut evac_stale = Vec::new();
+        collect_risk_alerts(&mut st_restart, &evac_overview, t1 + 600, &mut evac_stale);
+        assert!(evac_stale.is_empty());
     }
 }

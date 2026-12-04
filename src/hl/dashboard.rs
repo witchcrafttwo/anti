@@ -75,6 +75,10 @@ struct HlModeRequest {
     #[serde(default)]
     auto_regime_allow_mn: Option<bool>,
     #[serde(default)]
+    volatile_action: Option<String>,
+    #[serde(default)]
+    range_return_action: Option<String>,
+    #[serde(default)]
     portfolio_primary_strategy: Option<String>,
     #[serde(default)]
     portfolio_secondary_strategy: Option<String>,
@@ -240,6 +244,8 @@ async fn mode_handler(
                 ws_enabled: req.ws_enabled,
                 auto_regime_enabled: req.auto_regime_enabled,
                 auto_regime_allow_mn: req.auto_regime_allow_mn,
+                volatile_action: req.volatile_action,
+                range_return_action: req.range_return_action,
                 portfolio_primary_strategy: req.portfolio_primary_strategy,
                 portfolio_secondary_strategy: req.portfolio_secondary_strategy,
                 portfolio_primary_alloc_pct: req.portfolio_primary_alloc_pct,

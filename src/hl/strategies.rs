@@ -833,6 +833,219 @@ impl MarketRegime {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum VolatileAction {
+    PauseOnly,
+    MmDefensive,
+    MarketNeutral,
+    CloseAndWait,
+}
+
+impl Default for VolatileAction {
+    fn default() -> Self {
+        Self::MmDefensive
+    }
+}
+
+impl VolatileAction {
+    pub fn id(self) -> &'static str {
+        match self {
+            Self::PauseOnly => "pause_only",
+            Self::MmDefensive => "mm_defensive",
+            Self::MarketNeutral => "market_neutral",
+            Self::CloseAndWait => "close_and_wait",
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::PauseOnly => "片側停止のみ (現行戦略維持)",
+            Self::MmDefensive => "防御 MM へ移行 (推奨)",
+            Self::MarketNeutral => "マーケットニュートラル (12銘柄) へ移行",
+            Self::CloseAndWait => "全決済して USDC 退避 (一時停止)",
+        }
+    }
+
+    pub fn short_label(self) -> &'static str {
+        match self {
+            Self::PauseOnly => "片側停止のみ",
+            Self::MmDefensive => "防御MM",
+            Self::MarketNeutral => "MN 12銘柄",
+            Self::CloseAndWait => "USDC退避",
+        }
+    }
+
+    pub fn from_str_loose(s: &str) -> Self {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "pause_only" | "pause" | "stay" | "keep" => Self::PauseOnly,
+            "market_neutral" | "mn" | "mn_24h" => Self::MarketNeutral,
+            "close_and_wait" | "close" | "usdc" | "evacuate" | "stop" => Self::CloseAndWait,
+            _ => Self::MmDefensive,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RangeReturnAction {
+    GridStd,
+    StayCurrent,
+}
+
+impl Default for RangeReturnAction {
+    fn default() -> Self {
+        Self::GridStd
+    }
+}
+
+impl RangeReturnAction {
+    pub fn id(self) -> &'static str {
+        match self {
+            Self::GridStd => "grid_std",
+            Self::StayCurrent => "stay_current",
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::GridStd => "標準グリッド (±7%) に戻す",
+            Self::StayCurrent => "そのまま維持 (自動で戻さない)",
+        }
+    }
+
+    pub fn short_label(self) -> &'static str {
+        match self {
+            Self::GridStd => "標準グリッド復帰",
+            Self::StayCurrent => "そのまま維持",
+        }
+    }
+
+    pub fn from_str_loose(s: &str) -> Self {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "stay_current" | "stay" | "keep" | "none" => Self::StayCurrent,
+            _ => Self::GridStd,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RegimeSwitchDecision {
+    NoChange,
+    SwitchToGrid { preset_id: &'static str },
+    SwitchToMmDefensive,
+    SwitchToMarketNeutral { from_volatile: bool },
+    EvacuateToUsdc,
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn decide_auto_regime_switch(
+    current_strategy: HlStrategyMode,
+    current_preset: &str,
+    regime: MarketRegime,
+    volatile_action: VolatileAction,
+    range_return_action: RangeReturnAction,
+    allow_mn: bool,
+    auto_entered_mn: bool,
+    mn_feasible: bool,
+    elapsed_since_last_switch_secs: Option<u64>,
+) -> RegimeSwitchDecision {
+    if !matches!(
+        current_strategy,
+        HlStrategyMode::Grid | HlStrategyMode::DynamicMm | HlStrategyMode::MarketNeutral
+    ) {
+        return RegimeSwitchDecision::NoChange;
+    }
+
+    // MarketNeutral is already dollar-neutral: never disturb on VolatileCrash or SustainedTrend.
+    // On Range, only return to Grid if user opted into GridStd AND MN was auto-entered or allow_mn is enabled.
+    if current_strategy == HlStrategyMode::MarketNeutral {
+        if regime != MarketRegime::Range || range_return_action != RangeReturnAction::GridStd {
+            return RegimeSwitchDecision::NoChange;
+        }
+        if !allow_mn && !auto_entered_mn {
+            return RegimeSwitchDecision::NoChange;
+        }
+        if elapsed_since_last_switch_secs.is_some_and(|e| e < 21_600) {
+            return RegimeSwitchDecision::NoChange;
+        }
+        return RegimeSwitchDecision::SwitchToGrid {
+            preset_id: "grid_std",
+        };
+    }
+
+    match regime {
+        MarketRegime::VolatileCrash => match volatile_action {
+            VolatileAction::PauseOnly => RegimeSwitchDecision::NoChange,
+            VolatileAction::CloseAndWait => RegimeSwitchDecision::EvacuateToUsdc,
+            VolatileAction::MarketNeutral => {
+                if mn_feasible {
+                    if elapsed_since_last_switch_secs.is_some_and(|e| e < 3_600) {
+                        RegimeSwitchDecision::NoChange
+                    } else {
+                        RegimeSwitchDecision::SwitchToMarketNeutral {
+                            from_volatile: true,
+                        }
+                    }
+                } else if current_strategy == HlStrategyMode::DynamicMm
+                    && current_preset == "mm_defensive"
+                {
+                    RegimeSwitchDecision::NoChange
+                } else if elapsed_since_last_switch_secs.is_some_and(|e| e < 300) {
+                    RegimeSwitchDecision::NoChange
+                } else {
+                    RegimeSwitchDecision::SwitchToMmDefensive
+                }
+            }
+            VolatileAction::MmDefensive => {
+                if current_strategy == HlStrategyMode::DynamicMm
+                    && current_preset == "mm_defensive"
+                {
+                    RegimeSwitchDecision::NoChange
+                } else if elapsed_since_last_switch_secs.is_some_and(|e| e < 300) {
+                    RegimeSwitchDecision::NoChange
+                } else {
+                    RegimeSwitchDecision::SwitchToMmDefensive
+                }
+            }
+        },
+        MarketRegime::SustainedTrend => {
+            if (allow_mn || volatile_action == VolatileAction::MarketNeutral) && mn_feasible {
+                if elapsed_since_last_switch_secs.is_some_and(|e| e < 3_600) {
+                    RegimeSwitchDecision::NoChange
+                } else {
+                    RegimeSwitchDecision::SwitchToMarketNeutral {
+                        from_volatile: false,
+                    }
+                }
+            } else if volatile_action == VolatileAction::PauseOnly {
+                RegimeSwitchDecision::NoChange
+            } else if current_strategy == HlStrategyMode::DynamicMm
+                && current_preset == "mm_defensive"
+            {
+                RegimeSwitchDecision::NoChange
+            } else if elapsed_since_last_switch_secs.is_some_and(|e| e < 300) {
+                RegimeSwitchDecision::NoChange
+            } else {
+                RegimeSwitchDecision::SwitchToMmDefensive
+            }
+        }
+        MarketRegime::Range => {
+            if range_return_action != RangeReturnAction::GridStd
+                || current_strategy == HlStrategyMode::Grid
+            {
+                return RegimeSwitchDecision::NoChange;
+            }
+            if elapsed_since_last_switch_secs.is_some_and(|e| e < 3_600) {
+                return RegimeSwitchDecision::NoChange;
+            }
+            RegimeSwitchDecision::SwitchToGrid {
+                preset_id: "grid_std",
+            }
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize)]
 pub struct RegimeAssessment {
     pub regime: MarketRegime,
@@ -845,6 +1058,7 @@ pub struct RegimeAssessment {
     pub vol_1m_pct: f64,
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn evaluate_market_regime(
     prev_regime: MarketRegime,
     shield: &CrashShieldEval,
@@ -853,6 +1067,8 @@ pub fn evaluate_market_regime(
     active_candles_1h: Option<&[HlCandle]>,
     allow_mn: bool,
     mn_feasible: bool,
+    volatile_action: VolatileAction,
+    range_return_action: RangeReturnAction,
 ) -> RegimeAssessment {
     let coin_chg_24h = active_candles_1h
         .and_then(|c| candle_change_pct(c, 24, current_px))
@@ -922,11 +1138,27 @@ pub fn evaluate_market_regime(
     };
 
     let (recommended_strategy, recommended_preset) = match regime {
-        MarketRegime::Range => (HlStrategyMode::Grid.id(), "grid_std"),
-        MarketRegime::VolatileCrash => (HlStrategyMode::DynamicMm.id(), "mm_defensive"),
+        MarketRegime::Range => match range_return_action {
+            RangeReturnAction::GridStd => (HlStrategyMode::Grid.id(), "grid_std"),
+            RangeReturnAction::StayCurrent => ("stay_current", "stay_current"),
+        },
+        MarketRegime::VolatileCrash => match volatile_action {
+            VolatileAction::PauseOnly => ("pause_only", "pause_only"),
+            VolatileAction::MmDefensive => (HlStrategyMode::DynamicMm.id(), "mm_defensive"),
+            VolatileAction::MarketNeutral => {
+                if mn_feasible {
+                    (HlStrategyMode::MarketNeutral.id(), "mn_24h")
+                } else {
+                    (HlStrategyMode::DynamicMm.id(), "mm_defensive")
+                }
+            }
+            VolatileAction::CloseAndWait => ("close_and_wait", "close_and_wait"),
+        },
         MarketRegime::SustainedTrend => {
-            if allow_mn && mn_feasible {
+            if (allow_mn || volatile_action == VolatileAction::MarketNeutral) && mn_feasible {
                 (HlStrategyMode::MarketNeutral.id(), "mn_24h")
+            } else if volatile_action == VolatileAction::PauseOnly {
+                ("pause_only", "pause_only")
             } else {
                 (HlStrategyMode::DynamicMm.id(), "mm_defensive")
             }
@@ -1293,9 +1525,24 @@ mod tests {
             None,
             true,
             true,
+            VolatileAction::MmDefensive,
+            RangeReturnAction::GridStd,
         );
         assert_eq!(r_calm.regime, MarketRegime::Range);
         assert_eq!(r_calm.recommended_strategy, "grid");
+
+        let r_calm_stay = evaluate_market_regime(
+            MarketRegime::Range,
+            &calm_shield,
+            0.15,
+            1650.0,
+            None,
+            true,
+            true,
+            VolatileAction::MmDefensive,
+            RangeReturnAction::StayCurrent,
+        );
+        assert_eq!(r_calm_stay.recommended_strategy, "stay_current");
 
         let crash_shield = CrashShieldEval {
             active: true,
@@ -1319,15 +1566,222 @@ mod tests {
             None,
             true,
             true,
+            VolatileAction::MmDefensive,
+            RangeReturnAction::GridStd,
         );
         assert_eq!(r_crash.regime, MarketRegime::VolatileCrash);
         assert_eq!(r_crash.recommended_strategy, "mm");
         assert_eq!(r_crash.recommended_preset, "mm_defensive");
+
+        let r_crash_evac = evaluate_market_regime(
+            MarketRegime::Range,
+            &crash_shield,
+            0.55,
+            1600.0,
+            None,
+            false,
+            true,
+            VolatileAction::CloseAndWait,
+            RangeReturnAction::GridStd,
+        );
+        assert_eq!(r_crash_evac.recommended_strategy, "close_and_wait");
 
         let p_cfg = PortfolioConfig::default(); // 60% Grid / 40% MN
         let p_small = evaluate_portfolio_readiness(&p_cfg, 50.0, 3, 2);
         assert!(!p_small.ready_for_parallel);
         let p_ready = evaluate_portfolio_readiness(&p_cfg, 200.0, 3, 2);
         assert!(p_ready.ready_for_parallel);
+    }
+
+    #[test]
+    fn auto_regime_switch_respects_volatile_action_range_return_and_manual_mn() {
+        // 1. PauseOnly never switches out of Grid on VolatileCrash
+        assert_eq!(
+            decide_auto_regime_switch(
+                HlStrategyMode::Grid,
+                "grid_std",
+                MarketRegime::VolatileCrash,
+                VolatileAction::PauseOnly,
+                RangeReturnAction::GridStd,
+                false,
+                false,
+                true,
+                None,
+            ),
+            RegimeSwitchDecision::NoChange
+        );
+
+        // 2. MmDefensive switches Grid -> Defensive MM
+        assert_eq!(
+            decide_auto_regime_switch(
+                HlStrategyMode::Grid,
+                "grid_std",
+                MarketRegime::VolatileCrash,
+                VolatileAction::MmDefensive,
+                RangeReturnAction::GridStd,
+                false,
+                false,
+                true,
+                None,
+            ),
+            RegimeSwitchDecision::SwitchToMmDefensive
+        );
+
+        // 3. MarketNeutral switches Grid -> MN when feasible, and falls back to MmDefensive when not
+        assert_eq!(
+            decide_auto_regime_switch(
+                HlStrategyMode::Grid,
+                "grid_std",
+                MarketRegime::VolatileCrash,
+                VolatileAction::MarketNeutral,
+                RangeReturnAction::StayCurrent,
+                false,
+                false,
+                true,
+                None,
+            ),
+            RegimeSwitchDecision::SwitchToMarketNeutral {
+                from_volatile: true
+            }
+        );
+        assert_eq!(
+            decide_auto_regime_switch(
+                HlStrategyMode::Grid,
+                "grid_std",
+                MarketRegime::VolatileCrash,
+                VolatileAction::MarketNeutral,
+                RangeReturnAction::StayCurrent,
+                false,
+                false,
+                false,
+                None,
+            ),
+            RegimeSwitchDecision::SwitchToMmDefensive
+        );
+
+        // 4. CloseAndWait evacuates Grid/MM immediately on VolatileCrash, but NEVER disturbs manual MN!
+        assert_eq!(
+            decide_auto_regime_switch(
+                HlStrategyMode::Grid,
+                "grid_std",
+                MarketRegime::VolatileCrash,
+                VolatileAction::CloseAndWait,
+                RangeReturnAction::GridStd,
+                false,
+                false,
+                true,
+                None,
+            ),
+            RegimeSwitchDecision::EvacuateToUsdc
+        );
+        assert_eq!(
+            decide_auto_regime_switch(
+                HlStrategyMode::MarketNeutral,
+                "mn_24h",
+                MarketRegime::VolatileCrash,
+                VolatileAction::CloseAndWait,
+                RangeReturnAction::GridStd,
+                false,
+                false,
+                true,
+                None,
+            ),
+            RegimeSwitchDecision::NoChange
+        );
+
+        // 5. Manual MN (allow_mn=false, auto_entered_mn=false) is NEVER kicked out on Range
+        assert_eq!(
+            decide_auto_regime_switch(
+                HlStrategyMode::MarketNeutral,
+                "mn_24h",
+                MarketRegime::Range,
+                VolatileAction::MmDefensive,
+                RangeReturnAction::GridStd,
+                false,
+                false,
+                true,
+                Some(30_000),
+            ),
+            RegimeSwitchDecision::NoChange
+        );
+
+        // 6. Auto-entered MN returns to Grid after 6h when RangeReturnAction::GridStd,
+        //    but stays in MN when RangeReturnAction::StayCurrent or before 6h cooldown
+        assert_eq!(
+            decide_auto_regime_switch(
+                HlStrategyMode::MarketNeutral,
+                "mn_24h",
+                MarketRegime::Range,
+                VolatileAction::MarketNeutral,
+                RangeReturnAction::GridStd,
+                false,
+                true,
+                true,
+                Some(3_600),
+            ),
+            RegimeSwitchDecision::NoChange
+        );
+        assert_eq!(
+            decide_auto_regime_switch(
+                HlStrategyMode::MarketNeutral,
+                "mn_24h",
+                MarketRegime::Range,
+                VolatileAction::MarketNeutral,
+                RangeReturnAction::GridStd,
+                false,
+                true,
+                true,
+                Some(22_000),
+            ),
+            RegimeSwitchDecision::SwitchToGrid {
+                preset_id: "grid_std"
+            }
+        );
+        assert_eq!(
+            decide_auto_regime_switch(
+                HlStrategyMode::MarketNeutral,
+                "mn_24h",
+                MarketRegime::Range,
+                VolatileAction::MarketNeutral,
+                RangeReturnAction::StayCurrent,
+                false,
+                true,
+                true,
+                Some(22_000),
+            ),
+            RegimeSwitchDecision::NoChange
+        );
+
+        // 7. DynamicMm stays on DynamicMm in Range when RangeReturnAction::StayCurrent
+        assert_eq!(
+            decide_auto_regime_switch(
+                HlStrategyMode::DynamicMm,
+                "mm_defensive",
+                MarketRegime::Range,
+                VolatileAction::MmDefensive,
+                RangeReturnAction::StayCurrent,
+                false,
+                false,
+                true,
+                Some(7_200),
+            ),
+            RegimeSwitchDecision::NoChange
+        );
+        assert_eq!(
+            decide_auto_regime_switch(
+                HlStrategyMode::DynamicMm,
+                "mm_defensive",
+                MarketRegime::Range,
+                VolatileAction::MmDefensive,
+                RangeReturnAction::GridStd,
+                false,
+                false,
+                true,
+                Some(7_200),
+            ),
+            RegimeSwitchDecision::SwitchToGrid {
+                preset_id: "grid_std"
+            }
+        );
     }
 }

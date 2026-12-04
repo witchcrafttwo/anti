@@ -1086,14 +1086,29 @@ docker compose --profile hl up -d --build</div>
                 </label>
                 <label class="toggle" style="font-size:0.78rem; color:var(--muted);">
                   <input type="checkbox" id="hlAutoRegimeMnCheck" onchange="saveHlAutomation()" />
-                  <span>持続下落時はMN移行も許可</span>
+                  <span>持続トレンド時はMN移行も許可</span>
                 </label>
                 <label class="toggle" style="font-size:0.82rem; margin-left:8px;">
                   <input type="checkbox" id="hlAutoResumeCheck" onchange="saveHlAutomation()" />
                   <span>④ 再起動後の自動 LIVE 復帰 ON</span>
                 </label>
               </div>
-              <div class="card-sub" style="margin-top:6px;">※ 再起動後の自動 LIVE 復帰を ON にすると、PC や Docker が再起動しても前回 LIVE 中だった注文網を自動で引き継ぎます（手動停止や -12% 強制損切り後は自動再開しません）。</div>
+              <div class="exec-toolbar" style="margin-top: 8px; padding-top: 8px; border-top: 1px solid rgba(37, 51, 82, 0.55);">
+                <span class="text-muted" style="font-size:0.8rem;">急変発動時の移行先:</span>
+                <select id="hlVolatileActionSelect" class="form-select" onchange="saveHlAutomation()">
+                  <option value="pause_only">片側停止のみ（現行戦略維持）</option>
+                  <option value="mm_defensive" selected>防御 MM へ移行（推奨）</option>
+                  <option value="market_neutral">マーケットニュートラル (12銘柄) へ移行</option>
+                  <option value="close_and_wait">全決済して USDC 退避（一時停止）</option>
+                </select>
+                <span class="text-muted" style="font-size:0.8rem; margin-left:6px;">レンジ復帰時:</span>
+                <select id="hlRangeReturnSelect" class="form-select" onchange="saveHlAutomation()">
+                  <option value="grid_std" selected>標準グリッド (±7%) に戻す</option>
+                  <option value="stay_current">そのまま維持（自動で戻さない）</option>
+                </select>
+              </div>
+              <div class="card-sub" style="margin-top:6px;">※ 急変発動時の移行先・レンジ復帰時は「③ 自動レジーム切替 ON」時にグリッド/動的MMで作動します（マーケットニュートラル手動稼働中は両建て中立のため介入しません）。「全決済して USDC 退避」発動時は DRY_RUN へ停止し、手動で再開するまで待機します。</div>
+              <div class="card-sub" style="margin-top:3px;">※ 再起動後の自動 LIVE 復帰を ON にすると、PC や Docker が再起動しても前回 LIVE 中だった注文網を自動で引き継ぎます（手動停止・USDC退避・-12% 強制損切り後は自動再開しません）。</div>
             </div>
 
             <div class="modal-group">
@@ -2353,7 +2368,14 @@ docker compose --profile hl up -d --build</div>
         const highLevWarn = (levVal >= 6 && stratVal !== "market_neutral" && stratVal !== "funding")
           ? `\n⚠ 警告: ${levVal}x の高レバレッジです（銘柄の取引所上限を超える場合は自動調整）。急変時に短時間で強制損切り・清算されるリスクが非常に高いです。`
           : "";
-        if (!confirm(`Hyperliquid で本番先物自動運用 (LIVE) を開始しますか？\n戦略: ${stratText}\n対象: ${targetText} / 証拠金上限 $${budVal}${highLevWarn}\n※ 自動損切りサーキットブレーカー (-12% 2連続確認) が有効です。`)) {
+        const curHlLive = (latestOverview?.hl_bots || []).find(b => b.name === selectedHlTab)?.live || {};
+        const evacWarn = (curHlLive.auto_regime_enabled
+          && curHlLive.volatile_action === "close_and_wait"
+          && curHlLive.regime_id === "VOLATILE_CRASH"
+          && (stratVal === "grid" || stratVal === "mm"))
+          ? "\n⚠ 注意: 現在 急変警戒中 (VOLATILE_CRASH) かつ「急変発動時の移行先 = 全決済して USDC 退避」のため、開始直後に自動退避が作動する場合があります。"
+          : "";
+        if (!confirm(`Hyperliquid で本番先物自動運用 (LIVE) を開始しますか？\n戦略: ${stratText}\n対象: ${targetText} / 証拠金上限 $${budVal}${highLevWarn}${evacWarn}\n※ 自動損切りサーキットブレーカー (-12% 2連続確認) が有効です。`)) {
           return;
         }
       }
@@ -2654,7 +2676,16 @@ docker compose --profile hl up -d --build</div>
       }
       const regSub = document.getElementById("hlRegimeStateSub");
       if (regSub) {
-        regSub.textContent = `${live.regime_label || "レンジ安定"} | 推奨: ${live.regime_recommended_strategy || "grid"} (${live.regime_reason || "-"})`;
+        const recMap = {
+          grid: "標準グリッド",
+          mm: "防御MM",
+          market_neutral: "MN 12銘柄",
+          pause_only: "片側停止のみ",
+          close_and_wait: "全決済USDC退避",
+          stay_current: "そのまま維持",
+        };
+        const recLabel = recMap[live.regime_recommended_strategy] || (live.regime_recommended_strategy || "grid");
+        regSub.textContent = `${live.regime_label || "レンジ安定"} | 移行設定: ${recLabel} (${live.regime_reason || "-"})`;
       }
 
       const pf = live.portfolio || {};
@@ -2694,6 +2725,8 @@ docker compose --profile hl up -d --build</div>
       syncInput("hlCrashBtc15Input", Number(live.crash_btc_15m_threshold_pct || 1.2));
       syncInput("hlCrashCoin15Input", Number(live.crash_coin_15m_threshold_pct || 1.5));
       syncInput("hlCrashCoin1hInput", Number(live.crash_coin_1h_threshold_pct || 2.5));
+      syncInput("hlVolatileActionSelect", live.volatile_action || "mm_defensive");
+      syncInput("hlRangeReturnSelect", live.range_return_action || "grid_std");
       syncInput("hlPortfolioPrimarySelect", pf.primary_strategy || "grid");
       syncInput("hlPortfolioSecondarySelect", pf.secondary_strategy || "market_neutral");
       syncInput("hlPortfolioAllocSelect", String(Number(pf.primary_alloc_pct || 60)));
@@ -2747,6 +2780,8 @@ docker compose --profile hl up -d --build</div>
           ws_enabled: Boolean(document.getElementById("hlWsEnabledCheck")?.checked),
           auto_regime_enabled: Boolean(document.getElementById("hlAutoRegimeCheck")?.checked),
           auto_regime_allow_mn: Boolean(document.getElementById("hlAutoRegimeMnCheck")?.checked),
+          volatile_action: document.getElementById("hlVolatileActionSelect")?.value || "mm_defensive",
+          range_return_action: document.getElementById("hlRangeReturnSelect")?.value || "grid_std",
           portfolio_primary_strategy: document.getElementById("hlPortfolioPrimarySelect")?.value || "grid",
           portfolio_secondary_strategy: document.getElementById("hlPortfolioSecondarySelect")?.value || "market_neutral",
           portfolio_primary_alloc_pct: Number(document.getElementById("hlPortfolioAllocSelect")?.value || 60),

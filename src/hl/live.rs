@@ -24,10 +24,12 @@ use crate::{
     },
     simulator::{HlPaperSimulator, HlSimConfig, HlSimSnapshot},
     strategies::{
-        compute_mm_quote, compute_mn_plan, compute_short_vol_and_mom, evaluate_crash_shield,
-        evaluate_market_regime, evaluate_portfolio_readiness, mm_preset_spec, mn_preset_spec,
-        needs_requote, validate_hl_mm_order_size, CrashShieldConfig, CrashShieldEval, MarketRegime,
-        PortfolioConfig, PortfolioReadinessTelemetry, RegimeAssessment,
+        compute_mm_quote, compute_mn_plan, compute_short_vol_and_mom, decide_auto_regime_switch,
+        evaluate_crash_shield, evaluate_market_regime, evaluate_portfolio_readiness,
+        mm_preset_spec, mn_preset_spec, needs_requote, validate_hl_mm_order_size,
+        CrashShieldConfig, CrashShieldEval, MarketRegime, PortfolioConfig,
+        PortfolioReadinessTelemetry, RangeReturnAction, RegimeAssessment, RegimeSwitchDecision,
+        VolatileAction,
     },
     ws::HlWsTelemetry,
 };
@@ -85,6 +87,12 @@ struct HlLiveDiskState {
     auto_regime_enabled: bool,
     #[serde(default)]
     auto_regime_allow_mn: bool,
+    #[serde(default)]
+    volatile_action: VolatileAction,
+    #[serde(default)]
+    range_return_action: RangeReturnAction,
+    #[serde(default)]
+    auto_entered_mn: bool,
     #[serde(default)]
     portfolio_config: PortfolioConfig,
     #[serde(default)]
@@ -160,6 +168,12 @@ pub struct HlLiveTelemetry {
     // Feature 3: Market Regime & Auto-Switch
     pub auto_regime_enabled: bool,
     pub auto_regime_allow_mn: bool,
+    pub volatile_action: String,
+    pub volatile_action_label: String,
+    pub range_return_action: String,
+    pub range_return_action_label: String,
+    pub last_auto_evacuate_unix: u64,
+    pub last_auto_evacuate_reason: Option<String>,
     pub regime_id: String,
     pub regime_label: String,
     pub regime_recommended_strategy: String,
@@ -238,6 +252,8 @@ pub enum HlControlAction {
         ws_enabled: Option<bool>,
         auto_regime_enabled: Option<bool>,
         auto_regime_allow_mn: Option<bool>,
+        volatile_action: Option<String>,
+        range_return_action: Option<String>,
         portfolio_primary_strategy: Option<String>,
         portfolio_secondary_strategy: Option<String>,
         portfolio_primary_alloc_pct: Option<u32>,
@@ -323,6 +339,11 @@ pub struct HlLiveManager {
     // Feature 3: Market Regime & Auto-Switch
     auto_regime_enabled: bool,
     auto_regime_allow_mn: bool,
+    volatile_action: VolatileAction,
+    range_return_action: RangeReturnAction,
+    auto_entered_mn: bool,
+    last_auto_evacuate_unix: u64,
+    last_auto_evacuate_reason: Option<String>,
     current_regime: MarketRegime,
     last_regime_eval: RegimeAssessment,
     last_regime_switch_unix: u64,
@@ -439,6 +460,11 @@ impl HlLiveManager {
             last_ws_fast_tick_at: Instant::now() - Duration::from_secs(30),
             auto_regime_enabled: false,
             auto_regime_allow_mn: false,
+            volatile_action: VolatileAction::default(),
+            range_return_action: RangeReturnAction::default(),
+            auto_entered_mn: false,
+            last_auto_evacuate_unix: 0,
+            last_auto_evacuate_reason: None,
             current_regime: MarketRegime::Range,
             last_regime_eval: RegimeAssessment {
                 regime: MarketRegime::Range,
@@ -643,6 +669,12 @@ impl HlLiveManager {
             ws: self.ws_telemetry.clone(),
             auto_regime_enabled: self.auto_regime_enabled,
             auto_regime_allow_mn: self.auto_regime_allow_mn,
+            volatile_action: self.volatile_action.id().to_string(),
+            volatile_action_label: self.volatile_action.label().to_string(),
+            range_return_action: self.range_return_action.id().to_string(),
+            range_return_action_label: self.range_return_action.label().to_string(),
+            last_auto_evacuate_unix: self.last_auto_evacuate_unix,
+            last_auto_evacuate_reason: self.last_auto_evacuate_reason.clone(),
             regime_id: self.last_regime_eval.regime_id.clone(),
             regime_label: self.last_regime_eval.regime_label.clone(),
             regime_recommended_strategy: self.last_regime_eval.recommended_strategy.clone(),
@@ -682,6 +714,7 @@ impl HlLiveManager {
                 }
                 if let Some(sm) = strategy_mode {
                     self.strategy_mode = HlStrategyMode::from_str_loose(&sm);
+                    self.auto_entered_mn = false;
                 }
                 if let Some(sym) = symbol {
                     let s = sym.trim().to_ascii_uppercase();
@@ -833,6 +866,8 @@ impl HlLiveManager {
                 ws_enabled,
                 auto_regime_enabled,
                 auto_regime_allow_mn,
+                volatile_action,
+                range_return_action,
                 portfolio_primary_strategy,
                 portfolio_secondary_strategy,
                 portfolio_primary_alloc_pct,
@@ -886,6 +921,12 @@ impl HlLiveManager {
                 if let Some(en) = auto_regime_allow_mn {
                     self.auto_regime_allow_mn = en;
                 }
+                if let Some(va) = volatile_action {
+                    self.volatile_action = VolatileAction::from_str_loose(&va);
+                }
+                if let Some(ra) = range_return_action {
+                    self.range_return_action = RangeReturnAction::from_str_loose(&ra);
+                }
                 if let Some(p) = portfolio_primary_strategy {
                     let norm = match p.trim().to_ascii_lowercase().as_str() {
                         "mm" | "dynamic_mm" => "mm",
@@ -916,17 +957,18 @@ impl HlLiveManager {
                 // Keep parallel_enabled false until multi-lane execution is explicitly activated
                 self.portfolio_config.parallel_enabled = false;
 
+                // Recompute regime recommendation immediately so UI reflects updated actions
+                self.evaluate_guards_and_regime(unix_now_secs(), markets);
+
                 let eff_daily = self.effective_max_daily_orders(config);
                 self.last_status_message = Some(format!(
-                    "高度防御・最適化を更新: 急落買停止={} | WS={} | 自動切替={}{} | 再起動復帰={} | 発注上限 {}/日",
+                    "高度防御・最適化を更新: 急落買停止={} / 急騰売停止={} | WS={} | 自動切替={} (急変→{} / 復帰→{}) | 再起動復帰={} | 上限 {}/日",
                     if self.crash_shield_config.enabled { "ON" } else { "OFF" },
+                    if self.crash_shield_config.squeeze_enabled { "ON" } else { "OFF" },
                     if self.ws_enabled { "ON" } else { "OFF" },
                     if self.auto_regime_enabled { "ON" } else { "OFF" },
-                    if self.auto_regime_enabled && self.auto_regime_allow_mn {
-                        "(MN許可)"
-                    } else {
-                        ""
-                    },
+                    self.volatile_action.short_label(),
+                    self.range_return_action.short_label(),
                     if self.auto_resume_live { "ON" } else { "OFF" },
                     eff_daily
                 ));
@@ -1009,6 +1051,9 @@ impl HlLiveManager {
                         self.circuit_breaker_reason.as_deref().unwrap_or("上限到達")
                     ));
                 }
+                self.auto_entered_mn = false;
+                self.last_auto_evacuate_unix = 0;
+                self.last_auto_evacuate_reason = None;
                 self.start_live_strategy(config, markets)
                     .await
                     .map_err(|e| format!("{e:#}"))?;
@@ -1197,6 +1242,9 @@ impl HlLiveManager {
 
         // Feature 3: Optional Auto-Regime strategy switch (only active when user explicitly enabled it)
         self.maybe_auto_switch_regime(now_unix, config, markets).await;
+        if self.mode != HlExecutionMode::Live || self.circuit_breaker_tripped {
+            return;
+        }
 
         let res = match self.strategy_mode {
             HlStrategyMode::Grid => self.tick_live_grid(config, markets).await,
@@ -1275,6 +1323,8 @@ impl HlLiveManager {
             active_candles,
             self.auto_regime_allow_mn,
             mn_feasible,
+            self.volatile_action,
+            self.range_return_action,
         );
         self.current_regime = assessment.regime;
         self.last_regime_eval = assessment;
@@ -1301,45 +1351,61 @@ impl HlLiveManager {
         if !self.auto_regime_enabled || self.mode != HlExecutionMode::Live {
             return;
         }
-        // Only auto-manage Grid / DynamicMm / MarketNeutral (never override manual Funding or Trend)
-        if !matches!(
-            self.strategy_mode,
-            HlStrategyMode::Grid | HlStrategyMode::DynamicMm | HlStrategyMode::MarketNeutral
-        ) {
-            return;
-        }
-        let target_mode = HlStrategyMode::from_str_loose(&self.last_regime_eval.recommended_strategy);
-        let target_preset = self.last_regime_eval.recommended_preset.clone();
-        if target_mode == self.strategy_mode
-            && (target_mode != HlStrategyMode::DynamicMm || self.preset_id == target_preset)
-        {
-            return;
-        }
-
-        let elapsed = now_unix.saturating_sub(self.last_regime_switch_unix);
-        // Hysteresis cooldowns:
-        // - Moving INTO defensive MM during crash: 5 min anti-flap
-        // - Moving OUT of MarketNeutral: 6 hours minimum hold to prevent 6-leg churn
-        // - Moving back to Grid or into MN: 60 min cooldown
-        let required_cooldown = if self.strategy_mode == HlStrategyMode::MarketNeutral {
-            21_600
-        } else if target_mode == HlStrategyMode::DynamicMm {
-            300
+        let safe_mn_lev = self.leverage.clamp(1, MAX_HL_MN_LEVERAGE);
+        let base_eq = if self.last_account.account_value_usd > 0.0 {
+            self.budget_usd.min(self.last_account.account_value_usd * 0.90)
         } else {
-            3_600
+            self.budget_usd
         };
-        if self.last_regime_switch_unix > 0 && elapsed < required_cooldown {
-            return;
-        }
-        if target_mode == HlStrategyMode::MarketNeutral && !self.auto_regime_allow_mn {
+        let mn_feasible = base_eq * (safe_mn_lev as f64) >= 48.0 && self.mn_candles.len() >= 8;
+        let elapsed_since_last = if self.last_regime_switch_unix > 0 {
+            Some(now_unix.saturating_sub(self.last_regime_switch_unix))
+        } else {
+            None
+        };
+
+        let decision = decide_auto_regime_switch(
+            self.strategy_mode,
+            &self.preset_id,
+            self.current_regime,
+            self.volatile_action,
+            self.range_return_action,
+            self.auto_regime_allow_mn,
+            self.auto_entered_mn,
+            mn_feasible,
+            elapsed_since_last,
+        );
+        if decision == RegimeSwitchDecision::NoChange {
             return;
         }
 
-        // Transition safely without panic-closing single-coin inventory between Grid <-> DynamicMm!
         let reason = self.last_regime_eval.reason.clone();
-        match (self.strategy_mode, target_mode) {
-            (HlStrategyMode::Grid, HlStrategyMode::DynamicMm)
-            | (HlStrategyMode::DynamicMm, HlStrategyMode::DynamicMm) => {
+        match decision {
+            RegimeSwitchDecision::NoChange => {}
+            RegimeSwitchDecision::EvacuateToUsdc => {
+                let (cancelled, closed) = self
+                    .close_all_orders_and_positions(markets)
+                    .await
+                    .unwrap_or((0, 0));
+                let _ = self.sync_account().await;
+                self.mode = HlExecutionMode::DryRun;
+                self.grid_lower_usd = None;
+                self.grid_upper_usd = None;
+                self.mm_bid_order = None;
+                self.mm_ask_order = None;
+                self.crash_shield_cancelled_buys = false;
+                self.squeeze_shield_cancelled_sells = false;
+                self.auto_entered_mn = false;
+                self.last_regime_switch_unix = now_unix;
+                self.auto_regime_switches = self.auto_regime_switches.saturating_add(1);
+                self.last_auto_evacuate_unix = now_unix;
+                self.last_auto_evacuate_reason = Some(reason.clone());
+                self.last_status_message = Some(format!(
+                    "[急変退避 → USDC待機] 急変検知のため注文 {cancelled}件取消・建玉 {closed}件決済し DRY_RUN へ安全停止 ({reason})"
+                ));
+                let _ = self.save_to_disk(&config.live_state_path);
+            }
+            RegimeSwitchDecision::SwitchToMmDefensive => {
                 let Some(mkt) = markets.get(&self.symbol).cloned() else {
                     return;
                 };
@@ -1369,12 +1435,14 @@ impl HlLiveManager {
                         .await;
                 }
                 self.strategy_mode = HlStrategyMode::DynamicMm;
-                self.preset_id = target_preset;
+                self.preset_id = "mm_defensive".to_string();
                 self.grid_lower_usd = None;
                 self.grid_upper_usd = None;
                 self.mm_bid_order = None;
                 self.mm_ask_order = None;
                 self.crash_shield_cancelled_buys = false;
+                self.squeeze_shield_cancelled_sells = false;
+                self.auto_entered_mn = false;
                 self.last_regime_switch_unix = now_unix;
                 self.auto_regime_switches = self.auto_regime_switches.saturating_add(1);
                 let _ = self.sync_account().await;
@@ -1383,7 +1451,55 @@ impl HlLiveManager {
                 ));
                 let _ = self.save_to_disk(&config.live_state_path);
             }
-            (HlStrategyMode::DynamicMm, HlStrategyMode::Grid) => {
+            RegimeSwitchDecision::SwitchToMarketNeutral { from_volatile } => {
+                let effective_budget =
+                    self.budget_usd.min(self.last_account.account_value_usd * 0.90);
+                let target_gross = effective_budget * (safe_mn_lev as f64);
+                if self.mn_candles.len() < 8 || target_gross < 48.0 {
+                    return;
+                }
+                let (_, buffer_k, _) = mn_preset_spec("mn_24h");
+                let fr_map: HashMap<String, f64> = markets
+                    .iter()
+                    .map(|(k, m)| (k.clone(), m.funding_apr_pct))
+                    .collect();
+                let cur_signed: HashMap<String, f64> = self
+                    .last_account
+                    .positions
+                    .iter()
+                    .map(|p| (p.coin.clone(), p.szi))
+                    .collect();
+                // Pre-validate MN basket plan BEFORE cancelling existing orders
+                if compute_mn_plan(&self.mn_candles, &fr_map, &cur_signed, target_gross, buffer_k)
+                    .is_err()
+                {
+                    return;
+                }
+                let _ = self.cancel_all_open_orders(markets).await;
+                let _ = self.sync_account().await;
+                self.strategy_mode = HlStrategyMode::MarketNeutral;
+                self.preset_id = "mn_24h".to_string();
+                self.grid_lower_usd = None;
+                self.grid_upper_usd = None;
+                self.mm_bid_order = None;
+                self.mm_ask_order = None;
+                self.crash_shield_cancelled_buys = false;
+                self.squeeze_shield_cancelled_sells = false;
+                self.auto_entered_mn = true;
+                self.mn_last_rebal_unix = 0;
+                self.last_regime_switch_unix = now_unix;
+                self.auto_regime_switches = self.auto_regime_switches.saturating_add(1);
+                let trigger_label = if from_volatile {
+                    "急変検知により"
+                } else {
+                    "持続トレンド検知により"
+                };
+                self.last_status_message = Some(format!(
+                    "[自動レジーム切替 → マーケットニュートラル] {trigger_label}12銘柄MNへ移行 ({reason})"
+                ));
+                let _ = self.save_to_disk(&config.live_state_path);
+            }
+            RegimeSwitchDecision::SwitchToGrid { preset_id } => {
                 let Some(mkt) = markets.get(&self.symbol).cloned() else {
                     return;
                 };
@@ -1393,8 +1509,8 @@ impl HlLiveManager {
                     .min(mkt.max_leverage.max(1));
                 let effective_budget =
                     self.budget_usd.min(self.last_account.account_value_usd * 0.90);
-                let (half_pct, grid_count, _) = hl_preset_spec(&target_preset);
-                if let Ok(order_sz) = validate_hl_grid_feasibility(
+                let (half_pct, grid_count, _) = hl_preset_spec(preset_id);
+                let Ok(order_sz) = validate_hl_grid_feasibility(
                     &mkt.coin,
                     effective_budget,
                     safe_lev,
@@ -1402,17 +1518,45 @@ impl HlLiveManager {
                     half_pct,
                     mkt.mark_px,
                     mkt.sz_decimals,
-                ) {
+                ) else {
+                    return;
+                };
+                if self.strategy_mode == HlStrategyMode::MarketNeutral {
+                    let _ = self.close_all_orders_and_positions(markets).await;
+                    let _ = self.sync_account().await;
+                    self.strategy_mode = HlStrategyMode::Grid;
+                    self.preset_id = preset_id.to_string();
+                    self.mm_bid_order = None;
+                    self.mm_ask_order = None;
+                    self.auto_entered_mn = false;
+                    if let Err(err) = self.start_live_strategy(config, markets).await {
+                        warn!(error = %err, "Failed transitioning MN -> Grid on Range");
+                        self.mode = HlExecutionMode::DryRun;
+                        self.last_status_message = Some(format!(
+                            "[自動レジーム切替エラー] MN 決済後のグリッド再配置に失敗したため DRY_RUN 停止: {err:#}"
+                        ));
+                        let _ = self.save_to_disk(&config.live_state_path);
+                        return;
+                    }
+                    self.last_regime_switch_unix = now_unix;
+                    self.auto_regime_switches = self.auto_regime_switches.saturating_add(1);
+                    self.last_status_message = Some(format!(
+                        "[自動レジーム切替 → 固定グリッド] レンジ安定を検知し MN から標準グリッドへ復帰 ({reason})"
+                    ));
+                    let _ = self.save_to_disk(&config.live_state_path);
+                } else {
                     let _ = self.cancel_all_open_orders(markets).await;
                     let lo = mkt.mark_px * (1.0 - half_pct / 100.0);
                     let hi = mkt.mark_px * (1.0 + half_pct / 100.0);
                     self.strategy_mode = HlStrategyMode::Grid;
-                    self.preset_id = target_preset;
+                    self.preset_id = preset_id.to_string();
                     self.grid_lower_usd = Some(lo);
                     self.grid_upper_usd = Some(hi);
                     self.grid_count = grid_count;
                     self.order_size = order_sz;
                     self.crash_shield_cancelled_buys = false;
+                    self.squeeze_shield_cancelled_sells = false;
+                    self.auto_entered_mn = false;
                     let _ = self
                         .populate_grid_orders(config, &mkt, lo, hi, grid_count, order_sz)
                         .await;
@@ -1425,62 +1569,6 @@ impl HlLiveManager {
                     let _ = self.save_to_disk(&config.live_state_path);
                 }
             }
-            (_, HlStrategyMode::MarketNeutral) => {
-                // Only reached when auto_regime_allow_mn == true
-                let safe_lev = self.leverage.clamp(1, MAX_HL_MN_LEVERAGE);
-                let effective_budget =
-                    self.budget_usd.min(self.last_account.account_value_usd * 0.90);
-                if self.mn_candles.len() < 8 || effective_budget * (safe_lev as f64) < 48.0 {
-                    return;
-                }
-                let _ = self.cancel_all_open_orders(markets).await;
-                self.strategy_mode = HlStrategyMode::MarketNeutral;
-                self.preset_id = "mn_24h".to_string();
-                self.grid_lower_usd = None;
-                self.grid_upper_usd = None;
-                self.crash_shield_cancelled_buys = false;
-                self.squeeze_shield_cancelled_sells = false;
-                self.mn_last_rebal_unix = 0;
-                self.last_regime_switch_unix = now_unix;
-                self.auto_regime_switches = self.auto_regime_switches.saturating_add(1);
-                self.last_status_message = Some(format!(
-                    "[自動レジーム切替 → マーケットニュートラル] 持続トレンド相場を検知し12銘柄MNへ移行 ({reason})"
-                ));
-                let _ = self.save_to_disk(&config.live_state_path);
-            }
-            (HlStrategyMode::MarketNeutral, HlStrategyMode::DynamicMm | HlStrategyMode::Grid) => {
-                if !self.auto_regime_allow_mn {
-                    return;
-                }
-                let _ = self.close_all_orders_and_positions(markets).await;
-                let _ = self.sync_account().await;
-                self.strategy_mode = target_mode;
-                self.preset_id = target_preset;
-                self.mm_bid_order = None;
-                self.mm_ask_order = None;
-                if target_mode == HlStrategyMode::Grid {
-                    let _ = self.start_live_strategy(config, markets).await;
-                } else if let (Some(signer), Some(mkt)) =
-                    (self.signer.clone(), markets.get(&self.symbol))
-                {
-                    let safe_lev = self
-                        .leverage
-                        .clamp(1, MAX_HL_LEVERAGE)
-                        .min(mkt.max_leverage.max(1));
-                    let _ = self
-                        .client
-                        .update_leverage(&signer, mkt.asset_index, true, safe_lev)
-                        .await;
-                }
-                self.last_regime_switch_unix = now_unix;
-                self.auto_regime_switches = self.auto_regime_switches.saturating_add(1);
-                self.last_status_message = Some(format!(
-                    "[自動レジーム切替] MN から {} へ移行 ({reason})",
-                    target_mode.label()
-                ));
-                let _ = self.save_to_disk(&config.live_state_path);
-            }
-            _ => {}
         }
     }
 
@@ -3110,6 +3198,9 @@ impl HlLiveManager {
         self.ws_telemetry.enabled = d.ws_enabled;
         self.auto_regime_enabled = d.auto_regime_enabled;
         self.auto_regime_allow_mn = d.auto_regime_allow_mn;
+        self.volatile_action = d.volatile_action;
+        self.range_return_action = d.range_return_action;
+        self.auto_entered_mn = d.auto_entered_mn;
         self.portfolio_config = d.portfolio_config;
         self.portfolio_config.parallel_enabled = false;
         self.max_daily_orders_override = d.max_daily_orders_override;
@@ -3153,6 +3244,9 @@ impl HlLiveManager {
             ws_enabled: self.ws_enabled,
             auto_regime_enabled: self.auto_regime_enabled,
             auto_regime_allow_mn: self.auto_regime_allow_mn,
+            volatile_action: self.volatile_action,
+            range_return_action: self.range_return_action,
+            auto_entered_mn: self.auto_entered_mn,
             portfolio_config: self.portfolio_config.clone(),
             max_daily_orders_override: self.max_daily_orders_override,
             auto_resume_live: self.auto_resume_live,
