@@ -6,7 +6,7 @@ use std::{
 use anyhow::{Context, Result};
 use axum::{
     extract::{Path as AxumPath, State},
-    http::{header, HeaderValue, StatusCode},
+    http::{header, HeaderValue, StatusCode, Uri},
     response::{Html, IntoResponse, Response},
     routing::{get, post},
     Json, Router,
@@ -18,6 +18,7 @@ use tracing::{error, info};
 use crate::{
     config::DashboardPeer,
     discord::{DiscordConfigUpdateRequest, DiscordNotifier},
+    news::NewsAggregator,
     xlsx::{build_xlsx_workbook, XlsxCell, XlsxSheet},
 };
 
@@ -44,6 +45,7 @@ struct DashboardAppState {
     hl_peers: Vec<DashboardPeer>,
     http_client: reqwest::Client,
     discord: DiscordNotifier,
+    news: NewsAggregator,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -101,6 +103,7 @@ pub async fn spawn_dashboard_server(
         hl_peers,
         http_client,
         discord,
+        news: NewsAggregator::new(),
     };
 
     // Background 10-second watcher for fast Discord crash/risk alerts & periodic reports
@@ -118,6 +121,7 @@ pub async fn spawn_dashboard_server(
     let app = Router::new()
         .route("/", get(index_handler))
         .route("/api/overview", get(overview_handler))
+        .route("/api/news", get(news_handler))
         .route("/api/discord/status", get(discord_status_handler))
         .route("/api/discord/config", post(discord_config_handler))
         .route("/api/discord/test", post(discord_test_handler))
@@ -152,6 +156,18 @@ async fn index_handler() -> Html<&'static str> {
 
 async fn healthz_handler() -> &'static str {
     "ok"
+}
+
+async fn news_handler(
+    State(state): State<DashboardAppState>,
+    uri: Uri,
+) -> impl IntoResponse {
+    let force = uri
+        .query()
+        .map(|q| q.split('&').any(|pair| pair == "refresh=1" || pair == "refresh=true"))
+        .unwrap_or(false);
+    let snap = state.news.get_snapshot(force).await;
+    Json(snap)
 }
 
 async fn fetch_json_peers(

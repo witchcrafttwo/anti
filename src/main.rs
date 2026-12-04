@@ -1,6 +1,7 @@
 mod config;
 mod dashboard;
 mod discord;
+mod news;
 mod xlsx;
 
 use std::time::Instant;

@@ -6,6 +6,7 @@ use std::{
 
 use anyhow::{anyhow, Result};
 use serde::{Deserialize, Serialize};
+use tracing::warn;
 
 use crate::{
     client::{HlAssetMarket, HlCandle},
@@ -280,6 +281,41 @@ impl SimSingleAssetAccount {
     }
 }
 
+/// Custom serde helper for `BTreeMap<usize, V>` inside internally-tagged enums
+/// (`#[serde(tag = "kind")]`), where serde buffers map keys as JSON strings (`"0"`, `"1"`, ...)
+/// and standard `BTreeMap<usize, V>` deserialization fails on restart.
+mod usize_key_map {
+    use std::collections::BTreeMap;
+
+    use serde::{de, ser::SerializeMap, Deserialize, Deserializer, Serialize, Serializer};
+
+    pub fn serialize<S, V>(map: &BTreeMap<usize, V>, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: Serializer,
+        V: Serialize,
+    {
+        let mut s = serializer.serialize_map(Some(map.len()))?;
+        for (k, v) in map {
+            s.serialize_entry(&k.to_string(), v)?;
+        }
+        s.end()
+    }
+
+    pub fn deserialize<'de, D, V>(deserializer: D) -> Result<BTreeMap<usize, V>, D::Error>
+    where
+        D: Deserializer<'de>,
+        V: Deserialize<'de>,
+    {
+        let raw = BTreeMap::<String, V>::deserialize(deserializer)?;
+        let mut out = BTreeMap::new();
+        for (k, v) in raw {
+            let idx = k.parse::<usize>().map_err(de::Error::custom)?;
+            out.insert(idx, v);
+        }
+        Ok(out)
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct SimGridLane {
     acc: SimSingleAssetAccount,
@@ -291,6 +327,7 @@ struct SimGridLane {
     upper_usd: Option<f64>,
     step_usd: f64,
     order_usd: f64,
+    #[serde(default, with = "usize_key_map")]
     orders: BTreeMap<usize, SimGridOrder>,
     note: String,
 }
@@ -1352,78 +1389,85 @@ impl HlPaperSimulator {
 
     pub fn load_or_default(path: &Path, default_cfg: HlSimConfig, now_unix: u64) -> Self {
         if let Ok(raw) = fs::read_to_string(path) {
-            if let Ok(sim) = serde_json::from_str::<Self>(&raw) {
-                return sim;
-            }
-            // Migrate legacy 4-lane state seamlessly without losing live positions/PnL!
-            if let Ok(legacy) = serde_json::from_str::<LegacyHlPaperSimulator>(&raw) {
-                let cap = legacy.config.capital_usd.clamp(10.0, 100_000.0);
-                let sym = legacy.config.symbol.clone();
-                let mm_lev = legacy.config.mm_leverage.clamp(1, 20);
-                let mn_lev = legacy.config.mn_leverage.clamp(1, MAX_HL_MN_LEVERAGE);
-                let ts = legacy.started_at_unix;
-                let mut g = legacy.grid;
-                g.half_pct = 4.0;
-                g.rungs = 8;
-                return Self {
-                    config: legacy.config,
-                    started_at_unix: ts,
-                    next_lane_seq: 5,
-                    lanes: vec![
-                        SimCustomLane {
-                            spec: SimLaneSpec {
-                                id: "lane_1".to_string(),
-                                custom_name: None,
-                                strategy: SimStrategyKind::GridTight.id().to_string(),
-                                symbol: sym.clone(),
-                                capital_usd: cap,
-                                leverage: mm_lev,
-                                shields_enabled: false,
-                                started_at_unix: ts,
-                            },
-                            engine: SimLaneEngine::Grid(g),
-                        },
-                        SimCustomLane {
-                            spec: SimLaneSpec {
-                                id: "lane_2".to_string(),
-                                custom_name: None,
-                                strategy: SimStrategyKind::MmStd.id().to_string(),
-                                symbol: sym.clone(),
-                                capital_usd: cap,
-                                leverage: mm_lev,
-                                shields_enabled: true,
-                                started_at_unix: ts,
-                            },
-                            engine: SimLaneEngine::Mm(legacy.mm_std),
-                        },
-                        SimCustomLane {
-                            spec: SimLaneSpec {
-                                id: "lane_3".to_string(),
-                                custom_name: None,
-                                strategy: SimStrategyKind::MmDefensive.id().to_string(),
-                                symbol: sym,
-                                capital_usd: cap,
-                                leverage: mm_lev,
-                                shields_enabled: true,
-                                started_at_unix: ts,
-                            },
-                            engine: SimLaneEngine::Mm(legacy.mm_def),
-                        },
-                        SimCustomLane {
-                            spec: SimLaneSpec {
-                                id: "lane_4".to_string(),
-                                custom_name: None,
-                                strategy: SimStrategyKind::MarketNeutral.id().to_string(),
-                                symbol: "BTC".to_string(),
-                                capital_usd: cap,
-                                leverage: mn_lev,
-                                shields_enabled: false,
-                                started_at_unix: ts,
-                            },
-                            engine: SimLaneEngine::MarketNeutral(legacy.mn),
-                        },
-                    ],
-                };
+            match serde_json::from_str::<Self>(&raw) {
+                Ok(sim) => return sim,
+                Err(primary_err) => {
+                    // Migrate legacy 4-lane state seamlessly without losing live positions/PnL!
+                    if let Ok(legacy) = serde_json::from_str::<LegacyHlPaperSimulator>(&raw) {
+                        let cap = legacy.config.capital_usd.clamp(10.0, 100_000.0);
+                        let sym = legacy.config.symbol.clone();
+                        let mm_lev = legacy.config.mm_leverage.clamp(1, 20);
+                        let mn_lev = legacy.config.mn_leverage.clamp(1, MAX_HL_MN_LEVERAGE);
+                        let ts = legacy.started_at_unix;
+                        let mut g = legacy.grid;
+                        g.half_pct = 4.0;
+                        g.rungs = 8;
+                        return Self {
+                            config: legacy.config,
+                            started_at_unix: ts,
+                            next_lane_seq: 5,
+                            lanes: vec![
+                                SimCustomLane {
+                                    spec: SimLaneSpec {
+                                        id: "lane_1".to_string(),
+                                        custom_name: None,
+                                        strategy: SimStrategyKind::GridTight.id().to_string(),
+                                        symbol: sym.clone(),
+                                        capital_usd: cap,
+                                        leverage: mm_lev,
+                                        shields_enabled: false,
+                                        started_at_unix: ts,
+                                    },
+                                    engine: SimLaneEngine::Grid(g),
+                                },
+                                SimCustomLane {
+                                    spec: SimLaneSpec {
+                                        id: "lane_2".to_string(),
+                                        custom_name: None,
+                                        strategy: SimStrategyKind::MmStd.id().to_string(),
+                                        symbol: sym.clone(),
+                                        capital_usd: cap,
+                                        leverage: mm_lev,
+                                        shields_enabled: true,
+                                        started_at_unix: ts,
+                                    },
+                                    engine: SimLaneEngine::Mm(legacy.mm_std),
+                                },
+                                SimCustomLane {
+                                    spec: SimLaneSpec {
+                                        id: "lane_3".to_string(),
+                                        custom_name: None,
+                                        strategy: SimStrategyKind::MmDefensive.id().to_string(),
+                                        symbol: sym,
+                                        capital_usd: cap,
+                                        leverage: mm_lev,
+                                        shields_enabled: true,
+                                        started_at_unix: ts,
+                                    },
+                                    engine: SimLaneEngine::Mm(legacy.mm_def),
+                                },
+                                SimCustomLane {
+                                    spec: SimLaneSpec {
+                                        id: "lane_4".to_string(),
+                                        custom_name: None,
+                                        strategy: SimStrategyKind::MarketNeutral.id().to_string(),
+                                        symbol: "BTC".to_string(),
+                                        capital_usd: cap,
+                                        leverage: mn_lev,
+                                        shields_enabled: false,
+                                        started_at_unix: ts,
+                                    },
+                                    engine: SimLaneEngine::MarketNeutral(legacy.mn),
+                                },
+                            ],
+                        };
+                    }
+                    warn!(
+                        path = %path.display(),
+                        error = %primary_err,
+                        "Failed deserializing HL paper simulator state; initializing defaults"
+                    );
+                }
             }
         }
         Self::new(default_cfg, now_unix)
@@ -1861,5 +1905,96 @@ mod tests {
         // Remove lane cleanly
         sim.remove_lane(&grid_id).unwrap();
         assert_eq!(sim.build_snapshot(10_200, &mkts).lanes.len(), 5);
+    }
+
+    #[test]
+    fn simulator_disk_roundtrip_preserves_grid_rungs_and_custom_lanes_across_restart() {
+        let mut sim = HlPaperSimulator::new(
+            HlSimConfig {
+                capital_usd: 100.0,
+                symbol: "SOL".to_string(),
+                mm_leverage: 3,
+                mn_leverage: 2,
+            },
+            1_700_000_000,
+        );
+        let trend_id = sim
+            .add_lane(
+                "trend",
+                "BTC",
+                250.0,
+                2,
+                false,
+                Some("カスタムBTC順張り".to_string()),
+                1_700_000_010,
+            )
+            .unwrap();
+        let fr_id = sim
+            .add_lane(
+                "funding",
+                "ETH",
+                150.0,
+                2,
+                false,
+                Some("ETH金利枠".to_string()),
+                1_700_000_020,
+            )
+            .unwrap();
+
+        // Tick prices so SimGridLane populates its BTreeMap<usize, SimGridOrder> rungs & fills!
+        let mut mkts = HashMap::new();
+        mkts.insert("SOL".to_string(), mk_market("SOL", 100.0));
+        mkts.insert("BTC".to_string(), mk_market("BTC", 50_000.0));
+        mkts.insert("ETH".to_string(), mk_market("ETH", 1_500.0));
+        let mut vm = HashMap::new();
+        vm.insert("SOL".to_string(), (0.002, 0.0));
+        sim.on_tick(
+            1_700_000_100,
+            &mkts,
+            &vm,
+            &HashMap::new(),
+            &CrashShieldConfig::default(),
+            &HashMap::new(),
+        );
+        mkts.insert("SOL".to_string(), mk_market("SOL", 98.0));
+        sim.on_tick(
+            1_700_000_200,
+            &mkts,
+            &vm,
+            &HashMap::new(),
+            &CrashShieldConfig::default(),
+            &HashMap::new(),
+        );
+
+        let before = sim.build_snapshot(1_700_000_200, &mkts);
+        assert_eq!(before.lanes.len(), 6);
+        assert!(before.lanes[0].fills_count >= 1);
+
+        // Save to disk and reload as if Docker restarted
+        let tmp_path = std::env::temp_dir().join(format!(
+            "hl_sim_roundtrip_{}.json",
+            std::process::id()
+        ));
+        sim.save_to_disk(&tmp_path).unwrap();
+        let reloaded = HlPaperSimulator::load_or_default(
+            &tmp_path,
+            HlSimConfig::default(),
+            1_700_099_999, // Different restart timestamp — must NOT overwrite started_at_unix!
+        );
+        let _ = fs::remove_file(&tmp_path);
+
+        let after = reloaded.build_snapshot(1_700_000_200, &mkts);
+        assert_eq!(after.started_at_unix, 1_700_000_000);
+        assert_eq!(after.lanes.len(), 6);
+        assert_eq!(after.lanes[0].fills_count, before.lanes[0].fills_count);
+        assert!((after.lanes[0].equity_usd - before.lanes[0].equity_usd).abs() < 1e-9);
+        assert_eq!(
+            after.lanes.iter().find(|l| l.id == trend_id).unwrap().name,
+            "カスタムBTC順張り"
+        );
+        assert_eq!(
+            after.lanes.iter().find(|l| l.id == fr_id).unwrap().name,
+            "ETH金利枠"
+        );
     }
 }
