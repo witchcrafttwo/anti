@@ -1133,12 +1133,16 @@ docker compose --profile hl up -d --build</div>
             <div class="exec-toolbar">
               <span id="hlLiveModeBadge" class="pill pill-unknown">DRY_RUN</span>
               <select id="hlStrategySelect" class="form-select" onchange="setHlConfig()">
-                <option value="grid">低レバ Perp グリッド (Maker)</option>
-                <option value="mm">在庫スキュー動的 MM (Maker・暴落耐性)</option>
-                <option value="market_neutral">マーケットニュートラル (12銘柄 2L/2S〜3L/3S)</option>
-                <option value="macro_trend">長期マクロ順張り (7日+14日 TSMOM・最大3x)</option>
-                <option value="funding">FR 金利獲得ショート (Funding・最大2x)</option>
-                <option value="trend">トレンド順張り (20h ブレイク・実験用)</option>
+                <option value="market_neutral">🏆 マーケットニュートラル (12銘柄 2L/2S〜3L/3S)</option>
+                <option value="macro_trend">📈 長期マクロ順張り (7日+14日 TSMOM・最大3x)</option>
+                <option value="wick_catcher">🎯 暴落ヒゲ刈りスナイパー (-4%待ち伏せ・最大3x)</option>
+                <option value="dip_buyer">🪝 上昇押し目買い (RSI+EMA60・最大3x)</option>
+                <option value="bb_reversion">🧲 ボリンジャー逆張りスキャル (BB 2.2σ・最大3x)</option>
+                <option value="pair_trade">⚖️ ペアトレード / サヤ取り (対BTC両建て・最大3x)</option>
+                <option value="mm">🛡 在庫スキュー動的 MM (Maker・暴落耐性)</option>
+                <option value="grid">📐 低レバ Perp グリッド (Maker)</option>
+                <option value="trend">⚡ 短期トレンド順張り (20h ブレイク・実験用)</option>
+                <option value="funding">💰 FR 金利獲得ショート (Funding・最大2x)</option>
               </select>
               <select id="hlSymbolSelect" class="form-select" onchange="setHlConfig()">
                 <option value="SOL">SOL-PERP</option>
@@ -1221,19 +1225,23 @@ docker compose --profile hl up -d --build</div>
           <div class="section-header" style="margin-bottom: 10px;">
             <div>
               <h2 class="section-title">📖 各プラン完全ガイド＆使い方（仕組み・得意相場・推奨設定・切替タイミング）</h2>
-              <div class="text-muted" style="font-size:0.78rem; margin-top:2px;">LIVE 稼働中でも下のタブを自由に切り替えて全 6 戦略の詳細・比較表を確認できます（クリックしても本番設定は変わりません）</div>
+              <div class="text-muted" style="font-size:0.78rem; margin-top:2px;">LIVE 稼働中でも下のタブを自由に切り替えて全 10 戦略の詳細・比較表を確認できます（クリックしても本番設定は変わりません）</div>
             </div>
             <button id="hlPlanGuideToggleBtn" class="btn-ghost" style="font-size:0.76rem; padding:5px 10px;" onclick="toggleHlPlanGuide()">折りたたむ ▲</button>
           </div>
           <div id="hlPlanGuideWrap">
             <div class="plan-tabs" id="hlPlanGuideTabs">
-              <button class="plan-tab active" data-plan="market_neutral" onclick="selectHlPlanGuide('market_neutral')">🏆 マーケットニュートラル (MN v2.5)</button>
-              <button class="plan-tab" data-plan="macro_trend" onclick="selectHlPlanGuide('macro_trend')">📈 長期マクロ順張り (7日+14日 TSMOM)</button>
-              <button class="plan-tab" data-plan="mm" onclick="selectHlPlanGuide('mm')">🛡 在庫スキュー動的 MM</button>
-              <button class="plan-tab" data-plan="grid" onclick="selectHlPlanGuide('grid')">📐 低レバ Perp グリッド</button>
-              <button class="plan-tab" data-plan="trend" onclick="selectHlPlanGuide('trend')">⚡ 短期トレンド順張り (20h)</button>
-              <button class="plan-tab" data-plan="funding" onclick="selectHlPlanGuide('funding')">💰 FR 金利獲得ショート</button>
-              <button class="plan-tab" data-plan="compare" onclick="selectHlPlanGuide('compare')">📊 全プラン比較早見表＆LP/現物使い分け</button>
+              <button class="plan-tab active" data-plan="market_neutral" onclick="selectHlPlanGuide('market_neutral')">🏆 MN v2.5 (12銘柄)</button>
+              <button class="plan-tab" data-plan="macro_trend" onclick="selectHlPlanGuide('macro_trend')">📈 長期マクロ順張り</button>
+              <button class="plan-tab" data-plan="wick_catcher" onclick="selectHlPlanGuide('wick_catcher')">🎯 暴落ヒゲ刈り</button>
+              <button class="plan-tab" data-plan="dip_buyer" onclick="selectHlPlanGuide('dip_buyer')">🪝 上昇押し目買い</button>
+              <button class="plan-tab" data-plan="bb_reversion" onclick="selectHlPlanGuide('bb_reversion')">🧲 BB 2.2σ 逆張り</button>
+              <button class="plan-tab" data-plan="pair_trade" onclick="selectHlPlanGuide('pair_trade')">⚖️ ペアトレード</button>
+              <button class="plan-tab" data-plan="mm" onclick="selectHlPlanGuide('mm')">🛡 動的 MM</button>
+              <button class="plan-tab" data-plan="grid" onclick="selectHlPlanGuide('grid')">📐 Perp グリッド</button>
+              <button class="plan-tab" data-plan="trend" onclick="selectHlPlanGuide('trend')">⚡ 短期順張り 20h</button>
+              <button class="plan-tab" data-plan="funding" onclick="selectHlPlanGuide('funding')">💰 FR 金利ショート</button>
+              <button class="plan-tab" data-plan="compare" onclick="selectHlPlanGuide('compare')">📊 全10プラン比較早見表</button>
             </div>
             <div id="hlPlanGuideBody"></div>
           </div>
@@ -1402,15 +1410,19 @@ docker compose --profile hl up -d --build</div>
             <div class="exec-toolbar" style="gap: 6px;">
               <span id="hlSimEditBadge" class="pill pill-warm hidden">編集中</span>
               <select id="hlSimAddStrategy" class="form-select" onchange="onHlSimBuilderStrategyChange()">
-                <option value="macro_trend" selected>長期マクロ順張り (7日+14日 TSMOM・最大3x)</option>
-                <option value="trend">短期トレンド順張り (20hブレイク)</option>
-                <option value="grid_std">標準グリッド ±7% (10本)</option>
-                <option value="grid_tight">固定グリッド ±4% (8本)</option>
-                <option value="grid_wide">広幅グリッド ±12% (10本)</option>
-                <option value="mm_defensive">動的 MM 防御 (±0.35%)</option>
-                <option value="mm_std">動的 MM 標準 (±0.25%)</option>
-                <option value="market_neutral">マーケットニュートラル (12銘柄 24h)</option>
-                <option value="funding">FR 金利ショート (最大2x)</option>
+                <option value="macro_trend" selected>📈 長期マクロ順張り (7日+14日 TSMOM・最大3x)</option>
+                <option value="wick_catcher">🎯 暴落ヒゲ刈りスナイパー (-4%待ち伏せ・最大3x)</option>
+                <option value="dip_buyer">🪝 上昇押し目買い (RSI+EMA60・最大3x)</option>
+                <option value="bb_reversion">🧲 ボリンジャー逆張り (BB 2.2σ・最大3x)</option>
+                <option value="pair_trade">⚖️ ペアトレード / サヤ取り (対BTC両建て・最大3x)</option>
+                <option value="trend">⚡ 短期トレンド順張り (20hブレイク)</option>
+                <option value="grid_std">📐 標準グリッド ±7% (10本)</option>
+                <option value="grid_tight">📐 固定グリッド ±4% (8本)</option>
+                <option value="grid_wide">📐 広幅グリッド ±12% (10本)</option>
+                <option value="mm_defensive">🛡 動的 MM 防御 (±0.35%)</option>
+                <option value="mm_std">🛡 動的 MM 標準 (±0.25%)</option>
+                <option value="market_neutral">🏆 マーケットニュートラル (12銘柄 24h)</option>
+                <option value="funding">💰 FR 金利ショート (最大2x)</option>
               </select>
               <select id="hlSimAddSymbol" class="form-select">
                 <option value="BTC" selected>BTC</option>
@@ -2843,11 +2855,144 @@ docker compose --profile hl up -d --build</div>
           "現物ロングとの両建て（デルタニュートラル）ではないため、FR が高くても銘柄が +20% 急騰すると普通に損失が出ます",
           "今の相場（FR +10.9%）ではほとんど待機状態のままになります"
         ]
+      },
+      wick_catcher: {
+        title: "🎯 暴落ヒゲ刈りスナイパー (急落 -4% 待ち伏せ) — パニック清算の瞬発リバ狙い",
+        badge: "普段は現金100% / 高勝率スナイパー",
+        badgeCls: "pill-profit",
+        summary: "普段の95%以上の時間はポジションを一切持たず現金（USDC）で完全待機し、直近1時間足終値から一気に -4.0% 以上急落した「清算連鎖のパニック下ヒゲ」だけを狙撃ロング。+2.5% で即利確・6時間時間切れ撤退で塩漬けを徹底防止します。",
+        mechanism: [
+          "<strong>突入条件</strong>: 現在価格が直前の確定1時間足終値から <strong>-4.0% 以下</strong> に急落した瞬間にロング突入",
+          "<strong>3段出口ガード</strong>: ① <strong>+2.5% で即利確</strong> / ② <strong>-3.0% でハード損切</strong> / ③ <strong>6時間経過で強制時間切れ撤退</strong>",
+          "<strong>連続被弾防止</strong>: 決済後は <strong>2時間クールダウン</strong> に入り、同じ暴落波で何度も連続被弾するのを防ぎます",
+          "<strong>安全制限</strong>: レバレッジ上限 <strong>最大 3x</strong>。普段はポジションゼロなので夜間や通常時のリスクもほぼゼロ"
+        ],
+        regimes: [
+          "<strong>得意な相場</strong>: レバ清算連鎖が起きて「1時間で一気に -5%〜-8% オーバーシュート → 数時間以内に +3% 自律反発」を繰り返す荒れ相場（直近30日の大暴落相場実測で <strong>SOL 2x +29.4%・6戦6勝 / BTC 2x +9.0%・2戦2勝</strong>）",
+          "<strong>苦手な相場</strong>: 取引所破綻・ハッキング級の「1ミリも反発せず一直線に -30% 落ち続けるブラックスワン」では -3.0% 損切に直行",
+          "<strong>特徴</strong>: 普段は本当に何もしない（月2〜8回しか動かない）ため、退屈でもじっくり待てる人向け"
+        ],
+        recommended: [
+          "<strong>対象銘柄</strong>: <strong>SOL または ETH（推奨）</strong>（BTC より下ヒゲが出やすく反発幅も大きいため SOL が一番刺さりやすい）",
+          "<strong>レバレッジ</strong>: <strong>2x 推奨</strong>（最大3x。1回あたり +5% 狙い / 損切 -6% の分かりやすいリスクリワード）",
+          "<strong>証拠金予算</strong>: $20〜$200（1注文 $10.5 以上あれば OK）"
+        ],
+        howto: [
+          "1. まずシミュレーターで「暴落ヒゲ刈り / SOL / 2x / $200」を追加しておくと、次に急落が来た瞬間の刺さり具合をリアルタイム確認できます",
+          "2. 本番で使う場合は戦略「暴落ヒゲ刈りスナイパー」・銘柄「SOL」・レバ「2x」で LIVE 開始",
+          "3. 起動直後は <code>[ヒゲ刈り待ち伏せ中 (現金100%)]</code> と表示され、急落が来るまでノーポジションで自動監視します"
+        ],
+        timing: [
+          "<strong>始めるタイミング</strong>: 市場ボラが高い時期・イベント（FOMC/雇用統計/CPI）前後のヒゲが出やすい週",
+          "<strong>やめるタイミング</strong>: 市場が超低ボラ（1日の値幅が1%未満）になって数週間まったく出番がないとき"
+        ],
+        cautions: [
+          "出番が非常に少ない（普段ずっと建玉0件）ので、バグではなく正常な待ち伏せ状態です",
+          "急落の瞬間はスプレッドが広がりやすいため、レバを 3x 超に上げない設計にしています"
+        ]
+      },
+      dip_buyer: {
+        title: "🪝 上昇押し目買い (RSI 14 + EMA 60) — 強気相場のディップ専用ハンター",
+        badge: "上昇トレンド限定 / 落ちるナイフ回避",
+        badgeCls: "pill-cold",
+        summary: "「価格が60時間移動平均（EMA60）より上＝上昇トレンド中」のときだけ稼働し、一時的な押し目で RSI(14) が 35 以下から反発したタイミングだけを狙ってロングする王道の押し目買い戦略です。下落相場では一切買わずに現金防衛します。",
+        mechanism: [
+          "<strong>落ちるナイフ完全ブロック</strong>: 現在価格が <strong>EMA(60) 以下の下落相場では新規買いを 100% 禁止</strong>（現金待機）",
+          "<strong>押し目反発エントリー</strong>: <code>価格 > EMA(60)</code> かつ <code>前1h足 RSI(14) ≤ 35 → 確定足 RSI(14) > 35</code> への反発確認でロング突入",
+          "<strong>利確・損切ルール</strong>: ① <strong>RSI(14) ≥ 68 で過熱利確</strong> / ② <strong>高値から -4.0% トレーリング利確</strong> / ③ <strong>建値 -3.5% でハード損切</strong> → 2時間冷却"
+        ],
+        regimes: [
+          "<strong>得意な相場</strong>: 押し目を作りながら高値を切り上げていく<strong>健康的な上昇トレンド・強気相場</strong>",
+          "<strong>苦手な相場</strong>: 今の暴落のような長期下落トレンド（EMA60の下にいる間はそもそも買わず無傷待機）および狭いヨコヨコ相場"
+        ],
+        recommended: [
+          "<strong>対象銘柄</strong>: <strong>BTC / ETH / SOL</strong>（トレンドが素直に出やすい主要銘柄）",
+          "<strong>レバレッジ</strong>: <strong>1x〜2x 推奨</strong>（最大3x）",
+          "<strong>証拠金予算</strong>: $20〜$200"
+        ],
+        howto: [
+          "1. 戦略「上昇押し目買い (RSI+EMA60)」・銘柄「BTC or SOL」・レバ「2x」を選択（まずシミュレーター並走がおすすめ）",
+          "2. 下落相場中は <code>[押し目買い 防衛待機 (下落相場)]</code> と表示されて現金を守ります",
+          "3. 相場が底打ちして EMA60 を超えてくると自動で <code>[上昇押し目待ち]</code> になり、最初の押し目反発を拾います"
+        ],
+        timing: [
+          "<strong>始めるタイミング</strong>: 「大暴落が終わってこれから上昇相場に入る！」と見る転換期・強気相場",
+          "<strong>やめるタイミング</strong>: 天井圏でボラが極端に荒れ始めたときや、長期間 EMA60 下の弱気相場が続くとき"
+        ],
+        cautions: [
+          "ショートは一切打たない<strong>ロング専用プラン</strong>です（下げ相場でも稼ぎたい場合は MN や長期マクロ順張りと使い分けてください）",
+          "上昇相場が本格化すると Hyperliquid 先物の FR 金利が高くなりやすいため、数週間以上握るなら現物との併用も検討してください"
+        ]
+      },
+      bb_reversion: {
+        title: "🧲 ボリンジャー逆張りスキャル (BB 2.2σ + RSI) — 行き過ぎ反発を両方向で取る",
+        badge: "両方向平均回帰 / 暴走回避フィルター付",
+        badgeCls: "pill-chain",
+        summary: "直近20時間のボリンジャーバンド（±2.2σ）と RSI(14) の組み合わせで、「売られすぎ（下限割れ＋RSI≤32）はロング」「買われすぎ（上限突破＋RSI≥68）はショート」を打ち、中央線（SMA20）への平均回帰でサクッと利確する統計逆張り戦略です。",
+        mechanism: [
+          "<strong>両方向エントリー</strong>: 下限 -2.2σ 割れ＋RSI ≤ 32 で<strong>ロング</strong> / 上限 +2.2σ 超え＋RSI ≥ 68 で<strong>ショート</strong>",
+          "<strong>暴走フィルター内蔵</strong>: 直近4時間騰落率が <strong>±6.0% 超の大暴走中</strong>は逆張りエントリーを自動スキップして大怪我を回避",
+          "<strong>明快な出口ルール</strong>: ① <strong>中央線（SMA20）到達で平均回帰利確</strong> / ② <strong>±2.5% でハード損切</strong> / ③ <strong>24時間経過で時間切れ撤退</strong> → 1時間冷却"
+        ],
+        regimes: [
+          "<strong>得意な相場</strong>: 緩やかなレンジ相場や、上下にヒゲを出しながら平均値へ戻ってくる往来相場（グリッドと違い普段はノーポジでリスク限定）",
+          "<strong>苦手な相場</strong>: じわじわ一方向にバンドウォークし続ける強いトレンド相場（2.5% 損切が連続しやすい）"
+        ],
+        recommended: [
+          "<strong>対象銘柄</strong>: <strong>ETH / BTC / DOGE / XRP</strong>（バンド回帰しやすい流動性の高い銘柄）",
+          "<strong>レバレッジ</strong>: <strong>1x〜2x 推奨</strong>（最大3x）",
+          "<strong>証拠金予算</strong>: $20〜$200"
+        ],
+        howto: [
+          "1. シミュレーターで「ボリンジャー逆張り / ETH or SOL / 2x」を追加して、中央線回帰の勝率を確認",
+          "2. 監視中は <code>L&lt;$下限 / 中央 $SMA20 / S&gt;$上限</code> がリアルタイム表示されます"
+        ],
+        timing: [
+          "<strong>始めるタイミング</strong>: 大暴落・大上昇が一服し、ボリンジャーバンドが横ばい〜緩やかな波になってきたレンジ相場",
+          "<strong>やめるタイミング</strong>: 強い一方向ブレイクが始まり、2.5% 損切が連続したとき"
+        ],
+        cautions: [
+          "強いバンドウォーク（ニュース起点の連続上昇・連続下落）では逆張りが踏み抜かれやすいため、必ずレバ 2x 以下推奨です"
+        ]
+      },
+      pair_trade: {
+        title: "⚖️ ペアトレード / サヤ取り (選択銘柄 / BTC 両建て) — 2銘柄の相関ズレ回収",
+        badge: "2銘柄マーケットニュートラル / 研究・実験枠",
+        badgeCls: "pill-unknown",
+        summary: "選んだアルト銘柄（例：ETH や SOL）と BTC の直近72時間価格比率（対数スプレッド）を監視し、統計的に ±2.0σ 以上乖離したときだけ「割安側ロング＋割高側ショート」を同額両建てして、サヤの収束を狙う古典的 Stat-Arb 戦略です。",
+        mechanism: [
+          "<strong>72時間 Zスコア判定</strong>: <code>ln(選択銘柄 / BTC)</code> の72時間平均からのズレ（zスコア）を計算（BTC 選択時は自動で <strong>ETH/BTC</strong> ペアになります）",
+          "<strong>両建てエントリー</strong>: <code>z ≤ -2.0</code> で「アルトL ＋ BTC S」 / <code>z ≥ +2.0</code> で「アルトS ＋ BTC L」を 50% ずつ同時発注",
+          "<strong>出口ルール</strong>: ① <strong>|z| ≤ 0.35 でサヤ収束利確</strong> / ② <strong>|z| ≥ 4.2 で相関崩壊ストップロス</strong> / ③ <strong>72時間時間切れ撤退</strong> → 2時間冷却"
+        ],
+        regimes: [
+          "<strong>得意な相場</strong>: BTC とアルトが強く連動しながら、一時的な資金移動だけでズレて数日以内に元の比率へ戻る相場",
+          "<strong>苦手な相場（重要・実データ事実）</strong>: <strong>アルトだけが構造的に売られ続ける弱気相場</strong>や個別材料による永久乖離。2.3年過去検証では 7ペア全敗（MN v2.5 に大きく劣後）だったため、<strong>本番主力ではなくシミュレーター比較・研究用</strong>としての位置付けが正直です"
+        ],
+        recommended: [
+          "<strong>対象銘柄</strong>: <strong>ETH（ETH/BTC ペア）または SOL（SOL/BTC ペア）</strong>（時価総額が大きく相関が崩れにくいペア）",
+          "<strong>レバレッジ / 予算</strong>: <strong>1x〜2x</strong>（最大3x）/ <strong>合計建玉 $22 以上必須</strong>（2銘柄各 $10.5 以上の取引所下限があるため、予算 $20 × 2x 以上）"
+        ],
+        howto: [
+          "1. シミュレーターで「ペアトレード / ETH / 2x / $200」を追加すると、<code>ETH/BTC z=+X.XX</code> の乖離スコアを常時観測できます",
+          "2. 本番で試す場合は「アルト＋BTC」の2建玉が同時に建ち、収束時に両方同時決済されます"
+        ],
+        timing: [
+          "<strong>始めるタイミング</strong>: 強い個別ニュースがなく、ETH/BTC や SOL/BTC が一定レンジ内で往来している相場",
+          "<strong>やめるタイミング</strong>: どちらか一方に構造的な大型材料（ETF・ハッキング・アップグレード等）が出て相関が壊れたとき"
+        ],
+        cautions: [
+          "同じ両建てでも 12銘柄に分散＋順張り強弱で取る <strong>🏆 MN v2.5 の方が2.3年実績では圧倒的に優秀</strong>です（ペアトレードは「逆張り両建て」なので、弱いアルトが戻りきらないと相関崩壊で負けます）"
+        ]
       }
     };
 
     const HL_SIM_STRATEGY_HINTS = {
       macro_trend: "📈 長期マクロ順張り (TSMOM): 7日＆14日の両方が ±2%超でロング/ショート突入（最大3x・推奨 BTC/ETH 2x）。大暴落・大上昇に最強、レンジでは削られやすい。",
+      wick_catcher: "🎯 暴落ヒゲ刈りスナイパー: 普段は現金100%待機、1h足終値比 -4%以上の急落パニック時だけロング狙撃（+2.5%利確 / -3%損切 / 6h撤退・推奨 SOL 2x）。",
+      dip_buyer: "🪝 上昇押し目買い (RSI+EMA60): 価格 > EMA60 の上昇相場限定で RSI≤35 反発をロング（下落相場は自動防衛待機・推奨 BTC/SOL 2x）。",
+      bb_reversion: "🧲 ボリンジャー逆張り (BB 2.2σ): ±2.2σ＋RSI極値で両方向逆張り→中央線SMA20回帰利確（4h±6%暴走時は自動見送り・推奨 ETH/BTC 2x）。",
+      pair_trade: "⚖️ ペアトレード (対BTC両建て): 選択銘柄/BTC の72h比率 zスコア ±2.0 で両建てサヤ取り（|z|≤0.35利確 / |z|≥4.2損切・推奨 ETH 2x・研究実験向き）。",
       trend: "⚡ 短期トレンド順張り (20h): 20h高値/安値ブレイクで突入、3%トレール利確/-2.5%損切。短期急変に強いが横ばいでは往復ビンタに注意（推奨 BTC 2x）。",
       grid_std: "📐 標準グリッド ±7% (10本): 落ち着いた横ばい相場の定番（推奨 ETH/SOL 2x・急変ガードON）。±7%を超えた暴落には弱い。",
       grid_tight: "📐 固定グリッド ±4% (8本): 狭い横ばい特化の高回転網。±4%をすぐ抜けるため急変時は一番削られやすい（比較実験向き）。",
@@ -2889,7 +3034,7 @@ docker compose --profile hl up -d --build</div>
         box.innerHTML = `
           <div class="plan-hero">
             <div class="plan-hero-head">
-              <div class="plan-hero-title">📊 全 6 プラン比較早見表 ＆ 他 Bot (Base LP / bitbank 現物) との使い分け</div>
+              <div class="plan-hero-title">📊 全 10 プラン比較早見表 ＆ 他 Bot (Base LP / bitbank 現物) との使い分け</div>
               <span class="pill pill-chain">一目で選ぶガイド</span>
             </div>
             <div class="plan-hero-sub">「今の相場がレンジか・暴落か・上昇か」と「放置したいか・自分で切り替えたいか」で選ぶのがコツです。迷った時は <strong>MN v2.5 (2x)</strong> を土台にし、気になる戦略はまず下の <strong>シミュレーター（リスク$0）</strong> で数日〜1週間並走させてから判断するのが最も安全です。</div>
@@ -2922,6 +3067,38 @@ docker compose --profile hl up -d --build</div>
                   <td class="mono"><strong>1x〜2x</strong> (最大3x)</td>
                   <td class="text-yellow">○ 中 (相場監視要)</td>
                   <td>30日暴落 BTC +145% / 2.2年レンジ期 DD -72%</td>
+                </tr>
+                <tr class="${activeMode === "wick_catcher" ? "row-live" : ""}">
+                  <td><strong>🎯 暴落ヒゲ刈りスナイパー (-4%)</strong></td>
+                  <td class="text-green">清算連鎖のパニック急落</td>
+                  <td class="text-orange">反発ゼロの破綻暴落</td>
+                  <td class="mono"><strong>2x</strong> (最大3x)</td>
+                  <td class="text-green"><strong>◎ 高 (普段現金)</strong></td>
+                  <td>直近30日 SOL +29.4% (6戦6勝) / 出番少なめ</td>
+                </tr>
+                <tr class="${activeMode === "dip_buyer" ? "row-live" : ""}">
+                  <td><strong>🪝 上昇押し目買い (RSI+EMA60)</strong></td>
+                  <td class="text-green">強気・上昇トレンド</td>
+                  <td>下落相場 (自動待機)</td>
+                  <td class="mono"><strong>1x〜2x</strong> (最大3x)</td>
+                  <td class="text-green">○ 高 (安全防衛)</td>
+                  <td>EMA60以下は買わず大怪我回避・強気相場向き</td>
+                </tr>
+                <tr class="${activeMode === "bb_reversion" ? "row-live" : ""}">
+                  <td><strong>🧲 ボリンジャー逆張り (BB 2.2σ)</strong></td>
+                  <td class="text-cyan">往来・緩やかなレンジ</td>
+                  <td class="text-red">強いバンドウォーク</td>
+                  <td class="mono"><strong>1x〜2x</strong> (最大3x)</td>
+                  <td class="text-yellow">○ 中</td>
+                  <td>両方向で平均回帰狙い・4h±6%暴走回避付</td>
+                </tr>
+                <tr class="${activeMode === "pair_trade" ? "row-live" : ""}">
+                  <td><strong>⚖️ ペアトレード (対BTC両建て)</strong></td>
+                  <td>相関が安定した往来</td>
+                  <td class="text-red">アルト構造弱気・乖離</td>
+                  <td class="mono"><strong>1x〜2x</strong> (最大3x)</td>
+                  <td class="text-yellow">△ 研究・実験向き</td>
+                  <td>2.3年検証はMNに劣後・サヤ取り検証用</td>
                 </tr>
                 <tr class="${activeMode === "mm" ? "row-live" : ""}">
                   <td><strong>🛡 在庫スキュー動的 MM (防御)</strong></td>
@@ -3053,7 +3230,7 @@ docker compose --profile hl up -d --build</div>
       const shChk = document.getElementById("hlSimAddShieldCheck");
       const hintEl = document.getElementById("hlSimStrategyHint");
       const isMn = strat === "market_neutral";
-      const isMacro = strat === "macro_trend";
+      const isCap3 = ["market_neutral", "macro_trend", "wick_catcher", "dip_buyer", "bb_reversion", "pair_trade"].includes(strat);
       const isFr = strat === "funding";
       const supportsShield = ["grid_tight", "grid_std", "grid_wide", "mm_std", "mm_defensive"].includes(strat);
       if (symSel) symSel.disabled = isMn;
@@ -3061,7 +3238,7 @@ docker compose --profile hl up -d --build</div>
       if (shWrap) shWrap.style.opacity = supportsShield ? "1" : "0.45";
       if (levSel) {
         const curLev = Number(levSel.value || 2);
-        if ((isMn || isMacro) && curLev > 3) levSel.value = "2";
+        if (isCap3 && curLev > 3) levSel.value = "2";
         if (isFr && curLev > 2) levSel.value = "2";
       }
       if (hintEl) {
@@ -3081,7 +3258,9 @@ docker compose --profile hl up -d --build</div>
       const shChk = document.getElementById("hlSimAddShieldCheck");
       const lblInp = document.getElementById("hlSimAddLabel");
       if (stratSel) stratSel.value = lane.strategy || "grid_std";
-      if (symSel && lane.symbol && lane.symbol !== "12銘柄") symSel.value = lane.symbol;
+      if (symSel && lane.symbol && lane.symbol !== "12銘柄") {
+        symSel.value = String(lane.symbol).split("/")[0];
+      }
       if (levSel) {
         const lv = String(lane.leverage || 2);
         if ([...levSel.options].some(o => o.value === lv)) levSel.value = lv;
@@ -3186,12 +3365,15 @@ docker compose --profile hl up -d --build</div>
         const symText = document.getElementById("hlSymbolSelect")?.value || "SOL";
         const levVal = Number(document.getElementById("hlLeverageSelect")?.value ?? 2);
         const budVal = Number(document.getElementById("hlBudgetSelect")?.value ?? 50);
+        const isCap3Strat = ["market_neutral", "macro_trend", "wick_catcher", "dip_buyer", "bb_reversion", "pair_trade"].includes(stratVal);
         const targetText = stratVal === "market_neutral"
           ? `12超メジャー銘柄自動選定 (2L/2S〜3L/3S) / 実効レバ最大 ${Math.min(levVal, 3)}x`
-          : stratVal === "macro_trend"
-            ? `${symText}-PERP (7日+14日 TSMOM) / 実効レバ最大 ${Math.min(levVal, 3)}x`
-            : `${symText}-PERP / レバレッジ ${levVal}x`;
-        const highLevWarn = (levVal >= 6 && stratVal !== "market_neutral" && stratVal !== "macro_trend" && stratVal !== "funding")
+          : stratVal === "pair_trade"
+            ? `${symText === "BTC" ? "ETH" : symText}/BTC ペア両建て / 実効レバ最大 ${Math.min(levVal, 3)}x`
+            : isCap3Strat
+              ? `${symText}-PERP / 実効レバ最大 ${Math.min(levVal, 3)}x`
+              : `${symText}-PERP / レバレッジ ${levVal}x`;
+        const highLevWarn = (levVal >= 6 && !isCap3Strat && stratVal !== "funding")
           ? `\n⚠ 警告: ${levVal}x の高レバレッジです（銘柄の取引所上限を超える場合は自動調整）。急変時に短時間で強制損切り・清算されるリスクが非常に高いです。`
           : "";
         const curHlLive = (latestOverview?.hl_bots || []).find(b => b.name === selectedHlTab)?.live || {};
@@ -3357,6 +3539,18 @@ docker compose --profile hl up -d --build</div>
       } else if (live.strategy_mode === "macro_trend") {
         document.getElementById("hlLivePosSub").textContent =
           `長期マクロ順張り (7日+14日 両指標±2%超で突入/反転・最大3x) | ${posSummary}`;
+      } else if (live.strategy_mode === "wick_catcher") {
+        document.getElementById("hlLivePosSub").textContent =
+          `暴落ヒゲ刈り (1h比≤-4%突入 / 利確+2.5%・損切-3%・6h撤退) | ${posSummary}`;
+      } else if (live.strategy_mode === "dip_buyer") {
+        document.getElementById("hlLivePosSub").textContent =
+          `上昇押し目買い (EMA60上 & RSI≤35反発ロング / RSI68利確) | ${posSummary}`;
+      } else if (live.strategy_mode === "bb_reversion") {
+        document.getElementById("hlLivePosSub").textContent =
+          `BB 2.2σ 逆張り (両方向→SMA20回帰利確・損切2.5%・24h撤退) | ${posSummary}`;
+      } else if (live.strategy_mode === "pair_trade") {
+        document.getElementById("hlLivePosSub").textContent =
+          `ペアトレード (${live.selected_symbol === "BTC" ? "ETH" : (live.selected_symbol || "ETH")}/BTC 72h z±2.0両建て) | ${posSummary}`;
       } else if (live.strategy_mode === "trend") {
         document.getElementById("hlLivePosSub").textContent =
           `短期トレンド順張り (20h高安ブレイク・利確3% / 損切2.5%) | ${posSummary}`;
@@ -3394,8 +3588,8 @@ docker compose --profile hl up -d --build</div>
         ? (live.mn_vol_brake_active
           ? `⚡ボラ減速中 ${Number(live.mn_effective_leverage || 1).toFixed(2)}x / 上限 ${Math.min(Number(live.leverage || 2), 3)}x`
           : `実効 ${Number(live.mn_effective_leverage || Math.min(Number(live.leverage || 2), 3)).toFixed(1)}x (最大 ${Math.min(Number(live.leverage || 2), 3)}x)`)
-        : live.strategy_mode === "macro_trend"
-          ? `実効最大 ${Math.min(Number(live.leverage || 2), 3)}x (7d+14d TSMOM)`
+        : ["macro_trend", "wick_catcher", "dip_buyer", "bb_reversion", "pair_trade"].includes(live.strategy_mode)
+          ? `実効最大 ${Math.min(Number(live.leverage || 2), 3)}x`
           : live.strategy_mode === "funding"
             ? `実効最大 ${Math.min(Number(live.leverage || 2), 2)}x`
             : `レバ上限 ${Number(live.leverage || 2)}x`;

@@ -13,9 +13,11 @@ use crate::{
     config::{MAX_HL_MACRO_TREND_LEVERAGE, MAX_HL_MN_LEVERAGE, MONITORED_HL_COINS},
     live::{check_trend_exit, evaluate_trend_breakout},
     strategies::{
-        compute_mm_quote, compute_mn_plan_with_vol_brake, evaluate_crash_shield,
-        evaluate_macro_tsmom, mm_preset_spec, needs_requote, CrashShieldConfig, MnVolBrakeOpts,
-        DEFAULT_MN_VOL_BRAKE_THRESHOLD_ANN_PCT,
+        check_bb_reversion_exit, check_dip_buyer_exit, check_pair_exit, check_wick_exit,
+        compute_mm_quote, compute_mn_plan_with_vol_brake, evaluate_bb_reversion,
+        evaluate_crash_shield, evaluate_dip_buyer, evaluate_macro_tsmom, evaluate_pair_spread,
+        evaluate_wick_catcher, mm_preset_spec, needs_requote, resolve_pair_alt_coin,
+        CrashShieldConfig, MnVolBrakeOpts, DEFAULT_MN_VOL_BRAKE_THRESHOLD_ANN_PCT,
     },
 };
 
@@ -66,6 +68,10 @@ pub enum SimStrategyKind {
     MmDefensive,
     MarketNeutral,
     MacroTrend,
+    WickCatcher,
+    DipBuyer,
+    BbReversion,
+    PairTrade,
     Trend,
     Funding,
 }
@@ -80,6 +86,10 @@ impl SimStrategyKind {
             "mm_defensive" | "mm_def" | "defensive" => Self::MmDefensive,
             "market_neutral" | "mn" | "mn_24h" => Self::MarketNeutral,
             "macro_trend" | "macro-trend" | "tsmom" | "long_trend" => Self::MacroTrend,
+            "wick_catcher" | "wick-catcher" | "wick" | "cascade" => Self::WickCatcher,
+            "dip_buyer" | "dip-buyer" | "dip" | "rsi_ema" => Self::DipBuyer,
+            "bb_reversion" | "bb-reversion" | "bb" | "bollinger" => Self::BbReversion,
+            "pair_trade" | "pair-trade" | "pair" | "stat_arb" => Self::PairTrade,
             "trend" | "breakout" => Self::Trend,
             "funding" | "fr" => Self::Funding,
             _ => Self::GridStd,
@@ -95,6 +105,10 @@ impl SimStrategyKind {
             Self::MmDefensive => "mm_defensive",
             Self::MarketNeutral => "market_neutral",
             Self::MacroTrend => "macro_trend",
+            Self::WickCatcher => "wick_catcher",
+            Self::DipBuyer => "dip_buyer",
+            Self::BbReversion => "bb_reversion",
+            Self::PairTrade => "pair_trade",
             Self::Trend => "trend",
             Self::Funding => "funding",
         }
@@ -109,6 +123,10 @@ impl SimStrategyKind {
             Self::MmDefensive => "動的 MM 防御",
             Self::MarketNeutral => "マーケットニュートラル 12銘柄",
             Self::MacroTrend => "長期マクロ順張り (7日+14日)",
+            Self::WickCatcher => "暴落ヒゲ刈りスナイパー",
+            Self::DipBuyer => "上昇押し目買い (RSI+EMA60)",
+            Self::BbReversion => "ボリンジャー逆張り (BB 2.2σ)",
+            Self::PairTrade => "ペアトレード (対BTC両建て)",
             Self::Trend => "トレンド順張り (20h)",
             Self::Funding => "FR 金利ショート",
         }
@@ -117,7 +135,11 @@ impl SimStrategyKind {
     pub fn max_leverage(self) -> u32 {
         match self {
             Self::MarketNeutral => MAX_HL_MN_LEVERAGE,
-            Self::MacroTrend => MAX_HL_MACRO_TREND_LEVERAGE,
+            Self::MacroTrend
+            | Self::WickCatcher
+            | Self::DipBuyer
+            | Self::BbReversion
+            | Self::PairTrade => MAX_HL_MACRO_TREND_LEVERAGE,
             Self::Funding => 2,
             _ => 20,
         }
@@ -161,6 +183,14 @@ impl SimLaneSpec {
         };
         if kind == SimStrategyKind::MarketNeutral {
             format!("{} ({}x / ${:.0})", kind.label(), self.leverage, self.capital_usd)
+        } else if kind == SimStrategyKind::PairTrade {
+            format!(
+                "{} ({}/BTC {}x / ${:.0})",
+                kind.label(),
+                resolve_pair_alt_coin(&self.symbol),
+                self.leverage,
+                self.capital_usd
+            )
         } else {
             format!(
                 "{} ({} {}x / ${:.0}{})",
@@ -1190,12 +1220,543 @@ impl SimMacroTrendLane {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+struct SimWickCatcherLane {
+    acc: SimSingleAssetAccount,
+    entry_unix: u64,
+    last_exit_unix: u64,
+    last_drop_pct: f64,
+    note: String,
+}
+
+impl SimWickCatcherLane {
+    fn new(capital_usd: f64) -> Self {
+        Self {
+            acc: SimSingleAssetAccount::new(capital_usd),
+            entry_unix: 0,
+            last_exit_unix: 0,
+            last_drop_pct: 0.0,
+            note: "急落 -4% 待ち伏せ中 (現金100%)".to_string(),
+        }
+    }
+
+    fn on_tick(
+        &mut self,
+        now_unix: u64,
+        mkt: &HlAssetMarket,
+        leverage: u32,
+        candles_1h: Option<&[HlCandle]>,
+    ) -> bool {
+        let px = mkt.mark_px;
+        if px <= 0.0 {
+            return false;
+        }
+        let safe_lev = leverage.clamp(1, MAX_HL_MACRO_TREND_LEVERAGE);
+        let mut changed = false;
+
+        if self.acc.qty.abs() < 1e-12 {
+            let Some(candles) = candles_1h else {
+                self.note = "1h足取得待ち...".to_string();
+                return false;
+            };
+            let Some(sig) = evaluate_wick_catcher(candles, px) else {
+                return false;
+            };
+            self.last_drop_pct = sig.drop_pct;
+            let cd = 7200u64.saturating_sub(now_unix.saturating_sub(self.last_exit_unix));
+            if cd > 0 {
+                self.note = format!("冷却中 (残り{}分) | 1h比 {:+.2}%", cd.div_ceil(60), sig.drop_pct);
+                return false;
+            }
+            if sig.trigger_buy {
+                let ntl = self.acc.equity_at(px).max(0.0) * 0.90 * (safe_lev as f64);
+                if ntl >= 10.5 {
+                    self.acc.fill(true, ntl / px, px, true);
+                    self.entry_unix = now_unix;
+                    self.note = format!("急落ヒゲ突入 ({:+.2}%) @ ${px:.3}", sig.drop_pct);
+                    changed = true;
+                }
+            } else {
+                self.note = format!("現金待機 | 1h比 {:+.2}% (≤-4.0%で突入)", sig.drop_pct);
+            }
+        } else {
+            if self.entry_unix == 0 {
+                self.entry_unix = now_unix;
+            }
+            let held = now_unix.saturating_sub(self.entry_unix);
+            let (should_exit, reason, tp_px, sl_px) = check_wick_exit(self.acc.avg_entry, px, held);
+            if should_exit {
+                self.acc.fill(false, self.acc.qty.abs(), px, true);
+                self.entry_unix = 0;
+                self.last_exit_unix = now_unix;
+                self.note = format!("決済 ({reason}) @ ${px:.3} → 2h冷却");
+                changed = true;
+            } else {
+                self.note = format!("L保有 {}分 | 利確 ${tp_px:.2} / 損切 ${sl_px:.2}", held / 60);
+            }
+        }
+
+        if self.acc.mark_and_check_sl(px) {
+            self.entry_unix = 0;
+            self.last_exit_unix = now_unix;
+            changed = true;
+        }
+        changed
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct SimDipBuyerLane {
+    acc: SimSingleAssetAccount,
+    peak_px: f64,
+    last_exit_unix: u64,
+    last_funding_unix: u64,
+    funding_pnl_usd: f64,
+    last_ema_60: f64,
+    last_rsi_14: f64,
+    note: String,
+}
+
+impl SimDipBuyerLane {
+    fn new(capital_usd: f64) -> Self {
+        Self {
+            acc: SimSingleAssetAccount::new(capital_usd),
+            peak_px: 0.0,
+            last_exit_unix: 0,
+            last_funding_unix: 0,
+            funding_pnl_usd: 0.0,
+            last_ema_60: 0.0,
+            last_rsi_14: 50.0,
+            note: "1h足65本データ待機中".to_string(),
+        }
+    }
+
+    fn on_tick(
+        &mut self,
+        now_unix: u64,
+        mkt: &HlAssetMarket,
+        leverage: u32,
+        candles_1h: Option<&[HlCandle]>,
+    ) -> bool {
+        let px = mkt.mark_px;
+        if px <= 0.0 {
+            return false;
+        }
+        let safe_lev = leverage.clamp(1, MAX_HL_MACRO_TREND_LEVERAGE);
+        if self.acc.qty.abs() > 1e-12 {
+            if self.last_funding_unix == 0 {
+                self.last_funding_unix = now_unix;
+            } else {
+                let elapsed = now_unix.saturating_sub(self.last_funding_unix);
+                if elapsed >= 3600 {
+                    let hours = (elapsed / 3600) as f64;
+                    self.last_funding_unix += (elapsed / 3600) * 3600;
+                    let fr_delta = -(self.acc.qty * px) * mkt.funding_1h * hours;
+                    self.acc.cash_usd += fr_delta;
+                    self.funding_pnl_usd += fr_delta;
+                }
+            }
+        } else {
+            self.last_funding_unix = now_unix;
+        }
+
+        let Some(candles) = candles_1h else {
+            self.note = "1h足取得待ち...".to_string();
+            return false;
+        };
+        let Some(sig) = evaluate_dip_buyer(candles, px) else {
+            self.note = "1h足65本データ待機中".to_string();
+            return false;
+        };
+        self.last_ema_60 = sig.ema_60;
+        self.last_rsi_14 = sig.rsi_14;
+
+        let mut changed = false;
+        if self.acc.qty.abs() < 1e-12 {
+            self.peak_px = 0.0;
+            let cd = 7200u64.saturating_sub(now_unix.saturating_sub(self.last_exit_unix));
+            if cd > 0 {
+                self.note = format!("冷却中 ({}分) | RSI {:.1}", cd.div_ceil(60), sig.rsi_14);
+                return false;
+            }
+            if sig.trigger_buy {
+                let ntl = self.acc.equity_at(px).max(0.0) * 0.90 * (safe_lev as f64);
+                if ntl >= 10.5 {
+                    self.acc.fill(true, ntl / px, px, true);
+                    self.peak_px = px;
+                    self.note = format!("上昇押し目突入 @ ${px:.2} (RSI {:.1})", sig.rsi_14);
+                    changed = true;
+                }
+            } else if !sig.uptrend {
+                self.note = format!("防衛待機 (EMA60 ${:.2} 以下 / RSI {:.1})", sig.ema_60, sig.rsi_14);
+            } else {
+                self.note = format!("上昇押し目待ち (RSI {:.1} / ≤35反発狙い)", sig.rsi_14);
+            }
+        } else {
+            if self.peak_px <= 0.0 || px > self.peak_px {
+                self.peak_px = px;
+            }
+            let (should_exit, reason, trail_px, hard_px) =
+                check_dip_buyer_exit(self.acc.avg_entry, self.peak_px, px, sig.rsi_14);
+            if should_exit {
+                self.acc.fill(false, self.acc.qty.abs(), px, true);
+                self.peak_px = 0.0;
+                self.last_exit_unix = now_unix;
+                self.note = format!("決済 ({reason}) @ ${px:.2} → 2h冷却");
+                changed = true;
+            } else {
+                self.note = format!("L保有 | RSI {:.1} / トレール ${trail_px:.2} / 損切 ${hard_px:.2}", sig.rsi_14);
+            }
+        }
+
+        if self.acc.mark_and_check_sl(px) {
+            self.peak_px = 0.0;
+            self.last_exit_unix = now_unix;
+            changed = true;
+        }
+        changed
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct SimBbReversionLane {
+    acc: SimSingleAssetAccount,
+    entry_unix: u64,
+    last_exit_unix: u64,
+    last_sma_20: f64,
+    last_lower_bb: f64,
+    last_upper_bb: f64,
+    note: String,
+}
+
+impl SimBbReversionLane {
+    fn new(capital_usd: f64) -> Self {
+        Self {
+            acc: SimSingleAssetAccount::new(capital_usd),
+            entry_unix: 0,
+            last_exit_unix: 0,
+            last_sma_20: 0.0,
+            last_lower_bb: 0.0,
+            last_upper_bb: 0.0,
+            note: "BB 2.2σ 計算待機中".to_string(),
+        }
+    }
+
+    fn on_tick(
+        &mut self,
+        now_unix: u64,
+        mkt: &HlAssetMarket,
+        leverage: u32,
+        candles_1h: Option<&[HlCandle]>,
+    ) -> bool {
+        let px = mkt.mark_px;
+        if px <= 0.0 {
+            return false;
+        }
+        let safe_lev = leverage.clamp(1, MAX_HL_MACRO_TREND_LEVERAGE);
+        let Some(candles) = candles_1h else {
+            self.note = "1h足取得待ち...".to_string();
+            return false;
+        };
+        let Some(sig) = evaluate_bb_reversion(candles, px) else {
+            self.note = "1h足26本データ待機中".to_string();
+            return false;
+        };
+        self.last_sma_20 = sig.sma_20;
+        self.last_lower_bb = sig.lower_bb;
+        self.last_upper_bb = sig.upper_bb;
+
+        let mut changed = false;
+        if self.acc.qty.abs() < 1e-12 {
+            let cd = 3600u64.saturating_sub(now_unix.saturating_sub(self.last_exit_unix));
+            if cd > 0 {
+                self.note = format!("冷却中 ({}分) | RSI {:.1}", cd.div_ceil(60), sig.rsi_14);
+                return false;
+            }
+            if let Some(dir) = sig.entry_dir {
+                let is_long = dir > 0;
+                let ntl = self.acc.equity_at(px).max(0.0) * 0.90 * (safe_lev as f64);
+                if ntl >= 10.5 {
+                    self.acc.fill(is_long, ntl / px, px, true);
+                    self.entry_unix = now_unix;
+                    self.note = format!(
+                        "BB逆張り{} @ ${px:.2} (目標SMA ${:.2})",
+                        if is_long { "L" } else { "S" },
+                        sig.sma_20
+                    );
+                    changed = true;
+                }
+            } else {
+                self.note = format!("監視中 | RSI {:.1} / 4h {:+.1}%", sig.rsi_14, sig.ret_4h_pct);
+            }
+        } else {
+            let is_long = self.acc.qty > 0.0;
+            if self.entry_unix == 0 {
+                self.entry_unix = now_unix;
+            }
+            let held = now_unix.saturating_sub(self.entry_unix);
+            let (should_exit, reason) =
+                check_bb_reversion_exit(is_long, self.acc.avg_entry, px, sig.sma_20, held);
+            if should_exit {
+                self.acc.fill(!is_long, self.acc.qty.abs(), px, true);
+                self.entry_unix = 0;
+                self.last_exit_unix = now_unix;
+                self.note = format!("決済 ({reason}) @ ${px:.2} → 1h冷却");
+                changed = true;
+            } else {
+                self.note = format!(
+                    "{}保有 | 回帰目標 SMA ${:.2}",
+                    if is_long { "L" } else { "S" },
+                    sig.sma_20
+                );
+            }
+        }
+
+        if self.acc.mark_and_check_sl(px) {
+            self.entry_unix = 0;
+            self.last_exit_unix = now_unix;
+            changed = true;
+        }
+        changed
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct SimPairTradeLane {
+    cash_usd: f64,
+    positions: BTreeMap<String, SimMnPosition>,
+    realized_pnl_usd: f64,
+    fees_usd: f64,
+    funding_pnl_usd: f64,
+    fills_count: u64,
+    peak_equity_usd: f64,
+    max_drawdown_pct: f64,
+    stop_loss_count: u32,
+    dd_streak: u32,
+    entry_unix: u64,
+    last_exit_unix: u64,
+    last_funding_unix: u64,
+    last_z_score: f64,
+    note: String,
+}
+
+impl SimPairTradeLane {
+    fn new(capital_usd: f64) -> Self {
+        Self {
+            cash_usd: capital_usd,
+            positions: BTreeMap::new(),
+            realized_pnl_usd: 0.0,
+            fees_usd: 0.0,
+            funding_pnl_usd: 0.0,
+            fills_count: 0,
+            peak_equity_usd: capital_usd,
+            max_drawdown_pct: 0.0,
+            stop_loss_count: 0,
+            dd_streak: 0,
+            entry_unix: 0,
+            last_exit_unix: 0,
+            last_funding_unix: 0,
+            last_z_score: 0.0,
+            note: "72h ペア相関データ待機中".to_string(),
+        }
+    }
+
+    fn unrealized_pnl(&self, markets: &HashMap<String, HlAssetMarket>) -> f64 {
+        self.positions
+            .iter()
+            .map(|(coin, pos)| {
+                let px = markets.get(coin).map(|m| m.mark_px).unwrap_or(pos.entry_px);
+                pos.qty * (px - pos.entry_px)
+            })
+            .sum()
+    }
+
+    fn equity_at(&self, markets: &HashMap<String, HlAssetMarket>) -> f64 {
+        self.cash_usd + self.unrealized_pnl(markets)
+    }
+
+    fn close_all(&mut self, markets: &HashMap<String, HlAssetMarket>) {
+        let coins: Vec<String> = self.positions.keys().cloned().collect();
+        for coin in coins {
+            if let Some(pos) = self.positions.remove(&coin) {
+                let px = markets.get(&coin).map(|m| m.mark_px).unwrap_or(pos.entry_px);
+                let pnl = pos.qty * (px - pos.entry_px);
+                let fee = pos.qty.abs() * px * SIM_TAKER_FEE;
+                self.cash_usd += pnl - fee;
+                self.realized_pnl_usd += pnl;
+                self.fees_usd += fee;
+                self.fills_count += 1;
+            }
+        }
+    }
+
+    fn on_tick(
+        &mut self,
+        now_unix: u64,
+        selected_sym: &str,
+        leverage: u32,
+        markets: &HashMap<String, HlAssetMarket>,
+        candles_by_coin: &HashMap<String, Vec<HlCandle>>,
+    ) -> bool {
+        let alt_coin = resolve_pair_alt_coin(selected_sym).to_string();
+        let (Some(alt_mkt), Some(btc_mkt)) = (markets.get(&alt_coin), markets.get("BTC")) else {
+            return false;
+        };
+        let safe_lev = leverage.clamp(1, MAX_HL_MACRO_TREND_LEVERAGE);
+
+        if !self.positions.is_empty() {
+            if self.last_funding_unix == 0 {
+                self.last_funding_unix = now_unix;
+            } else {
+                let elapsed = now_unix.saturating_sub(self.last_funding_unix);
+                if elapsed >= 3600 {
+                    let hours = (elapsed / 3600) as f64;
+                    self.last_funding_unix += (elapsed / 3600) * 3600;
+                    let mut fr = 0.0;
+                    for (coin, pos) in &self.positions {
+                        if let Some(m) = markets.get(coin) {
+                            fr += -(pos.qty * m.mark_px) * m.funding_1h * hours;
+                        }
+                    }
+                    self.cash_usd += fr;
+                    self.funding_pnl_usd += fr;
+                }
+            }
+        } else {
+            self.last_funding_unix = now_unix;
+        }
+
+        let eq = self.equity_at(markets);
+        if eq > self.peak_equity_usd {
+            self.peak_equity_usd = eq;
+        }
+        let dd = if self.peak_equity_usd > 0.0 {
+            ((self.peak_equity_usd - eq) / self.peak_equity_usd * 100.0).max(0.0)
+        } else {
+            0.0
+        };
+        if dd > self.max_drawdown_pct {
+            self.max_drawdown_pct = dd;
+        }
+        if dd >= SIM_STOP_LOSS_DD_PCT && !self.positions.is_empty() {
+            self.dd_streak += 1;
+            if self.dd_streak >= 2 {
+                self.close_all(markets);
+                self.stop_loss_count += 1;
+                self.dd_streak = 0;
+                self.peak_equity_usd = self.cash_usd.max(0.0);
+                self.entry_unix = 0;
+                self.last_exit_unix = now_unix;
+                self.note = "仮想損切 (-12%) 発動→2h冷却".to_string();
+                return true;
+            }
+        } else {
+            self.dd_streak = 0;
+        }
+
+        let (Some(alt_c), Some(btc_c)) =
+            (candles_by_coin.get(&alt_coin), candles_by_coin.get("BTC"))
+        else {
+            self.note = format!("{alt_coin}/BTC 1h足74本取得待ち...");
+            return false;
+        };
+        let Some(sig) = evaluate_pair_spread(alt_c, btc_c, alt_mkt.mark_px, btc_mkt.mark_px) else {
+            self.note = format!("{alt_coin}/BTC 72h履歴待機中");
+            return false;
+        };
+        self.last_z_score = sig.z_score;
+
+        let mut changed = false;
+        if self.positions.is_empty() {
+            let cd = 7200u64.saturating_sub(now_unix.saturating_sub(self.last_exit_unix));
+            if cd > 0 {
+                self.note = format!("冷却中 ({}分) | z={:+.2}", cd.div_ceil(60), sig.z_score);
+                return false;
+            }
+            if let Some(dir) = sig.entry_dir {
+                let is_long_alt = dir > 0;
+                let leg_ntl = eq.max(0.0) * 0.90 * (safe_lev as f64) * 0.5;
+                if leg_ntl >= 10.5 {
+                    let alt_qty = if is_long_alt {
+                        leg_ntl / alt_mkt.mark_px
+                    } else {
+                        -leg_ntl / alt_mkt.mark_px
+                    };
+                    let btc_qty = if is_long_alt {
+                        -leg_ntl / btc_mkt.mark_px
+                    } else {
+                        leg_ntl / btc_mkt.mark_px
+                    };
+                    let fee = leg_ntl * 2.0 * SIM_TAKER_FEE;
+                    self.cash_usd -= fee;
+                    self.fees_usd += fee;
+                    self.positions.insert(
+                        alt_coin.clone(),
+                        SimMnPosition {
+                            qty: alt_qty,
+                            entry_px: alt_mkt.mark_px,
+                        },
+                    );
+                    self.positions.insert(
+                        "BTC".to_string(),
+                        SimMnPosition {
+                            qty: btc_qty,
+                            entry_px: btc_mkt.mark_px,
+                        },
+                    );
+                    self.fills_count += 2;
+                    self.entry_unix = now_unix;
+                    self.note = format!(
+                        "{alt_coin}{}/BTC{} 突入 (z={:+.2})",
+                        if is_long_alt { "L" } else { "S" },
+                        if is_long_alt { "S" } else { "L" },
+                        sig.z_score
+                    );
+                    changed = true;
+                }
+            } else {
+                self.note = format!("監視中 | {alt_coin}/BTC z={:+.2} (|z|≥2.0で突入)", sig.z_score);
+            }
+        } else {
+            let is_long_alt = self
+                .positions
+                .get(&alt_coin)
+                .map(|p| p.qty > 0.0)
+                .unwrap_or(true);
+            if self.entry_unix == 0 {
+                self.entry_unix = now_unix;
+            }
+            let held = now_unix.saturating_sub(self.entry_unix);
+            let (should_exit, reason) = check_pair_exit(is_long_alt, sig.z_score, held);
+            if should_exit {
+                self.close_all(markets);
+                self.entry_unix = 0;
+                self.last_exit_unix = now_unix;
+                self.note = format!("決済 ({reason}) → 2h冷却");
+                changed = true;
+            } else {
+                self.note = format!(
+                    "{alt_coin}{}/BTC{} 保有 | z={:+.2} (|z|≤0.35利確)",
+                    if is_long_alt { "L" } else { "S" },
+                    if is_long_alt { "S" } else { "L" },
+                    sig.z_score
+                );
+            }
+        }
+        changed
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 enum SimLaneEngine {
     Grid(SimGridLane),
     Mm(SimMmLane),
     MarketNeutral(SimMnLane),
     MacroTrend(SimMacroTrendLane),
+    WickCatcher(SimWickCatcherLane),
+    DipBuyer(SimDipBuyerLane),
+    BbReversion(SimBbReversionLane),
+    PairTrade(SimPairTradeLane),
     Trend(SimTrendLane),
     Funding(SimFundingLane),
 }
@@ -1210,6 +1771,10 @@ impl SimLaneEngine {
             SimStrategyKind::MmDefensive => Self::Mm(SimMmLane::new("mm_defensive", capital_usd)),
             SimStrategyKind::MarketNeutral => Self::MarketNeutral(SimMnLane::new(capital_usd)),
             SimStrategyKind::MacroTrend => Self::MacroTrend(SimMacroTrendLane::new(capital_usd)),
+            SimStrategyKind::WickCatcher => Self::WickCatcher(SimWickCatcherLane::new(capital_usd)),
+            SimStrategyKind::DipBuyer => Self::DipBuyer(SimDipBuyerLane::new(capital_usd)),
+            SimStrategyKind::BbReversion => Self::BbReversion(SimBbReversionLane::new(capital_usd)),
+            SimStrategyKind::PairTrade => Self::PairTrade(SimPairTradeLane::new(capital_usd)),
             SimStrategyKind::Trend => Self::Trend(SimTrendLane::new(capital_usd)),
             SimStrategyKind::Funding => Self::Funding(SimFundingLane::new(capital_usd)),
         }
@@ -1319,6 +1884,64 @@ impl SimCustomLane {
                     mt.last_ret_7d_pct, mt.last_ret_14d_pct
                 );
                 make_single(&mt.acc, q, &mt.note)
+            }
+            SimLaneEngine::WickCatcher(wc) => make_single(
+                &wc.acc,
+                format!("1h比 {:+.2}% (≤-4%突入)", wc.last_drop_pct),
+                &wc.note,
+            ),
+            SimLaneEngine::DipBuyer(db) => make_single(
+                &db.acc,
+                format!("EMA60 ${:.2} / RSI {:.1}", db.last_ema_60, db.last_rsi_14),
+                &db.note,
+            ),
+            SimLaneEngine::BbReversion(bb) => make_single(
+                &bb.acc,
+                format!(
+                    "BB ${:.2}〜${:.2} (中${:.2})",
+                    bb.last_lower_bb, bb.last_upper_bb, bb.last_sma_20
+                ),
+                &bb.note,
+            ),
+            SimLaneEngine::PairTrade(pt) => {
+                let alt_coin = resolve_pair_alt_coin(sym);
+                let eq = pt.equity_at(markets);
+                let upnl = pt.unrealized_pnl(markets);
+                let pnl = eq - cap;
+                let pos_summary = if pt.positions.is_empty() {
+                    "建玉なし".to_string()
+                } else {
+                    pt.positions
+                        .iter()
+                        .map(|(c, p)| format!("{c} {}", if p.qty > 0.0 { "L" } else { "S" }))
+                        .collect::<Vec<_>>()
+                        .join(" / ")
+                };
+                HlSimLaneTelemetry {
+                    id: self.spec.id.clone(),
+                    name,
+                    strategy: self.spec.strategy.clone(),
+                    symbol: format!("{alt_coin}/BTC"),
+                    capital_usd: self.spec.capital_usd,
+                    leverage: self.spec.leverage,
+                    shields_enabled: false,
+                    elapsed_secs,
+                    equity_usd: eq,
+                    pnl_usd: pnl,
+                    pnl_pct: (pnl / cap) * 100.0,
+                    realized_pnl_usd: pt.realized_pnl_usd,
+                    unrealized_pnl_usd: upnl,
+                    fees_usd: pt.fees_usd,
+                    fills_count: pt.fills_count,
+                    max_drawdown_pct: pt.max_drawdown_pct,
+                    stop_loss_count: pt.stop_loss_count,
+                    position_summary: pos_summary,
+                    quote_summary: format!(
+                        "{alt_coin}/BTC z={:+.2} (FR {:+.2}$)",
+                        pt.last_z_score, pt.funding_pnl_usd
+                    ),
+                    status_note: pt.note.clone(),
+                }
             }
             SimLaneEngine::Trend(t) => {
                 let q = if t.last_high_20h > 0.0 && t.last_low_20h > 0.0 {
@@ -1764,15 +2387,37 @@ impl HlPaperSimulator {
             if MONITORED_HL_COINS.contains(&sym.as_str()) && !out.contains(sym) {
                 out.push(sym.clone());
             }
+            if lane.spec.strategy == SimStrategyKind::PairTrade.id() {
+                let alt = resolve_pair_alt_coin(sym).to_string();
+                if !out.contains(&alt) {
+                    out.push(alt);
+                }
+                if !out.iter().any(|c| c == "BTC") {
+                    out.push("BTC".to_string());
+                }
+            }
         }
         out
     }
 
-    pub fn needs_long_candles(&self, coin: &str) -> bool {
-        self.lanes.iter().any(|l| {
-            l.spec.strategy == SimStrategyKind::MacroTrend.id()
-                && l.spec.symbol.eq_ignore_ascii_case(coin)
-        })
+    pub fn required_candle_min_bars(&self, coin: &str) -> usize {
+        let mut min_b = 26usize;
+        for lane in &self.lanes {
+            let kind = SimStrategyKind::from_str_loose(&lane.spec.strategy);
+            if kind == SimStrategyKind::MacroTrend && lane.spec.symbol.eq_ignore_ascii_case(coin) {
+                min_b = min_b.max(338);
+            } else if kind == SimStrategyKind::DipBuyer
+                && lane.spec.symbol.eq_ignore_ascii_case(coin)
+            {
+                min_b = min_b.max(65);
+            } else if kind == SimStrategyKind::PairTrade
+                && (coin.eq_ignore_ascii_case("BTC")
+                    || coin.eq_ignore_ascii_case(resolve_pair_alt_coin(&lane.spec.symbol)))
+            {
+                min_b = min_b.max(74);
+            }
+        }
+        min_b
     }
 
     pub fn on_tick(
@@ -1859,6 +2504,35 @@ impl HlPaperSimulator {
                         if mt.on_tick(now_unix, mkt, lev, c1h) {
                             changed = true;
                         }
+                    }
+                }
+                SimLaneEngine::WickCatcher(wc) => {
+                    if let Some(mkt) = markets.get(&sym) {
+                        let c1h = mn_candles.get(&sym).map(|v| v.as_slice());
+                        if wc.on_tick(now_unix, mkt, lev, c1h) {
+                            changed = true;
+                        }
+                    }
+                }
+                SimLaneEngine::DipBuyer(db) => {
+                    if let Some(mkt) = markets.get(&sym) {
+                        let c1h = mn_candles.get(&sym).map(|v| v.as_slice());
+                        if db.on_tick(now_unix, mkt, lev, c1h) {
+                            changed = true;
+                        }
+                    }
+                }
+                SimLaneEngine::BbReversion(bb) => {
+                    if let Some(mkt) = markets.get(&sym) {
+                        let c1h = mn_candles.get(&sym).map(|v| v.as_slice());
+                        if bb.on_tick(now_unix, mkt, lev, c1h) {
+                            changed = true;
+                        }
+                    }
+                }
+                SimLaneEngine::PairTrade(pt) => {
+                    if pt.on_tick(now_unix, &sym, lev, markets, mn_candles) {
+                        changed = true;
                     }
                 }
                 SimLaneEngine::Trend(t) => {
@@ -2161,7 +2835,7 @@ mod tests {
                 1_700_000_000,
             )
             .unwrap();
-        assert!(sim.needs_long_candles("BTC"));
+        assert_eq!(sim.required_candle_min_bars("BTC"), 338);
 
         // 350h downtrend bars (-0.06%/h => ~-10% 7d / -19% 14d)
         let mut bars = Vec::with_capacity(350);
@@ -2205,5 +2879,92 @@ mod tests {
         let snap2 = reloaded.build_snapshot(1_700_000_200, &mkts);
         let lane2 = snap2.lanes.iter().find(|l| l.id == mt_id).unwrap();
         assert!((lane2.equity_usd - lane.equity_usd).abs() < 1e-9);
+    }
+
+    #[test]
+    fn wick_dip_bb_and_pair_sim_lanes_execute_and_roundtrip_cleanly() {
+        let mut sim = HlPaperSimulator::new(HlSimConfig::default(), 1_700_000_000);
+        let wick_id = sim
+            .add_lane("wick_catcher", "SOL", 200.0, 2, false, None, 1_700_000_000)
+            .unwrap();
+        let dip_id = sim
+            .add_lane("dip_buyer", "ETH", 200.0, 2, false, None, 1_700_000_000)
+            .unwrap();
+        let bb_id = sim
+            .add_lane("bb_reversion", "DOGE", 200.0, 2, false, None, 1_700_000_000)
+            .unwrap();
+        let pair_id = sim
+            .add_lane("pair_trade", "ETH", 200.0, 2, false, None, 1_700_000_000)
+            .unwrap();
+        assert!(sim.required_candle_min_bars("ETH") >= 74);
+        assert!(sim.required_candle_min_bars("BTC") >= 74);
+
+        let mut candles = HashMap::new();
+        // SOL flash plunge (-5%) for WickCatcher
+        candles.insert(
+            "SOL".to_string(),
+            vec![
+                HlCandle { high: 101.0, low: 99.0, close: 100.0 },
+                HlCandle { high: 101.0, low: 99.0, close: 100.0 },
+                HlCandle { high: 100.0, low: 94.0, close: 95.0 },
+            ],
+        );
+        // ETH & BTC tight pair history (80h), then ETH dips 6% vs BTC for PairTrade
+        let mut eth_c = Vec::new();
+        let mut btc_c = Vec::new();
+        for i in 0..80 {
+            let b = 50_000.0;
+            let e = if i % 2 == 0 { 1506.0 } else { 1494.0 };
+            btc_c.push(HlCandle { high: b + 50.0, low: b - 50.0, close: b });
+            eth_c.push(HlCandle { high: e + 3.0, low: e - 3.0, close: e });
+        }
+        candles.insert("ETH".to_string(), eth_c);
+        candles.insert("BTC".to_string(), btc_c);
+        // DOGE oversold BB bars (12 flat at 0.1000 + 14 small down bars -> RSI=0, |4h|<6%, px < lower_bb)
+        let mut doge_c = Vec::new();
+        for _ in 0..12 {
+            doge_c.push(HlCandle { high: 0.1003, low: 0.0997, close: 0.1000 });
+        }
+        for k in 1..=14 {
+            let p = 0.1000 - (k as f64) * 0.00018;
+            doge_c.push(HlCandle { high: p + 0.0002, low: p - 0.0002, close: p });
+        }
+        doge_c.push(HlCandle { high: 0.0975, low: 0.0968, close: 0.0970 });
+        candles.insert("DOGE".to_string(), doge_c);
+
+        let mut mkts = HashMap::new();
+        mkts.insert("SOL".to_string(), mk_market("SOL", 95.0)); // -5% -> triggers WickCatcher
+        mkts.insert("ETH".to_string(), mk_market("ETH", 1420.0)); // z < -2 -> triggers PairTrade LONG ETH / SHORT BTC
+        mkts.insert("BTC".to_string(), mk_market("BTC", 50_000.0));
+        mkts.insert("DOGE".to_string(), mk_market("DOGE", 0.0960)); // < lower BB -> triggers BbReversion LONG
+
+        sim.on_tick(
+            1_700_000_100,
+            &mkts,
+            &HashMap::new(),
+            &HashMap::new(),
+            &CrashShieldConfig::default(),
+            &candles,
+        );
+
+        let snap = sim.build_snapshot(1_700_000_100, &mkts);
+        let w = snap.lanes.iter().find(|l| l.id == wick_id).unwrap();
+        let d = snap.lanes.iter().find(|l| l.id == dip_id).unwrap();
+        let b = snap.lanes.iter().find(|l| l.id == bb_id).unwrap();
+        let p = snap.lanes.iter().find(|l| l.id == pair_id).unwrap();
+        assert!(w.position_summary.contains("SOL L"));
+        assert_eq!(d.position_summary, "建玉なし"); // ETH < EMA60 -> DipBuyer safely blocked falling knife!
+        assert!(b.position_summary.contains("DOGE L"));
+        assert!(p.position_summary.contains("ETH L") && p.position_summary.contains("BTC S"));
+
+        // JSON persistence roundtrip
+        let json = serde_json::to_string(&sim).unwrap();
+        let reloaded: HlPaperSimulator = serde_json::from_str(&json).unwrap();
+        let snap2 = reloaded.build_snapshot(1_700_000_100, &mkts);
+        assert_eq!(snap2.lanes.len(), snap.lanes.len());
+        assert_eq!(
+            snap2.lanes.iter().find(|l| l.id == pair_id).unwrap().position_summary,
+            p.position_summary
+        );
     }
 }

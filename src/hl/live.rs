@@ -24,13 +24,15 @@ use crate::{
     },
     simulator::{HlPaperSimulator, HlSimConfig, HlSimSnapshot},
     strategies::{
+        check_bb_reversion_exit, check_dip_buyer_exit, check_pair_exit, check_wick_exit,
         compute_mm_quote, compute_mn_plan, compute_mn_plan_with_vol_brake,
-        compute_short_vol_and_mom, decide_auto_regime_switch, evaluate_crash_shield,
-        evaluate_macro_tsmom, evaluate_market_regime, evaluate_portfolio_readiness, mm_preset_spec,
-        mn_preset_spec, needs_requote, validate_hl_mm_order_size, BrakedMnPlan, CrashShieldConfig,
-        CrashShieldEval, MarketRegime, MnVolBrakeOpts, PortfolioConfig,
-        PortfolioReadinessTelemetry, RangeReturnAction, RegimeAssessment, RegimeSwitchDecision,
-        VolatileAction, DEFAULT_MN_VOL_BRAKE_THRESHOLD_ANN_PCT,
+        compute_short_vol_and_mom, decide_auto_regime_switch, evaluate_bb_reversion,
+        evaluate_crash_shield, evaluate_dip_buyer, evaluate_macro_tsmom, evaluate_market_regime,
+        evaluate_pair_spread, evaluate_portfolio_readiness, evaluate_wick_catcher, mm_preset_spec,
+        mn_preset_spec, needs_requote, resolve_pair_alt_coin, validate_hl_mm_order_size,
+        BrakedMnPlan, CrashShieldConfig, CrashShieldEval, MarketRegime, MnVolBrakeOpts,
+        PortfolioConfig, PortfolioReadinessTelemetry, RangeReturnAction, RegimeAssessment,
+        RegimeSwitchDecision, VolatileAction, DEFAULT_MN_VOL_BRAKE_THRESHOLD_ANN_PCT,
     },
     ws::HlWsTelemetry,
 };
@@ -80,6 +82,8 @@ struct HlLiveDiskState {
     trend_peak_px: f64,
     #[serde(default)]
     trend_last_exit_unix: u64,
+    #[serde(default)]
+    strategy_entry_unix: u64,
     #[serde(default)]
     mm_bid_order: Option<HlTrackedOrder>,
     #[serde(default)]
@@ -350,6 +354,7 @@ pub struct HlLiveManager {
     last_sync_at: Instant,
     trend_peak_px: f64,
     trend_last_exit_unix: u64,
+    strategy_entry_unix: u64,
     cached_candles: Vec<HlCandle>,
     cached_candles_coin: String,
     last_candles_at: Instant,
@@ -471,6 +476,7 @@ impl HlLiveManager {
             last_sync_at: Instant::now() - Duration::from_secs(120),
             trend_peak_px: 0.0,
             trend_last_exit_unix: 0,
+            strategy_entry_unix: 0,
             cached_candles: Vec::new(),
             cached_candles_coin: String::new(),
             last_candles_at: Instant::now() - Duration::from_secs(300),
@@ -827,19 +833,25 @@ impl HlLiveManager {
                     self.preset_id = normalize_hl_preset_id(&self.preset_id, self.strategy_mode);
                 }
                 self.refresh_dry_run_preview(markets);
-                let target_desc = if self.strategy_mode == HlStrategyMode::MarketNeutral {
-                    format!(
+                let target_desc = match self.strategy_mode {
+                    HlStrategyMode::MarketNeutral => format!(
                         "12銘柄 (最大{}x)",
                         self.leverage.min(MAX_HL_MN_LEVERAGE)
-                    )
-                } else if self.strategy_mode == HlStrategyMode::MacroTrend {
-                    format!(
-                        "{} | 最大{}x (7日+14日 TSMOM)",
+                    ),
+                    HlStrategyMode::PairTrade => format!(
+                        "{}/BTC サヤ取り (最大{}x)",
+                        resolve_pair_alt_coin(&self.symbol),
+                        self.leverage.min(MAX_HL_MACRO_TREND_LEVERAGE)
+                    ),
+                    HlStrategyMode::MacroTrend
+                    | HlStrategyMode::WickCatcher
+                    | HlStrategyMode::DipBuyer
+                    | HlStrategyMode::BbReversion => format!(
+                        "{} | 最大{}x",
                         self.symbol,
                         self.leverage.min(MAX_HL_MACRO_TREND_LEVERAGE)
-                    )
-                } else {
-                    format!("{} | {}x", self.symbol, self.leverage)
+                    ),
+                    _ => format!("{} | {}x", self.symbol, self.leverage),
                 };
                 self.last_status_message = Some(format!(
                     "設定更新: {} | {target_desc} | 予算 ${:.0}",
@@ -1415,6 +1427,10 @@ impl HlLiveManager {
             HlStrategyMode::DynamicMm => self.tick_live_dynamic_mm(config, markets).await,
             HlStrategyMode::MarketNeutral => self.tick_live_market_neutral(config, markets).await,
             HlStrategyMode::MacroTrend => self.tick_live_macro_trend(config, markets).await,
+            HlStrategyMode::WickCatcher => self.tick_live_wick_catcher(config, markets).await,
+            HlStrategyMode::DipBuyer => self.tick_live_dip_buyer(config, markets).await,
+            HlStrategyMode::BbReversion => self.tick_live_bb_reversion(config, markets).await,
+            HlStrategyMode::PairTrade => self.tick_live_pair_trade(config, markets).await,
             HlStrategyMode::Funding => self.tick_live_funding(config, markets).await,
             HlStrategyMode::Trend => self.tick_live_trend(config, markets).await,
         };
@@ -1811,7 +1827,11 @@ impl HlLiveManager {
             .clone();
         let max_strategy_lev = match self.strategy_mode {
             HlStrategyMode::Funding => 2,
-            HlStrategyMode::MacroTrend => MAX_HL_MACRO_TREND_LEVERAGE,
+            HlStrategyMode::MacroTrend
+            | HlStrategyMode::WickCatcher
+            | HlStrategyMode::DipBuyer
+            | HlStrategyMode::BbReversion
+            | HlStrategyMode::PairTrade => MAX_HL_MACRO_TREND_LEVERAGE,
             _ => MAX_HL_LEVERAGE,
         };
         let safe_lev = self
@@ -1888,30 +1908,96 @@ impl HlLiveManager {
                         effective_budget * (safe_lev as f64)
                     ));
                 }
-                let has_enough = self
-                    .mn_candles
-                    .get(&mkt.coin)
-                    .is_some_and(|v| v.len() >= 338);
-                if !has_enough {
-                    let bars = self
-                        .client
-                        .fetch_candles_1h(&mkt.coin, 360)
-                        .await
-                        .context("長期マクロ順張り用の 1時間足 (360本) 取得に失敗しました")?;
-                    if bars.len() < 338 {
-                        return Err(anyhow!(
-                            "{} の 1時間足履歴が不足しています ({}/338本)",
-                            mkt.coin,
-                            bars.len()
-                        ));
-                    }
-                    self.mn_candles.insert(mkt.coin.clone(), bars);
-                }
+                self.ensure_coin_candles(&mkt.coin, 338, 360).await?;
                 let _ = self.cancel_all_open_orders(markets).await;
                 self.grid_lower_usd = None;
                 self.grid_upper_usd = None;
                 self.mode = HlExecutionMode::Live;
                 self.tick_live_macro_trend(config, markets).await?;
+            }
+            HlStrategyMode::WickCatcher => {
+                let effective_budget = self.budget_usd.min(equity * 0.90);
+                if effective_budget * (safe_lev as f64) < 10.5 {
+                    return Err(anyhow!(
+                        "暴落ヒゲ刈りは建玉 $10.5 以上が必要です（現在 ${:.1}）",
+                        effective_budget * (safe_lev as f64)
+                    ));
+                }
+                self.ensure_coin_candles(&mkt.coin, 3, 48).await?;
+                let _ = self.cancel_all_open_orders(markets).await;
+                self.grid_lower_usd = None;
+                self.grid_upper_usd = None;
+                self.strategy_entry_unix = 0;
+                self.mode = HlExecutionMode::Live;
+                self.tick_live_wick_catcher(config, markets).await?;
+            }
+            HlStrategyMode::DipBuyer => {
+                let effective_budget = self.budget_usd.min(equity * 0.90);
+                if effective_budget * (safe_lev as f64) < 10.5 {
+                    return Err(anyhow!(
+                        "上昇押し目買いは建玉 $10.5 以上が必要です（現在 ${:.1}）",
+                        effective_budget * (safe_lev as f64)
+                    ));
+                }
+                self.ensure_coin_candles(&mkt.coin, 65, 96).await?;
+                let _ = self.cancel_all_open_orders(markets).await;
+                self.grid_lower_usd = None;
+                self.grid_upper_usd = None;
+                self.trend_peak_px = 0.0;
+                self.mode = HlExecutionMode::Live;
+                self.tick_live_dip_buyer(config, markets).await?;
+            }
+            HlStrategyMode::BbReversion => {
+                let effective_budget = self.budget_usd.min(equity * 0.90);
+                if effective_budget * (safe_lev as f64) < 10.5 {
+                    return Err(anyhow!(
+                        "ボリンジャー逆張りは建玉 $10.5 以上が必要です（現在 ${:.1}）",
+                        effective_budget * (safe_lev as f64)
+                    ));
+                }
+                self.ensure_coin_candles(&mkt.coin, 26, 48).await?;
+                let _ = self.cancel_all_open_orders(markets).await;
+                self.grid_lower_usd = None;
+                self.grid_upper_usd = None;
+                self.strategy_entry_unix = 0;
+                self.mode = HlExecutionMode::Live;
+                self.tick_live_bb_reversion(config, markets).await?;
+            }
+            HlStrategyMode::PairTrade => {
+                let alt_coin = resolve_pair_alt_coin(&self.symbol).to_string();
+                let alt_mkt = markets
+                    .get(&alt_coin)
+                    .ok_or_else(|| anyhow!("{alt_coin} のマーケットデータ取得待ちです"))?
+                    .clone();
+                let btc_mkt = markets
+                    .get("BTC")
+                    .ok_or_else(|| anyhow!("BTC のマーケットデータ取得待ちです"))?
+                    .clone();
+                let effective_budget = self.budget_usd.min(equity * 0.90);
+                if effective_budget * (safe_lev as f64) < 22.0 {
+                    return Err(anyhow!(
+                        "ペアトレード ({alt_coin}/BTC 両建て) は合計建玉 $22 以上が必要です（現在 ${:.1}）",
+                        effective_budget * (safe_lev as f64)
+                    ));
+                }
+                self.ensure_coin_candles(&alt_coin, 74, 96).await?;
+                self.ensure_coin_candles("BTC", 74, 96).await?;
+                let alt_lev = safe_lev.min(alt_mkt.max_leverage.max(1));
+                let btc_lev = safe_lev.min(btc_mkt.max_leverage.max(1));
+                self.client
+                    .update_leverage(&signer, alt_mkt.asset_index, true, alt_lev)
+                    .await
+                    .context("Failed setting PairTrade alt leverage")?;
+                self.client
+                    .update_leverage(&signer, btc_mkt.asset_index, true, btc_lev)
+                    .await
+                    .context("Failed setting PairTrade BTC leverage")?;
+                let _ = self.cancel_all_open_orders(markets).await;
+                self.grid_lower_usd = None;
+                self.grid_upper_usd = None;
+                self.strategy_entry_unix = 0;
+                self.mode = HlExecutionMode::Live;
+                self.tick_live_pair_trade(config, markets).await?;
             }
             HlStrategyMode::Funding => {
                 let _ = self.cancel_all_open_orders(markets).await;
@@ -3132,6 +3218,12 @@ impl HlLiveManager {
     /// fresh within 5 minutes so Crash Shield, Regime, and Trend lanes always have up-to-date bars.
     async fn refresh_active_candles_if_needed(&mut self) {
         let mut targets: Vec<String> = vec![self.symbol.clone()];
+        if self.strategy_mode == HlStrategyMode::PairTrade {
+            let alt = resolve_pair_alt_coin(&self.symbol).to_string();
+            if !targets.iter().any(|c| c == &alt) {
+                targets.push(alt);
+            }
+        }
         if !targets.iter().any(|c| c == "BTC") {
             targets.push("BTC".to_string());
         }
@@ -3140,13 +3232,30 @@ impl HlLiveManager {
                 targets.push(coin);
             }
         }
+        let min_bars_for = |coin: &str| -> usize {
+            let mut min_b = self.simulator.required_candle_min_bars(coin);
+            if MN_UNIVERSE_COINS.contains(&coin) {
+                min_b = min_b.max(338);
+            }
+            if coin.eq_ignore_ascii_case(&self.symbol) {
+                match self.strategy_mode {
+                    HlStrategyMode::MacroTrend => min_b = min_b.max(338),
+                    HlStrategyMode::DipBuyer | HlStrategyMode::PairTrade => min_b = min_b.max(74),
+                    _ => {}
+                }
+            }
+            if self.strategy_mode == HlStrategyMode::PairTrade
+                && (coin == "BTC" || coin.eq_ignore_ascii_case(resolve_pair_alt_coin(&self.symbol)))
+            {
+                min_b = min_b.max(74);
+            }
+            min_b
+        };
         let missing_any = targets.iter().any(|c| {
-            let need_long = MN_UNIVERSE_COINS.contains(&c.as_str())
-                || (self.strategy_mode == HlStrategyMode::MacroTrend && c == &self.symbol)
-                || self.simulator.needs_long_candles(c);
+            let need = min_bars_for(c);
             match self.mn_candles.get(c) {
                 None => true,
-                Some(bars) => need_long && bars.len() < 338,
+                Some(bars) => bars.len() < need,
             }
         });
         if !missing_any && self.last_active_candles_at.elapsed() < Duration::from_secs(300) {
@@ -3154,10 +3263,14 @@ impl HlLiveManager {
         }
         let mut ok_any = false;
         for coin in targets {
-            let need_long = MN_UNIVERSE_COINS.contains(&coin.as_str())
-                || (self.strategy_mode == HlStrategyMode::MacroTrend && coin == self.symbol)
-                || self.simulator.needs_long_candles(&coin);
-            let fetch_bars = if need_long { 360 } else { 48 };
+            let need = min_bars_for(&coin);
+            let fetch_bars = if need >= 300 {
+                360
+            } else if need >= 65 {
+                96
+            } else {
+                48
+            };
             if let Ok(bars) = self.client.fetch_candles_1h(&coin, fetch_bars).await {
                 if bars.len() >= 26 {
                     self.mn_candles.insert(coin, bars);
@@ -3169,6 +3282,31 @@ impl HlLiveManager {
         if ok_any {
             self.last_active_candles_at = Instant::now();
         }
+    }
+
+    async fn ensure_coin_candles(
+        &mut self,
+        coin: &str,
+        min_bars: usize,
+        fetch_bars: u64,
+    ) -> Result<()> {
+        if self.mn_candles.get(coin).is_some_and(|v| v.len() >= min_bars) {
+            return Ok(());
+        }
+        let bars = self
+            .client
+            .fetch_candles_1h(coin, fetch_bars)
+            .await
+            .with_context(|| format!("{coin} の 1時間足 ({fetch_bars}本) 取得に失敗しました"))?;
+        if bars.len() < min_bars {
+            return Err(anyhow!(
+                "{coin} の 1時間足履歴が不足しています ({}/{}本)",
+                bars.len(),
+                min_bars
+            ));
+        }
+        self.mn_candles.insert(coin.to_string(), bars);
+        Ok(())
     }
 
     fn short_vol_and_mom(&self, coin: &str) -> (f64, f64) {
@@ -3689,6 +3827,512 @@ impl HlLiveManager {
         Ok(true)
     }
 
+    async fn close_single_position_ioc(
+        &self,
+        signer: &PrivateKeySigner,
+        mkt: &HlAssetMarket,
+        pos: &HlPosition,
+    ) -> Result<bool> {
+        let sz_str = format_hl_size(pos.szi.abs(), mkt.sz_decimals);
+        if sz_str == "0" {
+            return Ok(false);
+        }
+        let is_buy = pos.szi < 0.0;
+        let close_px = if is_buy {
+            mkt.mark_px * 1.015
+        } else {
+            mkt.mark_px * 0.985
+        };
+        let wire = HlOrderWire {
+            asset: mkt.asset_index,
+            is_buy,
+            price: format_hl_price(close_px, mkt.sz_decimals),
+            size: sz_str,
+            reduce_only: true,
+            tif: "Ioc",
+        };
+        self.client.place_order(signer, &wire).await?;
+        Ok(true)
+    }
+
+    async fn tick_live_wick_catcher(
+        &mut self,
+        config: &HlBotConfig,
+        markets: &HashMap<String, HlAssetMarket>,
+    ) -> Result<()> {
+        let Some(mkt) = markets.get(&self.symbol).cloned() else {
+            return Ok(());
+        };
+        let signer = self
+            .signer
+            .clone()
+            .ok_or_else(|| anyhow!("No signer configured"))?;
+        let now_unix = unix_now_secs();
+        let existing = self
+            .last_account
+            .positions
+            .iter()
+            .find(|p| p.coin.eq_ignore_ascii_case(&mkt.coin))
+            .cloned();
+
+        match existing {
+            None => {
+                let Some(bars) = self.mn_candles.get(&mkt.coin) else {
+                    self.last_status_message =
+                        Some(format!("[ヒゲ刈り準備中] {} の 1時間足取得待ち...", mkt.coin));
+                    return Ok(());
+                };
+                let Some(sig) = evaluate_wick_catcher(bars, mkt.mark_px) else {
+                    return Ok(());
+                };
+                let cd_left = 7200u64.saturating_sub(now_unix.saturating_sub(self.trend_last_exit_unix));
+                if cd_left > 0 {
+                    self.last_status_message = Some(format!(
+                        "[ヒゲ刈り冷却中 {}分] {} ${:.4} (1h前比 {:+.2}%)",
+                        cd_left.div_ceil(60),
+                        mkt.coin,
+                        mkt.mark_px,
+                        sig.drop_pct
+                    ));
+                    return Ok(());
+                }
+                if sig.trigger_buy {
+                    let safe_lev = self
+                        .leverage
+                        .clamp(1, MAX_HL_MACRO_TREND_LEVERAGE)
+                        .min(mkt.max_leverage.max(1));
+                    let notional =
+                        self.budget_usd.min(self.last_account.account_value_usd * 0.90)
+                            * (safe_lev as f64);
+                    if notional >= 10.5
+                        && self.daily_orders_placed < self.effective_max_daily_orders(config)
+                        && self
+                            .place_macro_ioc_order(&signer, &mkt, true, notional)
+                            .await?
+                    {
+                        self.daily_orders_placed += 1;
+                        self.live_fills_count += 1;
+                        self.strategy_entry_unix = now_unix;
+                        self.last_status_message = Some(format!(
+                            "[ヒゲ刈り突入] {} LONG {}x @ ${:.4} (急落 {:+.2}% 検知 | 利確+2.5% / 損切-3.0% / 6h撤退)",
+                            mkt.coin, safe_lev, mkt.mark_px, sig.drop_pct
+                        ));
+                        let _ = self.sync_account().await;
+                        let _ = self.save_to_disk(&config.live_state_path);
+                    }
+                } else {
+                    self.last_status_message = Some(format!(
+                        "[ヒゲ刈り待ち伏せ中 (現金100%)] {} ${:.4} (1h前比 {:+.2}% / 発動条件 ≤ -4.0%)",
+                        mkt.coin, mkt.mark_px, sig.drop_pct
+                    ));
+                }
+            }
+            Some(pos) => {
+                if self.strategy_entry_unix == 0 {
+                    self.strategy_entry_unix = now_unix;
+                }
+                let held = now_unix.saturating_sub(self.strategy_entry_unix);
+                let (should_exit, reason, tp_px, sl_px) =
+                    check_wick_exit(pos.entry_px, mkt.mark_px, held);
+                if should_exit {
+                    if self.close_single_position_ioc(&signer, &mkt, &pos).await? {
+                        self.daily_orders_placed += 1;
+                        self.live_fills_count += 1;
+                        self.live_realized_pnl_usd += pos.unrealized_pnl_usd;
+                        self.strategy_entry_unix = 0;
+                        self.trend_last_exit_unix = now_unix;
+                        self.last_status_message = Some(format!(
+                            "[ヒゲ刈り決済: {reason}] {} @ ${:.4} (確定 {:+.2}$ / 2h冷却)",
+                            mkt.coin, mkt.mark_px, pos.unrealized_pnl_usd
+                        ));
+                        let _ = self.sync_account().await;
+                        let _ = self.save_to_disk(&config.live_state_path);
+                    }
+                } else {
+                    self.last_status_message = Some(format!(
+                        "[ヒゲ刈り保有中 {}分] {} LONG (含み {:+.2}$) | 利確 ${:.4} / 損切 ${:.4}",
+                        held / 60,
+                        mkt.coin,
+                        pos.unrealized_pnl_usd,
+                        tp_px,
+                        sl_px
+                    ));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    async fn tick_live_dip_buyer(
+        &mut self,
+        config: &HlBotConfig,
+        markets: &HashMap<String, HlAssetMarket>,
+    ) -> Result<()> {
+        let Some(mkt) = markets.get(&self.symbol).cloned() else {
+            return Ok(());
+        };
+        let signer = self
+            .signer
+            .clone()
+            .ok_or_else(|| anyhow!("No signer configured"))?;
+        let now_unix = unix_now_secs();
+        let Some(bars) = self.mn_candles.get(&mkt.coin) else {
+            self.last_status_message = Some(format!(
+                "[上昇押し目買い 準備中] {} の 1時間足 (65本) 取得待ち...",
+                mkt.coin
+            ));
+            return Ok(());
+        };
+        let Some(sig) = evaluate_dip_buyer(bars, mkt.mark_px) else {
+            return Ok(());
+        };
+        let existing = self
+            .last_account
+            .positions
+            .iter()
+            .find(|p| p.coin.eq_ignore_ascii_case(&mkt.coin))
+            .cloned();
+
+        match existing {
+            None => {
+                self.trend_peak_px = 0.0;
+                let cd_left = 7200u64.saturating_sub(now_unix.saturating_sub(self.trend_last_exit_unix));
+                if cd_left > 0 {
+                    self.last_status_message = Some(format!(
+                        "[押し目買い冷却中 {}分] {} ${:.4} | EMA60 ${:.4} / RSI {:.1}",
+                        cd_left.div_ceil(60),
+                        mkt.coin,
+                        mkt.mark_px,
+                        sig.ema_60,
+                        sig.rsi_14
+                    ));
+                    return Ok(());
+                }
+                if sig.trigger_buy {
+                    let safe_lev = self
+                        .leverage
+                        .clamp(1, MAX_HL_MACRO_TREND_LEVERAGE)
+                        .min(mkt.max_leverage.max(1));
+                    let notional =
+                        self.budget_usd.min(self.last_account.account_value_usd * 0.90)
+                            * (safe_lev as f64);
+                    if notional >= 10.5
+                        && self.daily_orders_placed < self.effective_max_daily_orders(config)
+                        && self
+                            .place_macro_ioc_order(&signer, &mkt, true, notional)
+                            .await?
+                    {
+                        self.daily_orders_placed += 1;
+                        self.live_fills_count += 1;
+                        self.trend_peak_px = mkt.mark_px;
+                        self.last_status_message = Some(format!(
+                            "[上昇押し目買い突入] {} LONG {}x @ ${:.4} | EMA60 ${:.4} / RSI {:.1}",
+                            mkt.coin, safe_lev, mkt.mark_px, sig.ema_60, sig.rsi_14
+                        ));
+                        let _ = self.sync_account().await;
+                        let _ = self.save_to_disk(&config.live_state_path);
+                    }
+                } else if !sig.uptrend {
+                    self.last_status_message = Some(format!(
+                        "[押し目買い 防衛待機 (下落相場)] {} ${:.4} ≤ EMA60 ${:.4} (RSI {:.1})",
+                        mkt.coin, mkt.mark_px, sig.ema_60, sig.rsi_14
+                    ));
+                } else {
+                    self.last_status_message = Some(format!(
+                        "[上昇押し目待ち] {} ${:.4} > EMA60 ${:.4} | RSI {:.1} (≤35反発で突入)",
+                        mkt.coin, mkt.mark_px, sig.ema_60, sig.rsi_14
+                    ));
+                }
+            }
+            Some(pos) => {
+                if self.trend_peak_px <= 0.0 || mkt.mark_px > self.trend_peak_px {
+                    self.trend_peak_px = pos.entry_px.max(mkt.mark_px);
+                }
+                let (should_exit, reason, trail_px, hard_px) =
+                    check_dip_buyer_exit(pos.entry_px, self.trend_peak_px, mkt.mark_px, sig.rsi_14);
+                if should_exit {
+                    if self.close_single_position_ioc(&signer, &mkt, &pos).await? {
+                        self.daily_orders_placed += 1;
+                        self.live_fills_count += 1;
+                        self.live_realized_pnl_usd += pos.unrealized_pnl_usd;
+                        self.trend_peak_px = 0.0;
+                        self.trend_last_exit_unix = now_unix;
+                        self.last_status_message = Some(format!(
+                            "[押し目買い決済: {reason}] {} @ ${:.4} (確定 {:+.2}$ / 2h冷却)",
+                            mkt.coin, mkt.mark_px, pos.unrealized_pnl_usd
+                        ));
+                        let _ = self.sync_account().await;
+                        let _ = self.save_to_disk(&config.live_state_path);
+                    }
+                } else {
+                    self.last_status_message = Some(format!(
+                        "[押し目買い保有中] {} LONG (含み {:+.2}$) | RSI {:.1} (≥68利確) / トレール ${:.4} / 損切 ${:.4}",
+                        mkt.coin, pos.unrealized_pnl_usd, sig.rsi_14, trail_px, hard_px
+                    ));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    async fn tick_live_bb_reversion(
+        &mut self,
+        config: &HlBotConfig,
+        markets: &HashMap<String, HlAssetMarket>,
+    ) -> Result<()> {
+        let Some(mkt) = markets.get(&self.symbol).cloned() else {
+            return Ok(());
+        };
+        let signer = self
+            .signer
+            .clone()
+            .ok_or_else(|| anyhow!("No signer configured"))?;
+        let now_unix = unix_now_secs();
+        let Some(bars) = self.mn_candles.get(&mkt.coin) else {
+            self.last_status_message =
+                Some(format!("[BB逆張り準備中] {} の 1時間足取得待ち...", mkt.coin));
+            return Ok(());
+        };
+        let Some(sig) = evaluate_bb_reversion(bars, mkt.mark_px) else {
+            return Ok(());
+        };
+        let existing = self
+            .last_account
+            .positions
+            .iter()
+            .find(|p| p.coin.eq_ignore_ascii_case(&mkt.coin))
+            .cloned();
+
+        match existing {
+            None => {
+                let cd_left = 3600u64.saturating_sub(now_unix.saturating_sub(self.trend_last_exit_unix));
+                if cd_left > 0 {
+                    self.last_status_message = Some(format!(
+                        "[BB逆張り冷却中 {}分] {} ${:.4} | 下限 ${:.4} / 中央 ${:.4} / 上限 ${:.4}",
+                        cd_left.div_ceil(60),
+                        mkt.coin,
+                        mkt.mark_px,
+                        sig.lower_bb,
+                        sig.sma_20,
+                        sig.upper_bb
+                    ));
+                    return Ok(());
+                }
+                if let Some(dir) = sig.entry_dir {
+                    let is_long = dir > 0;
+                    let safe_lev = self
+                        .leverage
+                        .clamp(1, MAX_HL_MACRO_TREND_LEVERAGE)
+                        .min(mkt.max_leverage.max(1));
+                    let notional =
+                        self.budget_usd.min(self.last_account.account_value_usd * 0.90)
+                            * (safe_lev as f64);
+                    if notional >= 10.5
+                        && self.daily_orders_placed < self.effective_max_daily_orders(config)
+                        && self
+                            .place_macro_ioc_order(&signer, &mkt, is_long, notional)
+                            .await?
+                    {
+                        self.daily_orders_placed += 1;
+                        self.live_fills_count += 1;
+                        self.strategy_entry_unix = now_unix;
+                        self.last_status_message = Some(format!(
+                            "[BB 2.2σ 逆張り{}突入] {} {}x @ ${:.4} | 目標SMA20 ${:.4} / RSI {:.1}",
+                            if is_long { "ロング" } else { "ショート" },
+                            mkt.coin,
+                            safe_lev,
+                            mkt.mark_px,
+                            sig.sma_20,
+                            sig.rsi_14
+                        ));
+                        let _ = self.sync_account().await;
+                        let _ = self.save_to_disk(&config.live_state_path);
+                    }
+                } else {
+                    self.last_status_message = Some(format!(
+                        "[BB 2.2σ 監視中] {} ${:.4} | L<${:.4} / 中央 ${:.4} / S>${:.4} (RSI {:.1})",
+                        mkt.coin, mkt.mark_px, sig.lower_bb, sig.sma_20, sig.upper_bb, sig.rsi_14
+                    ));
+                }
+            }
+            Some(pos) => {
+                let is_long = pos.szi > 0.0;
+                if self.strategy_entry_unix == 0 {
+                    self.strategy_entry_unix = now_unix;
+                }
+                let held = now_unix.saturating_sub(self.strategy_entry_unix);
+                let (should_exit, reason) =
+                    check_bb_reversion_exit(is_long, pos.entry_px, mkt.mark_px, sig.sma_20, held);
+                if should_exit {
+                    if self.close_single_position_ioc(&signer, &mkt, &pos).await? {
+                        self.daily_orders_placed += 1;
+                        self.live_fills_count += 1;
+                        self.live_realized_pnl_usd += pos.unrealized_pnl_usd;
+                        self.strategy_entry_unix = 0;
+                        self.trend_last_exit_unix = now_unix;
+                        self.last_status_message = Some(format!(
+                            "[BB逆張り決済: {reason}] {} @ ${:.4} (確定 {:+.2}$ / 1h冷却)",
+                            mkt.coin, mkt.mark_px, pos.unrealized_pnl_usd
+                        ));
+                        let _ = self.sync_account().await;
+                        let _ = self.save_to_disk(&config.live_state_path);
+                    }
+                } else {
+                    self.last_status_message = Some(format!(
+                        "[BB逆張り{}保有中] {} (含み {:+.2}$) | 回帰目標 SMA20 ${:.4} / 損切 2.5%",
+                        if is_long { "L" } else { "S" },
+                        mkt.coin,
+                        pos.unrealized_pnl_usd,
+                        sig.sma_20
+                    ));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    async fn tick_live_pair_trade(
+        &mut self,
+        config: &HlBotConfig,
+        markets: &HashMap<String, HlAssetMarket>,
+    ) -> Result<()> {
+        let alt_coin = resolve_pair_alt_coin(&self.symbol).to_string();
+        let (Some(alt_mkt), Some(btc_mkt)) =
+            (markets.get(&alt_coin).cloned(), markets.get("BTC").cloned())
+        else {
+            return Ok(());
+        };
+        let signer = self
+            .signer
+            .clone()
+            .ok_or_else(|| anyhow!("No signer configured"))?;
+        let now_unix = unix_now_secs();
+        let (Some(alt_bars), Some(btc_bars)) =
+            (self.mn_candles.get(&alt_coin), self.mn_candles.get("BTC"))
+        else {
+            self.last_status_message = Some(format!(
+                "[ペアトレード準備中] {alt_coin}/BTC の 72h 履歴取得待ち..."
+            ));
+            return Ok(());
+        };
+        let Some(sig) = evaluate_pair_spread(alt_bars, btc_bars, alt_mkt.mark_px, btc_mkt.mark_px)
+        else {
+            return Ok(());
+        };
+
+        let alt_pos = self
+            .last_account
+            .positions
+            .iter()
+            .find(|p| p.coin.eq_ignore_ascii_case(&alt_coin))
+            .cloned();
+        let btc_pos = self
+            .last_account
+            .positions
+            .iter()
+            .find(|p| p.coin.eq_ignore_ascii_case("BTC"))
+            .cloned();
+
+        if alt_pos.is_none() && btc_pos.is_none() {
+            let cd_left = 7200u64.saturating_sub(now_unix.saturating_sub(self.trend_last_exit_unix));
+            if cd_left > 0 {
+                self.last_status_message = Some(format!(
+                    "[ペアトレード冷却中 {}分] {alt_coin}/BTC z={:+.2}",
+                    cd_left.div_ceil(60),
+                    sig.z_score
+                ));
+                return Ok(());
+            }
+            if let Some(dir) = sig.entry_dir {
+                let is_long_alt = dir > 0;
+                let safe_lev = self
+                    .leverage
+                    .clamp(1, MAX_HL_MACRO_TREND_LEVERAGE)
+                    .min(alt_mkt.max_leverage.max(1))
+                    .min(btc_mkt.max_leverage.max(1));
+                let leg_ntl = (self.budget_usd.min(self.last_account.account_value_usd * 0.90)
+                    * (safe_lev as f64))
+                    * 0.5;
+                if leg_ntl >= 10.5
+                    && self.daily_orders_placed + 1 < self.effective_max_daily_orders(config)
+                {
+                    let alt_ok = self
+                        .place_macro_ioc_order(&signer, &alt_mkt, is_long_alt, leg_ntl)
+                        .await?;
+                    let btc_ok = self
+                        .place_macro_ioc_order(&signer, &btc_mkt, !is_long_alt, leg_ntl)
+                        .await?;
+                    if alt_ok {
+                        self.daily_orders_placed += 1;
+                        self.live_fills_count += 1;
+                    }
+                    if btc_ok {
+                        self.daily_orders_placed += 1;
+                        self.live_fills_count += 1;
+                    }
+                    self.strategy_entry_unix = now_unix;
+                    self.last_status_message = Some(format!(
+                        "[ペアトレード突入] {alt_coin}{} / BTC{} (各${leg_ntl:.1}) | z={:+.2}",
+                        if is_long_alt { "ロング" } else { "ショート" },
+                        if is_long_alt { "ショート" } else { "ロング" },
+                        sig.z_score
+                    ));
+                    let _ = self.sync_account().await;
+                    let _ = self.save_to_disk(&config.live_state_path);
+                }
+            } else {
+                self.last_status_message = Some(format!(
+                    "[ペアトレード監視中] {alt_coin}/BTC z={:+.2} (|z|≥2.0 で両建てサヤ取り突入)",
+                    sig.z_score
+                ));
+            }
+        } else {
+            let is_long_alt = alt_pos
+                .as_ref()
+                .map(|p| p.szi > 0.0)
+                .unwrap_or_else(|| btc_pos.as_ref().is_some_and(|p| p.szi < 0.0));
+            if self.strategy_entry_unix == 0 {
+                self.strategy_entry_unix = now_unix;
+            }
+            let held = now_unix.saturating_sub(self.strategy_entry_unix);
+            let (should_exit, reason) = check_pair_exit(is_long_alt, sig.z_score, held);
+            let pair_upnl = alt_pos.as_ref().map(|p| p.unrealized_pnl_usd).unwrap_or(0.0)
+                + btc_pos.as_ref().map(|p| p.unrealized_pnl_usd).unwrap_or(0.0);
+            if should_exit {
+                if let Some(p) = &alt_pos {
+                    if self.close_single_position_ioc(&signer, &alt_mkt, p).await? {
+                        self.daily_orders_placed += 1;
+                        self.live_fills_count += 1;
+                    }
+                }
+                if let Some(p) = &btc_pos {
+                    if self.close_single_position_ioc(&signer, &btc_mkt, p).await? {
+                        self.daily_orders_placed += 1;
+                        self.live_fills_count += 1;
+                    }
+                }
+                self.live_realized_pnl_usd += pair_upnl;
+                self.strategy_entry_unix = 0;
+                self.trend_last_exit_unix = now_unix;
+                self.last_status_message = Some(format!(
+                    "[ペアトレード決済: {reason}] {alt_coin}/BTC z={:+.2} (確定 {:+.2}$ / 2h冷却)",
+                    sig.z_score, pair_upnl
+                ));
+                let _ = self.sync_account().await;
+                let _ = self.save_to_disk(&config.live_state_path);
+            } else {
+                self.last_status_message = Some(format!(
+                    "[ペアトレード保有中] {alt_coin}{} / BTC{} | z={:+.2} (含み {:+.2}$ / |z|≤0.35 で利確)",
+                    if is_long_alt { "L" } else { "S" },
+                    if is_long_alt { "S" } else { "L" },
+                    sig.z_score,
+                    pair_upnl
+                ));
+            }
+        }
+        Ok(())
+    }
+
     async fn cancel_all_open_orders(&mut self, markets: &HashMap<String, HlAssetMarket>) -> Result<usize> {
         let Some(signer) = self.signer.clone() else {
             self.tracked_orders.clear();
@@ -3812,6 +4456,7 @@ impl HlLiveManager {
         }
         self.trend_peak_px = d.trend_peak_px;
         self.trend_last_exit_unix = d.trend_last_exit_unix;
+        self.strategy_entry_unix = d.strategy_entry_unix;
         self.mm_bid_order = d.mm_bid_order;
         self.mm_ask_order = d.mm_ask_order;
         self.mn_last_rebal_unix = d.mn_last_rebal_unix;
@@ -3863,6 +4508,7 @@ impl HlLiveManager {
             daily_orders_placed: self.daily_orders_placed,
             trend_peak_px: self.trend_peak_px,
             trend_last_exit_unix: self.trend_last_exit_unix,
+            strategy_entry_unix: self.strategy_entry_unix,
             mm_bid_order: self.mm_bid_order.clone(),
             mm_ask_order: self.mm_ask_order.clone(),
             mn_last_rebal_unix: self.mn_last_rebal_unix,
