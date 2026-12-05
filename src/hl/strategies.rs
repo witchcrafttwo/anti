@@ -873,6 +873,63 @@ pub struct MacroTsmomSignal {
     pub signal_dir: Option<i8>,
 }
 
+pub const MACRO_TREND_HARD_STOP_PCT: f64 = 6.0;
+pub const MACRO_TREND_TRAILING_STOP_PCT: f64 = 7.0;
+pub const MACRO_TREND_COOLDOWN_SECS: u64 = 6 * 3600;
+
+/// Evaluates the MacroTrend protective brake against sudden short squeezes or flash reversals:
+/// 1. Hard stop-loss if price moves >= 6.0% adversely from entry
+/// 2. Wide trailing stop if price reverses >= 7.0% from best favorable peak/trough
+///
+/// Returns `(should_exit, reason_label, active_stop_price)`.
+pub fn check_macro_trend_exit(
+    is_long: bool,
+    entry_px: f64,
+    peak_px: f64,
+    current_px: f64,
+) -> (bool, &'static str, f64) {
+    if !entry_px.is_finite()
+        || entry_px <= 0.0
+        || !current_px.is_finite()
+        || current_px <= 0.0
+    {
+        return (false, "", 0.0);
+    }
+    let best_px = if peak_px.is_finite() && peak_px > 0.0 {
+        if is_long {
+            peak_px.max(entry_px)
+        } else {
+            peak_px.min(entry_px)
+        }
+    } else {
+        entry_px
+    };
+
+    if is_long {
+        let hard_stop = entry_px * (1.0 - MACRO_TREND_HARD_STOP_PCT / 100.0);
+        let trail_stop = best_px * (1.0 - MACRO_TREND_TRAILING_STOP_PCT / 100.0);
+        let active_stop = hard_stop.max(trail_stop);
+        if current_px <= hard_stop && hard_stop >= trail_stop {
+            (true, "急落ブレーキ損切 -6%", hard_stop)
+        } else if current_px <= trail_stop {
+            (true, "トレーリング急反転ブレーキ -7%", trail_stop)
+        } else {
+            (false, "", active_stop)
+        }
+    } else {
+        let hard_stop = entry_px * (1.0 + MACRO_TREND_HARD_STOP_PCT / 100.0);
+        let trail_stop = best_px * (1.0 + MACRO_TREND_TRAILING_STOP_PCT / 100.0);
+        let active_stop = hard_stop.min(trail_stop);
+        if current_px >= hard_stop && hard_stop <= trail_stop {
+            (true, "急騰ブレーキ損切 +6%", hard_stop)
+        } else if current_px >= trail_stop {
+            (true, "トレーリング急騰ブレーキ +7%", trail_stop)
+        } else {
+            (false, "", active_stop)
+        }
+    }
+}
+
 /// Evaluates a dual-horizon 7-day (168h) + 14-day (336h) Time-Series Momentum (TSMOM) trend signal
 /// on completed 1h candles with a ±2.0% hysteresis deadband to suppress choppy whipsaw flips.
 pub fn evaluate_macro_tsmom(candles: &[HlCandle], current_px: f64) -> Option<MacroTsmomSignal> {
@@ -2241,6 +2298,26 @@ mod tests {
             .collect();
         let sig_flat = evaluate_macro_tsmom(&flat_bars, 100.0).unwrap();
         assert_eq!(sig_flat.signal_dir, None);
+
+        // Protective brake: SHORT squeeze hard stop (+6%) & wide trailing stop (+7% from trough)
+        let (hold_s, _, stop_s) = check_macro_trend_exit(false, 50_000.0, 50_000.0, 52_000.0);
+        assert!(!hold_s);
+        assert!((stop_s - 53_000.0).abs() < 1e-6);
+
+        let (sl_s, reason_sl_s, _) = check_macro_trend_exit(false, 50_000.0, 50_000.0, 53_100.0);
+        assert!(sl_s && reason_sl_s.contains("損切"));
+
+        // Profitable SHORT from 50k -> 40k trough -> bounces to 42.9k (>= 42.8k) => trailing profit exit!
+        let (tr_s, reason_tr_s, stop_tr_s) =
+            check_macro_trend_exit(false, 50_000.0, 40_000.0, 42_900.0);
+        assert!(tr_s && reason_tr_s.contains("トレーリング"));
+        assert!((stop_tr_s - 42_800.0).abs() < 1e-6);
+
+        // Protective brake: LONG flash crash hard stop (-6%) & trailing stop (-7% from peak)
+        let (sl_l, reason_sl_l, _) = check_macro_trend_exit(true, 100.0, 100.0, 93.5);
+        assert!(sl_l && reason_sl_l.contains("損切"));
+        let (tr_l, reason_tr_l, _) = check_macro_trend_exit(true, 100.0, 130.0, 120.5);
+        assert!(tr_l && reason_tr_l.contains("トレーリング"));
     }
 
     #[test]

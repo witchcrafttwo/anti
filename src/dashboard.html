@@ -2696,9 +2696,9 @@ docker compose --profile hl up -d --build</div>
         summary: "直近7日間（168時間）と14日間（336時間）の確定1時間足リターンを同時監視し、中長期の大きなトレンド方向にだけ乗る Time-Series Momentum (TSMOM) 戦略。1ヶ月規模の大暴落（ショート）やバブル大上昇（ロング）で圧倒的な爆発力を発揮します。",
         mechanism: [
           "<strong>エントリー / 反転条件（±2% ヒステリシス付き）</strong>: 7日リターン・14日リターンの<strong>両方が +2.0% 超</strong>でロング突入、<strong>両方が -2.0% 未満</strong>でショート突入",
-          "<strong>ノイズ無視ホールド</strong>: 7日と14日の方向が食い違う間や ±2% 未満の揉み合い中は、現在ポジションをそのまま維持して無駄なドテン（往復ビンタ）を回避",
-          "<strong>超低回転・低コスト</strong>: 反転は月に 1〜3 回程度。ショート保有中はプラス FR（金利）の自動受取ボーナスも上乗せされます",
-          "<strong>安全制限</strong>: 複数週間保有の方向戦略のため、レバレッジは安全上限 <strong>最大 3x</strong> に自動制限されます"
+          "<strong>急騰・急反転ブレーキ搭載</strong>: エントリーから逆行 <strong>±6.0% でハード損切</strong>、さらに利益が伸びた最有利価格から逆行 <strong>±7.0% でワイド・トレーリング撤退</strong>（ショートカバー急騰やV字反発から自動防衛）。ブレーキ発動後は <strong>6時間クールダウン</strong> に入り往復ビンタを抑制します",
+          "<strong>ノイズ無視ホールド</strong>: 7日と14日の方向が食い違う間や ±2% 未満の揉み合い中は、ブレーキに掛からない限りポジションを維持して無駄なドテンを回避",
+          "<strong>超低回転・安全制限</strong>: 反転は月に 1〜3 回程度。レバレッジは安全上限 <strong>最大 3x</strong> に自動制限されます"
         ],
         regimes: [
           "<strong>得意な相場</strong>: 数週間〜数ヶ月続く明確な大暴落（例：直近30日 BTC -44% 下落で BTC 2x が +145%）や、半減期バブルのような一方的な大上昇相場",
@@ -2709,7 +2709,7 @@ docker compose --profile hl up -d --build</div>
           "<strong>対象銘柄</strong>: <strong>BTC または ETH（推奨）</strong>（アルトはヒゲが大きく反転で削られやすいため大型コインが最安定）",
           "<strong>レバレッジ</strong>: <strong>1x〜2x 推奨</strong>（最大3x。方向1本勝負なので 2x でも十分な破壊力があります）",
           "<strong>証拠金予算</strong>: 最小 $10.5 以上（本番はまず資金の一部、あるいはシミュレーター $200 で挙動確認してから）",
-          "<strong>詳細設定</strong>: 自動損切り CB <strong>-15%〜-18%</strong>（-12% だと途中の自律反発で刈られやすい） / 急変ガードは不要（順張りなので非適用）"
+          "<strong>詳細設定</strong>: 個別防御ブレーキ（損切 ±6% / トレーリング ±7% / 6h冷却）を標準装備。口座全体の自動損切り CB は <strong>-15%〜-18%</strong> 推奨"
         ],
         howto: [
           "1. まず下の <strong>リアルタイム仮想シミュレーター</strong> で「長期マクロ順張り / BTC / 2x / $200」を追加し、数日〜1週間動きを観察するのがおすすめ",
@@ -2988,7 +2988,7 @@ docker compose --profile hl up -d --build</div>
     };
 
     const HL_SIM_STRATEGY_HINTS = {
-      macro_trend: "📈 長期マクロ順張り (TSMOM): 7日＆14日の両方が ±2%超でロング/ショート突入（最大3x・推奨 BTC/ETH 2x）。大暴落・大上昇に最強、レンジでは削られやすい。",
+      macro_trend: "📈 長期マクロ順張り (TSMOM): 7日＆14日の両方が ±2%超で突入＋急騰/急反転ブレーキ（損切±6% / トレール±7% / 6h冷却・最大3x・推奨 BTC/ETH 2x）。",
       wick_catcher: "🎯 暴落ヒゲ刈りスナイパー: 普段は現金100%待機、1h足終値比 -4%以上の急落パニック時だけロング狙撃（+2.5%利確 / -3%損切 / 6h撤退・推奨 SOL 2x）。",
       dip_buyer: "🪝 上昇押し目買い (RSI+EMA60): 価格 > EMA60 の上昇相場限定で RSI≤35 反発をロング（下落相場は自動防衛待機・推奨 BTC/SOL 2x）。",
       bb_reversion: "🧲 ボリンジャー逆張り (BB 2.2σ): ±2.2σ＋RSI極値で両方向逆張り→中央線SMA20回帰利確（4h±6%暴走時は自動見送り・推奨 ETH/BTC 2x）。",
@@ -3538,7 +3538,7 @@ docker compose --profile hl up -d --build</div>
           `${basketStr} | ${nextStr}${vbStr}${execStr} | ${posSummary}`;
       } else if (live.strategy_mode === "macro_trend") {
         document.getElementById("hlLivePosSub").textContent =
-          `長期マクロ順張り (7日+14日 両指標±2%超で突入/反転・最大3x) | ${posSummary}`;
+          `長期マクロ順張り (7日+14日 ±2%突入 / 損切±6%・トレール±7%・6h冷却) | ${posSummary}`;
       } else if (live.strategy_mode === "wick_catcher") {
         document.getElementById("hlLivePosSub").textContent =
           `暴落ヒゲ刈り (1h比≤-4%突入 / 利確+2.5%・損切-3%・6h撤退) | ${posSummary}`;

@@ -13,11 +13,12 @@ use crate::{
     config::{MAX_HL_MACRO_TREND_LEVERAGE, MAX_HL_MN_LEVERAGE, MONITORED_HL_COINS},
     live::{check_trend_exit, evaluate_trend_breakout},
     strategies::{
-        check_bb_reversion_exit, check_dip_buyer_exit, check_pair_exit, check_wick_exit,
-        compute_mm_quote, compute_mn_plan_with_vol_brake, evaluate_bb_reversion,
+        check_bb_reversion_exit, check_dip_buyer_exit, check_macro_trend_exit, check_pair_exit,
+        check_wick_exit, compute_mm_quote, compute_mn_plan_with_vol_brake, evaluate_bb_reversion,
         evaluate_crash_shield, evaluate_dip_buyer, evaluate_macro_tsmom, evaluate_pair_spread,
         evaluate_wick_catcher, mm_preset_spec, needs_requote, resolve_pair_alt_coin,
         CrashShieldConfig, MnVolBrakeOpts, DEFAULT_MN_VOL_BRAKE_THRESHOLD_ANN_PCT,
+        MACRO_TREND_COOLDOWN_SECS,
     },
 };
 
@@ -1097,6 +1098,10 @@ struct SimMacroTrendLane {
     funding_pnl_usd: f64,
     last_ret_7d_pct: f64,
     last_ret_14d_pct: f64,
+    #[serde(default)]
+    peak_px: f64,
+    #[serde(default)]
+    last_exit_unix: u64,
     note: String,
 }
 
@@ -1108,6 +1113,8 @@ impl SimMacroTrendLane {
             funding_pnl_usd: 0.0,
             last_ret_7d_pct: 0.0,
             last_ret_14d_pct: 0.0,
+            peak_px: 0.0,
+            last_exit_unix: 0,
             note: "1h足338本データ待機中".to_string(),
         }
     }
@@ -1155,17 +1162,30 @@ impl SimMacroTrendLane {
 
         let mut changed = false;
         if self.acc.qty.abs() < 1e-12 {
-            if let Some(dir) = sig.signal_dir {
+            self.peak_px = 0.0;
+            let cd_left = MACRO_TREND_COOLDOWN_SECS
+                .saturating_sub(now_unix.saturating_sub(self.last_exit_unix));
+            if cd_left > 0 {
+                let hrs = cd_left / 3600;
+                let mins = (cd_left % 3600) / 60;
+                self.note = format!(
+                    "ブレーキ冷却中 {}h{:02}m | 7d {:+.1}% / 14d {:+.1}%",
+                    hrs, mins, sig.ret_7d_pct, sig.ret_14d_pct
+                );
+            } else if let Some(dir) = sig.signal_dir {
                 let is_long = dir > 0;
                 let ntl = self.acc.equity_at(px).max(0.0) * 0.90 * (safe_lev as f64);
                 if ntl >= 10.5 {
                     self.acc.fill(is_long, ntl / px, px, true);
+                    self.peak_px = px;
+                    let (_, _, stop_px) = check_macro_trend_exit(is_long, px, px, px);
                     self.note = format!(
-                        "{}開始 @ ${:.2} | 7d {:+.1}% / 14d {:+.1}%",
+                        "{}開始 @ ${:.2} | 7d {:+.1}% / 14d {:+.1}% | 防御SL ${:.1}",
                         if is_long { "ロング" } else { "ショート" },
                         px,
                         sig.ret_7d_pct,
-                        sig.ret_14d_pct
+                        sig.ret_14d_pct,
+                        stop_px
                     );
                     changed = true;
                 }
@@ -1176,14 +1196,42 @@ impl SimMacroTrendLane {
                 );
             }
         } else {
-            let cur_dir: i8 = if self.acc.qty > 0.0 { 1 } else { -1 };
-            if let Some(target_dir) = sig.signal_dir {
+            let is_long = self.acc.qty > 0.0;
+            let cur_dir: i8 = if is_long { 1 } else { -1 };
+            let entry_px = if self.acc.avg_entry > 0.0 {
+                self.acc.avg_entry
+            } else {
+                px
+            };
+            if self.peak_px <= 0.0 {
+                self.peak_px = if is_long {
+                    entry_px.max(px)
+                } else {
+                    entry_px.min(px)
+                };
+            }
+            if (is_long && px > self.peak_px) || (!is_long && px < self.peak_px) {
+                self.peak_px = px;
+            }
+
+            let (should_brake, brake_reason, stop_px) =
+                check_macro_trend_exit(is_long, entry_px, self.peak_px, px);
+            if should_brake {
+                self.acc.fill(!is_long, self.acc.qty.abs(), px, true);
+                self.peak_px = 0.0;
+                self.last_exit_unix = now_unix;
+                self.note = format!("{brake_reason} @ ${:.2} (6h冷却)", px);
+                changed = true;
+            } else if let Some(target_dir) = sig.signal_dir {
                 if target_dir != cur_dir {
                     self.acc.fill(cur_dir < 0, self.acc.qty.abs(), px, true);
                     let new_is_long = target_dir > 0;
                     let ntl = self.acc.equity_at(px).max(0.0) * 0.90 * (safe_lev as f64);
                     if ntl >= 10.5 {
                         self.acc.fill(new_is_long, ntl / px, px, true);
+                        self.peak_px = px;
+                    } else {
+                        self.peak_px = 0.0;
                     }
                     self.note = format!(
                         "反転→{} @ ${:.2} | 7d {:+.1}% / 14d {:+.1}%",
@@ -1195,19 +1243,21 @@ impl SimMacroTrendLane {
                     changed = true;
                 } else {
                     self.note = format!(
-                        "{}追従中 | 7d {:+.1}% / 14d {:+.1}% (累計FR {:+.2}$)",
+                        "{}追従中 | 7d {:+.1}% / 14d {:+.1}% | 防御SL ${:.1} (FR {:+.2}$)",
                         if cur_dir > 0 { "L" } else { "S" },
                         sig.ret_7d_pct,
                         sig.ret_14d_pct,
+                        stop_px,
                         self.funding_pnl_usd
                     );
                 }
             } else {
                 self.note = format!(
-                    "{}維持中 (ノイズ無視) | 7d {:+.1}% / 14d {:+.1}%",
+                    "{}維持中 | 7d {:+.1}% / 14d {:+.1}% | 防御SL ${:.1}",
                     if cur_dir > 0 { "L" } else { "S" },
                     sig.ret_7d_pct,
-                    sig.ret_14d_pct
+                    sig.ret_14d_pct,
+                    stop_px
                 );
             }
         }
@@ -2879,6 +2929,35 @@ mod tests {
         let snap2 = reloaded.build_snapshot(1_700_000_200, &mkts);
         let lane2 = snap2.lanes.iter().find(|l| l.id == mt_id).unwrap();
         assert!((lane2.equity_usd - lane.equity_usd).abs() < 1e-9);
+
+        // Sudden +7.5% short squeeze off trough (0.95 -> 1.02125) triggers trailing brake + 6h cooldown
+        mkts.insert("BTC".to_string(), mk_market("BTC", px * 0.95 * 1.075));
+        sim.on_tick(
+            1_700_000_300,
+            &mkts,
+            &HashMap::new(),
+            &HashMap::new(),
+            &CrashShieldConfig::default(),
+            &candles,
+        );
+        let snap3 = sim.build_snapshot(1_700_000_300, &mkts);
+        let lane3 = snap3.lanes.iter().find(|l| l.id == mt_id).unwrap();
+        assert_eq!(lane3.position_summary, "建玉なし");
+        assert!(lane3.status_note.contains("ブレーキ"));
+
+        // Still in 6h cooldown 100s later -> must stay flat even though 7d/14d bars are still down
+        sim.on_tick(
+            1_700_000_400,
+            &mkts,
+            &HashMap::new(),
+            &HashMap::new(),
+            &CrashShieldConfig::default(),
+            &candles,
+        );
+        let snap4 = sim.build_snapshot(1_700_000_400, &mkts);
+        let lane4 = snap4.lanes.iter().find(|l| l.id == mt_id).unwrap();
+        assert_eq!(lane4.position_summary, "建玉なし");
+        assert!(lane4.status_note.contains("冷却中"));
     }
 
     #[test]

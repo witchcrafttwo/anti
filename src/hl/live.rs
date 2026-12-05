@@ -24,8 +24,8 @@ use crate::{
     },
     simulator::{HlPaperSimulator, HlSimConfig, HlSimSnapshot},
     strategies::{
-        check_bb_reversion_exit, check_dip_buyer_exit, check_pair_exit, check_wick_exit,
-        compute_mm_quote, compute_mn_plan, compute_mn_plan_with_vol_brake,
+        check_bb_reversion_exit, check_dip_buyer_exit, check_macro_trend_exit, check_pair_exit,
+        check_wick_exit, compute_mm_quote, compute_mn_plan, compute_mn_plan_with_vol_brake,
         compute_short_vol_and_mom, decide_auto_regime_switch, evaluate_bb_reversion,
         evaluate_crash_shield, evaluate_dip_buyer, evaluate_macro_tsmom, evaluate_market_regime,
         evaluate_pair_spread, evaluate_portfolio_readiness, evaluate_wick_catcher, mm_preset_spec,
@@ -33,6 +33,7 @@ use crate::{
         BrakedMnPlan, CrashShieldConfig, CrashShieldEval, MarketRegime, MnVolBrakeOpts,
         PortfolioConfig, PortfolioReadinessTelemetry, RangeReturnAction, RegimeAssessment,
         RegimeSwitchDecision, VolatileAction, DEFAULT_MN_VOL_BRAKE_THRESHOLD_ANN_PCT,
+        MACRO_TREND_COOLDOWN_SECS,
     },
     ws::HlWsTelemetry,
 };
@@ -1912,6 +1913,7 @@ impl HlLiveManager {
                 let _ = self.cancel_all_open_orders(markets).await;
                 self.grid_lower_usd = None;
                 self.grid_upper_usd = None;
+                self.trend_peak_px = 0.0;
                 self.mode = HlExecutionMode::Live;
                 self.tick_live_macro_trend(config, markets).await?;
             }
@@ -3689,6 +3691,7 @@ impl HlLiveManager {
             .leverage
             .clamp(1, MAX_HL_MACRO_TREND_LEVERAGE)
             .min(mkt.max_leverage.max(1));
+        let now_unix = unix_now_secs();
         let existing = self
             .last_account
             .positions
@@ -3698,6 +3701,18 @@ impl HlLiveManager {
 
         match existing {
             None => {
+                self.trend_peak_px = 0.0;
+                let cd_left = MACRO_TREND_COOLDOWN_SECS
+                    .saturating_sub(now_unix.saturating_sub(self.trend_last_exit_unix));
+                if cd_left > 0 {
+                    let hrs = cd_left / 3600;
+                    let mins = (cd_left % 3600) / 60;
+                    self.last_status_message = Some(format!(
+                        "[長期マクロ順張り ブレーキ冷却中 {}h{:02}m] {} ${:.4} | 7d {:+.1}% / 14d {:+.1}%",
+                        hrs, mins, mkt.coin, mkt.mark_px, sig.ret_7d_pct, sig.ret_14d_pct
+                    ));
+                    return Ok(());
+                }
                 if let Some(dir) = sig.signal_dir {
                     let is_long = dir > 0;
                     let notional =
@@ -3711,15 +3726,19 @@ impl HlLiveManager {
                     {
                         self.daily_orders_placed += 1;
                         self.live_fills_count += 1;
+                        self.trend_peak_px = mkt.mark_px;
+                        let (_, _, stop_px) =
+                            check_macro_trend_exit(is_long, mkt.mark_px, mkt.mark_px, mkt.mark_px);
                         self.last_status_message = Some(format!(
-                            "[長期マクロ順張り {}開始] {} {}x @ ${:.4} (${:.1}) | 7d {:+.1}% / 14d {:+.1}%",
+                            "[長期マクロ順張り {}開始] {} {}x @ ${:.4} (${:.1}) | 7d {:+.1}% / 14d {:+.1}% | 防御SL ${:.4}",
                             if is_long { "ロング" } else { "ショート" },
                             mkt.coin,
                             safe_lev,
                             mkt.mark_px,
                             notional,
                             sig.ret_7d_pct,
-                            sig.ret_14d_pct
+                            sig.ret_14d_pct,
+                            stop_px
                         ));
                         let _ = self.sync_account().await;
                         let _ = self.save_to_disk(&config.live_state_path);
@@ -3732,32 +3751,50 @@ impl HlLiveManager {
                 }
             }
             Some(pos) => {
-                let cur_dir: i8 = if pos.szi > 0.0 { 1 } else { -1 };
+                let is_long = pos.szi > 0.0;
+                let cur_dir: i8 = if is_long { 1 } else { -1 };
+                if self.trend_peak_px <= 0.0 {
+                    self.trend_peak_px = if is_long {
+                        pos.entry_px.max(mkt.mark_px)
+                    } else {
+                        pos.entry_px.min(mkt.mark_px)
+                    };
+                }
+                if (is_long && mkt.mark_px > self.trend_peak_px)
+                    || (!is_long && mkt.mark_px < self.trend_peak_px)
+                {
+                    self.trend_peak_px = mkt.mark_px;
+                }
+
+                // 1. Protective brake: hard SL (±6%) or wide trailing stop (±7% from peak/trough)
+                let (should_brake, brake_reason, stop_px) =
+                    check_macro_trend_exit(is_long, pos.entry_px, self.trend_peak_px, mkt.mark_px);
+                if should_brake {
+                    if self
+                        .close_single_position_ioc(&signer, &mkt, &pos)
+                        .await?
+                    {
+                        self.trend_peak_px = 0.0;
+                        self.trend_last_exit_unix = now_unix;
+                        self.last_status_message = Some(format!(
+                            "[長期マクロ順張り {brake_reason}] {} @ ${:.4} (確定 {:+.2}$ / 6h冷却)",
+                            mkt.coin, mkt.mark_px, pos.unrealized_pnl_usd
+                        ));
+                        let _ = self.sync_account().await;
+                        let _ = self.save_to_disk(&config.live_state_path);
+                    }
+                    return Ok(());
+                }
+
+                // 2. Normal 7d + 14d macro reversal flip
                 if let Some(target_dir) = sig.signal_dir {
                     if target_dir != cur_dir
                         && self.daily_orders_placed < self.effective_max_daily_orders(config)
                     {
-                        let close_sz = format_hl_size(pos.szi.abs(), mkt.sz_decimals);
-                        if close_sz != "0" {
-                            let close_px = if cur_dir > 0 {
-                                mkt.mark_px * 0.988
-                            } else {
-                                mkt.mark_px * 1.012
-                            };
-                            let close_wire = HlOrderWire {
-                                asset: mkt.asset_index,
-                                is_buy: cur_dir < 0,
-                                price: format_hl_price(close_px, mkt.sz_decimals),
-                                size: close_sz,
-                                reduce_only: true,
-                                tif: "Ioc",
-                            };
-                            self.client.place_order(&signer, &close_wire).await?;
-                            self.daily_orders_placed += 1;
-                            self.live_fills_count += 1;
-                            self.live_realized_pnl_usd += pos.unrealized_pnl_usd;
-                            let _ = self.sync_account().await;
-                        }
+                        let _ = self
+                            .close_single_position_ioc(&signer, &mkt, &pos)
+                            .await?;
+                        let _ = self.sync_account().await;
                         let new_is_long = target_dir > 0;
                         let notional =
                             self.budget_usd.min(self.last_account.account_value_usd * 0.90)
@@ -3770,6 +3807,9 @@ impl HlLiveManager {
                         {
                             self.daily_orders_placed += 1;
                             self.live_fills_count += 1;
+                            self.trend_peak_px = mkt.mark_px;
+                        } else {
+                            self.trend_peak_px = 0.0;
                         }
                         self.last_status_message = Some(format!(
                             "[長期マクロ順張り 反転→{}] {} {}x @ ${:.4} | 7d {:+.1}% / 14d {:+.1}%",
@@ -3786,13 +3826,14 @@ impl HlLiveManager {
                     }
                 }
                 self.last_status_message = Some(format!(
-                    "[長期マクロ順張り {}保有中] {} {:.4} (含み {:+.2}$) | 7d {:+.1}% / 14d {:+.1}% (反転条件: 両指標逆方向2%超)",
+                    "[長期マクロ順張り {}保有中] {} {:.4} (含み {:+.2}$) | 7d {:+.1}% / 14d {:+.1}% | 防御ストップ ${:.4}",
                     if cur_dir > 0 { "ロング" } else { "ショート" },
                     mkt.coin,
                     pos.szi.abs(),
                     pos.unrealized_pnl_usd,
                     sig.ret_7d_pct,
-                    sig.ret_14d_pct
+                    sig.ret_14d_pct,
+                    stop_px
                 ));
             }
         }
