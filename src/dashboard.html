@@ -635,6 +635,104 @@
       border-radius: 4px;
       padding: 1px 6px;
     }
+    .plan-tabs {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 6px;
+      margin-bottom: 12px;
+    }
+    .plan-tab {
+      background: rgba(15, 23, 42, 0.72);
+      color: var(--muted);
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 6px 11px;
+      font-size: 0.78rem;
+      font-weight: 700;
+      cursor: pointer;
+      transition: all 0.15s ease;
+    }
+    .plan-tab:hover {
+      color: var(--text);
+      border-color: rgba(56, 189, 248, 0.55);
+    }
+    .plan-tab.active {
+      background: linear-gradient(135deg, rgba(56, 189, 248, 0.22), rgba(139, 92, 246, 0.2));
+      color: #f0f9ff;
+      border-color: rgba(56, 189, 248, 0.75);
+    }
+    .plan-hero {
+      background: rgba(15, 23, 42, 0.65);
+      border: 1px solid rgba(56, 189, 248, 0.28);
+      border-radius: 10px;
+      padding: 12px 14px;
+      margin-bottom: 12px;
+    }
+    .plan-hero-head {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      margin-bottom: 6px;
+    }
+    .plan-hero-title {
+      font-size: 0.96rem;
+      font-weight: 800;
+      color: #f8fafc;
+    }
+    .plan-hero-sub {
+      font-size: 0.82rem;
+      color: #cbd5e1;
+      line-height: 1.5;
+    }
+    .plan-grid {
+      display: grid;
+      grid-template-columns: repeat(2, minmax(0, 1fr));
+      gap: 10px;
+    }
+    @media (max-width: 860px) {
+      .plan-grid { grid-template-columns: 1fr; }
+    }
+    .plan-card {
+      background: var(--surface-alt);
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      padding: 11px 13px;
+    }
+    .plan-card.warn {
+      border-color: rgba(245, 158, 11, 0.4);
+      background: rgba(245, 158, 11, 0.06);
+    }
+    .plan-card-title {
+      font-size: 0.8rem;
+      font-weight: 800;
+      color: #93c5fd;
+      margin-bottom: 6px;
+    }
+    .plan-card.warn .plan-card-title {
+      color: #fcd34d;
+    }
+    .plan-list {
+      margin: 0;
+      padding-left: 16px;
+      font-size: 0.79rem;
+      line-height: 1.58;
+      color: #dce6f7;
+    }
+    .plan-list li {
+      margin-bottom: 3px;
+    }
+    .sim-hint-bar {
+      margin-top: 8px;
+      padding: 7px 10px;
+      border-radius: 7px;
+      background: rgba(56, 189, 248, 0.08);
+      border: 1px solid rgba(56, 189, 248, 0.24);
+      font-size: 0.77rem;
+      line-height: 1.48;
+      color: #cbd5e1;
+    }
   </style>
 </head>
 <body>
@@ -1038,6 +1136,7 @@ docker compose --profile hl up -d --build</div>
                 <option value="grid">低レバ Perp グリッド (Maker)</option>
                 <option value="mm">在庫スキュー動的 MM (Maker・暴落耐性)</option>
                 <option value="market_neutral">マーケットニュートラル (12銘柄 2L/2S〜3L/3S)</option>
+                <option value="macro_trend">長期マクロ順張り (7日+14日 TSMOM・最大3x)</option>
                 <option value="funding">FR 金利獲得ショート (Funding・最大2x)</option>
                 <option value="trend">トレンド順張り (20h ブレイク・実験用)</option>
               </select>
@@ -1115,6 +1214,28 @@ docker compose --profile hl up -d --build</div>
               <button class="btn-chip" style="padding:5px 9px;" onclick="downloadExcelCsv('/api/export/all.xlsx', this)">📗 全データExcel (.xlsx)</button>
               <button id="hlBtnToggleSettings" class="btn-sim" onclick="toggleHlSettingsModal(true)">⚙ 詳細設定・防御 ON/OFF</button>
             </div>
+          </div>
+        </div>
+
+        <div class="section" id="hlPlanGuideSection">
+          <div class="section-header" style="margin-bottom: 10px;">
+            <div>
+              <h2 class="section-title">📖 各プラン完全ガイド＆使い方（仕組み・得意相場・推奨設定・切替タイミング）</h2>
+              <div class="text-muted" style="font-size:0.78rem; margin-top:2px;">LIVE 稼働中でも下のタブを自由に切り替えて全 6 戦略の詳細・比較表を確認できます（クリックしても本番設定は変わりません）</div>
+            </div>
+            <button id="hlPlanGuideToggleBtn" class="btn-ghost" style="font-size:0.76rem; padding:5px 10px;" onclick="toggleHlPlanGuide()">折りたたむ ▲</button>
+          </div>
+          <div id="hlPlanGuideWrap">
+            <div class="plan-tabs" id="hlPlanGuideTabs">
+              <button class="plan-tab active" data-plan="market_neutral" onclick="selectHlPlanGuide('market_neutral')">🏆 マーケットニュートラル (MN v2.5)</button>
+              <button class="plan-tab" data-plan="macro_trend" onclick="selectHlPlanGuide('macro_trend')">📈 長期マクロ順張り (7日+14日 TSMOM)</button>
+              <button class="plan-tab" data-plan="mm" onclick="selectHlPlanGuide('mm')">🛡 在庫スキュー動的 MM</button>
+              <button class="plan-tab" data-plan="grid" onclick="selectHlPlanGuide('grid')">📐 低レバ Perp グリッド</button>
+              <button class="plan-tab" data-plan="trend" onclick="selectHlPlanGuide('trend')">⚡ 短期トレンド順張り (20h)</button>
+              <button class="plan-tab" data-plan="funding" onclick="selectHlPlanGuide('funding')">💰 FR 金利獲得ショート</button>
+              <button class="plan-tab" data-plan="compare" onclick="selectHlPlanGuide('compare')">📊 全プラン比較早見表＆LP/現物使い分け</button>
+            </div>
+            <div id="hlPlanGuideBody"></div>
           </div>
         </div>
 
@@ -1281,7 +1402,8 @@ docker compose --profile hl up -d --build</div>
             <div class="exec-toolbar" style="gap: 6px;">
               <span id="hlSimEditBadge" class="pill pill-warm hidden">編集中</span>
               <select id="hlSimAddStrategy" class="form-select" onchange="onHlSimBuilderStrategyChange()">
-                <option value="trend" selected>トレンド順張り (20hブレイク)</option>
+                <option value="macro_trend" selected>長期マクロ順張り (7日+14日 TSMOM・最大3x)</option>
+                <option value="trend">短期トレンド順張り (20hブレイク)</option>
                 <option value="grid_std">標準グリッド ±7% (10本)</option>
                 <option value="grid_tight">固定グリッド ±4% (8本)</option>
                 <option value="grid_wide">広幅グリッド ±12% (10本)</option>
@@ -1323,6 +1445,7 @@ docker compose --profile hl up -d --build</div>
               <button id="hlBtnSimSubmit" class="btn-live" onclick="submitHlSimLane()">+ レーン追加</button>
               <button id="hlBtnSimCancelEdit" class="btn-ghost hidden" onclick="cancelEditHlSimLane()">キャンセル</button>
             </div>
+            <div id="hlSimStrategyHint" class="sim-hint-bar"></div>
           </div>
 
           <div class="card-sub mono" id="hlSimSummaryLine" style="margin-bottom:10px;">仮想シミュレーション読み込み中...</div>
@@ -2515,9 +2638,399 @@ docker compose --profile hl up -d --build</div>
       }
     }
 
+    const HL_PLAN_GUIDES = {
+      market_neutral: {
+        title: "🏆 マーケットニュートラル (MN v2.5) — 全天候の主力・放置向け本命",
+        badge: "迷ったらこれ / 全6レジーム勝率トップ",
+        badgeCls: "pill-profit",
+        summary: "主要12銘柄（BTC/ETH/SOL/XRP/DOGE/SUI/LINK/ADA/AAVE/BNB/UNI/NEAR）を毎時間スキャンし、「相対的に強い上位3銘柄をロング・弱い下位3銘柄をショート」で同時保有する両建て戦略。相場全体が暴落しても暴騰してもショートとロングが相殺し合い、銘柄間の強弱差だけで複利を狙います。",
+        mechanism: [
+          "<strong>マルチファクター評価 (MN v2.5)</strong>: 50% スキップ・モメンタム (72h/168h/336h) ＋ 40% BTCベータ除去・残差モメンタム ＋ 10% 低ボラ防御品質で12銘柄を順位付け",
+          "<strong>40/60 ボラ・リスクパリティ配分</strong>: 値動きの激しいアルト側を少なめ・落ち着いた大型側を多めに自動調整し、暴落時の片側偏りを抑制",
+          "<strong>Post-Only Maker 追従執行</strong>: 最良気配に Maker (約0.015%) で並べて最大3回追従し、未約定の端数のみ IOC で補完して手数料を約1/3に圧縮",
+          "<strong>⚡ 7日ボラ減速ブレーキ</strong>: バスケットの7日年率ボラが 35% 超の嵐になると実効レバを自動で 2x → 1x 方向へ減速（通常時は 2x フル稼働）",
+          "<strong>リバランス周期</strong>: 24時間ごと（推奨・プリセットで48hも可）。既存保有はバッファ枠（buffer_k=2）と10%デッドバンドで無駄な売買を防止"
+        ],
+        regimes: [
+          "<strong>得意な相場</strong>: 暴落相場・上昇相場・レンジ相場のすべて（2.2年実データ検証で 6レジーム全勝・年率+79%前後・最大DD -23%・BTC相関 -0.09）",
+          "<strong>苦手な相場</strong>: これまで強かった銘柄が急に売られ、出遅れ銘柄が一斉に吹き上げる「急激な主役交代（ローテーション）相場」",
+          "<strong>短期の見え方</strong>: 1日単位では ±1〜3% 普通にブレますが、数日〜数週間単位でリバランスを重ねるほど期待値が収束します"
+        ],
+        recommended: [
+          "<strong>対象銘柄</strong>: 自動選定（12銘柄固定・銘柄選択は不要）",
+          "<strong>レバレッジ</strong>: <strong>2x 推奨</strong>（最大3x。3xは -15% 損切に当たりやすくなるため基本 2x が最も効率的）",
+          "<strong>証拠金予算</strong>: <strong>$100〜$200 以上推奨</strong>（合計建玉 $96 以上で 3L/3S の6銘柄フル分散、$46〜$95 で 2L/2S の4銘柄）",
+          "<strong>詳細設定</strong>: <strong>ボラ減速ブレーキ ON</strong> / <strong>自動損切りCB -15%（または -18%）</strong> / <strong>再起動後の自動LIVE復帰 ON</strong> / 自動レジーム切替 OFF"
+        ],
+        howto: [
+          "1. 戦略で「マーケットニュートラル」、レバ「2x」、予算「$200（または口座残高付近）」、プリセット「24h リバランス」を選択",
+          "2. ⚙ 詳細設定を開き、「MN ボラ自動減速ブレーキ ON」「自動損切り CB -15%」「再起動後の自動 LIVE 復帰 ON」を確認して保存",
+          "3. 「本番運用開始 (LIVE)」をクリック（数秒以内に LIVE 切替完了し、裏で Post-Only 追従リバランスが自動実行されます）",
+          "4. 稼働後は <strong>1時間単位で触らず放置</strong>し、毎週日曜 10:00 の週次自動レビュー結果だけ確認するのが王道です"
+        ],
+        timing: [
+          "<strong>始めるタイミング</strong>: いつでもOK（方向性リスクが小さいため底値当て不要）",
+          "<strong>やめる / 卒業するタイミング</strong>: 「相場が明確な大底を打って数ヶ月続く強気相場に入り、BTC/現物ガチホ一本で大きく取りたい」と確信したとき（Fear & Greed 回復＋日足上昇転換後）"
+        ],
+        cautions: [
+          "LIVE 中に Hyperliquid 公式画面で手動ポジションを持つと、次回リバランスで Bot が上書き決済してしまいます（手動売買する時は必ず先に「全決済＆全取消」で停止）",
+          "数時間単位の含み損益（-$2〜-$5 程度）を見て頻繁に停止・再開すると、その都度リバランス手数料とタイミングズレで逆に成績が落ちます"
+        ]
+      },
+      macro_trend: {
+        title: "📈 長期マクロ順張り (7日+14日 TSMOM) — 大暴落・大上昇トレンド専用",
+        badge: "一方向トレンド特化 / 最大 3x",
+        badgeCls: "pill-warm",
+        summary: "直近7日間（168時間）と14日間（336時間）の確定1時間足リターンを同時監視し、中長期の大きなトレンド方向にだけ乗る Time-Series Momentum (TSMOM) 戦略。1ヶ月規模の大暴落（ショート）やバブル大上昇（ロング）で圧倒的な爆発力を発揮します。",
+        mechanism: [
+          "<strong>エントリー / 反転条件（±2% ヒステリシス付き）</strong>: 7日リターン・14日リターンの<strong>両方が +2.0% 超</strong>でロング突入、<strong>両方が -2.0% 未満</strong>でショート突入",
+          "<strong>ノイズ無視ホールド</strong>: 7日と14日の方向が食い違う間や ±2% 未満の揉み合い中は、現在ポジションをそのまま維持して無駄なドテン（往復ビンタ）を回避",
+          "<strong>超低回転・低コスト</strong>: 反転は月に 1〜3 回程度。ショート保有中はプラス FR（金利）の自動受取ボーナスも上乗せされます",
+          "<strong>安全制限</strong>: 複数週間保有の方向戦略のため、レバレッジは安全上限 <strong>最大 3x</strong> に自動制限されます"
+        ],
+        regimes: [
+          "<strong>得意な相場</strong>: 数週間〜数ヶ月続く明確な大暴落（例：直近30日 BTC -44% 下落で BTC 2x が +145%）や、半減期バブルのような一方的な大上昇相場",
+          "<strong>苦手な相場</strong>: 2週間ごとに上がったり下がったりする<strong>広いレンジ・往来相場</strong>（2.2年検証ではレンジ期に最大 DD -72% まで大きく削られた実績あり）",
+          "<strong>特徴</strong>: 「トレンドの初動〜中盤」では最強ですが、「大暴落の最終盤（底値圏）」から飛び乗ると最初のリバウンドで一気に逆行しやすいです"
+        ],
+        recommended: [
+          "<strong>対象銘柄</strong>: <strong>BTC または ETH（推奨）</strong>（アルトはヒゲが大きく反転で削られやすいため大型コインが最安定）",
+          "<strong>レバレッジ</strong>: <strong>1x〜2x 推奨</strong>（最大3x。方向1本勝負なので 2x でも十分な破壊力があります）",
+          "<strong>証拠金予算</strong>: 最小 $10.5 以上（本番はまず資金の一部、あるいはシミュレーター $200 で挙動確認してから）",
+          "<strong>詳細設定</strong>: 自動損切り CB <strong>-15%〜-18%</strong>（-12% だと途中の自律反発で刈られやすい） / 急変ガードは不要（順張りなので非適用）"
+        ],
+        howto: [
+          "1. まず下の <strong>リアルタイム仮想シミュレーター</strong> で「長期マクロ順張り / BTC / 2x / $200」を追加し、数日〜1週間動きを観察するのがおすすめ",
+          "2. 本番で使う場合は、現在の戦略を「全決済＆全取消」して DRY_RUN にしてから、戦略「長期マクロ順張り」・銘柄「BTC」・レバ「2x」を選択",
+          "3. 「本番運用開始 (LIVE)」を押すと、直近14日分（360本）の1h足を自動取得し、条件を満たせば即エントリー・未達なら待機監視に入ります",
+          "4. 保有中はステータス欄に <code>7d +X.X% / 14d +Y.Y%</code> が常時表示されるので、トレンドの強さを一目で確認できます"
+        ],
+        timing: [
+          "<strong>始めるタイミング</strong>: 重要な節目（週足サポート・レジスタンス）を抜けて<strong>新しい大トレンドが始まった初動</strong>",
+          "<strong>やめるタイミング</strong>: すでに -30%〜-45% 暴落した後の極度恐怖（底値圏）や、+50% 急騰した後の過熱圏で利確→MN や USDC へ戻す判断が有効"
+        ],
+        cautions: [
+          "<strong>すでに大暴落しきった底値付近からの飛び乗り厳禁</strong>：7d/14d が大幅マイナスの底でショート突入すると、自律反発だけで損切りに直行します",
+          "MN と違って<strong>片側1銘柄の方向リスク 100%</strong> です。レンジ相場が長引くとじわじわ削られるため、放置しっぱなしではなく相場環境を見て使い分けてください"
+        ]
+      },
+      mm: {
+        title: "🛡 在庫スキュー動的 MM (Avellaneda-Stoikov 型) — 防御力重視の板取り",
+        badge: "レンジ〜小荒れ向き / Maker 回転",
+        badgeCls: "pill-chain",
+        summary: "現在価格のすぐ上下に「買い1本・売り1本」の Post-Only Maker 指値だけを配置し、価格変動と在庫の偏りに応じて毎秒自動でスプレッド幅と指値位置をずらすプロ定番モデル。固定グリッドより急落時の被害を大幅に抑えられます。",
+        mechanism: [
+          "<strong>ボラ連動スプレッド</strong>: 相場が静かな時は狭い幅（±0.25%〜±0.35%）で高回転、荒れ始めると自動で幅を広げて貫通を回避",
+          "<strong>在庫スキュー制御</strong>: ロング在庫が溜まると買い指値を下げて売り指値を近づけ、自然に在庫を 0 へ戻す（ショート在庫なら逆）",
+          "<strong>10分モメンタム一時停止（防御 MM）</strong>: 10分間で急落・急騰すると落ちるナイフ側の新規指値を自動で引っ込めます",
+          "<strong>上下急変ガード完全対応</strong>: 急落買停止・急騰売停止シールドと自動レジーム切替がすべて連携します"
+        ],
+        regimes: [
+          "<strong>得意な相場</strong>: 適度に上下へ揺れるレンジ相場〜緩やかな調整相場（固定グリッドより急変耐性が高く、リバウンド往復でコツコツ利確）",
+          "<strong>苦手な相場</strong>: 止まらず一方向に -15%〜-30% 落ち続ける大暴落相場（逆選択＝不利な側だけ約定して在庫が偏る）"
+        ],
+        recommended: [
+          "<strong>対象銘柄</strong>: <strong>SOL または ETH</strong>（板が厚く適度に値動きがある銘柄）",
+          "<strong>プリセット</strong>: <strong>防御 MM (±0.35%・強スキュー＋急変回避) 推奨</strong>",
+          "<strong>レバレッジ / 予算</strong>: <strong>2x〜3x</strong> / 予算 $50〜$200（1本 $10.5 以上必要）",
+          "<strong>詳細設定</strong>: WebSocket ON / 急落買停止 ON / 急騰売停止 ON / 日次発注上限 <strong>400〜500回/日</strong>（高回転のため）"
+        ],
+        howto: [
+          "1. 戦略「在庫スキュー動的 MM」、銘柄「SOL or ETH」、レバ「2x〜3x」、プリセット「防御 MM」を選択",
+          "2. ⚙ 詳細設定で「WebSocket ON」「急落買停止 ON」「急騰売停止 ON」が有効であることを確認",
+          "3. 「本番運用開始 (LIVE)」で起動（常に買1本・売1本の指値を WebSocket でリアルタイム追従更新します）"
+        ],
+        timing: [
+          "<strong>始めるタイミング</strong>: 大暴落が一服し、Fear & Greed が 25 以上へ落ち着いて上下揉み合いに入ったとき",
+          "<strong>やめるタイミング</strong>: 強い一方向トレンドが出たとき、または日次発注数が急増して含み損が膨らみ始めたとき"
+        ],
+        cautions: [
+          "日次の指値張り替え回数が多いため、詳細設定の「日次発注上限」が低いと途中で新規発注が止まります（400回以上推奨）",
+          "大暴落相場では固定グリッドより半分以下の被害で済みますが、プラスを出し続けるのは難しく MN や長期順張りに劣ります"
+        ]
+      },
+      grid: {
+        title: "📐 低レバ Perp グリッド (Maker) — 安定した横ばいレンジ専用",
+        badge: "横ばい特化 / 暴落時は要注意",
+        badgeCls: "pill-unknown",
+        summary: "現在価格の上下（±4% / 8本 または ±7% / 10本）に等間隔の Post-Only Maker 指値網を張り、「下がったら買い・1段上がったら売り」を機械的に繰り返す王道のレンジ戦略です。",
+        mechanism: [
+          "<strong>完全 Maker 執行</strong>: すべての網を Post-Only (Alo) で配置するため、手数料 0.015% の超低コストで回転",
+          "<strong>自動カウンター注文</strong>: 買いが約定すると自動で1段上に売り利確を配置、売りが約定すると1段下に買いを再配置",
+          "<strong>上下急変ガード対応</strong>: 急落時は買い網だけ一時キャンセルして売り利確は維持（下げ止まり確認後に自動復旧）"
+        ],
+        regimes: [
+          "<strong>得意な相場</strong>: ニュースが少なく、±5%〜±7% の箱の中で何日も行ったり来たりする<strong>平和な横ばいレンジ相場</strong>（毎日コツコツ確実に利確）",
+          "<strong>苦手な相場</strong>: <strong>一方向の暴落・ジリ安相場</strong>（下限を突き抜けると下の買い指値が全部刺さりフルロングで含み損が急拡大。52日暴落検証では -38%〜-43%）"
+        ],
+        recommended: [
+          "<strong>対象銘柄</strong>: <strong>ETH または BTC</strong>（SOL はボラが大きく ±4% をすぐ突き抜けやすいため、SOL なら必ず ±7% 標準）",
+          "<strong>プリセット</strong>: <strong>標準 (±7% / 10本) 推奨</strong>（±4% はレンジが狭く初心者・荒れ相場では非推奨）",
+          "<strong>レバレッジ / 予算</strong>: <strong>1x〜2x（最大でも3x）</strong> / 予算 $100〜$200（1本あたり $10.5 以上必須のため、10本×2x なら予算 $60 以上必要）",
+          "<strong>詳細設定</strong>: 急落買停止 ON / 急騰売停止 ON / 自動レジーム切替 ON（急変時＝防御MM または USDC退避）"
+        ],
+        howto: [
+          "1. 戦略「低レバ Perp グリッド」、銘柄「ETH or SOL」、レバ「2x」、プリセット「標準 (±7% / 10本)」を選択",
+          "2. ⚙ 詳細設定で「上下急変ガード ON」と「自動レジーム切替（急変時＝防御MM or USDC退避）」を設定",
+          "3. 「本番運用開始 (LIVE)」で上下の指値網を一括配置します"
+        ],
+        timing: [
+          "<strong>始めるタイミング</strong>: Fear & Greed が 30〜60 の平常時かつ、シミュレーターのグリッドレーンが数日連続で MN を上回り始めたとき",
+          "<strong>やめるタイミング</strong>: 重要な経済指標（FOMC / 雇用統計 / CPI）の前や、レンジ下限を割って下落トレンドに入ったとき"
+        ],
+        cautions: [
+          "<strong>「MN で減ったからグリッドに逃げる」は NG</strong>：グリッドは避難所ではなく、暴落耐性は MN よりずっと低いです",
+          "1本あたり最低 $10.5 の取引所制限があるため、予算が少なすぎると開始時エラーになります（予算 × レバ ÷ 本数 ≥ $10.5 が必要）"
+        ]
+      },
+      trend: {
+        title: "⚡ 短期トレンド順張り (20h ドンチャン・ブレイク) — 短期急変の実験枠",
+        badge: "短期スイング / 往復ビンタ注意",
+        badgeCls: "pill-warm",
+        summary: "直近20時間の最高値・最安値ブレイクアウト（EMA-20 確認付き）でロング／ショートに飛び乗り、含み益を3%トレーリングストップで伸ばし、逆行時は -2.5% で即損切りする短期ブレイクアウト戦略です。",
+        mechanism: [
+          "<strong>エントリー条件</strong>: 確定1h足20本の最高値上抜け（かつ EMA20+0.2%超）でロング、最安値下抜け（かつ EMA20-0.2%未満）でショート",
+          "<strong>利確・損切りルール</strong>: ピークから 3.0% 逆行でトレーリング利確 / 建値から 2.5% 逆行でハード損切り → 決済後は 1時間クールダウン",
+          "<strong>注文方式</strong>: ブレイク直後に IOC（Taker）で即座に飛び乗る仕様"
+        ],
+        regimes: [
+          "<strong>得意な相場</strong>: 数日間止まらずに一気に +15%〜-25% 走る強い短期トレンド（直近3日の BTC -25% 暴落では +26%）",
+          "<strong>苦手な相場</strong>: 普段のダマシ・上下ヒゲが多い相場（208日トータル検証では往復ビンタ＋Taker手数料で -61%〜-88% のため、<strong>本番常駐は非推奨</strong>）"
+        ],
+        recommended: [
+          "<strong>おすすめ用途</strong>: <strong>まずはシミュレーター専用の観察レーン</strong>として BTC 2x で並走させ、短期ブレイクの勢いを測る指標として使う",
+          "<strong>本番で使う場合</strong>: 大きなイベント後の明確なブレイク局面だけ短期限定・レバ 1x〜2x・少額（$30〜$50）"
+        ],
+        howto: [
+          "1. シミュレーターの「+ レーン追加」から「短期トレンド順張り (20hブレイク) / BTC / 2x」を追加して挙動を確認",
+          "2. 本番利用時は銘柄・レバ（1x〜2x）を選んで LIVE 開始（条件未達の間は「監視中」として高値/安値ラインを表示します）"
+        ],
+        timing: [
+          "<strong>始めるタイミング</strong>: 強い材料が出てボラが一気に跳ね始めた直後の短期勝負のみ",
+          "<strong>やめるタイミング</strong>: 決済→再エントリーの損切りが2〜3回連続した時点で即停止（相場がレンジに戻ったサイン）"
+        ],
+        cautions: [
+          "長期放置には向きません。長期で順張りをやりたい場合は、ノイズに圧倒的に強い <strong>「📈 長期マクロ順張り (7日+14日 TSMOM)」</strong> を使ってください"
+        ]
+      },
+      funding: {
+        title: "💰 FR 金利獲得ショート (Funding Rate キャリー) — 過熱バブル時の金利狙い",
+        badge: "バブル過熱期限定 / 最大 2x",
+        badgeCls: "pill-unknown",
+        summary: "強気相場でロング勢が殺到し、Funding Rate（金利）が年率 +25% 以上に跳ね上がった銘柄だけをショートして、1時間ごとに金利を受け取り続ける戦略です（FR が +5% 未満に下がると自動決済）。",
+        mechanism: [
+          "<strong>エントリー / 決済条件</strong>: 選択銘柄の FR 年率が <strong>+25% 以上</strong> になったら自動でショート開始、<strong>+5% 未満</strong> に落ち着いたら自動決済して待機",
+          "<strong>安全制限</strong>: 踏み上げリスクを抑えるためレバレッジは <strong>最大 2x</strong> に自動制限されます",
+          "<strong>最小資金</strong>: $10〜 と最も少額から開始可能"
+        ],
+        regimes: [
+          "<strong>得意な相場</strong>: バブル天井圏やミームコイン過熱時など、FR 年率が +50%〜+200% で何日も張り付く相場",
+          "<strong>苦手な相場</strong>: <strong>通常相場・弱気相場</strong>（FR は年率 +10% 前後なのでほぼ出番がなく、たまに入っても価格の踏み上げ1回で金利数ヶ月分が吹き飛ぶ）"
+        ],
+        recommended: [
+          "<strong>対象銘柄</strong>: 下の「リアルタイム価格 & FR 一覧」で緑表示（+25%超）が継続している銘柄",
+          "<strong>レバレッジ</strong>: <strong>1x 推奨</strong>（最大2x。ショート単体で現物ヘッジがないため、1x の方が踏み上げに強い）"
+        ],
+        howto: [
+          "1. ページ下部の「FR 一覧テーブル」で年率 +25% 以上（緑表示）の銘柄があるか確認",
+          "2. 戦略「FR 金利獲得ショート」、該当銘柄、レバ「1x」を選んで LIVE 開始（+25%未満の間は建玉を持たず待機します）"
+        ],
+        timing: [
+          "<strong>始めるタイミング</strong>: 市場全体が極度の強欲（Fear & Greed 75以上）で FR が高騰しているときのみ",
+          "<strong>やめるタイミング</strong>: FR が通常水準（+10%前後）に戻ったとき（今の弱気・恐怖相場では出番なし）"
+        ],
+        cautions: [
+          "現物ロングとの両建て（デルタニュートラル）ではないため、FR が高くても銘柄が +20% 急騰すると普通に損失が出ます",
+          "今の相場（FR +10.9%）ではほとんど待機状態のままになります"
+        ]
+      }
+    };
+
+    const HL_SIM_STRATEGY_HINTS = {
+      macro_trend: "📈 長期マクロ順張り (TSMOM): 7日＆14日の両方が ±2%超でロング/ショート突入（最大3x・推奨 BTC/ETH 2x）。大暴落・大上昇に最強、レンジでは削られやすい。",
+      trend: "⚡ 短期トレンド順張り (20h): 20h高値/安値ブレイクで突入、3%トレール利確/-2.5%損切。短期急変に強いが横ばいでは往復ビンタに注意（推奨 BTC 2x）。",
+      grid_std: "📐 標準グリッド ±7% (10本): 落ち着いた横ばい相場の定番（推奨 ETH/SOL 2x・急変ガードON）。±7%を超えた暴落には弱い。",
+      grid_tight: "📐 固定グリッド ±4% (8本): 狭い横ばい特化の高回転網。±4%をすぐ抜けるため急変時は一番削られやすい（比較実験向き）。",
+      grid_wide: "📐 広幅グリッド ±12% (10本): 大きな値動きを広く拾うゆったり網。回転数は減るが下抜け耐性は ±4%/±7% より高め（推奨 2x・ガードON）。",
+      mm_defensive: "🛡 動的 MM 防御 (±0.35%): ボラ連動幅＋強在庫スキュー＋10分急変停止。レンジ〜小荒れで最も安定した単一銘柄戦略（推奨 SOL/ETH 2x・ガードON）。",
+      mm_std: "🛡 動的 MM 標準 (±0.25%): 防御MMより狭い幅で回転数重視。落ち着いたレンジで稼ぐが急変耐性は防御MMより控えめ。",
+      market_neutral: "🏆 マーケットニュートラル (12銘柄 24h): 本番主力と同じ MN v2.5（ボラ減速35%ON・最大3x・推奨 2x）。銘柄は12銘柄自動選定。",
+      funding: "💰 FR 金利ショート (最大2x): FR年率 +25%超で自動ショート、+5%未満で決済。バブル過熱期の金利狙い専用（通常時は待機）。"
+    };
+
+    let activeHlPlanGuide = "market_neutral";
+    let hlPlanGuideCollapsed = false;
+    let hlPlanGuideUserPicked = false;
+
+    function toggleHlPlanGuide() {
+      hlPlanGuideCollapsed = !hlPlanGuideCollapsed;
+      const wrap = document.getElementById("hlPlanGuideWrap");
+      const btn = document.getElementById("hlPlanGuideToggleBtn");
+      if (wrap) wrap.classList.toggle("hidden", hlPlanGuideCollapsed);
+      if (btn) btn.textContent = hlPlanGuideCollapsed ? "開く ▼" : "折りたたむ ▲";
+    }
+
+    function selectHlPlanGuide(planKey, fromAutoSync = false) {
+      if (!fromAutoSync) hlPlanGuideUserPicked = true;
+      activeHlPlanGuide = planKey || "market_neutral";
+      document.querySelectorAll("#hlPlanGuideTabs .plan-tab").forEach((btn) => {
+        btn.classList.toggle("active", btn.getAttribute("data-plan") === activeHlPlanGuide);
+      });
+      renderHlPlanGuideBody();
+    }
+
+    function renderHlPlanGuideBody() {
+      const box = document.getElementById("hlPlanGuideBody");
+      if (!box) return;
+      const curLive = (latestOverview?.hl_bots || []).find(b => b.name === selectedHlTab)?.live;
+      const activeMode = curLive?.strategy_mode || document.getElementById("hlStrategySelect")?.value || "market_neutral";
+
+      if (activeHlPlanGuide === "compare") {
+        box.innerHTML = `
+          <div class="plan-hero">
+            <div class="plan-hero-head">
+              <div class="plan-hero-title">📊 全 6 プラン比較早見表 ＆ 他 Bot (Base LP / bitbank 現物) との使い分け</div>
+              <span class="pill pill-chain">一目で選ぶガイド</span>
+            </div>
+            <div class="plan-hero-sub">「今の相場がレンジか・暴落か・上昇か」と「放置したいか・自分で切り替えたいか」で選ぶのがコツです。迷った時は <strong>MN v2.5 (2x)</strong> を土台にし、気になる戦略はまず下の <strong>シミュレーター（リスク$0）</strong> で数日〜1週間並走させてから判断するのが最も安全です。</div>
+          </div>
+          <div class="table-wrap" style="margin-bottom: 10px;">
+            <table>
+              <thead>
+                <tr>
+                  <th>プラン名</th>
+                  <th>得意な相場</th>
+                  <th>苦手な相場</th>
+                  <th>推奨レバ</th>
+                  <th>放置適性</th>
+                  <th>実データ検証の傾向</th>
+                </tr>
+              </thead>
+              <tbody>
+                <tr class="${activeMode === "market_neutral" ? "row-live" : ""}">
+                  <td><strong>🏆 マーケットニュートラル (MN v2.5)</strong></td>
+                  <td class="text-green">全天候 (暴落/上昇/レンジ)</td>
+                  <td>急な主役交代 (ローテ)</td>
+                  <td class="mono"><strong>2x</strong> (最大3x)</td>
+                  <td class="text-green"><strong>◎ 最高</strong></td>
+                  <td>2.2年 6/6全勝 / 年率+79% / 最大DD -23%</td>
+                </tr>
+                <tr class="${activeMode === "macro_trend" ? "row-live" : ""}">
+                  <td><strong>📈 長期マクロ順張り (7日+14日)</strong></td>
+                  <td class="text-green">大暴落・大上昇トレンド</td>
+                  <td class="text-red">長いレンジ相場</td>
+                  <td class="mono"><strong>1x〜2x</strong> (最大3x)</td>
+                  <td class="text-yellow">○ 中 (相場監視要)</td>
+                  <td>30日暴落 BTC +145% / 2.2年レンジ期 DD -72%</td>
+                </tr>
+                <tr class="${activeMode === "mm" ? "row-live" : ""}">
+                  <td><strong>🛡 在庫スキュー動的 MM (防御)</strong></td>
+                  <td class="text-cyan">レンジ〜小荒れ相場</td>
+                  <td>一方向の大暴落</td>
+                  <td class="mono"><strong>2x〜3x</strong></td>
+                  <td class="text-yellow">○ 中 (ガード必須)</td>
+                  <td>グリッドより暴落被害半減・横ばいで高回転</td>
+                </tr>
+                <tr class="${activeMode === "grid" ? "row-live" : ""}">
+                  <td><strong>📐 低レバ Perp グリッド (±7%)</strong></td>
+                  <td class="text-cyan">平和な横ばいレンジ</td>
+                  <td class="text-red">暴落・ジリ安相場</td>
+                  <td class="mono"><strong>1x〜2x</strong></td>
+                  <td class="text-orange">△ 低 (レンジ限定)</td>
+                  <td>横ばい最強だが52日暴落で -38%〜-43%</td>
+                </tr>
+                <tr class="${activeMode === "trend" ? "row-live" : ""}">
+                  <td><strong>⚡ 短期トレンド順張り (20h)</strong></td>
+                  <td>数日連続の急変相場</td>
+                  <td class="text-red">通常時のダマシ・横ばい</td>
+                  <td class="mono"><strong>1x〜2x</strong> (実験用)</td>
+                  <td class="text-red">✕ 短期限定</td>
+                  <td>直近3日暴落 +26% / 208日トータル -61%〜-88%</td>
+                </tr>
+                <tr class="${activeMode === "funding" ? "row-live" : ""}">
+                  <td><strong>💰 FR 金利獲得ショート</strong></td>
+                  <td>バブル過熱期 (FR+25%超)</td>
+                  <td>平常時・踏み上げ急騰</td>
+                  <td class="mono"><strong>1x</strong> (最大2x)</td>
+                  <td>△ ほぼ待機</td>
+                  <td>平常時は出番少なく過熱期限定</td>
+                </tr>
+              </tbody>
+            </table>
+          </div>
+          <div class="plan-grid">
+            <div class="plan-card">
+              <div class="plan-card-title">🔗 Base Uniswap v3 LP（別タブ）との使い分け</div>
+              <ul class="plan-list">
+                <li><strong>強み</strong>: 追証ゼロ・レバなしで取引手数料を稼げる（ETH がレンジ内で横ばい〜緩やか上昇の時に強い）</li>
+                <li><strong>弱み</strong>: 暴落時は下抜けして100% ETH 化＋手数料停止（今回の暴落では MN より約2倍のマイナス）</li>
+                <li><strong>使い分け</strong>: 相場が底打ちして落ち着いた後の中長期インカム枠向け</li>
+              </ul>
+            </div>
+            <div class="plan-card">
+              <div class="plan-card-title">💴 bitbank 現物グリッド（別タブ）との使い分け</div>
+              <ul class="plan-list">
+                <li><strong>強み</strong>: 日本円建て・追証ゼロ・<strong>Maker -0.02% 手数料キャッシュバック</strong>でコツコツ円を増やせる</li>
+                <li><strong>弱み</strong>: 下落相場では現物を買い下がるため含み損になる（強制ロスカットは絶対に起きない）</li>
+                <li><strong>使い分け</strong>: 「ここが底だと思う」ときに安全に現物で分割買い・レンジ回転させたい枠向け</li>
+              </ul>
+            </div>
+          </div>
+        `;
+        return;
+      }
+
+      const g = HL_PLAN_GUIDES[activeHlPlanGuide] || HL_PLAN_GUIDES.market_neutral;
+      const isCurrent = activeMode === activeHlPlanGuide;
+      const curTag = isCurrent
+        ? `<span class="badge badge-live" style="font-size:0.72rem; padding:2px 8px;">現在設定中</span>`
+        : "";
+      box.innerHTML = `
+        <div class="plan-hero">
+          <div class="plan-hero-head">
+            <div class="plan-hero-title">${g.title}</div>
+            <div style="display:flex; gap:6px; align-items:center;">
+              ${curTag}
+              <span class="pill ${g.badgeCls}">${g.badge}</span>
+            </div>
+          </div>
+          <div class="plan-hero-sub">${g.summary}</div>
+        </div>
+        <div class="plan-grid">
+          <div class="plan-card">
+            <div class="plan-card-title">① 仕組み・具体的な売買ルール</div>
+            <ul class="plan-list">${g.mechanism.map(x => `<li>${x}</li>`).join("")}</ul>
+          </div>
+          <div class="plan-card">
+            <div class="plan-card-title">② 得意な相場 vs 苦手な相場（実データ傾向）</div>
+            <ul class="plan-list">${g.regimes.map(x => `<li>${x}</li>`).join("")}</ul>
+          </div>
+          <div class="plan-card">
+            <div class="plan-card-title">③ おすすめ設定（銘柄・レバ・予算・安全装置）</div>
+            <ul class="plan-list">${g.recommended.map(x => `<li>${x}</li>`).join("")}</ul>
+          </div>
+          <div class="plan-card">
+            <div class="plan-card-title">④ 具体的な使い方・始め方ステップ</div>
+            <ul class="plan-list">${g.howto.map(x => `<li>${x}</li>`).join("")}</ul>
+          </div>
+          <div class="plan-card">
+            <div class="plan-card-title">⑤ 切り替え・やめるタイミングの目安</div>
+            <ul class="plan-list">${g.timing.map(x => `<li>${x}</li>`).join("")}</ul>
+          </div>
+          <div class="plan-card warn">
+            <div class="plan-card-title">⑥ ⚠ 注意点・やりがちな失敗</div>
+            <ul class="plan-list">${g.cautions.map(x => `<li>${x}</li>`).join("")}</ul>
+          </div>
+        </div>
+      `;
+    }
+
     async function setHlConfig() {
       const strategy_mode = document.getElementById("hlStrategySelect")?.value;
       syncHlPresetOptions(strategy_mode, null);
+      if (strategy_mode && HL_PLAN_GUIDES[strategy_mode]) {
+        selectHlPlanGuide(strategy_mode, true);
+      }
       const symbol = document.getElementById("hlSymbolSelect")?.value;
       const leverage = Number(document.getElementById("hlLeverageSelect")?.value ?? 2);
       const budget_usd = Number(document.getElementById("hlBudgetSelect")?.value ?? 50);
@@ -2538,7 +3051,9 @@ docker compose --profile hl up -d --build</div>
       const levSel = document.getElementById("hlSimAddLev");
       const shWrap = document.getElementById("hlSimAddShieldWrap");
       const shChk = document.getElementById("hlSimAddShieldCheck");
+      const hintEl = document.getElementById("hlSimStrategyHint");
       const isMn = strat === "market_neutral";
+      const isMacro = strat === "macro_trend";
       const isFr = strat === "funding";
       const supportsShield = ["grid_tight", "grid_std", "grid_wide", "mm_std", "mm_defensive"].includes(strat);
       if (symSel) symSel.disabled = isMn;
@@ -2546,8 +3061,11 @@ docker compose --profile hl up -d --build</div>
       if (shWrap) shWrap.style.opacity = supportsShield ? "1" : "0.45";
       if (levSel) {
         const curLev = Number(levSel.value || 2);
-        if (isMn && curLev > 3) levSel.value = "2";
+        if ((isMn || isMacro) && curLev > 3) levSel.value = "2";
         if (isFr && curLev > 2) levSel.value = "2";
+      }
+      if (hintEl) {
+        hintEl.textContent = HL_SIM_STRATEGY_HINTS[strat] || "";
       }
     }
 
@@ -2670,8 +3188,10 @@ docker compose --profile hl up -d --build</div>
         const budVal = Number(document.getElementById("hlBudgetSelect")?.value ?? 50);
         const targetText = stratVal === "market_neutral"
           ? `12超メジャー銘柄自動選定 (2L/2S〜3L/3S) / 実効レバ最大 ${Math.min(levVal, 3)}x`
-          : `${symText}-PERP / レバレッジ ${levVal}x`;
-        const highLevWarn = (levVal >= 6 && stratVal !== "market_neutral" && stratVal !== "funding")
+          : stratVal === "macro_trend"
+            ? `${symText}-PERP (7日+14日 TSMOM) / 実効レバ最大 ${Math.min(levVal, 3)}x`
+            : `${symText}-PERP / レバレッジ ${levVal}x`;
+        const highLevWarn = (levVal >= 6 && stratVal !== "market_neutral" && stratVal !== "macro_trend" && stratVal !== "funding")
           ? `\n⚠ 警告: ${levVal}x の高レバレッジです（銘柄の取引所上限を超える場合は自動調整）。急変時に短時間で強制損切り・清算されるリスクが非常に高いです。`
           : "";
         const curHlLive = (latestOverview?.hl_bots || []).find(b => b.name === selectedHlTab)?.live || {};
@@ -2834,6 +3354,12 @@ docker compose --profile hl up -d --build</div>
         const execStr = (mkrCnt + iocCnt) > 0 ? ` | Maker ${mkrCnt}/IOC ${iocCnt}` : "";
         document.getElementById("hlLivePosSub").textContent =
           `${basketStr} | ${nextStr}${vbStr}${execStr} | ${posSummary}`;
+      } else if (live.strategy_mode === "macro_trend") {
+        document.getElementById("hlLivePosSub").textContent =
+          `長期マクロ順張り (7日+14日 両指標±2%超で突入/反転・最大3x) | ${posSummary}`;
+      } else if (live.strategy_mode === "trend") {
+        document.getElementById("hlLivePosSub").textContent =
+          `短期トレンド順張り (20h高安ブレイク・利確3% / 損切2.5%) | ${posSummary}`;
       } else {
         document.getElementById("hlLivePosSub").textContent = live.grid_lower_usd && live.grid_upper_usd
           ? `レンジ ${fmtHlPrice(live.grid_lower_usd)}〜${fmtHlPrice(live.grid_upper_usd)} | ${posSummary}`
@@ -2868,9 +3394,11 @@ docker compose --profile hl up -d --build</div>
         ? (live.mn_vol_brake_active
           ? `⚡ボラ減速中 ${Number(live.mn_effective_leverage || 1).toFixed(2)}x / 上限 ${Math.min(Number(live.leverage || 2), 3)}x`
           : `実効 ${Number(live.mn_effective_leverage || Math.min(Number(live.leverage || 2), 3)).toFixed(1)}x (最大 ${Math.min(Number(live.leverage || 2), 3)}x)`)
-        : live.strategy_mode === "funding"
-          ? `実効最大 ${Math.min(Number(live.leverage || 2), 2)}x`
-          : `レバ上限 ${Number(live.leverage || 2)}x`;
+        : live.strategy_mode === "macro_trend"
+          ? `実効最大 ${Math.min(Number(live.leverage || 2), 3)}x (7d+14d TSMOM)`
+          : live.strategy_mode === "funding"
+            ? `実効最大 ${Math.min(Number(live.leverage || 2), 2)}x`
+            : `レバ上限 ${Number(live.leverage || 2)}x`;
       document.getElementById("hlLiveSafetySub").textContent = live.circuit_breaker_tripped
         ? `停止: ${live.circuit_breaker_reason || "自動損切り発動"}`
         : `${effLevDisp} | 証拠金上限 ${fmtUsd(live.budget_usd || 50, 0)} | 正常`;
@@ -2896,6 +3424,11 @@ docker compose --profile hl up -d --build</div>
       if (btnRst) btnRst.classList.toggle("hidden", !live.circuit_breaker_tripped);
 
       renderHlAutomationPanel(live);
+      if (!hlPlanGuideUserPicked && live.strategy_mode && HL_PLAN_GUIDES[live.strategy_mode]) {
+        selectHlPlanGuide(live.strategy_mode, true);
+      } else {
+        renderHlPlanGuideBody();
+      }
     }
 
     let hlAutoConfigSynced = false;

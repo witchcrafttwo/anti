@@ -20,17 +20,17 @@ use crate::{
     },
     config::{
         normalize_hl_preset_id, HlBotConfig, HlExecutionMode, HlStrategyMode, MAX_HL_LEVERAGE,
-        MAX_HL_MN_LEVERAGE, MN_UNIVERSE_COINS, MONITORED_HL_COINS,
+        MAX_HL_MACRO_TREND_LEVERAGE, MAX_HL_MN_LEVERAGE, MN_UNIVERSE_COINS, MONITORED_HL_COINS,
     },
     simulator::{HlPaperSimulator, HlSimConfig, HlSimSnapshot},
     strategies::{
         compute_mm_quote, compute_mn_plan, compute_mn_plan_with_vol_brake,
         compute_short_vol_and_mom, decide_auto_regime_switch, evaluate_crash_shield,
-        evaluate_market_regime, evaluate_portfolio_readiness, mm_preset_spec, mn_preset_spec,
-        needs_requote, validate_hl_mm_order_size, BrakedMnPlan, CrashShieldConfig, CrashShieldEval,
-        MarketRegime, MnVolBrakeOpts, PortfolioConfig, PortfolioReadinessTelemetry,
-        RangeReturnAction, RegimeAssessment, RegimeSwitchDecision, VolatileAction,
-        DEFAULT_MN_VOL_BRAKE_THRESHOLD_ANN_PCT,
+        evaluate_macro_tsmom, evaluate_market_regime, evaluate_portfolio_readiness, mm_preset_spec,
+        mn_preset_spec, needs_requote, validate_hl_mm_order_size, BrakedMnPlan, CrashShieldConfig,
+        CrashShieldEval, MarketRegime, MnVolBrakeOpts, PortfolioConfig,
+        PortfolioReadinessTelemetry, RangeReturnAction, RegimeAssessment, RegimeSwitchDecision,
+        VolatileAction, DEFAULT_MN_VOL_BRAKE_THRESHOLD_ANN_PCT,
     },
     ws::HlWsTelemetry,
 };
@@ -832,6 +832,12 @@ impl HlLiveManager {
                         "12銘柄 (最大{}x)",
                         self.leverage.min(MAX_HL_MN_LEVERAGE)
                     )
+                } else if self.strategy_mode == HlStrategyMode::MacroTrend {
+                    format!(
+                        "{} | 最大{}x (7日+14日 TSMOM)",
+                        self.symbol,
+                        self.leverage.min(MAX_HL_MACRO_TREND_LEVERAGE)
+                    )
                 } else {
                     format!("{} | {}x", self.symbol, self.leverage)
                 };
@@ -1408,6 +1414,7 @@ impl HlLiveManager {
             HlStrategyMode::Grid => self.tick_live_grid(config, markets).await,
             HlStrategyMode::DynamicMm => self.tick_live_dynamic_mm(config, markets).await,
             HlStrategyMode::MarketNeutral => self.tick_live_market_neutral(config, markets).await,
+            HlStrategyMode::MacroTrend => self.tick_live_macro_trend(config, markets).await,
             HlStrategyMode::Funding => self.tick_live_funding(config, markets).await,
             HlStrategyMode::Trend => self.tick_live_trend(config, markets).await,
         };
@@ -1802,10 +1809,10 @@ impl HlLiveManager {
             .get(&self.symbol)
             .ok_or_else(|| anyhow!("{} の Hyperliquid マーケットデータを取得待ちです", self.symbol))?
             .clone();
-        let max_strategy_lev = if self.strategy_mode == HlStrategyMode::Funding {
-            2
-        } else {
-            MAX_HL_LEVERAGE
+        let max_strategy_lev = match self.strategy_mode {
+            HlStrategyMode::Funding => 2,
+            HlStrategyMode::MacroTrend => MAX_HL_MACRO_TREND_LEVERAGE,
+            _ => MAX_HL_LEVERAGE,
         };
         let safe_lev = self
             .leverage
@@ -1873,6 +1880,39 @@ impl HlLiveManager {
                 self.tick_live_dynamic_mm(config, markets).await?;
             }
             HlStrategyMode::MarketNeutral => {}
+            HlStrategyMode::MacroTrend => {
+                let effective_budget = self.budget_usd.min(equity * 0.90);
+                if effective_budget * (safe_lev as f64) < 10.5 {
+                    return Err(anyhow!(
+                        "長期マクロ順張りは建玉 $10.5 以上が必要です（現在 ${:.1}）",
+                        effective_budget * (safe_lev as f64)
+                    ));
+                }
+                let has_enough = self
+                    .mn_candles
+                    .get(&mkt.coin)
+                    .is_some_and(|v| v.len() >= 338);
+                if !has_enough {
+                    let bars = self
+                        .client
+                        .fetch_candles_1h(&mkt.coin, 360)
+                        .await
+                        .context("長期マクロ順張り用の 1時間足 (360本) 取得に失敗しました")?;
+                    if bars.len() < 338 {
+                        return Err(anyhow!(
+                            "{} の 1時間足履歴が不足しています ({}/338本)",
+                            mkt.coin,
+                            bars.len()
+                        ));
+                    }
+                    self.mn_candles.insert(mkt.coin.clone(), bars);
+                }
+                let _ = self.cancel_all_open_orders(markets).await;
+                self.grid_lower_usd = None;
+                self.grid_upper_usd = None;
+                self.mode = HlExecutionMode::Live;
+                self.tick_live_macro_trend(config, markets).await?;
+            }
             HlStrategyMode::Funding => {
                 let _ = self.cancel_all_open_orders(markets).await;
                 self.grid_lower_usd = None;
@@ -3100,17 +3140,24 @@ impl HlLiveManager {
                 targets.push(coin);
             }
         }
-        let missing_any = targets.iter().any(|c| !self.mn_candles.contains_key(c));
+        let missing_any = targets.iter().any(|c| {
+            let need_long = MN_UNIVERSE_COINS.contains(&c.as_str())
+                || (self.strategy_mode == HlStrategyMode::MacroTrend && c == &self.symbol)
+                || self.simulator.needs_long_candles(c);
+            match self.mn_candles.get(c) {
+                None => true,
+                Some(bars) => need_long && bars.len() < 338,
+            }
+        });
         if !missing_any && self.last_active_candles_at.elapsed() < Duration::from_secs(300) {
             return;
         }
         let mut ok_any = false;
         for coin in targets {
-            let fetch_bars = if MN_UNIVERSE_COINS.contains(&coin.as_str()) {
-                360
-            } else {
-                48
-            };
+            let need_long = MN_UNIVERSE_COINS.contains(&coin.as_str())
+                || (self.strategy_mode == HlStrategyMode::MacroTrend && coin == self.symbol)
+                || self.simulator.needs_long_candles(&coin);
+            let fetch_bars = if need_long { 360 } else { 48 };
             if let Ok(bars) = self.client.fetch_candles_1h(&coin, fetch_bars).await {
                 if bars.len() >= 26 {
                     self.mn_candles.insert(coin, bars);
@@ -3470,6 +3517,176 @@ impl HlLiveManager {
             }
         }
         Ok(())
+    }
+
+    async fn tick_live_macro_trend(
+        &mut self,
+        config: &HlBotConfig,
+        markets: &HashMap<String, HlAssetMarket>,
+    ) -> Result<()> {
+        let Some(mkt) = markets.get(&self.symbol).cloned() else {
+            return Ok(());
+        };
+        let signer = self
+            .signer
+            .clone()
+            .ok_or_else(|| anyhow!("No signer configured"))?;
+
+        let Some(bars) = self.mn_candles.get(&mkt.coin) else {
+            self.last_status_message = Some(format!(
+                "[長期マクロ順張り 準備中] {} の 1時間足 (338本) を取得中...",
+                mkt.coin
+            ));
+            return Ok(());
+        };
+        let Some(sig) = evaluate_macro_tsmom(bars, mkt.mark_px) else {
+            self.last_status_message = Some(format!(
+                "[長期マクロ順張り 準備中] {} の 1時間足履歴が不足しています",
+                mkt.coin
+            ));
+            return Ok(());
+        };
+
+        let safe_lev = self
+            .leverage
+            .clamp(1, MAX_HL_MACRO_TREND_LEVERAGE)
+            .min(mkt.max_leverage.max(1));
+        let existing = self
+            .last_account
+            .positions
+            .iter()
+            .find(|p| p.coin.eq_ignore_ascii_case(&mkt.coin))
+            .cloned();
+
+        match existing {
+            None => {
+                if let Some(dir) = sig.signal_dir {
+                    let is_long = dir > 0;
+                    let notional =
+                        self.budget_usd.min(self.last_account.account_value_usd * 0.90)
+                            * (safe_lev as f64);
+                    if notional >= 10.5
+                        && self.daily_orders_placed < self.effective_max_daily_orders(config)
+                        && self
+                            .place_macro_ioc_order(&signer, &mkt, is_long, notional)
+                            .await?
+                    {
+                        self.daily_orders_placed += 1;
+                        self.live_fills_count += 1;
+                        self.last_status_message = Some(format!(
+                            "[長期マクロ順張り {}開始] {} {}x @ ${:.4} (${:.1}) | 7d {:+.1}% / 14d {:+.1}%",
+                            if is_long { "ロング" } else { "ショート" },
+                            mkt.coin,
+                            safe_lev,
+                            mkt.mark_px,
+                            notional,
+                            sig.ret_7d_pct,
+                            sig.ret_14d_pct
+                        ));
+                        let _ = self.sync_account().await;
+                        let _ = self.save_to_disk(&config.live_state_path);
+                    }
+                } else {
+                    self.last_status_message = Some(format!(
+                        "[長期マクロ順張り 待機中] {} ${:.4} | 7d {:+.1}% / 14d {:+.1}% (両指標 ±2%超で突入)",
+                        mkt.coin, mkt.mark_px, sig.ret_7d_pct, sig.ret_14d_pct
+                    ));
+                }
+            }
+            Some(pos) => {
+                let cur_dir: i8 = if pos.szi > 0.0 { 1 } else { -1 };
+                if let Some(target_dir) = sig.signal_dir {
+                    if target_dir != cur_dir
+                        && self.daily_orders_placed < self.effective_max_daily_orders(config)
+                    {
+                        let close_sz = format_hl_size(pos.szi.abs(), mkt.sz_decimals);
+                        if close_sz != "0" {
+                            let close_px = if cur_dir > 0 {
+                                mkt.mark_px * 0.988
+                            } else {
+                                mkt.mark_px * 1.012
+                            };
+                            let close_wire = HlOrderWire {
+                                asset: mkt.asset_index,
+                                is_buy: cur_dir < 0,
+                                price: format_hl_price(close_px, mkt.sz_decimals),
+                                size: close_sz,
+                                reduce_only: true,
+                                tif: "Ioc",
+                            };
+                            self.client.place_order(&signer, &close_wire).await?;
+                            self.daily_orders_placed += 1;
+                            self.live_fills_count += 1;
+                            self.live_realized_pnl_usd += pos.unrealized_pnl_usd;
+                            let _ = self.sync_account().await;
+                        }
+                        let new_is_long = target_dir > 0;
+                        let notional =
+                            self.budget_usd.min(self.last_account.account_value_usd * 0.90)
+                                * (safe_lev as f64);
+                        if notional >= 10.5
+                            && self.daily_orders_placed < self.effective_max_daily_orders(config)
+                            && self
+                                .place_macro_ioc_order(&signer, &mkt, new_is_long, notional)
+                                .await?
+                        {
+                            self.daily_orders_placed += 1;
+                            self.live_fills_count += 1;
+                        }
+                        self.last_status_message = Some(format!(
+                            "[長期マクロ順張り 反転→{}] {} {}x @ ${:.4} | 7d {:+.1}% / 14d {:+.1}%",
+                            if new_is_long { "ロング" } else { "ショート" },
+                            mkt.coin,
+                            safe_lev,
+                            mkt.mark_px,
+                            sig.ret_7d_pct,
+                            sig.ret_14d_pct
+                        ));
+                        let _ = self.sync_account().await;
+                        let _ = self.save_to_disk(&config.live_state_path);
+                        return Ok(());
+                    }
+                }
+                self.last_status_message = Some(format!(
+                    "[長期マクロ順張り {}保有中] {} {:.4} (含み {:+.2}$) | 7d {:+.1}% / 14d {:+.1}% (反転条件: 両指標逆方向2%超)",
+                    if cur_dir > 0 { "ロング" } else { "ショート" },
+                    mkt.coin,
+                    pos.szi.abs(),
+                    pos.unrealized_pnl_usd,
+                    sig.ret_7d_pct,
+                    sig.ret_14d_pct
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    async fn place_macro_ioc_order(
+        &self,
+        signer: &PrivateKeySigner,
+        mkt: &HlAssetMarket,
+        is_long: bool,
+        notional_usd: f64,
+    ) -> Result<bool> {
+        let sz_str = format_hl_size(notional_usd / mkt.mark_px, mkt.sz_decimals);
+        if sz_str == "0" {
+            return Ok(false);
+        }
+        let exec_px = if is_long {
+            mkt.mark_px * 1.006
+        } else {
+            mkt.mark_px * 0.994
+        };
+        let wire = HlOrderWire {
+            asset: mkt.asset_index,
+            is_buy: is_long,
+            price: format_hl_price(exec_px, mkt.sz_decimals),
+            size: sz_str,
+            reduce_only: false,
+            tif: "Ioc",
+        };
+        self.client.place_order(signer, &wire).await?;
+        Ok(true)
     }
 
     async fn cancel_all_open_orders(&mut self, markets: &HashMap<String, HlAssetMarket>) -> Result<usize> {

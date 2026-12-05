@@ -10,11 +10,12 @@ use tracing::warn;
 
 use crate::{
     client::{HlAssetMarket, HlCandle},
-    config::{MAX_HL_MN_LEVERAGE, MONITORED_HL_COINS},
+    config::{MAX_HL_MACRO_TREND_LEVERAGE, MAX_HL_MN_LEVERAGE, MONITORED_HL_COINS},
     live::{check_trend_exit, evaluate_trend_breakout},
     strategies::{
-        compute_mm_quote, compute_mn_plan_with_vol_brake, evaluate_crash_shield, mm_preset_spec,
-        needs_requote, CrashShieldConfig, MnVolBrakeOpts, DEFAULT_MN_VOL_BRAKE_THRESHOLD_ANN_PCT,
+        compute_mm_quote, compute_mn_plan_with_vol_brake, evaluate_crash_shield,
+        evaluate_macro_tsmom, mm_preset_spec, needs_requote, CrashShieldConfig, MnVolBrakeOpts,
+        DEFAULT_MN_VOL_BRAKE_THRESHOLD_ANN_PCT,
     },
 };
 
@@ -64,6 +65,7 @@ pub enum SimStrategyKind {
     MmStd,
     MmDefensive,
     MarketNeutral,
+    MacroTrend,
     Trend,
     Funding,
 }
@@ -77,6 +79,7 @@ impl SimStrategyKind {
             "mm_std" | "mm" => Self::MmStd,
             "mm_defensive" | "mm_def" | "defensive" => Self::MmDefensive,
             "market_neutral" | "mn" | "mn_24h" => Self::MarketNeutral,
+            "macro_trend" | "macro-trend" | "tsmom" | "long_trend" => Self::MacroTrend,
             "trend" | "breakout" => Self::Trend,
             "funding" | "fr" => Self::Funding,
             _ => Self::GridStd,
@@ -91,6 +94,7 @@ impl SimStrategyKind {
             Self::MmStd => "mm_std",
             Self::MmDefensive => "mm_defensive",
             Self::MarketNeutral => "market_neutral",
+            Self::MacroTrend => "macro_trend",
             Self::Trend => "trend",
             Self::Funding => "funding",
         }
@@ -104,6 +108,7 @@ impl SimStrategyKind {
             Self::MmStd => "動的 MM 標準",
             Self::MmDefensive => "動的 MM 防御",
             Self::MarketNeutral => "マーケットニュートラル 12銘柄",
+            Self::MacroTrend => "長期マクロ順張り (7日+14日)",
             Self::Trend => "トレンド順張り (20h)",
             Self::Funding => "FR 金利ショート",
         }
@@ -112,6 +117,7 @@ impl SimStrategyKind {
     pub fn max_leverage(self) -> u32 {
         match self {
             Self::MarketNeutral => MAX_HL_MN_LEVERAGE,
+            Self::MacroTrend => MAX_HL_MACRO_TREND_LEVERAGE,
             Self::Funding => 2,
             _ => 20,
         }
@@ -1055,11 +1061,141 @@ impl SimMnLane {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+struct SimMacroTrendLane {
+    acc: SimSingleAssetAccount,
+    last_funding_unix: u64,
+    funding_pnl_usd: f64,
+    last_ret_7d_pct: f64,
+    last_ret_14d_pct: f64,
+    note: String,
+}
+
+impl SimMacroTrendLane {
+    fn new(capital_usd: f64) -> Self {
+        Self {
+            acc: SimSingleAssetAccount::new(capital_usd),
+            last_funding_unix: 0,
+            funding_pnl_usd: 0.0,
+            last_ret_7d_pct: 0.0,
+            last_ret_14d_pct: 0.0,
+            note: "1h足338本データ待機中".to_string(),
+        }
+    }
+
+    fn on_tick(
+        &mut self,
+        now_unix: u64,
+        mkt: &HlAssetMarket,
+        leverage: u32,
+        candles_1h: Option<&[HlCandle]>,
+    ) -> bool {
+        let px = mkt.mark_px;
+        if px <= 0.0 {
+            return false;
+        }
+        let safe_lev = leverage.clamp(1, MAX_HL_MACRO_TREND_LEVERAGE);
+
+        if self.acc.qty.abs() > 1e-12 {
+            if self.last_funding_unix == 0 {
+                self.last_funding_unix = now_unix;
+            } else {
+                let elapsed = now_unix.saturating_sub(self.last_funding_unix);
+                if elapsed >= 3600 {
+                    let hours = (elapsed / 3600) as f64;
+                    self.last_funding_unix += (elapsed / 3600) * 3600;
+                    let fr_delta = -(self.acc.qty * px) * mkt.funding_1h * hours;
+                    self.acc.cash_usd += fr_delta;
+                    self.funding_pnl_usd += fr_delta;
+                }
+            }
+        } else {
+            self.last_funding_unix = now_unix;
+        }
+
+        let Some(candles) = candles_1h else {
+            self.note = "1h足データ取得待ち...".to_string();
+            return false;
+        };
+        let Some(sig) = evaluate_macro_tsmom(candles, px) else {
+            self.note = "1h足338本(14日分)データ待機中".to_string();
+            return false;
+        };
+        self.last_ret_7d_pct = sig.ret_7d_pct;
+        self.last_ret_14d_pct = sig.ret_14d_pct;
+
+        let mut changed = false;
+        if self.acc.qty.abs() < 1e-12 {
+            if let Some(dir) = sig.signal_dir {
+                let is_long = dir > 0;
+                let ntl = self.acc.equity_at(px).max(0.0) * 0.90 * (safe_lev as f64);
+                if ntl >= 10.5 {
+                    self.acc.fill(is_long, ntl / px, px, true);
+                    self.note = format!(
+                        "{}開始 @ ${:.2} | 7d {:+.1}% / 14d {:+.1}%",
+                        if is_long { "ロング" } else { "ショート" },
+                        px,
+                        sig.ret_7d_pct,
+                        sig.ret_14d_pct
+                    );
+                    changed = true;
+                }
+            } else {
+                self.note = format!(
+                    "待機中 (7d {:+.1}% / 14d {:+.1}% | 両方±2%超で突入)",
+                    sig.ret_7d_pct, sig.ret_14d_pct
+                );
+            }
+        } else {
+            let cur_dir: i8 = if self.acc.qty > 0.0 { 1 } else { -1 };
+            if let Some(target_dir) = sig.signal_dir {
+                if target_dir != cur_dir {
+                    self.acc.fill(cur_dir < 0, self.acc.qty.abs(), px, true);
+                    let new_is_long = target_dir > 0;
+                    let ntl = self.acc.equity_at(px).max(0.0) * 0.90 * (safe_lev as f64);
+                    if ntl >= 10.5 {
+                        self.acc.fill(new_is_long, ntl / px, px, true);
+                    }
+                    self.note = format!(
+                        "反転→{} @ ${:.2} | 7d {:+.1}% / 14d {:+.1}%",
+                        if new_is_long { "ロング" } else { "ショート" },
+                        px,
+                        sig.ret_7d_pct,
+                        sig.ret_14d_pct
+                    );
+                    changed = true;
+                } else {
+                    self.note = format!(
+                        "{}追従中 | 7d {:+.1}% / 14d {:+.1}% (累計FR {:+.2}$)",
+                        if cur_dir > 0 { "L" } else { "S" },
+                        sig.ret_7d_pct,
+                        sig.ret_14d_pct,
+                        self.funding_pnl_usd
+                    );
+                }
+            } else {
+                self.note = format!(
+                    "{}維持中 (ノイズ無視) | 7d {:+.1}% / 14d {:+.1}%",
+                    if cur_dir > 0 { "L" } else { "S" },
+                    sig.ret_7d_pct,
+                    sig.ret_14d_pct
+                );
+            }
+        }
+
+        if self.acc.mark_and_check_sl(px) {
+            changed = true;
+        }
+        changed
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 enum SimLaneEngine {
     Grid(SimGridLane),
     Mm(SimMmLane),
     MarketNeutral(SimMnLane),
+    MacroTrend(SimMacroTrendLane),
     Trend(SimTrendLane),
     Funding(SimFundingLane),
 }
@@ -1073,6 +1209,7 @@ impl SimLaneEngine {
             SimStrategyKind::MmStd => Self::Mm(SimMmLane::new("mm_std", capital_usd)),
             SimStrategyKind::MmDefensive => Self::Mm(SimMmLane::new("mm_defensive", capital_usd)),
             SimStrategyKind::MarketNeutral => Self::MarketNeutral(SimMnLane::new(capital_usd)),
+            SimStrategyKind::MacroTrend => Self::MacroTrend(SimMacroTrendLane::new(capital_usd)),
             SimStrategyKind::Trend => Self::Trend(SimTrendLane::new(capital_usd)),
             SimStrategyKind::Funding => Self::Funding(SimFundingLane::new(capital_usd)),
         }
@@ -1175,6 +1312,13 @@ impl SimCustomLane {
                     .map(|p| format!("${p:.3}"))
                     .unwrap_or_else(|| "停止".to_string());
                 make_single(&m.acc, format!("Bid {b} / Ask {a}"), &m.note)
+            }
+            SimLaneEngine::MacroTrend(mt) => {
+                let q = format!(
+                    "7d {:+.1}% / 14d {:+.1}%",
+                    mt.last_ret_7d_pct, mt.last_ret_14d_pct
+                );
+                make_single(&mt.acc, q, &mt.note)
             }
             SimLaneEngine::Trend(t) => {
                 let q = if t.last_high_20h > 0.0 && t.last_low_20h > 0.0 {
@@ -1624,6 +1768,13 @@ impl HlPaperSimulator {
         out
     }
 
+    pub fn needs_long_candles(&self, coin: &str) -> bool {
+        self.lanes.iter().any(|l| {
+            l.spec.strategy == SimStrategyKind::MacroTrend.id()
+                && l.spec.symbol.eq_ignore_ascii_case(coin)
+        })
+    }
+
     pub fn on_tick(
         &mut self,
         now_unix: u64,
@@ -1700,6 +1851,14 @@ impl HlPaperSimulator {
                 SimLaneEngine::MarketNeutral(mn) => {
                     if mn.on_tick(now_unix, lev, markets, mn_candles) {
                         changed = true;
+                    }
+                }
+                SimLaneEngine::MacroTrend(mt) => {
+                    if let Some(mkt) = markets.get(&sym) {
+                        let c1h = mn_candles.get(&sym).map(|v| v.as_slice());
+                        if mt.on_tick(now_unix, mkt, lev, c1h) {
+                            changed = true;
+                        }
                     }
                 }
                 SimLaneEngine::Trend(t) => {
@@ -1986,5 +2145,65 @@ mod tests {
             after.lanes.iter().find(|l| l.id == fr_id).unwrap().name,
             "ETH金利枠"
         );
+    }
+
+    #[test]
+    fn macro_trend_sim_lane_enters_short_profits_on_downtrend_and_roundtrips() {
+        let mut sim = HlPaperSimulator::new(HlSimConfig::default(), 1_700_000_000);
+        let mt_id = sim
+            .add_lane(
+                "macro_trend",
+                "BTC",
+                200.0,
+                5, // should clamp to MAX_HL_MACRO_TREND_LEVERAGE (3)
+                false,
+                Some("長期BTCテスト".to_string()),
+                1_700_000_000,
+            )
+            .unwrap();
+        assert!(sim.needs_long_candles("BTC"));
+
+        // 350h downtrend bars (-0.06%/h => ~-10% 7d / -19% 14d)
+        let mut bars = Vec::with_capacity(350);
+        let mut px = 60_000.0;
+        for _ in 0..350 {
+            px *= 0.9994;
+            bars.push(HlCandle { high: px * 1.004, low: px * 0.996, close: px });
+        }
+        let mut candles = HashMap::new();
+        candles.insert("BTC".to_string(), bars);
+        let mut mkts = HashMap::new();
+        mkts.insert("BTC".to_string(), mk_market("BTC", px));
+
+        sim.on_tick(
+            1_700_000_100,
+            &mkts,
+            &HashMap::new(),
+            &HashMap::new(),
+            &CrashShieldConfig::default(),
+            &candles,
+        );
+        // Price drops another 5% -> SHORT should profit cleanly!
+        mkts.insert("BTC".to_string(), mk_market("BTC", px * 0.95));
+        sim.on_tick(
+            1_700_000_200,
+            &mkts,
+            &HashMap::new(),
+            &HashMap::new(),
+            &CrashShieldConfig::default(),
+            &candles,
+        );
+
+        let snap = sim.build_snapshot(1_700_000_200, &mkts);
+        let lane = snap.lanes.iter().find(|l| l.id == mt_id).unwrap();
+        assert_eq!(lane.leverage, 3);
+        assert!(lane.position_summary.contains("BTC S"));
+        assert!(lane.pnl_usd > 10.0);
+
+        let json = serde_json::to_string(&sim).unwrap();
+        let reloaded: HlPaperSimulator = serde_json::from_str(&json).unwrap();
+        let snap2 = reloaded.build_snapshot(1_700_000_200, &mkts);
+        let lane2 = snap2.lanes.iter().find(|l| l.id == mt_id).unwrap();
+        assert!((lane2.equity_usd - lane.equity_usd).abs() < 1e-9);
     }
 }

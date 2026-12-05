@@ -865,6 +865,44 @@ pub fn compute_mn_plan(
     })
 }
 
+#[derive(Debug, Clone, Copy)]
+pub struct MacroTsmomSignal {
+    pub ret_7d_pct: f64,
+    pub ret_14d_pct: f64,
+    /// `Some(1)` = confirmed uptrend (LONG), `Some(-1)` = confirmed downtrend (SHORT), `None` = neutral/hold.
+    pub signal_dir: Option<i8>,
+}
+
+/// Evaluates a dual-horizon 7-day (168h) + 14-day (336h) Time-Series Momentum (TSMOM) trend signal
+/// on completed 1h candles with a ±2.0% hysteresis deadband to suppress choppy whipsaw flips.
+pub fn evaluate_macro_tsmom(candles: &[HlCandle], current_px: f64) -> Option<MacroTsmomSignal> {
+    if candles.len() < 338 || !current_px.is_finite() || current_px <= 0.0 {
+        return None;
+    }
+    let comp = &candles[..candles.len() - 1];
+    let n = comp.len();
+    let p_now = comp[n - 1].close;
+    let p_7d = comp[n - 169].close;
+    let p_14d = comp[n - 337].close;
+    if p_now <= 0.0 || p_7d <= 0.0 || p_14d <= 0.0 {
+        return None;
+    }
+    let ret_7d_pct = (p_now / p_7d - 1.0) * 100.0;
+    let ret_14d_pct = (p_now / p_14d - 1.0) * 100.0;
+    let signal_dir = if ret_7d_pct >= 2.0 && ret_14d_pct >= 2.0 {
+        Some(1)
+    } else if ret_7d_pct <= -2.0 && ret_14d_pct <= -2.0 {
+        Some(-1)
+    } else {
+        None
+    };
+    Some(MacroTsmomSignal {
+        ret_7d_pct,
+        ret_14d_pct,
+        signal_dir,
+    })
+}
+
 // =========================================================================
 // Feature 1: Crash-Buy-Pause Shield (急落時の新規買い自動一時停止ガード)
 // =========================================================================
@@ -1853,6 +1891,47 @@ mod tests {
         assert!(!braked_off.brake_active);
         assert!((braked_off.effective_leverage - 2.0).abs() < 1e-9);
         assert!(braked_off.vol_brake.realized_ann_vol_pct > 35.0);
+    }
+
+    #[test]
+    fn macro_tsmom_detects_sustained_trends_and_holds_in_chop() {
+        // Too short -> None
+        let short_bars: Vec<HlCandle> = (0..100)
+            .map(|_| HlCandle { high: 101.0, low: 99.0, close: 100.0 })
+            .collect();
+        assert!(evaluate_macro_tsmom(&short_bars, 100.0).is_none());
+
+        // Sustained downtrend (-0.05%/hr over 350h => ~-8% 7d / -16% 14d) -> SHORT (-1)
+        let mut down_bars = Vec::with_capacity(350);
+        let mut px = 100.0;
+        for _ in 0..350 {
+            px *= 0.9995;
+            down_bars.push(HlCandle { high: px * 1.005, low: px * 0.995, close: px });
+        }
+        let sig_down = evaluate_macro_tsmom(&down_bars, px).unwrap();
+        assert_eq!(sig_down.signal_dir, Some(-1));
+        assert!(sig_down.ret_7d_pct < -2.0 && sig_down.ret_14d_pct < -2.0);
+
+        // Sustained uptrend (+0.05%/hr) -> LONG (+1)
+        let mut up_bars = Vec::with_capacity(350);
+        let mut px_u = 100.0;
+        for _ in 0..350 {
+            px_u *= 1.0005;
+            up_bars.push(HlCandle { high: px_u * 1.005, low: px_u * 0.995, close: px_u });
+        }
+        let sig_up = evaluate_macro_tsmom(&up_bars, px_u).unwrap();
+        assert_eq!(sig_up.signal_dir, Some(1));
+        assert!(sig_up.ret_7d_pct > 2.0 && sig_up.ret_14d_pct > 2.0);
+
+        // Flat / choppy -> None (hold)
+        let flat_bars: Vec<HlCandle> = (0..350)
+            .map(|i| {
+                let p = if i % 2 == 0 { 100.4 } else { 99.6 };
+                HlCandle { high: p + 0.5, low: p - 0.5, close: p }
+            })
+            .collect();
+        let sig_flat = evaluate_macro_tsmom(&flat_bars, 100.0).unwrap();
+        assert_eq!(sig_flat.signal_dir, None);
     }
 
     #[test]

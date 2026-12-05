@@ -9,6 +9,7 @@ pub const MN_UNIVERSE_COINS: &[&str] = &[
 ];
 pub const MAX_HL_LEVERAGE: u32 = 40;
 pub const MAX_HL_MN_LEVERAGE: u32 = 3;
+pub const MAX_HL_MACRO_TREND_LEVERAGE: u32 = 3;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LogFormat {
@@ -54,6 +55,7 @@ pub enum HlStrategyMode {
     Grid,
     DynamicMm,
     MarketNeutral,
+    MacroTrend,
     Funding,
     Trend,
 }
@@ -63,6 +65,7 @@ impl HlStrategyMode {
         match value.trim().to_ascii_lowercase().as_str() {
             "mm" | "dynamic_mm" | "dynamic-mm" | "market_making" => Self::DynamicMm,
             "market_neutral" | "market-neutral" | "mn" | "neutral" => Self::MarketNeutral,
+            "macro_trend" | "macro-trend" | "tsmom" | "long_trend" => Self::MacroTrend,
             "funding" | "fr" => Self::Funding,
             "trend" | "breakout" => Self::Trend,
             _ => Self::Grid,
@@ -74,6 +77,7 @@ impl HlStrategyMode {
             Self::Grid => "grid",
             Self::DynamicMm => "mm",
             Self::MarketNeutral => "market_neutral",
+            Self::MacroTrend => "macro_trend",
             Self::Funding => "funding",
             Self::Trend => "trend",
         }
@@ -84,6 +88,7 @@ impl HlStrategyMode {
             Self::Grid => "低レバ Perp グリッド",
             Self::DynamicMm => "在庫スキュー動的 MM",
             Self::MarketNeutral => "マーケットニュートラル (12銘柄)",
+            Self::MacroTrend => "長期マクロ順張り (7日+14日 TSMOM)",
             Self::Funding => "FR 金利獲得ショート",
             Self::Trend => "トレンド順張り (20hブレイク)",
         }
