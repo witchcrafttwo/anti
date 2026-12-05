@@ -462,6 +462,29 @@ pub fn compute_mn_vol_brake(
 
 /// Ex-ante 7-day annualized basket volatility threshold above which the MN Vol-Brake dials down leverage.
 pub const DEFAULT_MN_VOL_BRAKE_THRESHOLD_ANN_PCT: f64 = 35.0;
+pub const MN_BASKET_TRAIL_ACTIVATE_PCT: f64 = 2.0;
+pub const MN_BASKET_TRAIL_PULLBACK_PCT: f64 = 0.7;
+pub const MN_BASKET_STOP_LOSS_PCT: f64 = 2.5;
+
+/// Evaluates MN basket intraday profit-lock & protective stop-loss:
+/// 1. Hard basket stop-loss if unrealized PnL drops to <= -2.5% of cycle base equity
+/// 2. Trailing profit-lock if basket reached >= +2.0% and pulls back >= 0.7% from cycle peak
+///
+/// After triggering, callers close all MN legs and stay 100% cash until the next 24h rebalance.
+pub fn check_mn_basket_exit(basket_pnl_pct: f64, peak_pnl_pct: f64) -> (bool, &'static str) {
+    if !basket_pnl_pct.is_finite() || !peak_pnl_pct.is_finite() {
+        return (false, "");
+    }
+    if basket_pnl_pct <= -MN_BASKET_STOP_LOSS_PCT {
+        return (true, "バスケット防御損切 -2.5%");
+    }
+    if peak_pnl_pct >= MN_BASKET_TRAIL_ACTIVATE_PCT
+        && basket_pnl_pct <= peak_pnl_pct - MN_BASKET_TRAIL_PULLBACK_PCT
+    {
+        return (true, "バスケット勝ち逃げトレール利確");
+    }
+    (false, "")
+}
 
 #[derive(Debug, Clone, Copy)]
 pub struct MnVolBrakeOpts {
@@ -2257,6 +2280,18 @@ mod tests {
         assert!(!braked_off.brake_active);
         assert!((braked_off.effective_leverage - 2.0).abs() < 1e-9);
         assert!(braked_off.vol_brake.realized_ann_vol_pct > 35.0);
+    }
+
+    #[test]
+    fn mn_basket_profit_lock_and_stop_loss_behave_cleanly() {
+        assert!(!check_mn_basket_exit(1.5, 1.5).0);
+        assert!(!check_mn_basket_exit(2.4, 2.4).0); // still at peak
+        assert!(!check_mn_basket_exit(1.85, 2.4).0); // pullback 0.55% < 0.7%
+        let (hit_tp, reason_tp) = check_mn_basket_exit(1.65, 2.4); // pullback 0.75% >= 0.7%
+        assert!(hit_tp && reason_tp.contains("トレール"));
+        let (hit_sl, reason_sl) = check_mn_basket_exit(-2.6, 0.5);
+        assert!(hit_sl && reason_sl.contains("損切"));
+        assert!(!check_mn_basket_exit(f64::NAN, 3.0).0);
     }
 
     #[test]

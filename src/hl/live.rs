@@ -24,16 +24,17 @@ use crate::{
     },
     simulator::{HlPaperSimulator, HlSimConfig, HlSimSnapshot},
     strategies::{
-        check_bb_reversion_exit, check_dip_buyer_exit, check_macro_trend_exit, check_pair_exit,
-        check_wick_exit, compute_mm_quote, compute_mn_plan, compute_mn_plan_with_vol_brake,
-        compute_short_vol_and_mom, decide_auto_regime_switch, evaluate_bb_reversion,
-        evaluate_crash_shield, evaluate_dip_buyer, evaluate_macro_tsmom, evaluate_market_regime,
-        evaluate_pair_spread, evaluate_portfolio_readiness, evaluate_wick_catcher, mm_preset_spec,
-        mn_preset_spec, needs_requote, resolve_pair_alt_coin, validate_hl_mm_order_size,
-        BrakedMnPlan, CrashShieldConfig, CrashShieldEval, MarketRegime, MnVolBrakeOpts,
-        PortfolioConfig, PortfolioReadinessTelemetry, RangeReturnAction, RegimeAssessment,
-        RegimeSwitchDecision, VolatileAction, DEFAULT_MN_VOL_BRAKE_THRESHOLD_ANN_PCT,
-        MACRO_TREND_COOLDOWN_SECS,
+        check_bb_reversion_exit, check_dip_buyer_exit, check_macro_trend_exit,
+        check_mn_basket_exit, check_pair_exit, check_wick_exit, compute_mm_quote, compute_mn_plan,
+        compute_mn_plan_with_vol_brake, compute_short_vol_and_mom, decide_auto_regime_switch,
+        evaluate_bb_reversion, evaluate_crash_shield, evaluate_dip_buyer, evaluate_macro_tsmom,
+        evaluate_market_regime, evaluate_pair_spread, evaluate_portfolio_readiness,
+        evaluate_wick_catcher, mm_preset_spec, mn_preset_spec, needs_requote,
+        resolve_pair_alt_coin, validate_hl_mm_order_size, BrakedMnPlan, CrashShieldConfig,
+        CrashShieldEval, MarketRegime, MnVolBrakeOpts, PortfolioConfig,
+        PortfolioReadinessTelemetry, RangeReturnAction, RegimeAssessment, RegimeSwitchDecision,
+        VolatileAction, DEFAULT_MN_VOL_BRAKE_THRESHOLD_ANN_PCT, MACRO_TREND_COOLDOWN_SECS,
+        MN_BASKET_TRAIL_ACTIVATE_PCT, MN_BASKET_TRAIL_PULLBACK_PCT,
     },
     ws::HlWsTelemetry,
 };
@@ -91,6 +92,12 @@ struct HlLiveDiskState {
     mm_ask_order: Option<HlTrackedOrder>,
     #[serde(default)]
     mn_last_rebal_unix: u64,
+    #[serde(default)]
+    mn_basket_base_equity_usd: f64,
+    #[serde(default)]
+    mn_basket_peak_pnl_pct: f64,
+    #[serde(default)]
+    mn_locked_until_rebal_unix: u64,
     #[serde(default)]
     mn_target_longs: Vec<String>,
     #[serde(default)]
@@ -368,8 +375,11 @@ pub struct HlLiveManager {
     mm_half_spread_pct: f64,
     mm_vol_pct: f64,
     price_history: HashMap<String, VecDeque<(u64, f64)>>,
-    // Market Neutral (12-coin Multi-Factor + Vol-Parity + Vol-Brake) state
+    // Market Neutral (12-coin Multi-Factor + Vol-Parity + Vol-Brake + Basket Profit-Lock) state
     mn_last_rebal_unix: u64,
+    mn_basket_base_equity_usd: f64,
+    mn_basket_peak_pnl_pct: f64,
+    mn_locked_until_rebal_unix: u64,
     mn_target_longs: Vec<String>,
     mn_target_shorts: Vec<String>,
     mn_preview_summary: Option<String>,
@@ -490,6 +500,9 @@ impl HlLiveManager {
             mm_vol_pct: 0.0,
             price_history: HashMap::new(),
             mn_last_rebal_unix: 0,
+            mn_basket_base_equity_usd: 0.0,
+            mn_basket_peak_pnl_pct: 0.0,
+            mn_locked_until_rebal_unix: 0,
             mn_target_longs: Vec::new(),
             mn_target_shorts: Vec::new(),
             mn_preview_summary: None,
@@ -1669,6 +1682,9 @@ impl HlLiveManager {
                 self.squeeze_shield_cancelled_sells = false;
                 self.auto_entered_mn = true;
                 self.mn_last_rebal_unix = 0;
+                self.mn_basket_base_equity_usd = 0.0;
+                self.mn_basket_peak_pnl_pct = 0.0;
+                self.mn_locked_until_rebal_unix = 0;
                 self.last_regime_switch_unix = now_unix;
                 self.auto_regime_switches = self.auto_regime_switches.saturating_add(1);
                 let trigger_label = if from_volatile {
@@ -1813,6 +1829,9 @@ impl HlLiveManager {
             self.grid_lower_usd = None;
             self.grid_upper_usd = None;
             self.mn_last_rebal_unix = 0;
+            self.mn_basket_base_equity_usd = 0.0;
+            self.mn_basket_peak_pnl_pct = 0.0;
+            self.mn_locked_until_rebal_unix = 0;
             self.mode = HlExecutionMode::Live;
             self.last_status_message = Some(
                 "[LIVE マーケットニュートラル開始] Post-Only Maker 追従リバランスを実行中..."
@@ -2967,13 +2986,104 @@ impl HlLiveManager {
                 let _ = self.evaluate_and_apply_mn_plan(markets, target_gross, safe_lev, buffer_k);
             }
             let rem = rebal_secs.saturating_sub(now_unix.saturating_sub(self.mn_last_rebal_unix));
-            let pos_count = self.last_account.positions.len();
-            let upnl: f64 = self
+
+            // If profit-lock or basket SL already triggered in this cycle, stay 100% cash until next scheduled rebalance
+            if self.mn_locked_until_rebal_unix > now_unix && self.last_account.positions.is_empty() {
+                self.last_status_message = Some(format!(
+                    "[LIVE MN 勝ち逃げ/防御 現金待機中] {} | 建玉 0件 (現金100%待機) | 次回リバランス {}h{:02}m後",
+                    preset_label,
+                    rem / 3600,
+                    (rem % 3600) / 60
+                ));
+                return Ok(());
+            }
+
+            let mn_positions: Vec<_> = self
                 .last_account
                 .positions
                 .iter()
-                .map(|p| p.unrealized_pnl_usd)
-                .sum();
+                .filter(|p| {
+                    MN_UNIVERSE_COINS
+                        .iter()
+                        .any(|c| c.eq_ignore_ascii_case(&p.coin))
+                })
+                .cloned()
+                .collect();
+            let pos_count = mn_positions.len();
+            let upnl: f64 = mn_positions.iter().map(|p| p.unrealized_pnl_usd).sum();
+
+            // Check intraday basket trailing profit-lock (+2.0% -> -0.7% pullback) & hard SL (-2.5%)
+            if pos_count > 0 {
+                let cycle_base_eq = if self.mn_basket_base_equity_usd > 1.0 {
+                    self.mn_basket_base_equity_usd
+                } else {
+                    self.last_account.account_value_usd.max(1.0)
+                };
+                let basket_pnl_pct = (upnl / cycle_base_eq) * 100.0;
+                if basket_pnl_pct > self.mn_basket_peak_pnl_pct {
+                    self.mn_basket_peak_pnl_pct = basket_pnl_pct;
+                }
+                let (should_lock, lock_reason) =
+                    check_mn_basket_exit(basket_pnl_pct, self.mn_basket_peak_pnl_pct);
+                if should_lock {
+                    if !self.last_open_orders.is_empty() {
+                        let _ = self.cancel_all_open_orders(markets).await;
+                    }
+                    let max_daily = self.effective_max_daily_orders(config);
+                    let mut closed_legs = 0usize;
+                    for pos in mn_positions {
+                        let Some(mkt) = markets.get(&pos.coin).cloned() else {
+                            continue;
+                        };
+                        let is_buy = pos.szi < 0.0;
+                        match self
+                            .execute_mn_maker_chase_order(
+                                &signer,
+                                &mkt,
+                                is_buy,
+                                pos.szi.abs(),
+                                true,
+                                max_daily,
+                            )
+                            .await
+                        {
+                            Ok(res) if res.filled => {
+                                self.live_fills_count += 1;
+                                self.live_realized_pnl_usd += pos.unrealized_pnl_usd;
+                                if res.used_maker {
+                                    self.mn_maker_fills_count += 1;
+                                }
+                                if res.used_ioc {
+                                    self.mn_ioc_fills_count += 1;
+                                }
+                                closed_legs += 1;
+                            }
+                            Ok(_) => {}
+                            Err(err) => {
+                                warn!(coin = %pos.coin, error = %err, "MN basket lock close failed");
+                            }
+                        }
+                        tokio::time::sleep(Duration::from_millis(120)).await;
+                    }
+                    self.mn_locked_until_rebal_unix = self.mn_last_rebal_unix.saturating_add(rebal_secs);
+                    self.mn_basket_peak_pnl_pct = 0.0;
+                    let _ = self.sync_account().await;
+                    if !self.last_open_orders.is_empty() {
+                        let _ = self.cancel_all_open_orders(markets).await;
+                        let _ = self.sync_account().await;
+                    }
+                    self.last_status_message = Some(format!(
+                        "[LIVE MN {lock_reason}] 確定 {:+.2}$ ({:+.2}%) | 決済 {closed_legs}件 → 次回リバランス ({}h{:02}m後) まで現金待機",
+                        upnl,
+                        basket_pnl_pct,
+                        rem / 3600,
+                        (rem % 3600) / 60
+                    ));
+                    let _ = self.save_to_disk(&config.live_state_path);
+                    return Ok(());
+                }
+            }
+
             let brake_tag = if self.mn_vol_brake_active {
                 format!(
                     " | ボラ減速 {:.2}x (7d {:.0}%)",
@@ -2982,14 +3092,24 @@ impl HlLiveManager {
             } else {
                 String::new()
             };
+            let lock_tag = if self.mn_basket_peak_pnl_pct >= MN_BASKET_TRAIL_ACTIVATE_PCT {
+                format!(
+                    " | 🎯トレール稼働 (最高 {:+.2}% / 利確 {:+.2}%)",
+                    self.mn_basket_peak_pnl_pct,
+                    self.mn_basket_peak_pnl_pct - MN_BASKET_TRAIL_PULLBACK_PCT
+                )
+            } else {
+                String::new()
+            };
             self.last_status_message = Some(format!(
-                "[LIVE マーケットニュートラル] {} | L:[{}] / S:[{}] | 建玉 {}件 (含み {:+.2}$){} | 次回リバランス {}h{}m後",
+                "[LIVE マーケットニュートラル] {} | L:[{}] / S:[{}] | 建玉 {}件 (含み {:+.2}$){}{} | 次回リバランス {}h{}m後",
                 preset_label,
                 self.mn_target_longs.join(","),
                 self.mn_target_shorts.join(","),
                 pos_count,
                 upnl,
                 brake_tag,
+                lock_tag,
                 rem / 3600,
                 (rem % 3600) / 60
             ));
@@ -3157,6 +3277,9 @@ impl HlLiveManager {
             let _ = self.cancel_all_open_orders(markets).await;
             let _ = self.sync_account().await;
         }
+        self.mn_basket_base_equity_usd = self.last_account.account_value_usd.max(1.0);
+        self.mn_basket_peak_pnl_pct = 0.0;
+        self.mn_locked_until_rebal_unix = 0;
         self.last_status_message = Some(format!(
             "[LIVE マーケットニュートラル リバランス完了] {} ({}L/{}S, 実効{:.2}x, 執行{}件: Maker {}/IOC {}) | {}",
             preset_label,
@@ -4501,6 +4624,9 @@ impl HlLiveManager {
         self.mm_bid_order = d.mm_bid_order;
         self.mm_ask_order = d.mm_ask_order;
         self.mn_last_rebal_unix = d.mn_last_rebal_unix;
+        self.mn_basket_base_equity_usd = d.mn_basket_base_equity_usd;
+        self.mn_basket_peak_pnl_pct = d.mn_basket_peak_pnl_pct;
+        self.mn_locked_until_rebal_unix = d.mn_locked_until_rebal_unix;
         self.mn_target_longs = d.mn_target_longs;
         self.mn_target_shorts = d.mn_target_shorts;
         self.crash_shield_config = d.crash_shield_config;
@@ -4553,6 +4679,9 @@ impl HlLiveManager {
             mm_bid_order: self.mm_bid_order.clone(),
             mm_ask_order: self.mm_ask_order.clone(),
             mn_last_rebal_unix: self.mn_last_rebal_unix,
+            mn_basket_base_equity_usd: self.mn_basket_base_equity_usd,
+            mn_basket_peak_pnl_pct: self.mn_basket_peak_pnl_pct,
+            mn_locked_until_rebal_unix: self.mn_locked_until_rebal_unix,
             mn_target_longs: self.mn_target_longs.clone(),
             mn_target_shorts: self.mn_target_shorts.clone(),
             crash_shield_config: self.crash_shield_config.clone(),

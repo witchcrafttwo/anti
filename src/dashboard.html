@@ -2661,6 +2661,7 @@ docker compose --profile hl up -d --build</div>
           "<strong>40/60 ボラ・リスクパリティ配分</strong>: 値動きの激しいアルト側を少なめ・落ち着いた大型側を多めに自動調整し、暴落時の片側偏りを抑制",
           "<strong>Post-Only Maker 追従執行</strong>: 最良気配に Maker (約0.015%) で並べて最大3回追従し、未約定の端数のみ IOC で補完して手数料を約1/3に圧縮",
           "<strong>⚡ 7日ボラ減速ブレーキ</strong>: バスケットの7日年率ボラが 35% 超の嵐になると実効レバを自動で 2x → 1x 方向へ減速（通常時は 2x フル稼働）",
+          "<strong>🎯 バスケット勝ち逃げトレール＆防御損切</strong>: 24hサイクル中に6銘柄合計の含み益が <strong>+2.0% 到達</strong>でトレール開始→ピークから <strong>-0.7% 戻りで全銘柄自動利確</strong>、逆に <strong>-2.5% で自動損切</strong>。発動後は巻き戻し直撃を避けるため<strong>次回24hリバランスまで現金100%待機</strong>します",
           "<strong>リバランス周期</strong>: 24時間ごと（推奨・プリセットで48hも可）。既存保有はバッファ枠（buffer_k=2）と10%デッドバンドで無駄な売買を防止"
         ],
         regimes: [
@@ -2999,7 +3000,7 @@ docker compose --profile hl up -d --build</div>
       grid_wide: "📐 広幅グリッド ±12% (10本): 大きな値動きを広く拾うゆったり網。回転数は減るが下抜け耐性は ±4%/±7% より高め（推奨 2x・ガードON）。",
       mm_defensive: "🛡 動的 MM 防御 (±0.35%): ボラ連動幅＋強在庫スキュー＋10分急変停止。レンジ〜小荒れで最も安定した単一銘柄戦略（推奨 SOL/ETH 2x・ガードON）。",
       mm_std: "🛡 動的 MM 標準 (±0.25%): 防御MMより狭い幅で回転数重視。落ち着いたレンジで稼ぐが急変耐性は防御MMより控えめ。",
-      market_neutral: "🏆 マーケットニュートラル (12銘柄 24h): 本番主力と同じ MN v2.5（ボラ減速35%ON・最大3x・推奨 2x）。銘柄は12銘柄自動選定。",
+      market_neutral: "🏆 マーケットニュートラル (12銘柄 24h): 本番主力と同じ MN v2.5（ボラ減速35%ON ＋ 勝ち逃げトレール +2.0%/-0.7%・損切 -2.5%→次回24hまで現金待機・最大3x・推奨 2x）。",
       funding: "💰 FR 金利ショート (最大2x): FR年率 +25%超で自動ショート、+5%未満で決済。バブル過熱期の金利狙い専用（通常時は待機）。"
     };
 
@@ -3535,7 +3536,7 @@ docker compose --profile hl up -d --build</div>
         const iocCnt = Number(live.mn_ioc_fills_count || 0);
         const execStr = (mkrCnt + iocCnt) > 0 ? ` | Maker ${mkrCnt}/IOC ${iocCnt}` : "";
         document.getElementById("hlLivePosSub").textContent =
-          `${basketStr} | ${nextStr}${vbStr}${execStr} | ${posSummary}`;
+          `${basketStr} | ${nextStr}${vbStr}${execStr} | 🎯トレール+2%/-0.7%・SL-2.5% | ${posSummary}`;
       } else if (live.strategy_mode === "macro_trend") {
         document.getElementById("hlLivePosSub").textContent =
           `長期マクロ順張り (7日+14日 ±2%突入 / 損切±6%・トレール±7%・6h冷却) | ${posSummary}`;

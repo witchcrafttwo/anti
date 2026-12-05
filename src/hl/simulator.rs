@@ -13,12 +13,13 @@ use crate::{
     config::{MAX_HL_MACRO_TREND_LEVERAGE, MAX_HL_MN_LEVERAGE, MONITORED_HL_COINS},
     live::{check_trend_exit, evaluate_trend_breakout},
     strategies::{
-        check_bb_reversion_exit, check_dip_buyer_exit, check_macro_trend_exit, check_pair_exit,
-        check_wick_exit, compute_mm_quote, compute_mn_plan_with_vol_brake, evaluate_bb_reversion,
-        evaluate_crash_shield, evaluate_dip_buyer, evaluate_macro_tsmom, evaluate_pair_spread,
-        evaluate_wick_catcher, mm_preset_spec, needs_requote, resolve_pair_alt_coin,
-        CrashShieldConfig, MnVolBrakeOpts, DEFAULT_MN_VOL_BRAKE_THRESHOLD_ANN_PCT,
-        MACRO_TREND_COOLDOWN_SECS,
+        check_bb_reversion_exit, check_dip_buyer_exit, check_macro_trend_exit,
+        check_mn_basket_exit, check_pair_exit, check_wick_exit, compute_mm_quote,
+        compute_mn_plan_with_vol_brake, evaluate_bb_reversion, evaluate_crash_shield,
+        evaluate_dip_buyer, evaluate_macro_tsmom, evaluate_pair_spread, evaluate_wick_catcher,
+        mm_preset_spec, needs_requote, resolve_pair_alt_coin, CrashShieldConfig, MnVolBrakeOpts,
+        DEFAULT_MN_VOL_BRAKE_THRESHOLD_ANN_PCT, MACRO_TREND_COOLDOWN_SECS,
+        MN_BASKET_TRAIL_ACTIVATE_PCT, MN_BASKET_TRAIL_PULLBACK_PCT,
     },
 };
 
@@ -845,6 +846,12 @@ struct SimMnLane {
     dd_streak: u32,
     last_rebal_unix: u64,
     last_funding_unix: u64,
+    #[serde(default)]
+    basket_base_eq_usd: f64,
+    #[serde(default)]
+    basket_peak_pnl_pct: f64,
+    #[serde(default)]
+    locked_until_rebal_unix: u64,
     target_longs: Vec<String>,
     target_shorts: Vec<String>,
     note: String,
@@ -865,6 +872,9 @@ impl SimMnLane {
             dd_streak: 0,
             last_rebal_unix: 0,
             last_funding_unix: 0,
+            basket_base_eq_usd: capital_usd,
+            basket_peak_pnl_pct: 0.0,
+            locked_until_rebal_unix: 0,
             target_longs: Vec::new(),
             target_shorts: Vec::new(),
             note: "12銘柄 1h足スキャン待機中".to_string(),
@@ -940,6 +950,8 @@ impl SimMnLane {
                 self.dd_streak = 0;
                 self.peak_equity_usd = self.cash_usd.max(0.0);
                 self.last_rebal_unix = now_unix;
+                self.basket_peak_pnl_pct = 0.0;
+                self.locked_until_rebal_unix = now_unix.saturating_add(86_400);
                 self.note = "仮想損切 (-12%) 発動→次回 24h 後再構築".to_string();
                 return true;
             }
@@ -949,7 +961,55 @@ impl SimMnLane {
 
         let due =
             self.last_rebal_unix == 0 || now_unix.saturating_sub(self.last_rebal_unix) >= 86_400;
-        if !due || candles_by_coin.len() < 8 {
+        if !due {
+            if self.locked_until_rebal_unix > now_unix && self.positions.is_empty() {
+                let rem = self.locked_until_rebal_unix.saturating_sub(now_unix);
+                self.note = format!(
+                    "勝ち逃げ/防御 現金待機中 (次回24h枠まで {}h{:02}m)",
+                    rem / 3600,
+                    (rem % 3600) / 60
+                );
+                return false;
+            }
+            if !self.positions.is_empty() {
+                let upnl = self.unrealized_pnl(markets);
+                let base_eq = if self.basket_base_eq_usd > 1.0 {
+                    self.basket_base_eq_usd
+                } else {
+                    self.cash_usd.max(1.0)
+                };
+                let basket_pnl_pct = (upnl / base_eq) * 100.0;
+                if basket_pnl_pct > self.basket_peak_pnl_pct {
+                    self.basket_peak_pnl_pct = basket_pnl_pct;
+                }
+                let (should_lock, lock_reason) =
+                    check_mn_basket_exit(basket_pnl_pct, self.basket_peak_pnl_pct);
+                if should_lock {
+                    self.close_all(markets);
+                    self.locked_until_rebal_unix = self.last_rebal_unix.saturating_add(86_400);
+                    self.basket_peak_pnl_pct = 0.0;
+                    let rem = self.locked_until_rebal_unix.saturating_sub(now_unix);
+                    self.note = format!(
+                        "{lock_reason} ({:+.2}%) → 次回24hまで現金待機 ({}h{:02}m)",
+                        basket_pnl_pct,
+                        rem / 3600,
+                        (rem % 3600) / 60
+                    );
+                    return true;
+                }
+                if self.basket_peak_pnl_pct >= MN_BASKET_TRAIL_ACTIVATE_PCT {
+                    let trigger = self.basket_peak_pnl_pct - MN_BASKET_TRAIL_PULLBACK_PCT;
+                    if !self.note.contains("🎯トレール") {
+                        self.note = format!(
+                            "{} | 🎯トレール稼働 (最高 {:+.1}% / 利確 {:+.1}%)",
+                            self.note, self.basket_peak_pnl_pct, trigger
+                        );
+                    }
+                }
+            }
+            return false;
+        }
+        if candles_by_coin.len() < 8 {
             return false;
         }
 
@@ -1068,6 +1128,9 @@ impl SimMnLane {
         self.target_shorts = plan.shorts.iter().map(|a| a.coin.clone()).collect();
         self.rebalance_count += 1;
         self.last_rebal_unix = now_unix;
+        self.basket_base_eq_usd = self.equity_at(markets).max(1.0);
+        self.basket_peak_pnl_pct = 0.0;
+        self.locked_until_rebal_unix = 0;
         self.note = format!(
             "{}L/{}S 稼働 | {}",
             plan.top_k, plan.top_k, braked.summary_with_brake
