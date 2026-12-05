@@ -24,17 +24,18 @@ use crate::{
     },
     simulator::{HlPaperSimulator, HlSimConfig, HlSimSnapshot},
     strategies::{
-        check_bb_reversion_exit, check_dip_buyer_exit, check_macro_trend_exit,
-        check_mn_basket_exit, check_pair_exit, check_wick_exit, compute_mm_quote, compute_mn_plan,
-        compute_mn_plan_with_vol_brake, compute_short_vol_and_mom, decide_auto_regime_switch,
-        evaluate_bb_reversion, evaluate_crash_shield, evaluate_dip_buyer, evaluate_macro_tsmom,
-        evaluate_market_regime, evaluate_pair_spread, evaluate_portfolio_readiness,
-        evaluate_wick_catcher, mm_preset_spec, mn_preset_spec, needs_requote,
+        check_bb_reversion_exit_with_params, check_dip_buyer_exit_with_params,
+        check_macro_trend_exit_with_params, check_mn_basket_exit_with_params,
+        check_pair_exit_with_params, check_wick_exit_with_params, compute_mm_quote,
+        compute_mn_plan, compute_mn_plan_with_vol_brake, compute_short_vol_and_mom,
+        decide_auto_regime_switch, evaluate_bb_reversion_with_params, evaluate_crash_shield,
+        evaluate_dip_buyer_with_params, evaluate_macro_tsmom_with_params, evaluate_market_regime,
+        evaluate_pair_spread_with_params, evaluate_portfolio_readiness,
+        evaluate_wick_catcher_with_params, mm_preset_spec, mn_preset_spec, needs_requote,
         resolve_pair_alt_coin, validate_hl_mm_order_size, BrakedMnPlan, CrashShieldConfig,
-        CrashShieldEval, MarketRegime, MnVolBrakeOpts, PortfolioConfig,
+        CrashShieldEval, HlStrategyParams, MarketRegime, MnVolBrakeOpts, PortfolioConfig,
         PortfolioReadinessTelemetry, RangeReturnAction, RegimeAssessment, RegimeSwitchDecision,
-        VolatileAction, DEFAULT_MN_VOL_BRAKE_THRESHOLD_ANN_PCT, MACRO_TREND_COOLDOWN_SECS,
-        MN_BASKET_TRAIL_ACTIVATE_PCT, MN_BASKET_TRAIL_PULLBACK_PCT,
+        VolatileAction,
     },
     ws::HlWsTelemetry,
 };
@@ -134,6 +135,8 @@ struct HlLiveDiskState {
     mn_ioc_fills_count: u64,
     #[serde(default)]
     stop_loss_pct_override: Option<f64>,
+    #[serde(default)]
+    strategy_params: HlStrategyParams,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -221,6 +224,8 @@ pub struct HlLiveTelemetry {
     pub portfolio: PortfolioReadinessTelemetry,
     // Auto-Resume LIVE after container/PC restart
     pub auto_resume_live: bool,
+    // Per-plan customizable parameters
+    pub strategy_params: HlStrategyParams,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -269,7 +274,13 @@ pub enum HlControlAction {
     },
     Verify,
     CloseAll,
+    TakeProfit,
     ResetBreaker,
+    UpdateStrategyParams {
+        params: HlStrategyParams,
+        preset_id: Option<String>,
+        mn_vol_brake_enabled: Option<bool>,
+    },
     UpdateSim {
         capital_usd: f64,
         symbol: Option<String>,
@@ -381,6 +392,7 @@ pub struct HlLiveManager {
     mn_basket_peak_pnl_pct: f64,
     mn_locked_until_rebal_unix: u64,
     mn_target_longs: Vec<String>,
+    strategy_params: HlStrategyParams,
     mn_target_shorts: Vec<String>,
     mn_preview_summary: Option<String>,
     mn_vol_brake_enabled: bool,
@@ -504,6 +516,7 @@ impl HlLiveManager {
             mn_basket_peak_pnl_pct: 0.0,
             mn_locked_until_rebal_unix: 0,
             mn_target_longs: Vec::new(),
+            strategy_params: HlStrategyParams::default(),
             mn_target_shorts: Vec::new(),
             mn_preview_summary: None,
             mn_vol_brake_enabled: true,
@@ -790,6 +803,7 @@ impl HlLiveManager {
                 self.leverage.min(MAX_HL_MN_LEVERAGE),
             ),
             auto_resume_live: self.auto_resume_live,
+            strategy_params: self.strategy_params.clone(),
         }
     }
 
@@ -1236,6 +1250,150 @@ impl HlLiveManager {
                 let _ = self.sync_account().await;
                 self.last_status_message = Some(format!(
                     "[全決済＆取消完了] 注文 {cancelled}件取消 / ポジション {closed}件決済 → DRY_RUN 停止"
+                ));
+                let _ = self.save_to_disk(&config.live_state_path);
+                Ok(self.build_telemetry(config))
+            }
+            HlControlAction::TakeProfit => {
+                let _ = self.sync_account().await;
+                let open_positions = self.last_account.positions.clone();
+                if open_positions.is_empty() && self.last_open_orders.is_empty() {
+                    return Err("現在保有中の建玉がありません".to_string());
+                }
+                let upnl_before: f64 = open_positions.iter().map(|p| p.unrealized_pnl_usd).sum();
+                let was_live = self.mode == HlExecutionMode::Live;
+                let now_unix = unix_now_secs();
+
+                let (cancelled, closed) = if was_live
+                    && self.strategy_mode == HlStrategyMode::MarketNeutral
+                    && self.signer.is_some()
+                {
+                    let signer = self.signer.clone().unwrap();
+                    let cancelled = self.cancel_all_open_orders(markets).await.unwrap_or(0);
+                    let max_daily = self.effective_max_daily_orders(config);
+                    let mut closed_cnt = 0usize;
+                    for pos in &open_positions {
+                        let Some(mkt) = markets.get(&pos.coin).cloned() else {
+                            continue;
+                        };
+                        let is_buy = pos.szi < 0.0;
+                        match self
+                            .execute_mn_maker_chase_order(
+                                &signer,
+                                &mkt,
+                                is_buy,
+                                pos.szi.abs(),
+                                true,
+                                max_daily,
+                            )
+                            .await
+                        {
+                            Ok(res) if res.filled => {
+                                self.live_fills_count += 1;
+                                self.live_realized_pnl_usd += pos.unrealized_pnl_usd;
+                                if res.used_maker {
+                                    self.mn_maker_fills_count += 1;
+                                }
+                                if res.used_ioc {
+                                    self.mn_ioc_fills_count += 1;
+                                }
+                                closed_cnt += 1;
+                            }
+                            Ok(_) => {}
+                            Err(err) => {
+                                warn!(coin = %pos.coin, error = %err, "Manual MN take-profit close failed");
+                            }
+                        }
+                        tokio::time::sleep(Duration::from_millis(120)).await;
+                    }
+                    // Fallback sweep in case any residual leg remains
+                    let _ = self.sync_account().await;
+                    if !self.last_account.positions.is_empty() {
+                        let (_, rem_closed) = self
+                            .close_all_orders_and_positions(markets)
+                            .await
+                            .unwrap_or((0, 0));
+                        closed_cnt += rem_closed;
+                    }
+                    (cancelled, closed_cnt)
+                } else {
+                    self.close_all_orders_and_positions(markets)
+                        .await
+                        .map_err(|e| format!("{e:#}"))?
+                };
+
+                let _ = self.sync_account().await;
+                if was_live {
+                    match self.strategy_mode {
+                        HlStrategyMode::MarketNeutral => {
+                            let (rebal_secs, _, _) = mn_preset_spec(&self.preset_id);
+                            self.mn_locked_until_rebal_unix = if self.mn_last_rebal_unix > 0 {
+                                self.mn_last_rebal_unix.saturating_add(rebal_secs)
+                            } else {
+                                now_unix.saturating_add(rebal_secs)
+                            };
+                            self.mn_basket_peak_pnl_pct = 0.0;
+                            let rem = self.mn_locked_until_rebal_unix.saturating_sub(now_unix);
+                            self.last_status_message = Some(format!(
+                                "[手動利益確定完了] {closed}件決済 (目安 {:+.2}$) → 次回リバランス ({}h{:02}m後) まで現金100%待機 (LIVE継続)",
+                                upnl_before,
+                                rem / 3600,
+                                (rem % 3600) / 60
+                            ));
+                        }
+                        HlStrategyMode::MacroTrend
+                        | HlStrategyMode::Trend
+                        | HlStrategyMode::WickCatcher
+                        | HlStrategyMode::DipBuyer
+                        | HlStrategyMode::BbReversion
+                        | HlStrategyMode::PairTrade => {
+                            self.trend_last_exit_unix = now_unix;
+                            self.trend_peak_px = 0.0;
+                            self.strategy_entry_unix = 0;
+                            self.last_status_message = Some(format!(
+                                "[手動利益確定完了] {closed}件決済 (目安 {:+.2}$) → 冷却後に次回チャンス待機 (LIVE継続)",
+                                upnl_before
+                            ));
+                        }
+                        HlStrategyMode::Grid
+                        | HlStrategyMode::DynamicMm
+                        | HlStrategyMode::Funding => {
+                            self.grid_lower_usd = None;
+                            self.grid_upper_usd = None;
+                            self.mm_bid_order = None;
+                            self.mm_ask_order = None;
+                            self.last_status_message = Some(format!(
+                                "[手動利益確定完了] 注文 {cancelled}件取消 / {closed}件決済 (目安 {:+.2}$) → LIVE 継続",
+                                upnl_before
+                            ));
+                        }
+                    }
+                } else {
+                    self.last_status_message = Some(format!(
+                        "[手動決済・利確完了] 注文 {cancelled}件取消 / ポジション {closed}件決済 (目安 {:+.2}$ / DRY_RUN維持)",
+                        upnl_before
+                    ));
+                }
+                let _ = self.save_to_disk(&config.live_state_path);
+                Ok(self.build_telemetry(config))
+            }
+            HlControlAction::UpdateStrategyParams {
+                mut params,
+                preset_id,
+                mn_vol_brake_enabled,
+            } => {
+                params.sanitize();
+                self.strategy_params = params;
+                if let Some(vb) = mn_vol_brake_enabled {
+                    self.mn_vol_brake_enabled = vb;
+                }
+                if let Some(pid) = preset_id {
+                    self.preset_id = normalize_hl_preset_id(&pid, self.strategy_mode);
+                }
+                self.refresh_dry_run_preview(markets);
+                self.last_status_message = Some(format!(
+                    "[プラン別パラメータ保存完了] {} の設定を反映しました（無停止適用・再起動後も保持）",
+                    self.strategy_mode.label()
                 ));
                 let _ = self.save_to_disk(&config.live_state_path);
                 Ok(self.build_telemetry(config))
@@ -2949,7 +3107,7 @@ impl HlLiveManager {
             MnVolBrakeOpts {
                 enabled: self.mn_vol_brake_enabled,
                 base_leverage: safe_lev as f64,
-                threshold_ann_vol_pct: DEFAULT_MN_VOL_BRAKE_THRESHOLD_ANN_PCT,
+                threshold_ann_vol_pct: self.strategy_params.mn_vol_brake_threshold_pct,
             },
         )?;
         self.mn_basket_ann_vol_pct = braked.vol_brake.realized_ann_vol_pct;
@@ -3023,8 +3181,11 @@ impl HlLiveManager {
                 if basket_pnl_pct > self.mn_basket_peak_pnl_pct {
                     self.mn_basket_peak_pnl_pct = basket_pnl_pct;
                 }
-                let (should_lock, lock_reason) =
-                    check_mn_basket_exit(basket_pnl_pct, self.mn_basket_peak_pnl_pct);
+                let (should_lock, lock_reason) = check_mn_basket_exit_with_params(
+                    basket_pnl_pct,
+                    self.mn_basket_peak_pnl_pct,
+                    &self.strategy_params,
+                );
                 if should_lock {
                     if !self.last_open_orders.is_empty() {
                         let _ = self.cancel_all_open_orders(markets).await;
@@ -3092,11 +3253,13 @@ impl HlLiveManager {
             } else {
                 String::new()
             };
-            let lock_tag = if self.mn_basket_peak_pnl_pct >= MN_BASKET_TRAIL_ACTIVATE_PCT {
+            let lock_tag = if self.strategy_params.mn_profit_lock_enabled
+                && self.mn_basket_peak_pnl_pct >= self.strategy_params.mn_trail_activate_pct
+            {
                 format!(
                     " | 🎯トレール稼働 (最高 {:+.2}% / 利確 {:+.2}%)",
                     self.mn_basket_peak_pnl_pct,
-                    self.mn_basket_peak_pnl_pct - MN_BASKET_TRAIL_PULLBACK_PCT
+                    self.mn_basket_peak_pnl_pct - self.strategy_params.mn_trail_pullback_pct
                 )
             } else {
                 String::new()
@@ -3547,7 +3710,8 @@ impl HlLiveManager {
 
         match existing {
             None => {
-                if mkt.funding_apr_pct >= config.fr_min_apr_pct {
+                let entry_apr = self.strategy_params.funding_entry_apr_pct;
+                if mkt.funding_apr_pct >= entry_apr {
                     let safe_lev = self.leverage.clamp(1, 2);
                     let notional = (self.budget_usd * safe_lev as f64)
                         .min(self.last_account.account_value_usd * safe_lev as f64 * 0.90);
@@ -3568,7 +3732,7 @@ impl HlLiveManager {
                             self.live_fills_count += 1;
                             self.last_status_message = Some(format!(
                                 "[FRショート構築] {} FR年率 {:+.1}% ≥ {:.0}% → {}x ショート (${:.1}) で金利獲得開始",
-                                mkt.coin, mkt.funding_apr_pct, config.fr_min_apr_pct, safe_lev, notional
+                                mkt.coin, mkt.funding_apr_pct, entry_apr, safe_lev, notional
                             ));
                             let _ = self.sync_account().await;
                         }
@@ -3576,13 +3740,13 @@ impl HlLiveManager {
                 } else {
                     self.last_status_message = Some(format!(
                         "[FR待機中] {} 現在 FR年率 {:+.1}% < 参入基準 +{:.0}%（高金利発生を待機中）",
-                        mkt.coin, mkt.funding_apr_pct, config.fr_min_apr_pct
+                        mkt.coin, mkt.funding_apr_pct, entry_apr
                     ));
                 }
             }
             Some(pos) => {
-                // If funding flipped negative while holding a short, close cleanly to avoid paying funding
-                if pos.szi < 0.0 && mkt.funding_apr_pct < 0.0 {
+                let exit_apr = self.strategy_params.funding_exit_apr_pct;
+                if pos.szi < 0.0 && mkt.funding_apr_pct < exit_apr {
                     let close_sz = format_hl_size(pos.szi.abs(), mkt.sz_decimals);
                     if close_sz != "0" {
                         let wire = HlOrderWire {
@@ -3598,15 +3762,15 @@ impl HlLiveManager {
                         self.live_fills_count += 1;
                         self.live_realized_pnl_usd += pos.unrealized_pnl_usd - pos.cum_funding_since_open;
                         self.last_status_message = Some(format!(
-                            "[FRマイナス転換→自動決済] {} FR年率 {:+.1}% となったためショートを安全決済しました",
-                            mkt.coin, mkt.funding_apr_pct
+                            "[FR低下→自動決済] {} FR年率 {:+.1}% < {:.1}% となったためショートを安全決済しました",
+                            mkt.coin, mkt.funding_apr_pct, exit_apr
                         ));
                         let _ = self.sync_account().await;
                     }
                 } else {
                     self.last_status_message = Some(format!(
-                        "[FR金利獲得中] {} ショート {:.4} | 現在FR年率 {:+.1}% | 含み損益 {:+.2}$",
-                        mkt.coin, pos.szi.abs(), mkt.funding_apr_pct, pos.unrealized_pnl_usd
+                        "[FR金利獲得中] {} ショート {:.4} | 現在FR年率 {:+.1}% (決済<{:.1}%) | 含み損益 {:+.2}$",
+                        mkt.coin, pos.szi.abs(), mkt.funding_apr_pct, exit_apr, pos.unrealized_pnl_usd
                     ));
                 }
             }
@@ -3655,7 +3819,8 @@ impl HlLiveManager {
                     return Ok(());
                 };
                 let now_unix = unix_now_secs();
-                let cooldown_left = 3600u64.saturating_sub(now_unix.saturating_sub(self.trend_last_exit_unix));
+                let cd_secs = self.strategy_params.trend_cooldown_hours.saturating_mul(3600);
+                let cooldown_left = cd_secs.saturating_sub(now_unix.saturating_sub(self.trend_last_exit_unix));
                 if cooldown_left > 0 {
                     self.last_status_message = Some(format!(
                         "[トレンド冷却中 {}分] {} ${:.4} | 上抜 ${:.4} / 下抜 ${:.4}",
@@ -3697,12 +3862,14 @@ impl HlLiveManager {
                             self.live_fills_count += 1;
                             self.trend_peak_px = mkt.mark_px;
                             self.last_status_message = Some(format!(
-                                "[トレンド{}突入] {} {}x @ ${:.4} (${:.1}) | トレーリング 3.0% / 損切 2.5%",
+                                "[トレンド{}突入] {} {}x @ ${:.4} (${:.1}) | トレーリング {:.1}% / 損切 {:.1}%",
                                 if is_long { "ロング" } else { "ショート" },
                                 mkt.coin,
                                 safe_lev,
                                 mkt.mark_px,
-                                notional
+                                notional,
+                                self.strategy_params.trend_trail_pct,
+                                self.strategy_params.trend_sl_pct
                             ));
                             let _ = self.sync_account().await;
                             let _ = self.save_to_disk(&config.live_state_path);
@@ -3730,8 +3897,14 @@ impl HlLiveManager {
                     let _ = self.save_to_disk(&config.live_state_path);
                 }
 
-                let (should_exit, reason, trail_stop_px, hard_stop_px) =
-                    check_trend_exit(is_long, pos.entry_px, self.trend_peak_px, mkt.mark_px);
+                let (should_exit, reason, trail_stop_px, hard_stop_px) = check_trend_exit_with_pcts(
+                    is_long,
+                    pos.entry_px,
+                    self.trend_peak_px,
+                    mkt.mark_px,
+                    self.strategy_params.trend_trail_pct,
+                    self.strategy_params.trend_sl_pct,
+                );
 
                 if should_exit {
                     let close_sz = format_hl_size(pos.szi.abs(), mkt.sz_decimals);
@@ -3802,7 +3975,9 @@ impl HlLiveManager {
             ));
             return Ok(());
         };
-        let Some(sig) = evaluate_macro_tsmom(bars, mkt.mark_px) else {
+        let Some(sig) =
+            evaluate_macro_tsmom_with_params(bars, mkt.mark_px, &self.strategy_params)
+        else {
             self.last_status_message = Some(format!(
                 "[長期マクロ順張り 準備中] {} の 1時間足履歴が不足しています",
                 mkt.coin
@@ -3825,8 +4000,8 @@ impl HlLiveManager {
         match existing {
             None => {
                 self.trend_peak_px = 0.0;
-                let cd_left = MACRO_TREND_COOLDOWN_SECS
-                    .saturating_sub(now_unix.saturating_sub(self.trend_last_exit_unix));
+                let cd_secs = self.strategy_params.macro_cooldown_hours.saturating_mul(3600);
+                let cd_left = cd_secs.saturating_sub(now_unix.saturating_sub(self.trend_last_exit_unix));
                 if cd_left > 0 {
                     let hrs = cd_left / 3600;
                     let mins = (cd_left % 3600) / 60;
@@ -3850,8 +4025,13 @@ impl HlLiveManager {
                         self.daily_orders_placed += 1;
                         self.live_fills_count += 1;
                         self.trend_peak_px = mkt.mark_px;
-                        let (_, _, stop_px) =
-                            check_macro_trend_exit(is_long, mkt.mark_px, mkt.mark_px, mkt.mark_px);
+                        let (_, _, stop_px) = check_macro_trend_exit_with_params(
+                            is_long,
+                            mkt.mark_px,
+                            mkt.mark_px,
+                            mkt.mark_px,
+                            &self.strategy_params,
+                        );
                         self.last_status_message = Some(format!(
                             "[長期マクロ順張り {}開始] {} {}x @ ${:.4} (${:.1}) | 7d {:+.1}% / 14d {:+.1}% | 防御SL ${:.4}",
                             if is_long { "ロング" } else { "ショート" },
@@ -3868,8 +4048,8 @@ impl HlLiveManager {
                     }
                 } else {
                     self.last_status_message = Some(format!(
-                        "[長期マクロ順張り 待機中] {} ${:.4} | 7d {:+.1}% / 14d {:+.1}% (両指標 ±2%超で突入)",
-                        mkt.coin, mkt.mark_px, sig.ret_7d_pct, sig.ret_14d_pct
+                        "[長期マクロ順張り 待機中] {} ${:.4} | 7d {:+.1}% / 14d {:+.1}% (両指標 ±{:.1}%超で突入)",
+                        mkt.coin, mkt.mark_px, sig.ret_7d_pct, sig.ret_14d_pct, self.strategy_params.macro_threshold_pct
                     ));
                 }
             }
@@ -3889,9 +4069,14 @@ impl HlLiveManager {
                     self.trend_peak_px = mkt.mark_px;
                 }
 
-                // 1. Protective brake: hard SL (±6%) or wide trailing stop (±7% from peak/trough)
-                let (should_brake, brake_reason, stop_px) =
-                    check_macro_trend_exit(is_long, pos.entry_px, self.trend_peak_px, mkt.mark_px);
+                // 1. Protective brake: custom hard SL or wide trailing stop
+                let (should_brake, brake_reason, stop_px) = check_macro_trend_exit_with_params(
+                    is_long,
+                    pos.entry_px,
+                    self.trend_peak_px,
+                    mkt.mark_px,
+                    &self.strategy_params,
+                );
                 if should_brake {
                     if self
                         .close_single_position_ioc(&signer, &mkt, &pos)
@@ -3900,8 +4085,8 @@ impl HlLiveManager {
                         self.trend_peak_px = 0.0;
                         self.trend_last_exit_unix = now_unix;
                         self.last_status_message = Some(format!(
-                            "[長期マクロ順張り {brake_reason}] {} @ ${:.4} (確定 {:+.2}$ / 6h冷却)",
-                            mkt.coin, mkt.mark_px, pos.unrealized_pnl_usd
+                            "[長期マクロ順張り {brake_reason}] {} @ ${:.4} (確定 {:+.2}$ / {}h冷却)",
+                            mkt.coin, mkt.mark_px, pos.unrealized_pnl_usd, self.strategy_params.macro_cooldown_hours
                         ));
                         let _ = self.sync_account().await;
                         let _ = self.save_to_disk(&config.live_state_path);
@@ -4046,7 +4231,9 @@ impl HlLiveManager {
                         Some(format!("[ヒゲ刈り準備中] {} の 1時間足取得待ち...", mkt.coin));
                     return Ok(());
                 };
-                let Some(sig) = evaluate_wick_catcher(bars, mkt.mark_px) else {
+                let Some(sig) =
+                    evaluate_wick_catcher_with_params(bars, mkt.mark_px, &self.strategy_params)
+                else {
                     return Ok(());
                 };
                 let cd_left = 7200u64.saturating_sub(now_unix.saturating_sub(self.trend_last_exit_unix));
@@ -4086,8 +4273,8 @@ impl HlLiveManager {
                     }
                 } else {
                     self.last_status_message = Some(format!(
-                        "[ヒゲ刈り待ち伏せ中 (現金100%)] {} ${:.4} (1h前比 {:+.2}% / 発動条件 ≤ -4.0%)",
-                        mkt.coin, mkt.mark_px, sig.drop_pct
+                        "[ヒゲ刈り待ち伏せ中 (現金100%)] {} ${:.4} (1h前比 {:+.2}% / 発動条件 ≤ -{:.1}%)",
+                        mkt.coin, mkt.mark_px, sig.drop_pct, self.strategy_params.wick_drop_pct
                     ));
                 }
             }
@@ -4096,8 +4283,12 @@ impl HlLiveManager {
                     self.strategy_entry_unix = now_unix;
                 }
                 let held = now_unix.saturating_sub(self.strategy_entry_unix);
-                let (should_exit, reason, tp_px, sl_px) =
-                    check_wick_exit(pos.entry_px, mkt.mark_px, held);
+                let (should_exit, reason, tp_px, sl_px) = check_wick_exit_with_params(
+                    pos.entry_px,
+                    mkt.mark_px,
+                    held,
+                    &self.strategy_params,
+                );
                 if should_exit {
                     if self.close_single_position_ioc(&signer, &mkt, &pos).await? {
                         self.daily_orders_placed += 1;
@@ -4147,7 +4338,9 @@ impl HlLiveManager {
             ));
             return Ok(());
         };
-        let Some(sig) = evaluate_dip_buyer(bars, mkt.mark_px) else {
+        let Some(sig) =
+            evaluate_dip_buyer_with_params(bars, mkt.mark_px, &self.strategy_params)
+        else {
             return Ok(());
         };
         let existing = self
@@ -4212,8 +4405,13 @@ impl HlLiveManager {
                 if self.trend_peak_px <= 0.0 || mkt.mark_px > self.trend_peak_px {
                     self.trend_peak_px = pos.entry_px.max(mkt.mark_px);
                 }
-                let (should_exit, reason, trail_px, hard_px) =
-                    check_dip_buyer_exit(pos.entry_px, self.trend_peak_px, mkt.mark_px, sig.rsi_14);
+                let (should_exit, reason, trail_px, hard_px) = check_dip_buyer_exit_with_params(
+                    pos.entry_px,
+                    self.trend_peak_px,
+                    mkt.mark_px,
+                    sig.rsi_14,
+                    &self.strategy_params,
+                );
                 if should_exit {
                     if self.close_single_position_ioc(&signer, &mkt, &pos).await? {
                         self.daily_orders_placed += 1;
@@ -4257,7 +4455,9 @@ impl HlLiveManager {
                 Some(format!("[BB逆張り準備中] {} の 1時間足取得待ち...", mkt.coin));
             return Ok(());
         };
-        let Some(sig) = evaluate_bb_reversion(bars, mkt.mark_px) else {
+        let Some(sig) =
+            evaluate_bb_reversion_with_params(bars, mkt.mark_px, &self.strategy_params)
+        else {
             return Ok(());
         };
         let existing = self
@@ -4325,8 +4525,14 @@ impl HlLiveManager {
                     self.strategy_entry_unix = now_unix;
                 }
                 let held = now_unix.saturating_sub(self.strategy_entry_unix);
-                let (should_exit, reason) =
-                    check_bb_reversion_exit(is_long, pos.entry_px, mkt.mark_px, sig.sma_20, held);
+                let (should_exit, reason) = check_bb_reversion_exit_with_params(
+                    is_long,
+                    pos.entry_px,
+                    mkt.mark_px,
+                    sig.sma_20,
+                    held,
+                    &self.strategy_params,
+                );
                 if should_exit {
                     if self.close_single_position_ioc(&signer, &mkt, &pos).await? {
                         self.daily_orders_placed += 1;
@@ -4379,8 +4585,13 @@ impl HlLiveManager {
             ));
             return Ok(());
         };
-        let Some(sig) = evaluate_pair_spread(alt_bars, btc_bars, alt_mkt.mark_px, btc_mkt.mark_px)
-        else {
+        let Some(sig) = evaluate_pair_spread_with_params(
+            alt_bars,
+            btc_bars,
+            alt_mkt.mark_px,
+            btc_mkt.mark_px,
+            &self.strategy_params,
+        ) else {
             return Ok(());
         };
 
@@ -4459,7 +4670,12 @@ impl HlLiveManager {
                 self.strategy_entry_unix = now_unix;
             }
             let held = now_unix.saturating_sub(self.strategy_entry_unix);
-            let (should_exit, reason) = check_pair_exit(is_long_alt, sig.z_score, held);
+            let (should_exit, reason) = check_pair_exit_with_params(
+                is_long_alt,
+                sig.z_score,
+                held,
+                &self.strategy_params,
+            );
             let pair_upnl = alt_pos.as_ref().map(|p| p.unrealized_pnl_usd).unwrap_or(0.0)
                 + btc_pos.as_ref().map(|p| p.unrealized_pnl_usd).unwrap_or(0.0);
             if should_exit {
@@ -4641,6 +4857,8 @@ impl HlLiveManager {
         self.portfolio_config.parallel_enabled = false;
         self.max_daily_orders_override = d.max_daily_orders_override;
         self.stop_loss_pct_override = d.stop_loss_pct_override.map(|v| v.clamp(3.0, 25.0));
+        self.strategy_params = d.strategy_params;
+        self.strategy_params.sanitize();
         self.mn_vol_brake_enabled = d.mn_vol_brake_enabled;
         self.mn_maker_fills_count = d.mn_maker_fills_count;
         self.mn_ioc_fills_count = d.mn_ioc_fills_count;
@@ -4694,6 +4912,7 @@ impl HlLiveManager {
             portfolio_config: self.portfolio_config.clone(),
             max_daily_orders_override: self.max_daily_orders_override,
             stop_loss_pct_override: self.stop_loss_pct_override,
+            strategy_params: self.strategy_params.clone(),
             mn_vol_brake_enabled: self.mn_vol_brake_enabled,
             mn_maker_fills_count: self.mn_maker_fills_count,
             mn_ioc_fills_count: self.mn_ioc_fills_count,
@@ -4816,6 +5035,40 @@ pub fn evaluate_trend_breakout(candles: &[HlCandle], current_px: f64) -> Option<
     })
 }
 
+/// Evaluates trailing take-profit and hard stop-loss with custom percentage thresholds.
+pub fn check_trend_exit_with_pcts(
+    is_long: bool,
+    entry_px: f64,
+    peak_px: f64,
+    current_px: f64,
+    trail_pct: f64,
+    sl_pct: f64,
+) -> (bool, &'static str, f64, f64) {
+    let tr = trail_pct / 100.0;
+    let sl = sl_pct / 100.0;
+    if is_long {
+        let trail_stop = peak_px * (1.0 - tr);
+        let hard_stop = entry_px * (1.0 - sl);
+        if current_px <= hard_stop {
+            (true, "損切", trail_stop, hard_stop)
+        } else if current_px <= trail_stop {
+            (true, "トレーリング利確", trail_stop, hard_stop)
+        } else {
+            (false, "", trail_stop, hard_stop)
+        }
+    } else {
+        let trail_stop = peak_px * (1.0 + tr);
+        let hard_stop = entry_px * (1.0 + sl);
+        if current_px >= hard_stop {
+            (true, "損切", trail_stop, hard_stop)
+        } else if current_px >= trail_stop {
+            (true, "トレーリング利確", trail_stop, hard_stop)
+        } else {
+            (false, "", trail_stop, hard_stop)
+        }
+    }
+}
+
 /// Evaluates trailing take-profit (3.0% from peak/trough) and hard stop-loss (2.5% from entry).
 pub fn check_trend_exit(
     is_long: bool,
@@ -4823,27 +5076,7 @@ pub fn check_trend_exit(
     peak_px: f64,
     current_px: f64,
 ) -> (bool, &'static str, f64, f64) {
-    if is_long {
-        let trail_stop = peak_px * 0.97;
-        let hard_stop = entry_px * 0.975;
-        if current_px <= hard_stop {
-            (true, "損切 -2.5%", trail_stop, hard_stop)
-        } else if current_px <= trail_stop {
-            (true, "トレーリング利確 -3.0%", trail_stop, hard_stop)
-        } else {
-            (false, "", trail_stop, hard_stop)
-        }
-    } else {
-        let trail_stop = peak_px * 1.03;
-        let hard_stop = entry_px * 1.025;
-        if current_px >= hard_stop {
-            (true, "損切 +2.5%", trail_stop, hard_stop)
-        } else if current_px >= trail_stop {
-            (true, "トレーリング利確 +3.0%", trail_stop, hard_stop)
-        } else {
-            (false, "", trail_stop, hard_stop)
-        }
-    }
+    check_trend_exit_with_pcts(is_long, entry_px, peak_px, current_px, 3.0, 2.5)
 }
 
 pub fn build_hl_grid_levels(

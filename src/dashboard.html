@@ -160,6 +160,55 @@
     }
     button.btn-stop:hover:not(:disabled) { background: rgba(239, 68, 68, 0.3); }
 
+    button.btn-tp {
+      background: rgba(245, 158, 11, 0.16);
+      color: #fcd34d;
+      border: 1px solid rgba(245, 158, 11, 0.5);
+      border-radius: 8px;
+      padding: 6px 12px;
+      font-size: 0.8rem;
+      font-weight: 700;
+      cursor: pointer;
+    }
+    button.btn-tp:hover:not(:disabled) { background: rgba(245, 158, 11, 0.28); }
+    button.btn-tp:disabled { opacity: 0.38; cursor: not-allowed; }
+    button.btn-tp.btn-tp-profit {
+      background: rgba(16, 185, 129, 0.24);
+      color: #6ee7b7;
+      border-color: rgba(52, 211, 153, 0.72);
+      box-shadow: 0 0 12px rgba(16, 185, 129, 0.22);
+    }
+    button.btn-tp.btn-tp-profit:hover:not(:disabled) { background: rgba(16, 185, 129, 0.36); }
+
+    .plan-param-grid {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(220px, 1fr));
+      gap: 10px;
+      margin-top: 10px;
+    }
+    .plan-param-card {
+      background: rgba(15, 23, 42, 0.55);
+      border: 1px solid rgba(37, 51, 82, 0.72);
+      border-radius: 8px;
+      padding: 10px 12px;
+    }
+    .plan-param-label {
+      font-size: 0.78rem;
+      font-weight: 700;
+      color: #e2e8f0;
+      margin-bottom: 5px;
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      gap: 6px;
+    }
+    .plan-param-hint {
+      font-size: 0.71rem;
+      color: var(--muted);
+      margin-top: 4px;
+      line-height: 1.4;
+    }
+
     button.btn-power-off {
       background: rgba(148, 163, 184, 0.14);
       color: #cbd5e1;
@@ -1181,6 +1230,7 @@ docker compose --profile hl up -d --build</div>
               <button id="hlBtnDryRun" class="btn-ghost" onclick="setHlMode('dry_run')">ドライラン (停止＆取消)</button>
               <button id="hlBtnVerify" class="btn-sim" onclick="hlAction('verify')">残高＆FR確認</button>
               <button id="hlBtnLive" class="btn-live" onclick="setHlMode('live')">本番運用開始 (LIVE)</button>
+              <button id="hlBtnTakeProfit" class="btn-tp" onclick="hlAction('take_profit')" disabled>💰 利益確定 (建玉なし)</button>
               <button id="hlBtnCloseAll" class="btn-stop" onclick="hlAction('close_all')">全決済＆全取消</button>
               <button id="hlBtnResetBreaker" class="btn-stop hidden" onclick="hlAction('reset_breaker')">ブレーカー解除</button>
             </div>
@@ -1216,6 +1266,7 @@ docker compose --profile hl up -d --build</div>
             <span class="card-sub mono" id="hlAutoCompactSummary" style="margin:0;">監視ステータス読込中...</span>
             <div class="exec-toolbar" style="margin-left:auto; gap:6px;">
               <button class="btn-chip" style="padding:5px 9px;" onclick="downloadExcelCsv('/api/export/all.xlsx', this)">📗 全データExcel (.xlsx)</button>
+              <button id="hlBtnPlanSettings" class="btn-sim" onclick="openHlPlanSettingsModal()">🎛 プラン別設定</button>
               <button id="hlBtnToggleSettings" class="btn-sim" onclick="toggleHlSettingsModal(true)">⚙ 詳細設定・防御 ON/OFF</button>
             </div>
           </div>
@@ -1281,6 +1332,32 @@ docker compose --profile hl up -d --build</div>
                 <div class="tier-count mono" id="hlPortfolioStateValue">単一運用中 (60/40)</div>
                 <div class="card-sub" id="hlPortfolioStateSub">配分シミュレーション確認中...</div>
               </div>
+            </div>
+
+            <div class="modal-group" id="hlPlanSettingsGroup">
+              <div class="section-header" style="margin-bottom: 8px;">
+                <div>
+                  <div class="modal-group-title" style="margin-bottom:2px;">0. 各プラン別パラメータ設定（全 10 プラン個別カスタマイズ）</div>
+                  <div class="card-sub" style="margin:0;">タブでプランを選んで利確・損切・トレール・冷却時間などを自由に調整できます（LIVE 中でも無停止反映）</div>
+                </div>
+                <div class="exec-toolbar" style="gap:6px;">
+                  <button id="hlBtnResetPlanParams" class="btn-ghost" style="padding:5px 10px; font-size:0.76rem;" onclick="resetHlPlanParamsToDefault()">↺ このプランを初期値へ</button>
+                  <button id="hlBtnSavePlanParams" class="btn-live" style="padding:5px 12px; font-size:0.78rem;" onclick="saveHlPlanParams()">💾 プラン設定を保存</button>
+                </div>
+              </div>
+              <div class="plan-tabs" id="hlPlanSettingsTabs">
+                <button class="plan-tab active" data-plan="market_neutral" onclick="selectHlPlanSettingsTab('market_neutral')">🏆 MN v2.5</button>
+                <button class="plan-tab" data-plan="macro_trend" onclick="selectHlPlanSettingsTab('macro_trend')">📈 長期マクロ</button>
+                <button class="plan-tab" data-plan="wick_catcher" onclick="selectHlPlanSettingsTab('wick_catcher')">🎯 ヒゲ刈り</button>
+                <button class="plan-tab" data-plan="dip_buyer" onclick="selectHlPlanSettingsTab('dip_buyer')">🪝 押し目買い</button>
+                <button class="plan-tab" data-plan="bb_reversion" onclick="selectHlPlanSettingsTab('bb_reversion')">🧲 BB逆張り</button>
+                <button class="plan-tab" data-plan="pair_trade" onclick="selectHlPlanSettingsTab('pair_trade')">⚖️ ペア</button>
+                <button class="plan-tab" data-plan="mm" onclick="selectHlPlanSettingsTab('mm')">🛡 動的MM</button>
+                <button class="plan-tab" data-plan="grid" onclick="selectHlPlanSettingsTab('grid')">📐 グリッド</button>
+                <button class="plan-tab" data-plan="trend" onclick="selectHlPlanSettingsTab('trend')">⚡ 短期順張り</button>
+                <button class="plan-tab" data-plan="funding" onclick="selectHlPlanSettingsTab('funding')">💰 FR金利</button>
+              </div>
+              <div id="hlPlanSettingsBody"></div>
             </div>
 
             <div class="modal-group">
@@ -3441,12 +3518,25 @@ docker compose --profile hl up -d --build</div>
         if (!confirm("Hyperliquid のすべてのオープン注文をキャンセルし、保有中の建玉をすべて成行決済して DRY_RUN へ停止しますか？")) {
           return;
         }
+      } else if (action === "take_profit") {
+        const curHlLive = (latestOverview?.hl_bots || []).find(b => b.name === selectedHlTab)?.live || {};
+        const posList = Array.isArray(curHlLive.open_positions) ? curHlLive.open_positions : [];
+        const totalUpnl = posList.reduce((sum, p) => sum + Number(p.unrealized_pnl_usd || 0), 0);
+        const upnlStr = `${totalUpnl >= 0 ? "+" : ""}${fmtUsd(totalUpnl, 2)}`;
+        const modeNote = curHlLive.mode === "LIVE"
+          ? "※「全決済＆全取消」と違い、LIVE は停止せず自動待機へ移行します：\n・MN: 次回リバランスまで現金100%待機\n・トレンド/逆張り系: 冷却後に次回チャンス待機\n・MM/グリッド: 利確後に LIVE 継続"
+          : "※ 現在 DRY_RUN 中のため、保有建玉と注文のみ決済して DRY_RUN を維持します。";
+        if (!confirm(`現在の保有建玉 ${posList.length}件（含み損益 ${upnlStr}）を決済して利益確定しますか？\n\n${modeNote}`)) {
+          return;
+        }
       }
       const btnId = action === "verify"
         ? "hlBtnVerify"
         : action === "close_all"
           ? "hlBtnCloseAll"
-          : "hlBtnResetBreaker";
+          : action === "take_profit"
+            ? "hlBtnTakeProfit"
+            : "hlBtnResetBreaker";
       const btn = document.getElementById(btnId);
       if (btn) btn.disabled = true;
       try {
@@ -3507,6 +3597,26 @@ docker compose --profile hl up -d --build</div>
         `使用証拠金 ${fmtUsd(live.total_margin_used_usd || 0, 2)}${live.account_address ? ` | ${shortAddr(live.account_address)}` : " | ウォレット未設定"}`;
 
       const posList = Array.isArray(live.open_positions) ? live.open_positions : [];
+      const totalUpnl = posList.reduce((sum, p) => sum + Number(p.unrealized_pnl_usd || 0), 0);
+      const tpBtn = document.getElementById("hlBtnTakeProfit");
+      if (tpBtn) {
+        if (posList.length === 0) {
+          tpBtn.disabled = true;
+          tpBtn.textContent = "💰 利益確定 (建玉なし)";
+          tpBtn.className = "btn-tp";
+        } else {
+          tpBtn.disabled = false;
+          const upnlDisp = `${totalUpnl >= 0 ? "+" : ""}${fmtUsd(totalUpnl, 2)}`;
+          tpBtn.textContent = totalUpnl >= 0 ? `💰 利益確定 (${upnlDisp})` : `💰 今すぐ決済 (${upnlDisp})`;
+          tpBtn.className = totalUpnl >= 0 ? "btn-tp btn-tp-profit" : "btn-tp";
+        }
+      }
+      const sp = Object.assign({}, HL_STRATEGY_PARAMS_DEFAULTS, live.strategy_params || {});
+      latestHlStrategyParams = sp;
+      if (!hlPlanSettingsDirty) {
+        syncHlPlanSettingsValues();
+      }
+
       const posSummary = posList.length > 0
         ? posList.map(p => `${p.coin} ${Number(p.szi) >= 0 ? "L" : "S"} ${Math.abs(Number(p.szi)).toFixed(3)} (${fmtUsd(p.unrealized_pnl_usd, 2)})`).join(" / ")
         : "建玉なし";
@@ -3535,30 +3645,33 @@ docker compose --profile hl up -d --build</div>
         const mkrCnt = Number(live.mn_maker_fills_count || 0);
         const iocCnt = Number(live.mn_ioc_fills_count || 0);
         const execStr = (mkrCnt + iocCnt) > 0 ? ` | Maker ${mkrCnt}/IOC ${iocCnt}` : "";
+        const lockStr = sp.mn_profit_lock_enabled
+          ? ` | 🎯トレール+${Number(sp.mn_trail_activate_pct).toFixed(1)}%/-${Number(sp.mn_trail_pullback_pct).toFixed(1)}%・SL-${Number(sp.mn_basket_sl_pct).toFixed(1)}%`
+          : " | 勝ち逃げOFF";
         document.getElementById("hlLivePosSub").textContent =
-          `${basketStr} | ${nextStr}${vbStr}${execStr} | 🎯トレール+2%/-0.7%・SL-2.5% | ${posSummary}`;
+          `${basketStr} | ${nextStr}${vbStr}${execStr}${lockStr} | ${posSummary}`;
       } else if (live.strategy_mode === "macro_trend") {
         document.getElementById("hlLivePosSub").textContent =
-          `長期マクロ順張り (7日+14日 ±2%突入 / 損切±6%・トレール±7%・6h冷却) | ${posSummary}`;
+          `長期マクロ順張り (7日+14日 ±${Number(sp.macro_threshold_pct).toFixed(1)}%突入 / 損切±${Number(sp.macro_hard_stop_pct).toFixed(1)}%・トレール±${Number(sp.macro_trailing_stop_pct).toFixed(1)}%・${sp.macro_cooldown_hours}h冷却) | ${posSummary}`;
       } else if (live.strategy_mode === "wick_catcher") {
         document.getElementById("hlLivePosSub").textContent =
-          `暴落ヒゲ刈り (1h比≤-4%突入 / 利確+2.5%・損切-3%・6h撤退) | ${posSummary}`;
+          `暴落ヒゲ刈り (1h比≤-${Number(sp.wick_drop_pct).toFixed(1)}%突入 / 利確+${Number(sp.wick_tp_pct).toFixed(1)}%・損切-${Number(sp.wick_sl_pct).toFixed(1)}%・${sp.wick_timeout_hours}h撤退) | ${posSummary}`;
       } else if (live.strategy_mode === "dip_buyer") {
         document.getElementById("hlLivePosSub").textContent =
-          `上昇押し目買い (EMA60上 & RSI≤35反発ロング / RSI68利確) | ${posSummary}`;
+          `上昇押し目買い (EMA60上 & RSI≤${Number(sp.dip_entry_rsi).toFixed(0)}反発 / RSI${Number(sp.dip_exit_rsi).toFixed(0)}利確・トレール-${Number(sp.dip_trail_pct).toFixed(1)}%) | ${posSummary}`;
       } else if (live.strategy_mode === "bb_reversion") {
         document.getElementById("hlLivePosSub").textContent =
-          `BB 2.2σ 逆張り (両方向→SMA20回帰利確・損切2.5%・24h撤退) | ${posSummary}`;
+          `BB ${Number(sp.bb_sigma).toFixed(1)}σ 逆張り (4h<${Number(sp.bb_max_4h_move_pct).toFixed(0)}% / 損切${Number(sp.bb_sl_pct).toFixed(1)}%・${sp.bb_timeout_hours}h撤退) | ${posSummary}`;
       } else if (live.strategy_mode === "pair_trade") {
         document.getElementById("hlLivePosSub").textContent =
-          `ペアトレード (${live.selected_symbol === "BTC" ? "ETH" : (live.selected_symbol || "ETH")}/BTC 72h z±2.0両建て) | ${posSummary}`;
+          `ペアトレード (${live.selected_symbol === "BTC" ? "ETH" : (live.selected_symbol || "ETH")}/BTC 72h z±${Number(sp.pair_entry_z).toFixed(1)}突入 / ±${Number(sp.pair_exit_z).toFixed(2)}利確) | ${posSummary}`;
       } else if (live.strategy_mode === "trend") {
         document.getElementById("hlLivePosSub").textContent =
-          `短期トレンド順張り (20h高安ブレイク・利確3% / 損切2.5%) | ${posSummary}`;
+          `短期トレンド順張り (20h高安ブレイク・利確${Number(sp.trend_trail_pct).toFixed(1)}% / 損切${Number(sp.trend_sl_pct).toFixed(1)}% / ${sp.trend_cooldown_hours}h冷却) | ${posSummary}`;
       } else {
         document.getElementById("hlLivePosSub").textContent = live.grid_lower_usd && live.grid_upper_usd
           ? `レンジ ${fmtHlPrice(live.grid_lower_usd)}〜${fmtHlPrice(live.grid_upper_usd)} | ${posSummary}`
-          : `${posSummary} (FR閾値 ≥ ${Number(live.fr_min_apr_pct || 25).toFixed(0)}%)`;
+          : `${posSummary} (FR参入 ≥ +${Number(sp.funding_entry_apr_pct).toFixed(0)}% / 決済 < +${Number(sp.funding_exit_apr_pct).toFixed(0)}%)`;
       }
 
       document.getElementById("hlLiveFillsValue").textContent =
@@ -3788,11 +3901,300 @@ docker compose --profile hl up -d --build</div>
       hlAutoConfigSynced = true;
     }
 
-    function toggleHlSettingsModal(open) {
+    const HL_STRATEGY_PARAMS_DEFAULTS = {
+      mn_vol_brake_threshold_pct: 35.0,
+      mn_profit_lock_enabled: true,
+      mn_trail_activate_pct: 2.0,
+      mn_trail_pullback_pct: 0.7,
+      mn_basket_sl_pct: 2.5,
+      macro_threshold_pct: 2.0,
+      macro_hard_stop_pct: 6.0,
+      macro_trailing_stop_pct: 7.0,
+      macro_cooldown_hours: 6,
+      wick_drop_pct: 4.0,
+      wick_tp_pct: 2.5,
+      wick_sl_pct: 3.0,
+      wick_timeout_hours: 6,
+      dip_entry_rsi: 35.0,
+      dip_exit_rsi: 68.0,
+      dip_trail_pct: 4.0,
+      dip_sl_pct: 3.5,
+      bb_sigma: 2.2,
+      bb_max_4h_move_pct: 6.0,
+      bb_sl_pct: 2.5,
+      bb_timeout_hours: 24,
+      pair_entry_z: 2.0,
+      pair_exit_z: 0.35,
+      pair_sl_z: 4.2,
+      pair_timeout_hours: 72,
+      trend_trail_pct: 3.0,
+      trend_sl_pct: 2.5,
+      trend_cooldown_hours: 1,
+      funding_entry_apr_pct: 25.0,
+      funding_exit_apr_pct: 5.0,
+    };
+
+    let activeHlPlanSettingsTab = "market_neutral";
+    let latestHlStrategyParams = Object.assign({}, HL_STRATEGY_PARAMS_DEFAULTS);
+    let hlPlanSettingsDirty = false;
+
+    function openHlPlanSettingsModal(planKey) {
+      const curLive = (latestOverview?.hl_bots || []).find(b => b.name === selectedHlTab)?.live || {};
+      const targetPlan = planKey || curLive.strategy_mode || document.getElementById("hlStrategySelect")?.value || "market_neutral";
+      hlPlanSettingsDirty = false;
+      selectHlPlanSettingsTab(targetPlan);
+      toggleHlSettingsModal(true, true);
+      const grp = document.getElementById("hlPlanSettingsGroup");
+      if (grp) grp.scrollIntoView({ behavior: "smooth", block: "start" });
+    }
+
+    function selectHlPlanSettingsTab(planKey) {
+      activeHlPlanSettingsTab = planKey || "market_neutral";
+      document.querySelectorAll("#hlPlanSettingsTabs .plan-tab").forEach((btn) => {
+        btn.classList.toggle("active", btn.getAttribute("data-plan") === activeHlPlanSettingsTab);
+      });
+      renderHlPlanSettingsBody();
+    }
+
+    function renderHlPlanSettingsBody() {
+      const box = document.getElementById("hlPlanSettingsBody");
+      if (!box) return;
+      const curLive = (latestOverview?.hl_bots || []).find(b => b.name === selectedHlTab)?.live || {};
+      const p = Object.assign({}, HL_STRATEGY_PARAMS_DEFAULTS, latestHlStrategyParams);
+      const numCard = (id, label, unit, val, min, max, step, hint) => `
+        <div class="plan-param-card">
+          <div class="plan-param-label"><span>${label}</span><span class="text-muted mono">${unit}</span></div>
+          <input id="${id}" type="number" class="form-input" style="width:100%;" min="${min}" max="${max}" step="${step}" value="${val}" oninput="hlPlanSettingsDirty=true" />
+          <div class="plan-param-hint">${hint}</div>
+        </div>`;
+      const chkCard = (id, label, checked, hint) => `
+        <div class="plan-param-card">
+          <label class="toggle" style="font-size:0.82rem; font-weight:700;">
+            <input type="checkbox" id="${id}" ${checked ? "checked" : ""} onchange="hlPlanSettingsDirty=true" />
+            <span>${label}</span>
+          </label>
+          <div class="plan-param-hint">${hint}</div>
+        </div>`;
+
+      const plan = activeHlPlanSettingsTab;
+      if (plan === "market_neutral") {
+        const curPre = curLive.strategy_mode === "market_neutral" ? (curLive.preset_id || "mn_24h") : "mn_24h";
+        box.innerHTML = `<div class="plan-param-grid">
+          <div class="plan-param-card">
+            <div class="plan-param-label"><span>リバランス周期</span><span class="text-muted mono">Preset</span></div>
+            <select id="hlP_mnPreset" class="form-select" style="width:100%;" onchange="hlPlanSettingsDirty=true">
+              <option value="mn_24h" ${curPre === "mn_24h" ? "selected" : ""}>24h リバランス（推奨・バランス）</option>
+              <option value="mn_48h" ${curPre === "mn_48h" ? "selected" : ""}>48h リバランス（低回転・省コスト）</option>
+            </select>
+            <div class="plan-param-hint">MN 選択時に適用される定期リバランス間隔。</div>
+          </div>
+          ${chkCard("hlP_mnProfitLock", "🎯 勝ち逃げトレール＆防御損切 ON", p.mn_profit_lock_enabled !== false, "利益が乗ったあと巻き戻しで全部消えるのを防ぎ、発動後は次回24h枠まで現金100%待機します。")}
+          ${numCard("hlP_mnTrailAct", "勝ち逃げトレール開始利益", "+%", p.mn_trail_activate_pct, 0.5, 10, 0.1, "6銘柄合計の含み益がこの%に達するとトレール稼働（初期値: 2.0%）")}
+          ${numCard("hlP_mnTrailPull", "トレール戻り利確幅", "-%", p.mn_trail_pullback_pct, 0.2, 5, 0.1, "最高含み益からこの%戻したら全6銘柄を自動利確（初期値: 0.7%）")}
+          ${numCard("hlP_mnBasketSl", "バスケット防御損切", "-%", p.mn_basket_sl_pct, 0.5, 10, 0.1, "1サイクル中の含み損がこの%に達したら早期退避（初期値: 2.5%）")}
+          ${chkCard("hlP_mnVolBrakeOn", "⚡ 7日ボラ減速ブレーキ ON", curLive.mn_vol_brake_enabled !== false, "バスケットの7日ボラが下のしきい値を超えると実効レバを自動減速します。")}
+          ${numCard("hlP_mnVolThresh", "ボラ減速しきい値 (年率)", "%", p.mn_vol_brake_threshold_pct, 15, 80, 1, "高いほど減速しにくくなります（初期値: 35%）")}
+        </div>`;
+      } else if (plan === "macro_trend") {
+        box.innerHTML = `<div class="plan-param-grid">
+          ${numCard("hlP_macroThresh", "トレンド突入・反転しきい値", "±%", p.macro_threshold_pct, 0.5, 8, 0.1, "7日＆14日の両リターンがこの±%超で突入/反転（初期値: 2.0%）")}
+          ${numCard("hlP_macroHardSl", "急騰・急落ハード損切", "±%", p.macro_hard_stop_pct, 2, 15, 0.5, "エントリー価格からこの%逆行で即撤退（初期値: 6.0%）")}
+          ${numCard("hlP_macroTrail", "ワイド・トレーリング利確", "±%", p.macro_trailing_stop_pct, 2, 18, 0.5, "最有利価格からこの%反転したら勝ち逃げ決済（初期値: 7.0%）")}
+          ${numCard("hlP_macroCd", "ブレーキ後クールダウン", "時間", p.macro_cooldown_hours, 1, 24, 1, "損切/トレール撤退後に再エントリーを休む時間（初期値: 6h）")}
+        </div>`;
+      } else if (plan === "wick_catcher") {
+        box.innerHTML = `<div class="plan-param-grid">
+          ${numCard("hlP_wickDrop", "パニック急落トリガー", "-%", p.wick_drop_pct, 1.5, 12, 0.1, "直前1h終値からこの%以上急落した瞬間にロング突入（初期値: 4.0%）")}
+          ${numCard("hlP_wickTp", "ヒゲ反発 利確目標", "+%", p.wick_tp_pct, 0.8, 10, 0.1, "エントリーからこの%反発で即利確（初期値: 2.5%）")}
+          ${numCard("hlP_wickSl", "ハード損切ライン", "-%", p.wick_sl_pct, 1.0, 10, 0.1, "戻らず続落した場合の撤退ライン（初期値: 3.0%）")}
+          ${numCard("hlP_wickTimeout", "最大保有タイムアウト", "時間", p.wick_timeout_hours, 1, 24, 1, "反発しない場合に強制撤退する時間（初期値: 6h）")}
+        </div>`;
+      } else if (plan === "dip_buyer") {
+        box.innerHTML = `<div class="plan-param-grid">
+          ${numCard("hlP_dipEntryRsi", "買いエントリー RSI 上抜け基準", "RSI", p.dip_entry_rsi, 20, 48, 1, "価格 > EMA60 中に RSI(14) がこの値以下から上抜けでロング（初期値: 35）")}
+          ${numCard("hlP_dipExitRsi", "過熱利確 RSI 基準", "RSI", p.dip_exit_rsi, 55, 85, 1, "RSI(14) がこの値以上に達したら自動利確（初期値: 68）")}
+          ${numCard("hlP_dipTrail", "トレーリング利確幅", "-%", p.dip_trail_pct, 1.5, 10, 0.1, "最高値からこの%下落したら利確撤退（初期値: 4.0%）")}
+          ${numCard("hlP_dipSl", "ハード損切ライン", "-%", p.dip_sl_pct, 1.5, 10, 0.1, "買値からこの%下落したら即損切り（初期値: 3.5%）")}
+        </div>`;
+      } else if (plan === "bb_reversion") {
+        box.innerHTML = `<div class="plan-param-grid">
+          ${numCard("hlP_bbSigma", "ボリンジャーバンド幅 (20h)", "σ", p.bb_sigma, 1.5, 3.5, 0.1, "大きいほど極端な行き過ぎ時のみ逆張り（初期値: 2.2σ）")}
+          ${numCard("hlP_bbMax4h", "暴走ガード 4h変動上限", "±%", p.bb_max_4h_move_pct, 2, 15, 0.5, "直近4h変動がこの%以上の大暴落/暴騰時は逆張り見送り（初期値: 6.0%）")}
+          ${numCard("hlP_bbSl", "ハード損切ライン", "±%", p.bb_sl_pct, 1.0, 8, 0.1, "逆行時の強制損切り幅（初期値: 2.5%）")}
+          ${numCard("hlP_bbTimeout", "最大保有タイムアウト", "時間", p.bb_timeout_hours, 4, 72, 1, "SMA20 へ戻らない場合の撤退時間（初期値: 24h）")}
+        </div>`;
+      } else if (plan === "pair_trade") {
+        box.innerHTML = `<div class="plan-param-grid">
+          ${numCard("hlP_pairEntryZ", "サヤ突入 Zスコア", "±z", p.pair_entry_z, 1.2, 3.5, 0.1, "72h対BTC比率の乖離がこの±z超で両建て突入（初期値: 2.0）")}
+          ${numCard("hlP_pairExitZ", "収束利確 Zスコア", "±z", p.pair_exit_z, 0.05, 1.0, 0.05, "乖離がこの±z以内へ戻ったら両脚同時利確（初期値: 0.35）")}
+          ${numCard("hlP_pairSlZ", "相関崩壊 損切Zスコア", "±z", p.pair_sl_z, 2.5, 6.0, 0.1, "異常乖離が拡大し続けた場合の損切ライン（初期値: 4.2）")}
+          ${numCard("hlP_pairTimeout", "最大保有タイムアウト", "時間", p.pair_timeout_hours, 12, 168, 6, "サヤが戻らない場合のタイムアウト決済（初期値: 72h）")}
+        </div>`;
+      } else if (plan === "mm") {
+        const curPre = curLive.strategy_mode === "mm" ? (curLive.preset_id || "mm_defensive") : "mm_defensive";
+        box.innerHTML = `<div class="plan-param-grid">
+          <div class="plan-param-card">
+            <div class="plan-param-label"><span>動的 MM スプレッド＆防御プリセット</span><span class="text-muted mono">Preset</span></div>
+            <select id="hlP_mmPreset" class="form-select" style="width:100%;" onchange="hlPlanSettingsDirty=true">
+              <option value="mm_defensive" ${curPre === "mm_defensive" ? "selected" : ""}>防御 (±0.35% / 強スキュー / 急落休止・推奨)</option>
+              <option value="mm_std" ${curPre === "mm_std" ? "selected" : ""}>標準 (±0.25% / 回転重視)</option>
+            </select>
+            <div class="plan-param-hint">動的 MM 稼働中のスプレッド幅と在庫スキュー強度を選びます。</div>
+          </div>
+          <div class="plan-param-card">
+            <div class="plan-param-label"><span>連動する共通防御設定</span><span class="text-muted mono">下のセクション1・2</span></div>
+            <div class="plan-param-hint">・<strong>① 急落買停止 / 急騰売停止</strong>（BTC15m・銘柄15m/1hしきい値）<br>・<strong>② WebSocket ON</strong>（リアルタイム板追従）<br>・<strong>日次発注上限 400〜500回/日</strong>（高回転のため推奨）</div>
+          </div>
+        </div>`;
+      } else if (plan === "grid") {
+        const curPre = curLive.strategy_mode === "grid" ? (curLive.preset_id || "grid_std") : "grid_std";
+        box.innerHTML = `<div class="plan-param-grid">
+          <div class="plan-param-card">
+            <div class="plan-param-label"><span>Perp グリッド幅・本数プリセット</span><span class="text-muted mono">Preset</span></div>
+            <select id="hlP_gridPreset" class="form-select" style="width:100%;" onchange="hlPlanSettingsDirty=true">
+              <option value="grid_tight" ${curPre === "grid_tight" ? "selected" : ""}>狭め (±4% / 8本・横ばい高回転)</option>
+              <option value="grid_std" ${curPre === "grid_std" ? "selected" : ""}>標準 (±7% / 10本・推奨バランス)</option>
+              <option value="grid_wide" ${curPre === "grid_wide" ? "selected" : ""}>広め (±12% / 10本・荒れ耐性重視)</option>
+            </select>
+            <div class="plan-param-hint">グリッド戦略選択時に張る指値網の幅と本数。</div>
+          </div>
+          <div class="plan-param-card">
+            <div class="plan-param-label"><span>連動する共通防御設定</span><span class="text-muted mono">下のセクション1</span></div>
+            <div class="plan-param-hint">・<strong>① 上下急変ガード ON</strong>（落ちるナイフ買停止・急騰売停止）<br>・<strong>③ 自動レジーム切替 ON</strong>（急変時に防御MMやUSDC退避へ自動移行可）</div>
+          </div>
+        </div>`;
+      } else if (plan === "trend") {
+        box.innerHTML = `<div class="plan-param-grid">
+          ${numCard("hlP_trendTrail", "トレーリング利確幅", "±%", p.trend_trail_pct, 1.0, 10, 0.1, "最有利価格からこの%逆行したら自動で勝ち逃げ利確（初期値: 3.0%）")}
+          ${numCard("hlP_trendSl", "ハード損切ライン", "±%", p.trend_sl_pct, 1.0, 8, 0.1, "エントリーからこの%逆行したら即損切り撤退（初期値: 2.5%）")}
+          ${numCard("hlP_trendCd", "決済後クールダウン", "時間", p.trend_cooldown_hours, 1, 12, 1, "撤退直後の往復ビンタを防ぐ待機時間（初期値: 1h）")}
+        </div>`;
+      } else if (plan === "funding") {
+        box.innerHTML = `<div class="plan-param-grid">
+          ${numCard("hlP_frEntry", "ショート参入 FR年率", "+%", p.funding_entry_apr_pct, 10, 100, 1, "FR年率がこの%以上に高騰したときだけショート構築（初期値: +25%）")}
+          ${numCard("hlP_frExit", "自動決済 FR年率", "+%", p.funding_exit_apr_pct, 0, 30, 1, "FR年率がこの%未満に低下したら自動でショート決済（初期値: +5%）")}
+        </div>`;
+      }
+    }
+
+    function syncHlPlanSettingsValues() {
+      const modal = document.getElementById("hlSettingsModal");
+      if (!modal || modal.classList.contains("hidden")) {
+        return;
+      }
+      renderHlPlanSettingsBody();
+    }
+
+    function collectCurrentPlanParamsInto(base) {
+      const out = Object.assign({}, HL_STRATEGY_PARAMS_DEFAULTS, base);
+      const getNum = (id, cur) => {
+        const el = document.getElementById(id);
+        if (!el) return cur;
+        const v = Number(el.value);
+        return Number.isFinite(v) ? v : cur;
+      };
+      const getInt = (id, cur) => Math.max(1, Math.round(getNum(id, cur)));
+      const getChk = (id, cur) => {
+        const el = document.getElementById(id);
+        return el ? Boolean(el.checked) : cur;
+      };
+      out.mn_profit_lock_enabled = getChk("hlP_mnProfitLock", out.mn_profit_lock_enabled);
+      out.mn_trail_activate_pct = getNum("hlP_mnTrailAct", out.mn_trail_activate_pct);
+      out.mn_trail_pullback_pct = getNum("hlP_mnTrailPull", out.mn_trail_pullback_pct);
+      out.mn_basket_sl_pct = getNum("hlP_mnBasketSl", out.mn_basket_sl_pct);
+      out.mn_vol_brake_threshold_pct = getNum("hlP_mnVolThresh", out.mn_vol_brake_threshold_pct);
+      out.macro_threshold_pct = getNum("hlP_macroThresh", out.macro_threshold_pct);
+      out.macro_hard_stop_pct = getNum("hlP_macroHardSl", out.macro_hard_stop_pct);
+      out.macro_trailing_stop_pct = getNum("hlP_macroTrail", out.macro_trailing_stop_pct);
+      out.macro_cooldown_hours = getInt("hlP_macroCd", out.macro_cooldown_hours);
+      out.wick_drop_pct = getNum("hlP_wickDrop", out.wick_drop_pct);
+      out.wick_tp_pct = getNum("hlP_wickTp", out.wick_tp_pct);
+      out.wick_sl_pct = getNum("hlP_wickSl", out.wick_sl_pct);
+      out.wick_timeout_hours = getInt("hlP_wickTimeout", out.wick_timeout_hours);
+      out.dip_entry_rsi = getNum("hlP_dipEntryRsi", out.dip_entry_rsi);
+      out.dip_exit_rsi = getNum("hlP_dipExitRsi", out.dip_exit_rsi);
+      out.dip_trail_pct = getNum("hlP_dipTrail", out.dip_trail_pct);
+      out.dip_sl_pct = getNum("hlP_dipSl", out.dip_sl_pct);
+      out.bb_sigma = getNum("hlP_bbSigma", out.bb_sigma);
+      out.bb_max_4h_move_pct = getNum("hlP_bbMax4h", out.bb_max_4h_move_pct);
+      out.bb_sl_pct = getNum("hlP_bbSl", out.bb_sl_pct);
+      out.bb_timeout_hours = getInt("hlP_bbTimeout", out.bb_timeout_hours);
+      out.pair_entry_z = getNum("hlP_pairEntryZ", out.pair_entry_z);
+      out.pair_exit_z = getNum("hlP_pairExitZ", out.pair_exit_z);
+      out.pair_sl_z = getNum("hlP_pairSlZ", out.pair_sl_z);
+      out.pair_timeout_hours = getInt("hlP_pairTimeout", out.pair_timeout_hours);
+      out.trend_trail_pct = getNum("hlP_trendTrail", out.trend_trail_pct);
+      out.trend_sl_pct = getNum("hlP_trendSl", out.trend_sl_pct);
+      out.trend_cooldown_hours = getInt("hlP_trendCd", out.trend_cooldown_hours);
+      out.funding_entry_apr_pct = getNum("hlP_frEntry", out.funding_entry_apr_pct);
+      out.funding_exit_apr_pct = getNum("hlP_frExit", out.funding_exit_apr_pct);
+      return out;
+    }
+
+    async function saveHlPlanParams() {
+      const btn = document.getElementById("hlBtnSavePlanParams");
+      if (btn) btn.disabled = true;
+      try {
+        const strategy_params = collectCurrentPlanParamsInto(latestHlStrategyParams);
+        const payload = { action: "update_strategy_params", strategy_params };
+        const plan = activeHlPlanSettingsTab;
+        const curLive = (latestOverview?.hl_bots || []).find(b => b.name === selectedHlTab)?.live || {};
+        if (plan === "market_neutral") {
+          const vbEl = document.getElementById("hlP_mnVolBrakeOn");
+          if (vbEl) payload.mn_vol_brake_enabled = Boolean(vbEl.checked);
+          const preEl = document.getElementById("hlP_mnPreset");
+          if (preEl && curLive.strategy_mode === "market_neutral") payload.preset_id = preEl.value;
+        } else if (plan === "mm") {
+          const preEl = document.getElementById("hlP_mmPreset");
+          if (preEl && curLive.strategy_mode === "mm") payload.preset_id = preEl.value;
+        } else if (plan === "grid") {
+          const preEl = document.getElementById("hlP_gridPreset");
+          if (preEl && curLive.strategy_mode === "grid") payload.preset_id = preEl.value;
+        }
+        await postHlModePayload(payload);
+        latestHlStrategyParams = strategy_params;
+        hlPlanSettingsDirty = false;
+        hlAutoConfigSynced = false;
+      } finally {
+        if (btn) btn.disabled = false;
+      }
+    }
+
+    async function resetHlPlanParamsToDefault() {
+      const plan = activeHlPlanSettingsTab;
+      const d = HL_STRATEGY_PARAMS_DEFAULTS;
+      const merged = Object.assign({}, latestHlStrategyParams);
+      const keysByPlan = {
+        market_neutral: ["mn_vol_brake_threshold_pct", "mn_profit_lock_enabled", "mn_trail_activate_pct", "mn_trail_pullback_pct", "mn_basket_sl_pct"],
+        macro_trend: ["macro_threshold_pct", "macro_hard_stop_pct", "macro_trailing_stop_pct", "macro_cooldown_hours"],
+        wick_catcher: ["wick_drop_pct", "wick_tp_pct", "wick_sl_pct", "wick_timeout_hours"],
+        dip_buyer: ["dip_entry_rsi", "dip_exit_rsi", "dip_trail_pct", "dip_sl_pct"],
+        bb_reversion: ["bb_sigma", "bb_max_4h_move_pct", "bb_sl_pct", "bb_timeout_hours"],
+        pair_trade: ["pair_entry_z", "pair_exit_z", "pair_sl_z", "pair_timeout_hours"],
+        trend: ["trend_trail_pct", "trend_sl_pct", "trend_cooldown_hours"],
+        funding: ["funding_entry_apr_pct", "funding_exit_apr_pct"],
+      };
+      for (const k of (keysByPlan[plan] || [])) {
+        merged[k] = d[k];
+      }
+      latestHlStrategyParams = merged;
+      hlPlanSettingsDirty = false;
+      const payload = { action: "update_strategy_params", strategy_params: merged };
+      if (plan === "market_neutral") payload.mn_vol_brake_enabled = true;
+      await postHlModePayload(payload);
+      renderHlPlanSettingsBody();
+    }
+
+    function toggleHlSettingsModal(open, keepTab = false) {
       const modal = document.getElementById("hlSettingsModal");
       if (!modal) return;
       const shouldOpen = typeof open === "boolean" ? open : modal.classList.contains("hidden");
       modal.classList.toggle("hidden", !shouldOpen);
+      if (shouldOpen && !keepTab) {
+        const curLive = (latestOverview?.hl_bots || []).find(b => b.name === selectedHlTab)?.live || {};
+        hlPlanSettingsDirty = false;
+        selectHlPlanSettingsTab(curLive.strategy_mode || activeHlPlanSettingsTab || "market_neutral");
+      }
     }
 
     document.addEventListener("keydown", (e) => {

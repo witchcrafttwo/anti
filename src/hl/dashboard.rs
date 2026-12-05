@@ -20,6 +20,7 @@ use tracing::{error, info, warn};
 use crate::{
     config::HlExecutionMode,
     live::{HlControlAction, HlDashboardSnapshot, HlModeCommand},
+    strategies::HlStrategyParams,
 };
 
 pub const PAUSED_STATUS_DETAIL: &str =
@@ -104,6 +105,8 @@ struct HlModeRequest {
     mn_vol_brake_enabled: Option<bool>,
     #[serde(default)]
     stop_loss_pct: Option<f64>,
+    #[serde(default)]
+    strategy_params: Option<HlStrategyParams>,
 }
 
 #[derive(Clone)]
@@ -227,7 +230,13 @@ async fn mode_handler(
         match act.trim().to_ascii_lowercase().as_str() {
             "verify" => HlControlAction::Verify,
             "close_all" => HlControlAction::CloseAll,
+            "take_profit" => HlControlAction::TakeProfit,
             "reset_breaker" => HlControlAction::ResetBreaker,
+            "update_strategy_params" => HlControlAction::UpdateStrategyParams {
+                params: req.strategy_params.unwrap_or_default(),
+                preset_id: req.preset_id,
+                mn_vol_brake_enabled: req.mn_vol_brake_enabled,
+            },
             "update_sim" => {
                 let Some(cap) = req.sim_capital_usd else {
                     return (

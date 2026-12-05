@@ -466,24 +466,177 @@ pub const MN_BASKET_TRAIL_ACTIVATE_PCT: f64 = 2.0;
 pub const MN_BASKET_TRAIL_PULLBACK_PCT: f64 = 0.7;
 pub const MN_BASKET_STOP_LOSS_PCT: f64 = 2.5;
 
-/// Evaluates MN basket intraday profit-lock & protective stop-loss:
-/// 1. Hard basket stop-loss if unrealized PnL drops to <= -2.5% of cycle base equity
-/// 2. Trailing profit-lock if basket reached >= +2.0% and pulls back >= 0.7% from cycle peak
-///
-/// After triggering, callers close all MN legs and stay 100% cash until the next 24h rebalance.
-pub fn check_mn_basket_exit(basket_pnl_pct: f64, peak_pnl_pct: f64) -> (bool, &'static str) {
-    if !basket_pnl_pct.is_finite() || !peak_pnl_pct.is_finite() {
+/// User-customizable per-plan parameters for all Hyperliquid strategies.
+/// Every field defaults to the battle-tested standard and is clamped safely via `sanitize()`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct HlStrategyParams {
+    // 1. Market Neutral v2.5
+    pub mn_vol_brake_threshold_pct: f64,
+    pub mn_profit_lock_enabled: bool,
+    pub mn_trail_activate_pct: f64,
+    pub mn_trail_pullback_pct: f64,
+    pub mn_basket_sl_pct: f64,
+    // 2. Macro Trend (7d+14d TSMOM)
+    pub macro_threshold_pct: f64,
+    pub macro_hard_stop_pct: f64,
+    pub macro_trailing_stop_pct: f64,
+    pub macro_cooldown_hours: u64,
+    // 3. Wick Catcher Sniper
+    pub wick_drop_pct: f64,
+    pub wick_tp_pct: f64,
+    pub wick_sl_pct: f64,
+    pub wick_timeout_hours: u64,
+    // 4. Dip Buyer (EMA60 + RSI14)
+    pub dip_entry_rsi: f64,
+    pub dip_exit_rsi: f64,
+    pub dip_trail_pct: f64,
+    pub dip_sl_pct: f64,
+    // 5. BB Reversion
+    pub bb_sigma: f64,
+    pub bb_max_4h_move_pct: f64,
+    pub bb_sl_pct: f64,
+    pub bb_timeout_hours: u64,
+    // 6. Pair Trade (alt/BTC)
+    pub pair_entry_z: f64,
+    pub pair_exit_z: f64,
+    pub pair_sl_z: f64,
+    pub pair_timeout_hours: u64,
+    // 7. Short Trend (20h Donchian)
+    pub trend_trail_pct: f64,
+    pub trend_sl_pct: f64,
+    pub trend_cooldown_hours: u64,
+    // 8. Funding Rate Short
+    pub funding_entry_apr_pct: f64,
+    pub funding_exit_apr_pct: f64,
+}
+
+impl Default for HlStrategyParams {
+    fn default() -> Self {
+        Self {
+            mn_vol_brake_threshold_pct: DEFAULT_MN_VOL_BRAKE_THRESHOLD_ANN_PCT,
+            mn_profit_lock_enabled: true,
+            mn_trail_activate_pct: MN_BASKET_TRAIL_ACTIVATE_PCT,
+            mn_trail_pullback_pct: MN_BASKET_TRAIL_PULLBACK_PCT,
+            mn_basket_sl_pct: MN_BASKET_STOP_LOSS_PCT,
+            macro_threshold_pct: 2.0,
+            macro_hard_stop_pct: MACRO_TREND_HARD_STOP_PCT,
+            macro_trailing_stop_pct: MACRO_TREND_TRAILING_STOP_PCT,
+            macro_cooldown_hours: 6,
+            wick_drop_pct: 4.0,
+            wick_tp_pct: 2.5,
+            wick_sl_pct: 3.0,
+            wick_timeout_hours: 6,
+            dip_entry_rsi: 35.0,
+            dip_exit_rsi: 68.0,
+            dip_trail_pct: 4.0,
+            dip_sl_pct: 3.5,
+            bb_sigma: 2.2,
+            bb_max_4h_move_pct: 6.0,
+            bb_sl_pct: 2.5,
+            bb_timeout_hours: 24,
+            pair_entry_z: 2.0,
+            pair_exit_z: 0.35,
+            pair_sl_z: 4.2,
+            pair_timeout_hours: 72,
+            trend_trail_pct: 3.0,
+            trend_sl_pct: 2.5,
+            trend_cooldown_hours: 1,
+            funding_entry_apr_pct: 25.0,
+            funding_exit_apr_pct: 5.0,
+        }
+    }
+}
+
+fn clamp_finite(val: f64, min: f64, max: f64, fallback: f64) -> f64 {
+    if val.is_finite() {
+        val.clamp(min, max)
+    } else {
+        fallback
+    }
+}
+
+impl HlStrategyParams {
+    pub fn sanitize(&mut self) {
+        let d = Self::default();
+        self.mn_vol_brake_threshold_pct =
+            clamp_finite(self.mn_vol_brake_threshold_pct, 15.0, 80.0, d.mn_vol_brake_threshold_pct);
+        self.mn_trail_activate_pct =
+            clamp_finite(self.mn_trail_activate_pct, 0.5, 10.0, d.mn_trail_activate_pct);
+        self.mn_trail_pullback_pct =
+            clamp_finite(self.mn_trail_pullback_pct, 0.2, 5.0, d.mn_trail_pullback_pct);
+        self.mn_basket_sl_pct =
+            clamp_finite(self.mn_basket_sl_pct, 0.5, 10.0, d.mn_basket_sl_pct);
+
+        self.macro_threshold_pct =
+            clamp_finite(self.macro_threshold_pct, 0.5, 8.0, d.macro_threshold_pct);
+        self.macro_hard_stop_pct =
+            clamp_finite(self.macro_hard_stop_pct, 2.0, 15.0, d.macro_hard_stop_pct);
+        self.macro_trailing_stop_pct =
+            clamp_finite(self.macro_trailing_stop_pct, 2.0, 18.0, d.macro_trailing_stop_pct);
+        self.macro_cooldown_hours = self.macro_cooldown_hours.clamp(1, 24);
+
+        self.wick_drop_pct = clamp_finite(self.wick_drop_pct, 1.5, 12.0, d.wick_drop_pct);
+        self.wick_tp_pct = clamp_finite(self.wick_tp_pct, 0.8, 10.0, d.wick_tp_pct);
+        self.wick_sl_pct = clamp_finite(self.wick_sl_pct, 1.0, 10.0, d.wick_sl_pct);
+        self.wick_timeout_hours = self.wick_timeout_hours.clamp(1, 24);
+
+        self.dip_entry_rsi = clamp_finite(self.dip_entry_rsi, 20.0, 48.0, d.dip_entry_rsi);
+        self.dip_exit_rsi = clamp_finite(self.dip_exit_rsi, 55.0, 85.0, d.dip_exit_rsi);
+        self.dip_trail_pct = clamp_finite(self.dip_trail_pct, 1.5, 10.0, d.dip_trail_pct);
+        self.dip_sl_pct = clamp_finite(self.dip_sl_pct, 1.5, 10.0, d.dip_sl_pct);
+
+        self.bb_sigma = clamp_finite(self.bb_sigma, 1.5, 3.5, d.bb_sigma);
+        self.bb_max_4h_move_pct =
+            clamp_finite(self.bb_max_4h_move_pct, 2.0, 15.0, d.bb_max_4h_move_pct);
+        self.bb_sl_pct = clamp_finite(self.bb_sl_pct, 1.0, 8.0, d.bb_sl_pct);
+        self.bb_timeout_hours = self.bb_timeout_hours.clamp(4, 72);
+
+        self.pair_entry_z = clamp_finite(self.pair_entry_z, 1.2, 3.5, d.pair_entry_z);
+        self.pair_exit_z = clamp_finite(self.pair_exit_z, 0.05, 1.0, d.pair_exit_z);
+        self.pair_sl_z = clamp_finite(self.pair_sl_z, 2.5, 6.0, d.pair_sl_z);
+        if self.pair_sl_z <= self.pair_entry_z + 0.5 {
+            self.pair_sl_z = (self.pair_entry_z + 1.0).min(6.0);
+        }
+        self.pair_timeout_hours = self.pair_timeout_hours.clamp(12, 168);
+
+        self.trend_trail_pct = clamp_finite(self.trend_trail_pct, 1.0, 10.0, d.trend_trail_pct);
+        self.trend_sl_pct = clamp_finite(self.trend_sl_pct, 1.0, 8.0, d.trend_sl_pct);
+        self.trend_cooldown_hours = self.trend_cooldown_hours.clamp(1, 12);
+
+        self.funding_entry_apr_pct =
+            clamp_finite(self.funding_entry_apr_pct, 10.0, 100.0, d.funding_entry_apr_pct);
+        self.funding_exit_apr_pct =
+            clamp_finite(self.funding_exit_apr_pct, 0.0, 30.0, d.funding_exit_apr_pct);
+        if self.funding_exit_apr_pct >= self.funding_entry_apr_pct {
+            self.funding_exit_apr_pct = (self.funding_entry_apr_pct - 5.0).max(0.0);
+        }
+    }
+}
+
+/// Evaluates MN basket intraday profit-lock & protective stop-loss using custom parameters.
+pub fn check_mn_basket_exit_with_params(
+    basket_pnl_pct: f64,
+    peak_pnl_pct: f64,
+    params: &HlStrategyParams,
+) -> (bool, &'static str) {
+    if !params.mn_profit_lock_enabled || !basket_pnl_pct.is_finite() || !peak_pnl_pct.is_finite() {
         return (false, "");
     }
-    if basket_pnl_pct <= -MN_BASKET_STOP_LOSS_PCT {
-        return (true, "バスケット防御損切 -2.5%");
+    if basket_pnl_pct <= -params.mn_basket_sl_pct {
+        return (true, "バスケット防御損切");
     }
-    if peak_pnl_pct >= MN_BASKET_TRAIL_ACTIVATE_PCT
-        && basket_pnl_pct <= peak_pnl_pct - MN_BASKET_TRAIL_PULLBACK_PCT
+    if peak_pnl_pct >= params.mn_trail_activate_pct
+        && basket_pnl_pct <= peak_pnl_pct - params.mn_trail_pullback_pct
     {
         return (true, "バスケット勝ち逃げトレール利確");
     }
     (false, "")
+}
+
+/// Evaluates MN basket intraday profit-lock & protective stop-loss with standard defaults.
+pub fn check_mn_basket_exit(basket_pnl_pct: f64, peak_pnl_pct: f64) -> (bool, &'static str) {
+    check_mn_basket_exit_with_params(basket_pnl_pct, peak_pnl_pct, &HlStrategyParams::default())
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -900,16 +1053,13 @@ pub const MACRO_TREND_HARD_STOP_PCT: f64 = 6.0;
 pub const MACRO_TREND_TRAILING_STOP_PCT: f64 = 7.0;
 pub const MACRO_TREND_COOLDOWN_SECS: u64 = 6 * 3600;
 
-/// Evaluates the MacroTrend protective brake against sudden short squeezes or flash reversals:
-/// 1. Hard stop-loss if price moves >= 6.0% adversely from entry
-/// 2. Wide trailing stop if price reverses >= 7.0% from best favorable peak/trough
-///
-/// Returns `(should_exit, reason_label, active_stop_price)`.
-pub fn check_macro_trend_exit(
+/// Evaluates the MacroTrend protective brake using custom parameters.
+pub fn check_macro_trend_exit_with_params(
     is_long: bool,
     entry_px: f64,
     peak_px: f64,
     current_px: f64,
+    params: &HlStrategyParams,
 ) -> (bool, &'static str, f64) {
     if !entry_px.is_finite()
         || entry_px <= 0.0
@@ -929,33 +1079,52 @@ pub fn check_macro_trend_exit(
     };
 
     if is_long {
-        let hard_stop = entry_px * (1.0 - MACRO_TREND_HARD_STOP_PCT / 100.0);
-        let trail_stop = best_px * (1.0 - MACRO_TREND_TRAILING_STOP_PCT / 100.0);
+        let hard_stop = entry_px * (1.0 - params.macro_hard_stop_pct / 100.0);
+        let trail_stop = best_px * (1.0 - params.macro_trailing_stop_pct / 100.0);
         let active_stop = hard_stop.max(trail_stop);
         if current_px <= hard_stop && hard_stop >= trail_stop {
-            (true, "急落ブレーキ損切 -6%", hard_stop)
+            (true, "急落ブレーキ損切", hard_stop)
         } else if current_px <= trail_stop {
-            (true, "トレーリング急反転ブレーキ -7%", trail_stop)
+            (true, "トレーリング急反転ブレーキ", trail_stop)
         } else {
             (false, "", active_stop)
         }
     } else {
-        let hard_stop = entry_px * (1.0 + MACRO_TREND_HARD_STOP_PCT / 100.0);
-        let trail_stop = best_px * (1.0 + MACRO_TREND_TRAILING_STOP_PCT / 100.0);
+        let hard_stop = entry_px * (1.0 + params.macro_hard_stop_pct / 100.0);
+        let trail_stop = best_px * (1.0 + params.macro_trailing_stop_pct / 100.0);
         let active_stop = hard_stop.min(trail_stop);
         if current_px >= hard_stop && hard_stop <= trail_stop {
-            (true, "急騰ブレーキ損切 +6%", hard_stop)
+            (true, "急騰ブレーキ損切", hard_stop)
         } else if current_px >= trail_stop {
-            (true, "トレーリング急騰ブレーキ +7%", trail_stop)
+            (true, "トレーリング急騰ブレーキ", trail_stop)
         } else {
             (false, "", active_stop)
         }
     }
 }
 
-/// Evaluates a dual-horizon 7-day (168h) + 14-day (336h) Time-Series Momentum (TSMOM) trend signal
-/// on completed 1h candles with a ±2.0% hysteresis deadband to suppress choppy whipsaw flips.
-pub fn evaluate_macro_tsmom(candles: &[HlCandle], current_px: f64) -> Option<MacroTsmomSignal> {
+/// Evaluates the MacroTrend protective brake using standard defaults.
+pub fn check_macro_trend_exit(
+    is_long: bool,
+    entry_px: f64,
+    peak_px: f64,
+    current_px: f64,
+) -> (bool, &'static str, f64) {
+    check_macro_trend_exit_with_params(
+        is_long,
+        entry_px,
+        peak_px,
+        current_px,
+        &HlStrategyParams::default(),
+    )
+}
+
+/// Evaluates a dual-horizon 7-day (168h) + 14-day (336h) TSMOM signal with custom hysteresis threshold.
+pub fn evaluate_macro_tsmom_with_params(
+    candles: &[HlCandle],
+    current_px: f64,
+    params: &HlStrategyParams,
+) -> Option<MacroTsmomSignal> {
     if candles.len() < 338 || !current_px.is_finite() || current_px <= 0.0 {
         return None;
     }
@@ -969,9 +1138,10 @@ pub fn evaluate_macro_tsmom(candles: &[HlCandle], current_px: f64) -> Option<Mac
     }
     let ret_7d_pct = (p_now / p_7d - 1.0) * 100.0;
     let ret_14d_pct = (p_now / p_14d - 1.0) * 100.0;
-    let signal_dir = if ret_7d_pct >= 2.0 && ret_14d_pct >= 2.0 {
+    let th = params.macro_threshold_pct;
+    let signal_dir = if ret_7d_pct >= th && ret_14d_pct >= th {
         Some(1)
-    } else if ret_7d_pct <= -2.0 && ret_14d_pct <= -2.0 {
+    } else if ret_7d_pct <= -th && ret_14d_pct <= -th {
         Some(-1)
     } else {
         None
@@ -981,6 +1151,11 @@ pub fn evaluate_macro_tsmom(candles: &[HlCandle], current_px: f64) -> Option<Mac
         ret_14d_pct,
         signal_dir,
     })
+}
+
+/// Evaluates a dual-horizon 7-day + 14-day TSMOM signal with standard ±2.0% threshold.
+pub fn evaluate_macro_tsmom(candles: &[HlCandle], current_px: f64) -> Option<MacroTsmomSignal> {
+    evaluate_macro_tsmom_with_params(candles, current_px, &HlStrategyParams::default())
 }
 
 fn compute_ema_series(closes: &[f64], period: usize) -> Option<f64> {
@@ -1023,8 +1198,12 @@ pub struct WickCatcherSignal {
     pub trigger_buy: bool,
 }
 
-/// Liquidation cascade wick catcher: triggers LONG ONLY on >= 4.0% flash plunge vs prior 1h close.
-pub fn evaluate_wick_catcher(candles: &[HlCandle], current_px: f64) -> Option<WickCatcherSignal> {
+/// Liquidation cascade wick catcher with custom trigger threshold.
+pub fn evaluate_wick_catcher_with_params(
+    candles: &[HlCandle],
+    current_px: f64,
+    params: &HlStrategyParams,
+) -> Option<WickCatcherSignal> {
     if candles.len() < 3 || !current_px.is_finite() || current_px <= 0.0 {
         return None;
     }
@@ -1035,8 +1214,33 @@ pub fn evaluate_wick_catcher(candles: &[HlCandle], current_px: f64) -> Option<Wi
     let drop_pct = (current_px / prev_close - 1.0) * 100.0;
     Some(WickCatcherSignal {
         drop_pct,
-        trigger_buy: drop_pct <= -4.0,
+        trigger_buy: drop_pct <= -params.wick_drop_pct,
     })
+}
+
+/// Liquidation cascade wick catcher: triggers LONG ONLY on >= 4.0% flash plunge vs prior 1h close.
+pub fn evaluate_wick_catcher(candles: &[HlCandle], current_px: f64) -> Option<WickCatcherSignal> {
+    evaluate_wick_catcher_with_params(candles, current_px, &HlStrategyParams::default())
+}
+
+/// Evaluates Wick Catcher exit with custom TP / SL / timeout parameters.
+pub fn check_wick_exit_with_params(
+    entry_px: f64,
+    current_px: f64,
+    held_secs: u64,
+    params: &HlStrategyParams,
+) -> (bool, &'static str, f64, f64) {
+    let tp_px = entry_px * (1.0 + params.wick_tp_pct / 100.0);
+    let sl_px = entry_px * (1.0 - params.wick_sl_pct / 100.0);
+    if current_px >= tp_px {
+        (true, "ヒゲ反発利確", tp_px, sl_px)
+    } else if current_px <= sl_px {
+        (true, "ヒゲ損切", tp_px, sl_px)
+    } else if held_secs >= params.wick_timeout_hours.saturating_mul(3600) {
+        (true, "時間切れ撤退", tp_px, sl_px)
+    } else {
+        (false, "", tp_px, sl_px)
+    }
 }
 
 /// Evaluates Wick Catcher exit: +2.5% TP, -3.0% hard SL, or 6h time stop.
@@ -1045,17 +1249,7 @@ pub fn check_wick_exit(
     current_px: f64,
     held_secs: u64,
 ) -> (bool, &'static str, f64, f64) {
-    let tp_px = entry_px * 1.025;
-    let sl_px = entry_px * 0.970;
-    if current_px >= tp_px {
-        (true, "ヒゲ反発利確 +2.5%", tp_px, sl_px)
-    } else if current_px <= sl_px {
-        (true, "損切 -3.0%", tp_px, sl_px)
-    } else if held_secs >= 6 * 3600 {
-        (true, "時間切れ撤退 (6h)", tp_px, sl_px)
-    } else {
-        (false, "", tp_px, sl_px)
-    }
+    check_wick_exit_with_params(entry_px, current_px, held_secs, &HlStrategyParams::default())
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -1066,8 +1260,12 @@ pub struct DipBuyerSignal {
     pub trigger_buy: bool,
 }
 
-/// Trend-gated RSI(14) pullback buyer: enters LONG ONLY when `current_px > EMA(60)` and RSI rebounds above 35.
-pub fn evaluate_dip_buyer(candles: &[HlCandle], current_px: f64) -> Option<DipBuyerSignal> {
+/// Trend-gated RSI(14) pullback buyer with custom entry RSI threshold.
+pub fn evaluate_dip_buyer_with_params(
+    candles: &[HlCandle],
+    current_px: f64,
+    params: &HlStrategyParams,
+) -> Option<DipBuyerSignal> {
     if candles.len() < 65 || !current_px.is_finite() || current_px <= 0.0 {
         return None;
     }
@@ -1082,13 +1280,39 @@ pub fn evaluate_dip_buyer(candles: &[HlCandle], current_px: f64) -> Option<DipBu
     let prev_rsi_14 = compute_rsi_series(&comp[..comp.len() - 1], 14)?;
     let rsi_14 = compute_rsi_series(&comp, 14)?;
     let uptrend = current_px > ema_60;
-    let trigger_buy = uptrend && prev_rsi_14 <= 35.0 && rsi_14 > 35.0;
+    let trigger_buy = uptrend && prev_rsi_14 <= params.dip_entry_rsi && rsi_14 > params.dip_entry_rsi;
     Some(DipBuyerSignal {
         ema_60,
         rsi_14,
         uptrend,
         trigger_buy,
     })
+}
+
+/// Trend-gated RSI(14) pullback buyer: enters LONG ONLY when `current_px > EMA(60)` and RSI rebounds above 35.
+pub fn evaluate_dip_buyer(candles: &[HlCandle], current_px: f64) -> Option<DipBuyerSignal> {
+    evaluate_dip_buyer_with_params(candles, current_px, &HlStrategyParams::default())
+}
+
+/// Evaluates Dip Buyer exit with custom RSI TP, trailing stop, and hard SL.
+pub fn check_dip_buyer_exit_with_params(
+    entry_px: f64,
+    peak_px: f64,
+    current_px: f64,
+    rsi_14: f64,
+    params: &HlStrategyParams,
+) -> (bool, &'static str, f64, f64) {
+    let trail_px = peak_px * (1.0 - params.dip_trail_pct / 100.0);
+    let hard_px = entry_px * (1.0 - params.dip_sl_pct / 100.0);
+    if current_px <= hard_px {
+        (true, "押し目損切", trail_px, hard_px)
+    } else if rsi_14 >= params.dip_exit_rsi {
+        (true, "RSI利確", trail_px, hard_px)
+    } else if current_px <= trail_px {
+        (true, "トレール利確", trail_px, hard_px)
+    } else {
+        (false, "", trail_px, hard_px)
+    }
 }
 
 /// Evaluates Dip Buyer exit: RSI >= 68 TP, -4.0% trailing stop from peak, or -3.5% hard SL.
@@ -1098,17 +1322,13 @@ pub fn check_dip_buyer_exit(
     current_px: f64,
     rsi_14: f64,
 ) -> (bool, &'static str, f64, f64) {
-    let trail_px = peak_px * 0.96;
-    let hard_px = entry_px * 0.965;
-    if current_px <= hard_px {
-        (true, "損切 -3.5%", trail_px, hard_px)
-    } else if rsi_14 >= 68.0 {
-        (true, "RSI利確 (≥68)", trail_px, hard_px)
-    } else if current_px <= trail_px {
-        (true, "トレール利確 -4.0%", trail_px, hard_px)
-    } else {
-        (false, "", trail_px, hard_px)
-    }
+    check_dip_buyer_exit_with_params(
+        entry_px,
+        peak_px,
+        current_px,
+        rsi_14,
+        &HlStrategyParams::default(),
+    )
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -1122,8 +1342,12 @@ pub struct BbReversionSignal {
     pub entry_dir: Option<i8>,
 }
 
-/// Two-sided Bollinger Band (20h, 2.2σ) + RSI(14) mean reversion gated against runaway 4h crashes/squeezes.
-pub fn evaluate_bb_reversion(candles: &[HlCandle], current_px: f64) -> Option<BbReversionSignal> {
+/// Two-sided Bollinger Band + RSI(14) mean reversion with custom sigma and 4h runaway guard.
+pub fn evaluate_bb_reversion_with_params(
+    candles: &[HlCandle],
+    current_px: f64,
+    params: &HlStrategyParams,
+) -> Option<BbReversionSignal> {
     if candles.len() < 26 || !current_px.is_finite() || current_px <= 0.0 {
         return None;
     }
@@ -1142,8 +1366,8 @@ pub fn evaluate_bb_reversion(candles: &[HlCandle], current_px: f64) -> Option<Bb
     if std <= 1e-12 {
         return None;
     }
-    let upper_bb = sma_20 + 2.2 * std;
-    let lower_bb = sma_20 - 2.2 * std;
+    let upper_bb = sma_20 + params.bb_sigma * std;
+    let lower_bb = sma_20 - params.bb_sigma * std;
     let rsi_14 = compute_rsi_series(&comp, 14)?;
     let p_4h = comp[n - 5];
     let ret_4h_pct = if p_4h > 0.0 {
@@ -1151,7 +1375,7 @@ pub fn evaluate_bb_reversion(candles: &[HlCandle], current_px: f64) -> Option<Bb
     } else {
         0.0
     };
-    let calm_4h = ret_4h_pct.abs() < 6.0;
+    let calm_4h = ret_4h_pct.abs() < params.bb_max_4h_move_pct;
     let entry_dir = if calm_4h && current_px < lower_bb && rsi_14 <= 32.0 {
         Some(1)
     } else if calm_4h && current_px > upper_bb && rsi_14 >= 68.0 {
@@ -1169,6 +1393,43 @@ pub fn evaluate_bb_reversion(candles: &[HlCandle], current_px: f64) -> Option<Bb
     })
 }
 
+/// Two-sided Bollinger Band (20h, 2.2σ) + RSI(14) mean reversion gated against runaway 4h crashes/squeezes.
+pub fn evaluate_bb_reversion(candles: &[HlCandle], current_px: f64) -> Option<BbReversionSignal> {
+    evaluate_bb_reversion_with_params(candles, current_px, &HlStrategyParams::default())
+}
+
+/// Evaluates BB Reversion exit with custom hard SL and timeout.
+pub fn check_bb_reversion_exit_with_params(
+    is_long: bool,
+    entry_px: f64,
+    current_px: f64,
+    sma_20: f64,
+    held_secs: u64,
+    params: &HlStrategyParams,
+) -> (bool, &'static str) {
+    let sl_frac = params.bb_sl_pct / 100.0;
+    let timeout_secs = params.bb_timeout_hours.saturating_mul(3600);
+    if is_long {
+        if current_px <= entry_px * (1.0 - sl_frac) {
+            (true, "BB損切")
+        } else if current_px >= sma_20 {
+            (true, "中央線(SMA20)回帰利確")
+        } else if held_secs >= timeout_secs {
+            (true, "時間切れ撤退")
+        } else {
+            (false, "")
+        }
+    } else if current_px >= entry_px * (1.0 + sl_frac) {
+        (true, "BB損切")
+    } else if current_px <= sma_20 {
+        (true, "中央線(SMA20)回帰利確")
+    } else if held_secs >= timeout_secs {
+        (true, "時間切れ撤退")
+    } else {
+        (false, "")
+    }
+}
+
 /// Evaluates BB Reversion exit: center-band SMA20 take profit, 2.5% hard SL, or 24h time stop.
 pub fn check_bb_reversion_exit(
     is_long: bool,
@@ -1177,25 +1438,14 @@ pub fn check_bb_reversion_exit(
     sma_20: f64,
     held_secs: u64,
 ) -> (bool, &'static str) {
-    if is_long {
-        if current_px <= entry_px * 0.975 {
-            (true, "損切 -2.5%")
-        } else if current_px >= sma_20 {
-            (true, "中央線(SMA20)回帰利確")
-        } else if held_secs >= 24 * 3600 {
-            (true, "時間切れ撤退 (24h)")
-        } else {
-            (false, "")
-        }
-    } else if current_px >= entry_px * 1.025 {
-        (true, "損切 +2.5%")
-    } else if current_px <= sma_20 {
-        (true, "中央線(SMA20)回帰利確")
-    } else if held_secs >= 24 * 3600 {
-        (true, "時間切れ撤退 (24h)")
-    } else {
-        (false, "")
-    }
+    check_bb_reversion_exit_with_params(
+        is_long,
+        entry_px,
+        current_px,
+        sma_20,
+        held_secs,
+        &HlStrategyParams::default(),
+    )
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -1214,12 +1464,13 @@ pub fn resolve_pair_alt_coin(selected_symbol: &str) -> &str {
     }
 }
 
-/// Evaluates 72h log-ratio spread z-score between `alt` and `BTC` for statistical arbitrage.
-pub fn evaluate_pair_spread(
+/// Evaluates 72h log-ratio spread z-score between `alt` and `BTC` with custom entry threshold.
+pub fn evaluate_pair_spread_with_params(
     alt_candles: &[HlCandle],
     btc_candles: &[HlCandle],
     alt_px: f64,
     btc_px: f64,
+    params: &HlStrategyParams,
 ) -> Option<PairTradeSignal> {
     if alt_candles.len() < 74
         || btc_candles.len() < 74
@@ -1256,9 +1507,9 @@ pub fn evaluate_pair_spread(
     }
     let ratio = alt_px / btc_px;
     let z_score = (ratio.ln() - mean) / std;
-    let entry_dir = if z_score <= -2.0 {
+    let entry_dir = if z_score <= -params.pair_entry_z {
         Some(1)
-    } else if z_score >= 2.0 {
+    } else if z_score >= params.pair_entry_z {
         Some(-1)
     } else {
         None
@@ -1269,27 +1520,54 @@ pub fn evaluate_pair_spread(
     })
 }
 
-/// Evaluates Pair Trade exit: spread convergence (|z| <= 0.35), cointegration break (|z| >= 4.2), or 72h timeout.
-pub fn check_pair_exit(is_long_alt: bool, z_score: f64, held_secs: u64) -> (bool, &'static str) {
+/// Evaluates 72h log-ratio spread z-score between `alt` and `BTC` for statistical arbitrage.
+pub fn evaluate_pair_spread(
+    alt_candles: &[HlCandle],
+    btc_candles: &[HlCandle],
+    alt_px: f64,
+    btc_px: f64,
+) -> Option<PairTradeSignal> {
+    evaluate_pair_spread_with_params(
+        alt_candles,
+        btc_candles,
+        alt_px,
+        btc_px,
+        &HlStrategyParams::default(),
+    )
+}
+
+/// Evaluates Pair Trade exit with custom convergence z, stop-loss z, and timeout.
+pub fn check_pair_exit_with_params(
+    is_long_alt: bool,
+    z_score: f64,
+    held_secs: u64,
+    params: &HlStrategyParams,
+) -> (bool, &'static str) {
+    let timeout_secs = params.pair_timeout_hours.saturating_mul(3600);
     if is_long_alt {
-        if z_score <= -4.2 {
-            (true, "相関崩壊損切 (z≤-4.2)")
-        } else if z_score >= -0.35 {
-            (true, "サヤ収束利確 (z≥-0.35)")
-        } else if held_secs >= 72 * 3600 {
-            (true, "時間切れ撤退 (72h)")
+        if z_score <= -params.pair_sl_z {
+            (true, "相関崩壊損切")
+        } else if z_score >= -params.pair_exit_z {
+            (true, "サヤ収束利確")
+        } else if held_secs >= timeout_secs {
+            (true, "時間切れ撤退")
         } else {
             (false, "")
         }
-    } else if z_score >= 4.2 {
-        (true, "相関崩壊損切 (z≥+4.2)")
-    } else if z_score <= 0.35 {
-        (true, "サヤ収束利確 (z≤+0.35)")
-    } else if held_secs >= 72 * 3600 {
-        (true, "時間切れ撤退 (72h)")
+    } else if z_score >= params.pair_sl_z {
+        (true, "相関崩壊損切")
+    } else if z_score <= params.pair_exit_z {
+        (true, "サヤ収束利確")
+    } else if held_secs >= timeout_secs {
+        (true, "時間切れ撤退")
     } else {
         (false, "")
     }
+}
+
+/// Evaluates Pair Trade exit: spread convergence (|z| <= 0.35), cointegration break (|z| >= 4.2), or 72h timeout.
+pub fn check_pair_exit(is_long_alt: bool, z_score: f64, held_secs: u64) -> (bool, &'static str) {
+    check_pair_exit_with_params(is_long_alt, z_score, held_secs, &HlStrategyParams::default())
 }
 
 // =========================================================================
@@ -2292,6 +2570,24 @@ mod tests {
         let (hit_sl, reason_sl) = check_mn_basket_exit(-2.6, 0.5);
         assert!(hit_sl && reason_sl.contains("損切"));
         assert!(!check_mn_basket_exit(f64::NAN, 3.0).0);
+
+        // Custom params sanitize & disable behavior
+        let mut custom = HlStrategyParams {
+            mn_profit_lock_enabled: false,
+            mn_vol_brake_threshold_pct: 999.0,
+            macro_cooldown_hours: 0,
+            pair_entry_z: 3.0,
+            pair_sl_z: 2.0,
+            funding_entry_apr_pct: 20.0,
+            funding_exit_apr_pct: 25.0,
+            ..HlStrategyParams::default()
+        };
+        custom.sanitize();
+        assert!((custom.mn_vol_brake_threshold_pct - 80.0).abs() < 1e-9);
+        assert_eq!(custom.macro_cooldown_hours, 1);
+        assert!(custom.pair_sl_z > custom.pair_entry_z);
+        assert!(custom.funding_exit_apr_pct < custom.funding_entry_apr_pct);
+        assert!(!check_mn_basket_exit_with_params(-5.0, 4.0, &custom).0);
     }
 
     #[test]
