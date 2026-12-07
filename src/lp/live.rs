@@ -1,5 +1,6 @@
 use std::{
     fs,
+    io::Write as _,
     path::Path,
     str::FromStr,
     time::{Duration, Instant},
@@ -22,10 +23,11 @@ use tracing::{error, info, warn};
 
 use crate::{
     config::{LpBotConfig, LpExecutionMode, LpPoolSpec},
-    contracts::{INonfungiblePositionManager, ISwapRouter02, IERC20, IWETH},
+    contracts::{INonfungiblePositionManager, ISwapRouter02, IUniswapV3Pool, IERC20, IWETH},
     simulator::{
         aligned_range_ticks, calc_liquidity_for_usd, calc_position_amounts, display_price_range,
-        pool_token_usd_prices_for_spec, tick_to_sqrt_price_raw, unix_now_secs, LpState,
+        pool_token_usd_prices_for_spec, sqrt_price_x96_to_raw, tick_to_sqrt_price_raw,
+        unix_now_secs, LpState,
     },
 };
 
@@ -153,6 +155,14 @@ struct LpLiveDiskState {
     #[serde(default)]
     last_compound_unix: u64,
     last_tx_hash: Option<String>,
+    #[serde(default)]
+    pending_rebalance_pool_id: Option<String>,
+    #[serde(default)]
+    pending_rebalance_single_sided: Option<bool>,
+    #[serde(default)]
+    circuit_breaker_tripped: bool,
+    #[serde(default)]
+    circuit_breaker_reason: Option<String>,
 }
 
 #[derive(Debug)]
@@ -218,6 +228,9 @@ pub struct LpLiveManager {
     last_sync_at: Instant,
     cached_balances: Option<WalletRawBalances>,
     cached_position: Option<OnchainPositionInfo>,
+    pending_rebalance_pool_id: Option<String>,
+    pending_rebalance_single_sided: Option<bool>,
+    last_sent_nonce: Option<u64>,
 }
 
 impl LpLiveManager {
@@ -256,6 +269,9 @@ impl LpLiveManager {
             last_sync_at: Instant::now() - Duration::from_secs(120),
             cached_balances: None,
             cached_position: None,
+            pending_rebalance_pool_id: None,
+            pending_rebalance_single_sided: None,
+            last_sent_nonce: None,
         };
 
         let _ = mgr.load_from_disk(&config.live_state_path, config);
@@ -431,6 +447,9 @@ impl LpLiveManager {
                 self.circuit_breaker_tripped = false;
                 self.circuit_breaker_reason = None;
                 self.consecutive_failures = 0;
+                self.pending_rebalance_pool_id = None;
+                self.pending_rebalance_single_sided = None;
+                self.last_sent_nonce = None;
                 self.last_status_message =
                     Some("サーキットブレーカーを手動解除しました（DRY_RUN待機中）".to_string());
                 self.mode = LpExecutionMode::DryRun;
@@ -518,6 +537,8 @@ impl LpLiveManager {
                         self.mode = LpExecutionMode::DryRun;
                         return Err(format!("初回 LP 作成に失敗しました: {err:#}"));
                     }
+                    self.pending_rebalance_pool_id = None;
+                    self.pending_rebalance_single_sided = None;
                 } else {
                     self.last_status_message = Some(format!(
                         "本番 LP 自動監視 ON（稼働中 NFT #{} のレンジ外監視を再開しました）",
@@ -559,6 +580,8 @@ impl LpLiveManager {
                     .await
                     .map_err(|e| format!("全額撤退 (Close LP) エラー: {e:#}"))?;
                 self.out_of_range_since_unix = None;
+                self.pending_rebalance_pool_id = None;
+                self.pending_rebalance_single_sided = None;
                 let _ = self.sync_wallet_and_positions(provider, config, sim).await;
                 self.last_status_message = Some(format!(
                     "NFT #{} の流動性を全額回収し DRY_RUN（停止）へ戻しました",
@@ -610,8 +633,75 @@ impl LpLiveManager {
             return;
         }
 
-        let Some(pos) = self.cached_position.clone() else {
-            return;
+        let pos = match self.cached_position.clone() {
+            Some(pos) => {
+                if self.pending_rebalance_pool_id.is_some() {
+                    self.pending_rebalance_pool_id = None;
+                    self.pending_rebalance_single_sided = None;
+                    let _ = self.save_to_disk(&config.live_state_path);
+                }
+                pos
+            }
+            None => {
+                if let Some(pending_pool) = self.pending_rebalance_pool_id.clone() {
+                    if self.daily_rebalances >= config.max_daily_rebalances {
+                        self.trip_breaker(
+                            config,
+                            format!(
+                                "日次リバランス回数上限に到達 ({} / {}回)",
+                                self.daily_rebalances, config.max_daily_rebalances
+                            ),
+                        );
+                        return;
+                    }
+                    self.selected_pool_id = pending_pool.clone();
+                    let single_sided = self.pending_rebalance_single_sided;
+                    warn!(
+                        pool = %pending_pool,
+                        ?single_sided,
+                        "Retrying incomplete rebalance mint after previous close_position"
+                    );
+                    match self
+                        .mint_position_inner(provider, config, sim, single_sided)
+                        .await
+                    {
+                        Ok(()) => {
+                            self.pending_rebalance_pool_id = None;
+                            self.pending_rebalance_single_sided = None;
+                            self.consecutive_failures = 0;
+                            self.daily_rebalances += 1;
+                            self.live_rebalances += 1;
+                            self.out_of_range_since_unix = None;
+                            let _ = self.save_to_disk(&config.live_state_path);
+                        }
+                        Err(err) => {
+                            self.consecutive_failures += 1;
+                            error!(
+                                error = %err,
+                                pool = %pending_pool,
+                                consecutive_failures = self.consecutive_failures,
+                                "Incomplete rebalance mint retry failed"
+                            );
+                            self.last_status_message = Some(format!(
+                                "再構築リトライ失敗 ({}回目): {err:#}",
+                                self.consecutive_failures
+                            ));
+                            if self.consecutive_failures >= 3 {
+                                self.trip_breaker(
+                                    config,
+                                    format!(
+                                        "連続実行失敗 ({}回) により安全停止",
+                                        self.consecutive_failures
+                                    ),
+                                );
+                            } else {
+                                let _ = self.save_to_disk(&config.live_state_path);
+                            }
+                        }
+                    }
+                }
+                return;
+            }
         };
 
         let Some(spec) = config.pools.iter().find(|p| p.id == pos.pool_id) else {
@@ -666,7 +756,16 @@ impl LpLiveManager {
             return;
         }
 
-        let out_since = *self.out_of_range_since_unix.get_or_insert(now_unix);
+        let out_since = match self.out_of_range_since_unix {
+            Some(ts) => ts,
+            None => {
+                self.out_of_range_since_unix = Some(now_unix);
+                if let Err(err) = self.save_to_disk(&config.live_state_path) {
+                    warn!(error = %err, "Failed persisting out_of_range_since_unix");
+                }
+                now_unix
+            }
+        };
         let delay = spec
             .presets
             .get(self.selected_preset_index)
@@ -764,29 +863,32 @@ impl LpLiveManager {
 
         let balances = WalletRawBalances {
             eth_wei: eth_res.context("get_balance failed")?,
-            weth: weth_res.unwrap_or(U256::ZERO),
-            usdc: usdc_res.unwrap_or(U256::ZERO),
-            cbbtc: cbbtc_res.unwrap_or(U256::ZERO),
-            aero: aero_res.unwrap_or(U256::ZERO),
-            virtual_tok: virtual_res.unwrap_or(U256::ZERO),
+            weth: weth_res.context("WETH balanceOf failed")?,
+            usdc: usdc_res.context("USDC balanceOf failed")?,
+            cbbtc: cbbtc_res.context("cbBTC balanceOf failed")?,
+            aero: aero_res.context("AERO balanceOf failed")?,
+            virtual_tok: virtual_res.context("VIRTUAL balanceOf failed")?,
         };
         self.cached_balances = Some(balances);
 
         let nft_count: usize = nft_cnt_res
-            .unwrap_or(U256::ZERO)
+            .context("NPM balanceOf failed")?
             .try_into()
-            .unwrap_or(0usize)
-            .min(20);
+            .unwrap_or(0usize);
+        let scan_start = nft_count.saturating_sub(50);
 
         let mut found: Vec<OnchainPositionInfo> = Vec::new();
-        for idx in 0..nft_count {
-            let Ok(token_id_u256) = npm.tokenOfOwnerByIndex(wallet_addr, U256::from(idx)).call().await
-            else {
-                continue;
-            };
-            let Ok(pos) = npm.positions(token_id_u256).call().await else {
-                continue;
-            };
+        for idx in (scan_start..nft_count).rev() {
+            let token_id_u256 = npm
+                .tokenOfOwnerByIndex(wallet_addr, U256::from(idx))
+                .call()
+                .await
+                .with_context(|| format!("NPM tokenOfOwnerByIndex({idx}) failed"))?;
+            let pos = npm
+                .positions(token_id_u256)
+                .call()
+                .await
+                .with_context(|| format!("NPM positions({token_id_u256}) failed"))?;
             if pos.liquidity == 0 {
                 continue;
             }
@@ -854,6 +956,9 @@ impl LpLiveManager {
 
         // 1. Atomically close old LP NFT in 1 multicall TX (decreaseLiquidity + collect + burn)
         self.close_position(provider, config, sim, pos).await?;
+        self.pending_rebalance_pool_id = Some(pos.pool_id.clone());
+        self.pending_rebalance_single_sided = None;
+        let _ = self.save_to_disk(&config.live_state_path);
         self.sync_wallet_and_positions(provider, config, sim).await?;
         self.selected_pool_id = pos.pool_id.clone();
 
@@ -883,8 +988,13 @@ impl LpLiveManager {
             None
         };
 
+        self.pending_rebalance_single_sided = single_sided_dir;
+        let _ = self.save_to_disk(&config.live_state_path);
+
         self.mint_position_inner(provider, config, sim, single_sided_dir)
             .await?;
+        self.pending_rebalance_pool_id = None;
+        self.pending_rebalance_single_sided = None;
         Ok(())
     }
 
@@ -910,9 +1020,30 @@ impl LpLiveManager {
             .get(&pos.pool_id)
             .ok_or_else(|| anyhow!("Pool {} state not initialized yet", pos.pool_id))?;
 
+        let pool_contract = IUniswapV3Pool::new(spec.pool_address, provider);
+        let sqrt_p_raw = match pool_contract.slot0().call().await {
+            Ok(s0) => {
+                let sqrt_u256 = U256::from_be_slice(&s0.sqrtPriceX96.to_be_bytes::<20>());
+                let raw = sqrt_price_x96_to_raw(sqrt_u256);
+                if raw.is_finite() && raw > 0.0 {
+                    raw
+                } else {
+                    pool_sim.sqrt_p_raw
+                }
+            }
+            Err(err) => {
+                warn!(
+                    pool = %pos.pool_id,
+                    error = %err,
+                    "Failed querying live slot0 in close_position; falling back to cached sqrt_p_raw"
+                );
+                pool_sim.sqrt_p_raw
+            }
+        };
+
         let (amt0, amt1) = calc_position_amounts(
             pos.liquidity as f64,
-            pool_sim.sqrt_p_raw,
+            sqrt_p_raw,
             tick_to_sqrt_price_raw(pos.tick_lower),
             tick_to_sqrt_price_raw(pos.tick_upper),
             spec.token0_decimals,
@@ -1253,18 +1384,22 @@ impl LpLiveManager {
                             sqrtPriceLimitX96: U160::ZERO,
                         },
                     };
+                    let swap_multicall = ISwapRouter02::multicallCall {
+                        deadline: U256::from(unix_now_secs() + 300),
+                        data: vec![Bytes::from(swap_call.abi_encode())],
+                    };
                     self.send_tx(
                         provider,
                         &signer,
                         config.chain_id,
                         config.swap_router,
-                        swap_call.abi_encode(),
+                        swap_multicall.abi_encode(),
                         U256::ZERO,
                         sim,
                         config.priority_fee_gwei,
                     )
                     .await
-                    .context("SwapRouter02 exactInputSingle rebalance failed")?;
+                    .context("SwapRouter02 multicall exactInputSingle rebalance failed")?;
 
                     self.sync_wallet_and_positions(provider, config, sim).await?;
                     if let Some(ref b2) = self.cached_balances {
@@ -1493,19 +1628,34 @@ impl LpLiveManager {
             .estimate_gas(preflight)
             .await
             .context("Pre-flight estimate_gas reverted (0 gas spent)")?;
-        let nonce = read_provider
+        let rpc_nonce = read_provider
             .get_transaction_count(from)
             .pending()
             .await
             .context("Failed to fetch pending nonce")?;
+        let nonce = select_next_lp_nonce(rpc_nonce, self.last_sent_nonce);
 
         let gas_limit = ((est_gas as f64) * 1.25).ceil() as u64;
-        let priority_wei = (priority_fee_gwei.max(0.001) * 1e9) as u128;
-        let max_fee_wei = sim
+        let min_priority_wei = (priority_fee_gwei.max(0.001) * 1e9) as u128;
+        let fallback_max_fee_wei = sim
             .latest_base_fee_wei
             .max(1_000_000)
             .saturating_mul(2)
-            .saturating_add(priority_wei);
+            .saturating_add(min_priority_wei);
+        let (priority_wei, max_fee_wei) = match read_provider.estimate_eip1559_fees().await {
+            Ok(est) => {
+                let p = est.max_priority_fee_per_gas.max(min_priority_wei);
+                let m = est
+                    .max_fee_per_gas
+                    .max(fallback_max_fee_wei)
+                    .max(p.saturating_add(1_000_000));
+                (p, m)
+            }
+            Err(err) => {
+                warn!(error = %err, "Failed estimating live EIP-1559 fees; using cached base_fee fallback");
+                (min_priority_wei, fallback_max_fee_wei)
+            }
+        };
 
         let tx_req = TransactionRequest::default()
             .from(from)
@@ -1532,6 +1682,7 @@ impl LpLiveManager {
             .send_raw_transaction(&raw_bytes)
             .await
             .context("Failed to broadcast signed LP transaction")?;
+        self.last_sent_nonce = Some(nonce);
         let tx_hash = *pending.tx_hash();
         let tx_hash_str = format!("{tx_hash:#x}");
 
@@ -1546,6 +1697,7 @@ impl LpLiveManager {
         }
 
         let Some(r) = receipt else {
+            self.last_sent_nonce = None;
             return Err(anyhow!(
                 "TX {tx_hash_str} 確認タイムアウト（Basescan で状況を確認してください）"
             ));
@@ -1602,6 +1754,13 @@ impl LpLiveManager {
         self.out_of_range_since_unix = d.out_of_range_since_unix;
         self.last_compound_unix = d.last_compound_unix;
         self.last_tx_hash = d.last_tx_hash;
+        self.pending_rebalance_pool_id = d.pending_rebalance_pool_id;
+        self.pending_rebalance_single_sided = d.pending_rebalance_single_sided;
+        self.circuit_breaker_tripped = d.circuit_breaker_tripped;
+        self.circuit_breaker_reason = d.circuit_breaker_reason;
+        if self.circuit_breaker_tripped {
+            self.mode = LpExecutionMode::DryRun;
+        }
         Ok(true)
     }
 
@@ -1623,10 +1782,21 @@ impl LpLiveManager {
             out_of_range_since_unix: self.out_of_range_since_unix,
             last_compound_unix: self.last_compound_unix,
             last_tx_hash: self.last_tx_hash.clone(),
+            pending_rebalance_pool_id: self.pending_rebalance_pool_id.clone(),
+            pending_rebalance_single_sided: self.pending_rebalance_single_sided,
+            circuit_breaker_tripped: self.circuit_breaker_tripped,
+            circuit_breaker_reason: self.circuit_breaker_reason.clone(),
         };
         let json = serde_json::to_string_pretty(&payload)?;
         let tmp = path.with_extension("json.tmp");
-        if fs::write(&tmp, &json).is_err() || fs::rename(&tmp, path).is_err() {
+        let write_atomic = (|| -> Result<()> {
+            let mut file = fs::File::create(&tmp)?;
+            file.write_all(json.as_bytes())?;
+            file.sync_all()?;
+            fs::rename(&tmp, path)?;
+            Ok(())
+        })();
+        if write_atomic.is_err() {
             fs::write(path, &json)?;
             let _ = fs::remove_file(&tmp);
         }
@@ -1825,6 +1995,13 @@ pub fn should_auto_compound(fees_usd: f64, est_gas_usd: f64, secs_since_last: u6
         && secs_since_last >= 3600
 }
 
+fn select_next_lp_nonce(rpc_pending_nonce: u64, last_sent_nonce: Option<u64>) -> u64 {
+    match last_sent_nonce {
+        Some(prev) => rpc_pending_nonce.max(prev.saturating_add(1)),
+        None => rpc_pending_nonce,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1972,5 +2149,94 @@ mod tests {
         mgr.maybe_rollover_day();
         assert_eq!(mgr.daily_rebalances, 0);
         assert_eq!(mgr.daily_gas_spent_usd, 0.0);
+    }
+
+    #[test]
+    fn encodes_swap_router02_multicall_with_deadline() {
+        let inner = ISwapRouter02::exactInputSingleCall {
+            params: ISwapRouter02::ExactInputSingleParams {
+                tokenIn: crate::config::BASE_USDC,
+                tokenOut: crate::config::BASE_WETH,
+                fee: U24::from(500u32),
+                recipient: Address::ZERO,
+                amountIn: U256::from(10_000_000u64),
+                amountOutMinimum: U256::from(1u64),
+                sqrtPriceLimitX96: U160::ZERO,
+            },
+        };
+        let mc = ISwapRouter02::multicallCall {
+            deadline: U256::from(1_800_000_000u64),
+            data: vec![Bytes::from(inner.abi_encode())],
+        };
+        let encoded = mc.abi_encode();
+        assert_eq!(&encoded[..4], &[0x5a, 0xe4, 0x01, 0xdc]);
+        let decoded = ISwapRouter02::multicallCall::abi_decode(&encoded).unwrap();
+        assert_eq!(decoded.deadline, U256::from(1_800_000_000u64));
+        assert_eq!(decoded.data.len(), 1);
+        let decoded_inner =
+            ISwapRouter02::exactInputSingleCall::abi_decode(&decoded.data[0]).unwrap();
+        assert_eq!(decoded_inner.params.amountIn, U256::from(10_000_000u64));
+    }
+
+    #[test]
+    fn selects_monotonic_lp_nonce_when_rpc_lags() {
+        assert_eq!(select_next_lp_nonce(10, None), 10);
+        assert_eq!(select_next_lp_nonce(10, Some(10)), 11);
+        assert_eq!(select_next_lp_nonce(12, Some(10)), 12);
+    }
+
+    #[test]
+    fn persists_pending_rebalance_and_out_of_range_state_roundtrip() {
+        let cfg = LpBotConfig::from_env().unwrap();
+        let tmp_dir = std::env::temp_dir().join(format!("lp_live_test_{}", std::process::id()));
+        let state_path = tmp_dir.join("lp_state.json");
+        let _ = fs::remove_dir_all(&tmp_dir);
+
+        let mut mgr = LpLiveManager::initialize(&cfg).unwrap();
+        mgr.out_of_range_since_unix = Some(1_795_000_000);
+        mgr.pending_rebalance_pool_id = Some("base_weth_usdc_500".to_string());
+        mgr.pending_rebalance_single_sided = Some(true);
+        mgr.circuit_breaker_tripped = true;
+        mgr.circuit_breaker_reason = Some("test".to_string());
+        mgr.save_to_disk(&state_path).unwrap();
+
+        let mut loaded = LpLiveManager::initialize(&cfg).unwrap();
+        loaded.mode = LpExecutionMode::Live;
+        assert!(loaded.load_from_disk(&state_path, &cfg).unwrap());
+        assert_eq!(loaded.out_of_range_since_unix, Some(1_795_000_000));
+        assert_eq!(
+            loaded.pending_rebalance_pool_id.as_deref(),
+            Some("base_weth_usdc_500")
+        );
+        assert_eq!(loaded.pending_rebalance_single_sided, Some(true));
+        assert!(loaded.circuit_breaker_tripped);
+        assert_eq!(loaded.circuit_breaker_reason.as_deref(), Some("test"));
+        assert_eq!(loaded.mode, LpExecutionMode::DryRun);
+
+        // Legacy JSON without new fields still deserializes cleanly via #[serde(default)]
+        let legacy_path = tmp_dir.join("legacy.json");
+        fs::write(
+            &legacy_path,
+            r#"{
+  "selected_pool_id": "base_weth_usdc_500",
+  "selected_preset_index": 1,
+  "live_mints": 1,
+  "live_rebalances": 2,
+  "live_collects": 0,
+  "utc_day": 0,
+  "daily_rebalances": 0,
+  "daily_gas_spent_usd": 0.0,
+  "out_of_range_since_unix": null,
+  "last_tx_hash": null
+}"#,
+        )
+        .unwrap();
+        let mut legacy = LpLiveManager::initialize(&cfg).unwrap();
+        assert!(legacy.load_from_disk(&legacy_path, &cfg).unwrap());
+        assert!(legacy.pending_rebalance_pool_id.is_none());
+        assert!(legacy.pending_rebalance_single_sided.is_none());
+        assert!(!legacy.circuit_breaker_tripped);
+
+        let _ = fs::remove_dir_all(&tmp_dir);
     }
 }

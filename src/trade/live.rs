@@ -1,6 +1,7 @@
 use std::{
     collections::{BTreeMap, HashMap, HashSet},
     fs,
+    io::Write as _,
     path::Path,
     time::{Duration, Instant},
 };
@@ -125,6 +126,10 @@ struct TradeLiveDiskState {
     utc_day: u64,
     daily_orders_placed: u32,
     last_recenter_unix: u64,
+    #[serde(default)]
+    circuit_breaker_tripped: bool,
+    #[serde(default)]
+    circuit_breaker_reason: Option<String>,
 }
 
 #[derive(Debug)]
@@ -455,6 +460,20 @@ impl TradeLiveManager {
 
         if let Err(err) = self.sync_private_account().await {
             warn!(error = %err, "bitbank private account sync failed");
+            if self.mode == TradeExecutionMode::Live && !self.circuit_breaker_tripped {
+                self.consecutive_errors += 1;
+                self.last_status_message = Some(format!(
+                    "口座同期エラー ({}回目): {err:#}",
+                    self.consecutive_errors
+                ));
+                if self.consecutive_errors >= 5 {
+                    self.trip_breaker(
+                        config,
+                        format!("口座同期エラー {} 回連続により安全停止", self.consecutive_errors),
+                    )
+                    .await;
+                }
+            }
             return;
         }
 
@@ -472,7 +491,7 @@ impl TradeLiveManager {
             self.peak_live_equity_jpy = equity;
         }
 
-        if self.peak_live_equity_jpy > 0.0 && equity > 0.0 {
+        if self.peak_live_equity_jpy > 0.0 && last_px > 0.0 && equity.is_finite() && equity >= 0.0 {
             let dd_pct =
                 ((self.peak_live_equity_jpy - equity) / self.peak_live_equity_jpy) * 100.0;
             if dd_pct >= config.live_max_drawdown_pct {
@@ -544,7 +563,7 @@ impl TradeLiveManager {
         let _ = validate_grid_feasibility(&self.selected_pair, self.budget_jpy, grid_count, mid)?;
 
         self.sync_private_account().await?;
-        self.stop_existing_tracked_orders().await;
+        self.stop_existing_tracked_orders().await?;
         self.sync_private_account().await?;
 
         let (coin_sym, pair_label) = pair_symbol_and_label(&self.selected_pair);
@@ -583,11 +602,8 @@ impl TradeLiveManager {
             .await?;
 
         let equity_now = self.compute_pair_equity(coin_sym, pair_mkt.last_jpy);
-        // If starting LIVE cleanly from DRY_RUN after an external withdrawal, re-baseline peak to current balance
-        if self.initial_live_equity_jpy.is_none()
-            || (self.peak_live_equity_jpy > 0.0
-                && equity_now < self.peak_live_equity_jpy * (1.0 - config.live_max_drawdown_pct / 100.0))
-        {
+        // Only establish a baseline on first start (or zero peak); manual re-baselining uses ResetBreaker
+        if should_rebaseline_trade_peak(self.initial_live_equity_jpy, self.peak_live_equity_jpy) {
             self.initial_live_equity_jpy = Some(equity_now);
             self.peak_live_equity_jpy = equity_now;
         } else if equity_now > self.peak_live_equity_jpy {
@@ -657,40 +673,87 @@ impl TradeLiveManager {
         let maker_px = compute_safe_post_only_price("buy", bid, bid, ask, digits);
         let maker_px_str = format_pair_price(maker_px, &self.selected_pair);
         let mut remaining_qty = buy_qty;
+        let mut maker_terminal = false;
 
-        if let Ok(placed) = client
+        match client
             .place_limit_order(&self.selected_pair, "buy", &maker_px_str, buy_qty, true)
             .await
         {
-            self.daily_orders_placed += 1;
-            let mut filled = false;
-            for _ in 0..3 {
-                tokio::time::sleep(Duration::from_secs(2)).await;
-                if let Ok(status) = client.fetch_order(&self.selected_pair, placed.order_id).await {
-                    remaining_qty = floor_4_decimals(status.remaining_amount);
-                    if status.status == "FULLY_FILLED" || remaining_qty < 0.0001 {
-                        filled = true;
-                        break;
+            Ok(placed) => {
+                self.daily_orders_placed += 1;
+                let mut filled = false;
+                for _ in 0..3 {
+                    tokio::time::sleep(Duration::from_secs(2)).await;
+                    if let Ok(status) = client.fetch_order(&self.selected_pair, placed.order_id).await {
+                        remaining_qty = floor_4_decimals(status.remaining_amount);
+                        if status.status == "FULLY_FILLED" || remaining_qty < 0.0001 {
+                            filled = true;
+                            maker_terminal = true;
+                            remaining_qty = 0.0;
+                            break;
+                        }
+                        if is_bitbank_order_terminal_for_fallback(&status.status) {
+                            maker_terminal = true;
+                            break;
+                        }
                     }
-                    if status.status == "CANCELED_UNFILLED"
-                        || status.status == "CANCELED_PARTIALLY_FILLED"
-                    {
-                        break;
+                }
+                if !filled && !maker_terminal {
+                    if let Err(err) = client.cancel_order(&self.selected_pair, placed.order_id).await {
+                        warn!(
+                            pair = %self.selected_pair,
+                            order_id = placed.order_id,
+                            error = %err,
+                            "Failed cancelling unfilled maker order before market fallback"
+                        );
+                    }
+                    for _ in 0..2 {
+                        tokio::time::sleep(Duration::from_millis(300)).await;
+                        if let Ok(status) =
+                            client.fetch_order(&self.selected_pair, placed.order_id).await
+                        {
+                            if is_bitbank_order_terminal_for_fallback(&status.status) {
+                                remaining_qty = if status.status == "FULLY_FILLED" {
+                                    0.0
+                                } else {
+                                    floor_4_decimals(status.remaining_amount)
+                                };
+                                maker_terminal = true;
+                                break;
+                            }
+                        }
+                    }
+                    if !maker_terminal {
+                        let msg = format!(
+                            "初期 Maker 注文 (oid={}) の終了確認ができないため二重発注防止のため成行フォールバックを中止しました",
+                            placed.order_id
+                        );
+                        warn!(pair = %self.selected_pair, order_id = placed.order_id, "{msg}");
+                        self.last_status_message = Some(format!("⚠️ {msg}"));
+                        return Err(anyhow!(msg));
                     }
                 }
             }
-            if !filled {
-                if let Err(err) = client.cancel_order(&self.selected_pair, placed.order_id).await {
-                    warn!(
-                        pair = %self.selected_pair,
-                        order_id = placed.order_id,
-                        error = %err,
-                        "Failed cancelling unfilled maker order before market fallback"
+            Err(err) => {
+                warn!(
+                    pair = %self.selected_pair,
+                    error = %err,
+                    "Initial maker limit order failed; verifying no active buy order remains before market fallback"
+                );
+                let active = client.fetch_active_orders(&self.selected_pair).await.map_err(|fe| {
+                    let msg = format!(
+                        "初期 Maker 注文失敗後の注文確認にも失敗したため成行フォールバックを中止しました: {fe:#}"
                     );
-                }
-                tokio::time::sleep(Duration::from_millis(300)).await;
-                if let Ok(status) = client.fetch_order(&self.selected_pair, placed.order_id).await {
-                    remaining_qty = floor_4_decimals(status.remaining_amount);
+                    self.last_status_message = Some(format!("⚠️ {msg}"));
+                    anyhow!(msg)
+                })?;
+                if active
+                    .iter()
+                    .any(|o| o.pair == self.selected_pair && o.side == "buy")
+                {
+                    let msg = "未約定の買い注文が残存しているため二重発注防止のため成行フォールバックを中止しました".to_string();
+                    self.last_status_message = Some(format!("⚠️ {msg}"));
+                    return Err(anyhow!(msg));
                 }
             }
         }
@@ -774,6 +837,10 @@ impl TradeLiveManager {
             .unwrap_or(0.0)
             .min(self.budget_jpy / ask.max(1.0));
 
+        let order_qty = floor_4_decimals(qty_per_rung);
+        if order_qty < 0.0001 {
+            return Ok((0, 0));
+        }
         let digits = pair_price_digits(&self.selected_pair);
         let levels = build_grid_levels(lower, upper, grid_count, (bid + ask) * 0.5, digits);
         let mut buys = 0usize;
@@ -787,10 +854,10 @@ impl TradeLiveManager {
             let px_str = format_pair_price(px, &self.selected_pair);
             // Strict Post-Only margin from current top of book
             if px <= bid * 0.999 {
-                let cost = px * qty_per_rung;
+                let cost = px * order_qty;
                 if avail_jpy >= cost * 1.005 {
                     match client
-                        .place_limit_order(&self.selected_pair, "buy", &px_str, qty_per_rung, true)
+                        .place_limit_order(&self.selected_pair, "buy", &px_str, order_qty, true)
                         .await
                     {
                         Ok(ord) => {
@@ -804,20 +871,20 @@ impl TradeLiveManager {
                                     level_idx: lvl_idx,
                                     side: "buy".to_string(),
                                     price_jpy,
-                                    qty_coin: qty_per_rung,
+                                    qty_coin: order_qty,
                                 },
                             );
                         }
                         Err(err) => warn!(level = lvl_idx, price = %px_str, error = %err, "Failed placing live BUY rung"),
                     }
                 }
-            } else if px >= ask * 1.001 && avail_coin >= qty_per_rung {
+            } else if px >= ask * 1.001 && avail_coin >= order_qty {
                 match client
-                    .place_limit_order(&self.selected_pair, "sell", &px_str, qty_per_rung, true)
+                    .place_limit_order(&self.selected_pair, "sell", &px_str, order_qty, true)
                     .await
                 {
                     Ok(ord) => {
-                        avail_coin -= qty_per_rung;
+                        avail_coin -= order_qty;
                         self.daily_orders_placed += 1;
                         sells += 1;
                         self.tracked_orders.insert(
@@ -827,7 +894,7 @@ impl TradeLiveManager {
                                 level_idx: lvl_idx,
                                 side: "sell".to_string(),
                                 price_jpy,
-                                qty_coin: qty_per_rung,
+                                qty_coin: order_qty,
                             },
                         );
                     }
@@ -865,17 +932,42 @@ impl TradeLiveManager {
             .collect();
 
         let mut changed = false;
-        let step_jpy = match (self.grid_lower_jpy, self.grid_upper_jpy) {
-            (Some(lo), Some(hi)) if self.grid_count > 0 => (hi - lo) / self.grid_count as f64,
-            _ => 0.0,
-        };
+        let mut fetch_errors = 0usize;
 
         for (lvl_idx, old_ord) in missing {
-            let fetched = client.fetch_order(&self.selected_pair, old_ord.order_id).await?;
+            let fetched = match client
+                .fetch_order(&self.selected_pair, old_ord.order_id)
+                .await
+            {
+                Ok(f) => f,
+                Err(err) => {
+                    warn!(
+                        pair = %self.selected_pair,
+                        order_id = old_ord.order_id,
+                        level = lvl_idx,
+                        error = %err,
+                        "Failed fetching missing bitbank order; keeping order tracked"
+                    );
+                    fetch_errors += 1;
+                    continue;
+                }
+            };
+            if matches!(fetched.status.as_str(), "UNFILLED" | "PARTIALLY_FILLED") {
+                continue;
+            }
             self.tracked_orders.remove(&lvl_idx);
             changed = true;
 
-            if fetched.status != "FULLY_FILLED" {
+            let filled_qty = floor_4_decimals(if fetched.executed_amount > 0.0 {
+                fetched.executed_amount
+            } else if fetched.status == "FULLY_FILLED" {
+                old_ord.qty_coin
+            } else {
+                0.0
+            });
+            let is_partial_cancel =
+                fetched.status == "CANCELED_PARTIALLY_FILLED" && filled_qty >= 0.0001;
+            if (fetched.status != "FULLY_FILLED" && !is_partial_cancel) || filled_qty < 0.0001 {
                 continue;
             }
 
@@ -890,19 +982,21 @@ impl TradeLiveManager {
             let Some((lo, hi)) = self.grid_lower_jpy.zip(self.grid_upper_jpy) else {
                 continue;
             };
+            let fill_px = if fetched.average_price > 0.0 {
+                fetched.average_price
+            } else {
+                old_ord.price_jpy
+            };
             let (counter_lvl, counter_side) = if old_ord.side == "buy" {
                 (lvl_idx + 1, "sell")
             } else if lvl_idx > 0 {
-                let fill_px = if fetched.average_price > 0.0 {
-                    fetched.average_price
-                } else {
-                    old_ord.price_jpy
-                };
                 let buy_ref_px = level_price_jpy(lo, hi, self.grid_count, lvl_idx - 1, digits);
-                let spread_gain = (fill_px - buy_ref_px).max(step_jpy) * old_ord.qty_coin;
-                let maker_rebate =
-                    fill_px * old_ord.qty_coin * (-config.maker_fee_bps / 10_000.0).max(0.0);
-                self.live_realized_pnl_jpy += spread_gain + maker_rebate;
+                self.live_realized_pnl_jpy += compute_bitbank_sell_pnl_jpy(
+                    fill_px,
+                    buy_ref_px,
+                    filled_qty,
+                    config.maker_fee_bps,
+                );
                 (lvl_idx - 1, "buy")
             } else {
                 continue;
@@ -922,7 +1016,7 @@ impl TradeLiveManager {
                     &self.selected_pair,
                     counter_side,
                     &target_px_str,
-                    old_ord.qty_coin,
+                    filled_qty,
                     true,
                 )
                 .await;
@@ -942,7 +1036,7 @@ impl TradeLiveManager {
                             &self.selected_pair,
                             counter_side,
                             &retry_str,
-                            old_ord.qty_coin,
+                            filled_qty,
                             true,
                         )
                         .await;
@@ -959,21 +1053,22 @@ impl TradeLiveManager {
                             level_idx: counter_lvl,
                             side: counter_side.to_string(),
                             price_jpy: target_px,
-                            qty_coin: old_ord.qty_coin,
+                            qty_coin: filled_qty,
                         },
                     );
                     self.last_status_message = Some(format!(
                         "[約定＆反対注文完了] {} {} @ {}円 約定 → {} @ {}円 配置 (確定損益累計 {:+.1}円)",
                         old_ord.side.to_uppercase(),
-                        old_ord.qty_coin,
-                        format_pair_price(old_ord.price_jpy, &self.selected_pair),
+                        filled_qty,
+                        format_pair_price(fill_px, &self.selected_pair),
                         counter_side.to_uppercase(),
                         format_pair_price(target_px, &self.selected_pair),
                         self.live_realized_pnl_jpy
                     ));
                     info!(
                         filled_side = %old_ord.side,
-                        filled_px = old_ord.price_jpy,
+                        filled_px = fill_px,
+                        filled_qty,
                         counter_side,
                         counter_px = target_px,
                         slid = (target_px - raw_target_px).abs() > tick * 0.5,
@@ -994,7 +1089,7 @@ impl TradeLiveManager {
                 let cooldown_ok = now_unix.saturating_sub(self.last_recenter_unix) >= 1800;
                 if last_px > hi * 1.005 && cooldown_ok {
                     info!(last_px, lo, hi, "Upward breakout: auto-recentering & rebalancing live bitbank grid");
-                    self.stop_existing_tracked_orders().await;
+                    self.stop_existing_tracked_orders().await?;
                     self.sync_private_account().await?;
                     let (half_pct, grid_count, _) = preset_spec(&self.selected_preset_id);
                     let mid = (bid + ask) * 0.5;
@@ -1067,19 +1162,67 @@ impl TradeLiveManager {
         if changed {
             let _ = self.save_to_disk(&config.live_state_path);
         }
+        if fetch_errors > 0 {
+            return Err(anyhow!(
+                "{fetch_errors} 件の注文ステータス取得に失敗しました（追跡継続中）"
+            ));
+        }
         Ok(())
     }
 
     async fn stop_and_cancel_grid(&mut self, _config: &TradeBotConfig) {
         self.mode = TradeExecutionMode::DryRun;
-        self.stop_existing_tracked_orders().await;
+        if let Err(err) = self.stop_existing_tracked_orders().await {
+            error!(pair = %self.selected_pair, error = %err, "Failed cancelling some tracked bitbank orders on stop");
+        }
     }
 
-    async fn stop_existing_tracked_orders(&mut self) {
-        let Some(ref client) = self.client else {
+    async fn cancel_order_ids_with_retry(&mut self, oids: HashSet<u64>) -> Result<usize> {
+        let Some(client) = self.client.clone() else {
             self.tracked_orders.clear();
-            return;
+            return Ok(0);
         };
+        let mut cancelled = 0usize;
+        let mut failed_oids: HashSet<u64> = HashSet::new();
+        for oid in oids {
+            let mut ok = client.cancel_order(&self.selected_pair, oid).await.is_ok();
+            if !ok {
+                tokio::time::sleep(Duration::from_millis(200)).await;
+                if let Err(err) = client.cancel_order(&self.selected_pair, oid).await {
+                    match client.fetch_order(&self.selected_pair, oid).await {
+                        Ok(ord) if is_bitbank_order_terminal_for_fallback(&ord.status) => {
+                            ok = true;
+                        }
+                        _ => {
+                            error!(
+                                pair = %self.selected_pair,
+                                order_id = oid,
+                                error = %err,
+                                "Failed cancelling bitbank order after retry"
+                            );
+                            failed_oids.insert(oid);
+                        }
+                    }
+                } else {
+                    ok = true;
+                }
+            }
+            if ok {
+                cancelled += 1;
+            }
+        }
+        self.tracked_orders
+            .retain(|_, o| failed_oids.contains(&o.order_id));
+        if !failed_oids.is_empty() {
+            return Err(anyhow!(
+                "{} 件の注文キャンセルに失敗しました",
+                failed_oids.len()
+            ));
+        }
+        Ok(cancelled)
+    }
+
+    async fn stop_existing_tracked_orders(&mut self) -> Result<usize> {
         let mut to_cancel: HashSet<u64> = self.tracked_orders.values().map(|o| o.order_id).collect();
         // Also cancel any orphaned exchange orders for the selected pair so funds never stay locked
         for ord in &self.last_active_orders {
@@ -1087,10 +1230,7 @@ impl TradeLiveManager {
                 to_cancel.insert(ord.order_id);
             }
         }
-        for oid in to_cancel {
-            let _ = client.cancel_order(&self.selected_pair, oid).await;
-        }
-        self.tracked_orders.clear();
+        self.cancel_order_ids_with_retry(to_cancel).await
     }
 
     async fn cancel_all_pair_orders(&mut self, _config: &TradeBotConfig) -> Result<usize> {
@@ -1100,22 +1240,28 @@ impl TradeLiveManager {
             .ok_or_else(|| anyhow!("BITBANK_API_KEY / SECRET が未設定です"))?
             .clone();
         let active = client.fetch_active_orders(&self.selected_pair).await?;
-        let mut count = 0usize;
-        for ord in active {
-            if client.cancel_order(&self.selected_pair, ord.order_id).await.is_ok() {
-                count += 1;
-            }
+        let mut to_cancel: HashSet<u64> = active.into_iter().map(|o| o.order_id).collect();
+        for ord in self.tracked_orders.values() {
+            to_cancel.insert(ord.order_id);
         }
-        self.tracked_orders.clear();
-        Ok(count)
+        self.cancel_order_ids_with_retry(to_cancel).await
     }
 
     async fn trip_breaker(&mut self, config: &TradeBotConfig, reason: String) {
         self.circuit_breaker_tripped = true;
         self.circuit_breaker_reason = Some(reason.clone());
         self.mode = TradeExecutionMode::DryRun;
-        self.stop_existing_tracked_orders().await;
-        self.last_status_message = Some(format!("安全装置発動（全注文取消済み）: {reason}"));
+        match self.stop_existing_tracked_orders().await {
+            Ok(_) => {
+                self.last_status_message = Some(format!("安全装置発動（全注文取消済み）: {reason}"));
+            }
+            Err(err) => {
+                error!(pair = %self.selected_pair, error = %err, "Partial cancel failure when tripping breaker");
+                self.last_status_message = Some(format!(
+                    "安全装置発動（一部注文取消失敗・手動確認要）: {reason}"
+                ));
+            }
+        }
         let _ = self.save_to_disk(&config.live_state_path);
     }
 
@@ -1168,6 +1314,11 @@ impl TradeLiveManager {
             self.daily_orders_placed = d.daily_orders_placed;
         }
         self.last_recenter_unix = d.last_recenter_unix;
+        self.circuit_breaker_tripped = d.circuit_breaker_tripped;
+        self.circuit_breaker_reason = d.circuit_breaker_reason;
+        if self.circuit_breaker_tripped {
+            self.mode = TradeExecutionMode::DryRun;
+        }
         Ok(true)
     }
 
@@ -1193,10 +1344,19 @@ impl TradeLiveManager {
             utc_day: self.utc_day,
             daily_orders_placed: self.daily_orders_placed,
             last_recenter_unix: self.last_recenter_unix,
+            circuit_breaker_tripped: self.circuit_breaker_tripped,
+            circuit_breaker_reason: self.circuit_breaker_reason.clone(),
         };
         let json = serde_json::to_string_pretty(&payload)?;
         let tmp = path.with_extension("json.tmp");
-        if fs::write(&tmp, &json).is_err() || fs::rename(&tmp, path).is_err() {
+        let write_atomic = (|| -> Result<()> {
+            let mut file = fs::File::create(&tmp)?;
+            file.write_all(json.as_bytes())?;
+            file.sync_all()?;
+            fs::rename(&tmp, path)?;
+            Ok(())
+        })();
+        if write_atomic.is_err() {
             fs::write(path, &json)?;
             let _ = fs::remove_file(&tmp);
         }
@@ -1252,7 +1412,32 @@ pub fn floor_4_decimals(qty: f64) -> f64 {
     if !qty.is_finite() || qty <= 0.0 {
         return 0.0;
     }
-    (qty * 10_000.0).floor() / 10_000.0
+    (qty * 10_000.0 + 1e-9).floor() / 10_000.0
+}
+
+pub fn should_rebaseline_trade_peak(
+    initial_live_equity_jpy: Option<f64>,
+    peak_live_equity_jpy: f64,
+) -> bool {
+    initial_live_equity_jpy.is_none() || peak_live_equity_jpy <= 0.0
+}
+
+pub fn is_bitbank_order_terminal_for_fallback(status: &str) -> bool {
+    matches!(
+        status,
+        "FULLY_FILLED" | "CANCELED_UNFILLED" | "CANCELED_PARTIALLY_FILLED"
+    )
+}
+
+pub fn compute_bitbank_sell_pnl_jpy(
+    fill_px: f64,
+    buy_ref_px: f64,
+    filled_qty: f64,
+    maker_fee_bps: f64,
+) -> f64 {
+    let spread_gain = (fill_px - buy_ref_px) * filled_qty;
+    let fee_adjustment = fill_px * filled_qty * (-maker_fee_bps / 10_000.0);
+    spread_gain + fee_adjustment
 }
 
 /// Validates that 1 grid slice >= bitbank's 0.0001 minimum order unit cleanly before risking orders.
@@ -1496,5 +1681,79 @@ mod tests {
             .unwrap_err()
             .to_string();
         assert!(err_drift.contains("スリッページ"));
+    }
+
+    #[test]
+    fn does_not_rebaseline_trade_peak_after_drawdown() {
+        assert!(should_rebaseline_trade_peak(None, 0.0));
+        assert!(should_rebaseline_trade_peak(Some(10_000.0), 0.0));
+        assert!(!should_rebaseline_trade_peak(Some(10_000.0), 10_500.0));
+    }
+
+    #[test]
+    fn computes_accurate_sell_pnl_without_step_inflation() {
+        let loss = compute_bitbank_sell_pnl_jpy(269_000.0, 270_000.0, 0.001, -2.0);
+        assert!((loss - (-1.0 + 269_000.0 * 0.001 * 0.0002)).abs() < 1e-9);
+        let gain = compute_bitbank_sell_pnl_jpy(275_000.0, 270_000.0, 0.0005, -2.0);
+        assert!((gain - (2.5 + 275_000.0 * 0.0005 * 0.0002)).abs() < 1e-9);
+    }
+
+    #[test]
+    fn classifies_bitbank_terminal_order_statuses_for_fallback() {
+        assert!(is_bitbank_order_terminal_for_fallback("FULLY_FILLED"));
+        assert!(is_bitbank_order_terminal_for_fallback("CANCELED_UNFILLED"));
+        assert!(is_bitbank_order_terminal_for_fallback("CANCELED_PARTIALLY_FILLED"));
+        assert!(!is_bitbank_order_terminal_for_fallback("UNFILLED"));
+        assert!(!is_bitbank_order_terminal_for_fallback("PARTIALLY_FILLED"));
+    }
+
+    #[test]
+    fn persists_trade_breaker_state_with_legacy_defaults() {
+        let cfg = TradeBotConfig::from_env().unwrap();
+        let tmp_dir = std::env::temp_dir().join(format!("trade_live_test_{}", std::process::id()));
+        let state_path = tmp_dir.join("trade_state.json");
+        let _ = fs::remove_dir_all(&tmp_dir);
+
+        let mut mgr = TradeLiveManager::initialize(Client::new(), &cfg);
+        mgr.circuit_breaker_tripped = true;
+        mgr.circuit_breaker_reason = Some("test dd".to_string());
+        mgr.save_to_disk(&state_path).unwrap();
+
+        let mut loaded = TradeLiveManager::initialize(Client::new(), &cfg);
+        loaded.mode = TradeExecutionMode::Live;
+        assert!(loaded.load_from_disk(&state_path, &cfg).unwrap());
+        assert!(loaded.circuit_breaker_tripped);
+        assert_eq!(loaded.circuit_breaker_reason.as_deref(), Some("test dd"));
+        assert_eq!(loaded.mode, TradeExecutionMode::DryRun);
+
+        // Legacy JSON without circuit_breaker fields still deserializes cleanly
+        let legacy_path = tmp_dir.join("legacy.json");
+        fs::write(
+            &legacy_path,
+            r#"{
+  "selected_pair": "eth_jpy",
+  "selected_preset_id": "grid_std",
+  "budget_jpy": 5000.0,
+  "grid_lower_jpy": null,
+  "grid_upper_jpy": null,
+  "grid_count": 10,
+  "order_qty_coin": 0.0018,
+  "tracked_orders": {},
+  "live_fills_count": 0,
+  "live_realized_pnl_jpy": 0.0,
+  "initial_live_equity_jpy": 5000.0,
+  "peak_live_equity_jpy": 5000.0,
+  "utc_day": 0,
+  "daily_orders_placed": 0,
+  "last_recenter_unix": 0
+}"#,
+        )
+        .unwrap();
+        let mut legacy = TradeLiveManager::initialize(Client::new(), &cfg);
+        assert!(legacy.load_from_disk(&legacy_path, &cfg).unwrap());
+        assert!(!legacy.circuit_breaker_tripped);
+        assert!(legacy.circuit_breaker_reason.is_none());
+
+        let _ = fs::remove_dir_all(&tmp_dir);
     }
 }

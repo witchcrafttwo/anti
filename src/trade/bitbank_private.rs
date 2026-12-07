@@ -1,7 +1,7 @@
 use std::{
     collections::HashMap,
     sync::{
-        atomic::{AtomicI64, Ordering},
+        atomic::{AtomicI64, AtomicU64, Ordering},
         Arc,
     },
     time::{SystemTime, UNIX_EPOCH},
@@ -169,6 +169,7 @@ pub struct BitbankPrivateClient {
     api_key: String,
     api_secret: String,
     clock_offset_ms: Arc<AtomicI64>,
+    last_req_time_ms: Arc<AtomicU64>,
 }
 
 impl BitbankPrivateClient {
@@ -178,6 +179,7 @@ impl BitbankPrivateClient {
             api_key,
             api_secret,
             clock_offset_ms: Arc::new(AtomicI64::new(-CLOCK_SAFETY_LAG_MS)),
+            last_req_time_ms: Arc::new(AtomicU64::new(0)),
         }
     }
 
@@ -192,30 +194,51 @@ impl BitbankPrivateClient {
     fn adjusted_now_ms(&self) -> u64 {
         let local = unix_now_ms() as i64;
         let offset = self.clock_offset_ms.load(Ordering::Relaxed);
-        local.saturating_add(offset).max(0) as u64
+        let raw = local.saturating_add(offset).max(1) as u64;
+        let mut prev = self.last_req_time_ms.load(Ordering::Relaxed);
+        loop {
+            let next = if raw > prev { raw } else { prev.saturating_add(1) };
+            match self.last_req_time_ms.compare_exchange_weak(
+                prev,
+                next,
+                Ordering::Relaxed,
+                Ordering::Relaxed,
+            ) {
+                Ok(_) => return next,
+                Err(actual) => prev = actual,
+            }
+        }
     }
 
     fn update_clock_offset_from_server_ms(&self, server_ms: u64, force: bool) {
         let local = unix_now_ms() as i64;
-        let new_offset = (server_ms as i64).saturating_sub(local).saturating_sub(CLOCK_SAFETY_LAG_MS);
+        let new_offset = (server_ms as i64)
+            .saturating_sub(local)
+            .saturating_sub(CLOCK_SAFETY_LAG_MS);
         let prev = self.clock_offset_ms.load(Ordering::Relaxed);
         if force || (new_offset - prev).abs() >= 1500 {
             self.clock_offset_ms.store(new_offset, Ordering::Relaxed);
+            if force || new_offset < prev {
+                self.last_req_time_ms.store(0, Ordering::Relaxed);
+            }
         }
     }
 
     async fn sync_clock_from_public_ticker(&self) {
         if let Ok(resp) = self.http.get(BITBANK_PUBLIC_CLOCK_URL).send().await {
-            if let Some(date_hdr) = resp.headers().get("date").and_then(|v| v.to_str().ok()) {
-                if let Some(server_ms) = parse_http_date_ms(date_hdr) {
-                    self.update_clock_offset_from_server_ms(server_ms, true);
-                    return;
-                }
-            }
+            let date_header_ms = resp
+                .headers()
+                .get("date")
+                .and_then(|v| v.to_str().ok())
+                .and_then(parse_http_date_ms);
             if let Ok(val) = resp.json::<Value>().await {
                 if let Some(ts) = val.pointer("/data/timestamp").and_then(|v| v.as_u64()) {
                     self.update_clock_offset_from_server_ms(ts, true);
+                    return;
                 }
+            }
+            if let Some(server_ms) = date_header_ms {
+                self.update_clock_offset_from_server_ms(server_ms, true);
             }
         }
     }
@@ -356,9 +379,15 @@ impl BitbankPrivateClient {
         amount: f64,
         post_only: bool,
     ) -> Result<BitbankOrder> {
+        let amount_str = format_bitbank_amount(amount);
+        if amount_str == "0.0000" {
+            return Err(anyhow!(
+                "bitbank order amount rounds down to 0.0000 (raw={amount})"
+            ));
+        }
         let body = serde_json::json!({
             "pair": pair,
-            "amount": format!("{amount:.4}"),
+            "amount": amount_str,
             "price": price_str,
             "side": side,
             "type": "limit",
@@ -378,9 +407,15 @@ impl BitbankPrivateClient {
         side: &str,
         amount: f64,
     ) -> Result<BitbankOrder> {
+        let amount_str = format_bitbank_amount(amount);
+        if amount_str == "0.0000" {
+            return Err(anyhow!(
+                "bitbank order amount rounds down to 0.0000 (raw={amount})"
+            ));
+        }
         let body = serde_json::json!({
             "pair": pair,
-            "amount": format!("{amount:.4}"),
+            "amount": amount_str,
             "side": side,
             "type": "market",
         })
@@ -465,8 +500,9 @@ pub fn parse_orders_array_json(val: &Value) -> Result<Vec<BitbankOrder>> {
         .ok_or_else(|| anyhow!("bitbank orders response missing data.orders array"))?;
     let mut out = Vec::with_capacity(arr.len());
     for item in arr {
-        if let Ok(ord) = parse_single_order_json(item) {
-            out.push(ord);
+        match parse_single_order_json(item) {
+            Ok(ord) => out.push(ord),
+            Err(err) => warn!(error = %err, "Skipping malformed bitbank order entry"),
         }
     }
     Ok(out)
@@ -507,14 +543,30 @@ pub fn parse_single_order_json(v: &Value) -> Result<BitbankOrder> {
     })
 }
 
+pub fn format_bitbank_amount(amount: f64) -> String {
+    if !amount.is_finite() || amount <= 0.0 {
+        return "0.0000".to_string();
+    }
+    let floored = (amount * 10_000.0 + 1e-9).floor() / 10_000.0;
+    format!("{floored:.4}")
+}
+
 fn parse_num(val: Option<&Value>) -> f64 {
     let Some(v) = val else {
         return 0.0;
     };
-    v.as_f64()
+    if v.is_null() {
+        return 0.0;
+    }
+    if let Some(n) = v
+        .as_f64()
         .or_else(|| v.as_str().and_then(|s| s.parse::<f64>().ok()))
         .filter(|x| x.is_finite())
-        .unwrap_or(0.0)
+    {
+        return n;
+    }
+    warn!(raw = %v, "Failed parsing numeric field in bitbank response; defaulting to 0.0");
+    0.0
 }
 
 fn unix_now_ms() -> u64 {
@@ -695,5 +747,30 @@ mod tests {
             parse_http_date_ms("Thu, 29 Feb 2024 12:30:15 GMT"),
             Some(1_709_209_815_000)
         );
+    }
+
+    #[test]
+    fn formats_bitbank_amount_with_floor_and_epsilon() {
+        assert_eq!(format_bitbank_amount(0.00129), "0.0012");
+        assert_eq!(format_bitbank_amount(0.0018), "0.0018");
+        assert_eq!(format_bitbank_amount(0.0003 * 3.0), "0.0009");
+        assert_eq!(format_bitbank_amount(0.0), "0.0000");
+        assert_eq!(format_bitbank_amount(-1.0), "0.0000");
+        assert_eq!(format_bitbank_amount(f64::NAN), "0.0000");
+    }
+
+    #[test]
+    fn adjusted_now_ms_is_strictly_monotonic_and_resets_on_forced_sync() {
+        let client = BitbankPrivateClient::new(Client::new(), "k".into(), "s".into());
+        let mut prev = client.adjusted_now_ms();
+        for _ in 0..10 {
+            let next = client.adjusted_now_ms();
+            assert!(next > prev, "expected {next} > {prev}");
+            prev = next;
+        }
+        client.update_clock_offset_from_server_ms(unix_now_ms().saturating_sub(10_000), true);
+        assert_eq!(client.last_req_time_ms.load(Ordering::Relaxed), 0);
+        let synced = client.adjusted_now_ms();
+        assert!(synced < prev);
     }
 }

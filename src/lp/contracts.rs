@@ -63,6 +63,11 @@ sol! {
             external
             payable
             returns (uint256 amountOut);
+
+        function multicall(uint256 deadline, bytes[] calldata data)
+            external
+            payable
+            returns (bytes[] memory results);
     }
 
     #[sol(rpc)]
