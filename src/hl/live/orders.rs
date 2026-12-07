@@ -33,11 +33,13 @@ impl HlLiveManager {
         }
 
         let equity = self.last_account.account_value_usd;
-        let eff_stop_loss = self.effective_stop_loss_pct(config);
-        if self.initial_equity_usd.is_none()
-            || (self.peak_equity_usd > 0.0
-                && equity < self.peak_equity_usd * (1.0 - eff_stop_loss / 100.0))
-        {
+        if should_rebaseline_peak_on_start(
+            self.initial_equity_usd,
+            self.peak_equity_usd,
+            equity,
+            !self.last_account.positions.is_empty(),
+            self.live_fills_count,
+        ) {
             self.initial_equity_usd = Some(equity);
             self.peak_equity_usd = equity;
         } else if equity > self.peak_equity_usd {
@@ -385,8 +387,22 @@ impl HlLiveManager {
                         },
                     );
                 }
-                Ok(HlOrderResult::Filled { .. }) => {
+                Ok(HlOrderResult::Filled { total_sz, .. }) => {
                     self.daily_orders_placed += 1;
+                    if total_sz > 0.0 {
+                        self.live_fills_count += 1;
+                        if is_buy {
+                            buys += 1;
+                        } else {
+                            sells += 1;
+                        }
+                    }
+                    warn!(
+                        level = lvl_idx,
+                        coin = %mkt.coin,
+                        total_sz,
+                        "Grid Alo order reported immediate Filled instead of Resting"
+                    );
                 }
                 Err(err) => {
                     warn!(level = lvl_idx, coin = %mkt.coin, error = %err, "Failed placing HL grid rung");
@@ -410,10 +426,24 @@ impl HlLiveManager {
         is_long: bool,
         notional_usd: f64,
     ) -> Result<bool> {
+        if !mkt.mark_px.is_finite()
+            || mkt.mark_px <= 0.0
+            || !notional_usd.is_finite()
+            || notional_usd <= 0.0
+        {
+            warn!(
+                coin = %mkt.coin,
+                mark_px = mkt.mark_px,
+                notional_usd,
+                "Aborted IOC entry order due to non-positive mark price or notional"
+            );
+            return Ok(false);
+        }
         let sz_str = format_hl_size(notional_usd / mkt.mark_px, mkt.sz_decimals);
         if sz_str == "0" {
             return Ok(false);
         }
+        let req_sz = sz_str.parse::<f64>().unwrap_or(0.0);
         let exec_px = if is_long {
             mkt.mark_px * 1.006
         } else {
@@ -428,13 +458,26 @@ impl HlLiveManager {
             tif: "Ioc",
         };
         match self.client.place_order(signer, &wire).await? {
-            HlOrderResult::Filled { total_sz, .. } => Ok(total_sz > 0.0),
+            HlOrderResult::Filled { total_sz, .. } => {
+                if total_sz > 0.0 && !is_ioc_fill_complete(total_sz, req_sz, 0.95) {
+                    warn!(
+                        coin = %mkt.coin,
+                        filled_sz = total_sz,
+                        requested_sz = req_sz,
+                        "IOC entry order partially filled below 95%"
+                    );
+                }
+                Ok(total_sz > 0.0)
+            }
             HlOrderResult::Resting { oid } => {
                 warn!(
                     coin = %mkt.coin,
                     oid,
-                    "Expected IOC entry order to fill immediately, got Resting"
+                    "Expected IOC entry order to fill immediately, got Resting; cancelling immediately"
                 );
+                if let Err(err) = self.client.cancel_order(signer, mkt.asset_index, oid).await {
+                    warn!(coin = %mkt.coin, oid, error = %err, "Failed cancelling unexpected Resting order from IOC entry");
+                }
                 Ok(false)
             }
         }
@@ -446,10 +489,15 @@ impl HlLiveManager {
         mkt: &HlAssetMarket,
         pos: &HlPosition,
     ) -> Result<bool> {
+        if !mkt.mark_px.is_finite() || mkt.mark_px <= 0.0 {
+            warn!(coin = %mkt.coin, mark_px = mkt.mark_px, "Aborted IOC close due to non-positive mark price");
+            return Ok(false);
+        }
         let sz_str = format_hl_size(pos.szi.abs(), mkt.sz_decimals);
         if sz_str == "0" {
             return Ok(false);
         }
+        let req_sz = sz_str.parse::<f64>().unwrap_or(0.0);
         let is_buy = pos.szi < 0.0;
         let close_px = if is_buy {
             mkt.mark_px * 1.015
@@ -465,13 +513,28 @@ impl HlLiveManager {
             tif: "Ioc",
         };
         match self.client.place_order(signer, &wire).await? {
-            HlOrderResult::Filled { total_sz, .. } => Ok(total_sz > 0.0),
+            HlOrderResult::Filled { total_sz, .. } => {
+                if is_ioc_fill_complete(total_sz, req_sz, 0.95) {
+                    Ok(true)
+                } else {
+                    warn!(
+                        coin = %mkt.coin,
+                        filled_sz = total_sz,
+                        requested_sz = req_sz,
+                        "IOC close order was only partially filled; treating as incomplete close"
+                    );
+                    Ok(false)
+                }
+            }
             HlOrderResult::Resting { oid } => {
                 warn!(
                     coin = %mkt.coin,
                     oid,
-                    "Expected IOC close order to fill immediately, got Resting"
+                    "Expected IOC close order to fill immediately, got Resting; cancelling immediately"
                 );
+                if let Err(err) = self.client.cancel_order(signer, mkt.asset_index, oid).await {
+                    warn!(coin = %mkt.coin, oid, error = %err, "Failed cancelling unexpected Resting order from IOC close");
+                }
                 Ok(false)
             }
         }
@@ -558,7 +621,13 @@ impl HlLiveManager {
             };
         };
         if !self.sync_account_logged("close_all_orders_and_positions").await {
-            errors.push("sync_account failed before emergency position close".to_string());
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            if !self
+                .sync_account_logged("close_all_orders_and_positions_retry")
+                .await
+            {
+                errors.push("sync_account failed before emergency position close".to_string());
+            }
         }
         let positions = self.last_account.positions.clone();
         let mut closed = 0usize;
@@ -568,6 +637,11 @@ impl HlLiveManager {
                 errors.push(format!("{}: market metadata missing", pos.coin));
                 continue;
             };
+            if !mkt.mark_px.is_finite() || mkt.mark_px <= 0.0 {
+                error!(coin = %pos.coin, mark_px = mkt.mark_px, "Invalid mark price during close_all_orders_and_positions");
+                errors.push(format!("{}: invalid mark price ({})", pos.coin, mkt.mark_px));
+                continue;
+            }
             let is_buy = pos.szi < 0.0;
             // Use 3% IOC slippage envelope on emergency close-all so stop-loss fills reliably even in fast moves
             let px = if is_buy {
@@ -579,6 +653,7 @@ impl HlLiveManager {
             if sz_str == "0" {
                 continue;
             }
+            let req_sz = sz_str.parse::<f64>().unwrap_or(0.0);
             let wire = HlOrderWire {
                 asset: mkt.asset_index,
                 is_buy,
@@ -593,19 +668,53 @@ impl HlLiveManager {
                 attempt_res = self.client.place_order(&signer, &wire).await;
             }
             match attempt_res {
-                Ok(HlOrderResult::Filled { total_sz, .. }) if total_sz > 0.0 => closed += 1,
-                Ok(HlOrderResult::Filled { .. }) => {
-                    warn!(coin = %pos.coin, "Emergency IOC close reported 0 filled size");
-                    errors.push(format!("{}: IOC close reported 0 filled size", pos.coin));
+                Ok(HlOrderResult::Filled { total_sz, .. })
+                    if is_ioc_fill_complete(total_sz, req_sz, 0.95) =>
+                {
+                    closed += 1;
+                }
+                Ok(HlOrderResult::Filled { total_sz, .. }) => {
+                    warn!(
+                        coin = %pos.coin,
+                        filled_sz = total_sz,
+                        requested_sz = req_sz,
+                        "Emergency IOC close only partially filled"
+                    );
+                    errors.push(format!(
+                        "{}: partial IOC close ({total_sz}/{req_sz})",
+                        pos.coin
+                    ));
                 }
                 Ok(HlOrderResult::Resting { oid }) => {
                     error!(coin = %pos.coin, oid, "Emergency IOC close rested unexpectedly instead of filling");
+                    if let Err(err) = self.client.cancel_order(&signer, mkt.asset_index, oid).await
+                    {
+                        warn!(coin = %pos.coin, oid, error = %err, "Failed cancelling unexpected Resting close order");
+                    }
                     errors.push(format!("{}: IOC close rested (oid={oid})", pos.coin));
                 }
                 Err(err) => {
                     error!(coin = %pos.coin, error = %err, "Failed emergency IOC close after retry");
                     errors.push(format!("{}: {err:#}", pos.coin));
                 }
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(250)).await;
+        if !self.sync_account_logged("close_all_post_verify").await {
+            errors.push("post-close sync_account verification failed".to_string());
+        } else {
+            let residual: Vec<String> = self
+                .last_account
+                .positions
+                .iter()
+                .filter(|p| p.szi.abs() > 1e-8)
+                .map(|p| format!("{}({:+.4})", p.coin, p.szi))
+                .collect();
+            if !residual.is_empty() {
+                errors.push(format!(
+                    "residual open positions remain: {}",
+                    residual.join(", ")
+                ));
             }
         }
         if !errors.is_empty() {
@@ -651,6 +760,14 @@ impl HlLiveManager {
         filled_is_long: bool,
         leg_notional_usd: f64,
     ) -> Result<bool> {
+        if !leg_mkt.mark_px.is_finite() || leg_mkt.mark_px <= 0.0 {
+            error!(
+                coin = %leg_mkt.coin,
+                mark_px = leg_mkt.mark_px,
+                "Cannot rollback PairTrade leg with invalid mark price"
+            );
+            return Ok(false);
+        }
         for attempt in 1..=3 {
             tokio::time::sleep(Duration::from_millis(250)).await;
             let synced = self.sync_account_logged("pair_single_leg_rollback").await;

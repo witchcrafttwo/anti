@@ -60,7 +60,8 @@ use persistence::{current_utc_day, derive_sim_state_path};
 pub use persistence::{
     build_hl_grid_levels, check_trend_exit, check_trend_exit_with_pcts,
     classify_missing_grid_order, evaluate_trend_breakout, grid_inventory_caps_reached,
-    hl_preset_spec, should_auto_resume_live, should_clear_shield_restore_flag, unix_now_secs,
+    hl_preset_spec, is_ioc_fill_complete, should_auto_resume_live,
+    should_clear_shield_restore_flag, should_rebaseline_peak_on_start, unix_now_secs,
     validate_hl_grid_feasibility, MissingOrderDisposition,
 };
 #[allow(unused_imports)]
@@ -149,6 +150,8 @@ struct HlLiveDiskState {
     was_live: bool,
     #[serde(default)]
     last_breaker_tripped: bool,
+    #[serde(default)]
+    circuit_breaker_reason: Option<String>,
     #[serde(default = "default_true_live")]
     mn_vol_brake_enabled: bool,
     #[serde(default)]

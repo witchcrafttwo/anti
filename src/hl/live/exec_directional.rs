@@ -9,6 +9,9 @@ impl HlLiveManager {
         let Some(mkt) = markets.get(&self.symbol).cloned() else {
             return Ok(());
         };
+        if !mkt.mark_px.is_finite() || mkt.mark_px <= 0.0 {
+            return Ok(());
+        }
         let signer = self
             .signer
             .clone()
@@ -32,6 +35,7 @@ impl HlLiveManager {
                         let sz = notional / mkt.mark_px;
                         let sz_str = format_hl_size(sz, mkt.sz_decimals);
                         if sz_str != "0" {
+                            let req_sz = sz_str.parse::<f64>().unwrap_or(0.0);
                             let wire = HlOrderWire {
                                 asset: mkt.asset_index,
                                 is_buy: false, // SHORT to collect positive funding
@@ -40,14 +44,42 @@ impl HlLiveManager {
                                 reduce_only: false,
                                 tif: "Ioc",
                             };
-                            self.client.place_order(&signer, &wire).await?;
-                            self.daily_orders_placed += 1;
-                            self.live_fills_count += 1;
-                            self.last_status_message = Some(format!(
-                                "[FRショート構築] {} FR年率 {:+.1}% ≥ {:.0}% → {}x ショート (${:.1}) で金利獲得開始",
-                                mkt.coin, mkt.funding_apr_pct, entry_apr, safe_lev, notional
-                            ));
-                            let _synced = self.sync_account_checked(config, markets, "directional").await;
+                            match self.client.place_order(&signer, &wire).await? {
+                                HlOrderResult::Filled { total_sz, .. } if total_sz > 0.0 => {
+                                    if !is_ioc_fill_complete(total_sz, req_sz, 0.95) {
+                                        warn!(
+                                            coin = %mkt.coin,
+                                            filled_sz = total_sz,
+                                            requested_sz = req_sz,
+                                            "Funding IOC short entry only partially filled"
+                                        );
+                                    }
+                                    self.daily_orders_placed += 1;
+                                    self.live_fills_count += 1;
+                                    self.last_status_message = Some(format!(
+                                        "[FRショート構築] {} FR年率 {:+.1}% ≥ {:.0}% → {}x ショート (${:.1}) で金利獲得開始",
+                                        mkt.coin, mkt.funding_apr_pct, entry_apr, safe_lev, notional
+                                    ));
+                                    let _synced = self.sync_account_checked(config, markets, "directional").await;
+                                }
+                                HlOrderResult::Filled { .. } => {
+                                    warn!(coin = %mkt.coin, "Funding IOC entry reported 0 filled size");
+                                }
+                                HlOrderResult::Resting { oid } => {
+                                    warn!(
+                                        coin = %mkt.coin,
+                                        oid,
+                                        "Funding IOC entry unexpectedly returned Resting; cancelling"
+                                    );
+                                    if let Err(err) = self
+                                        .client
+                                        .cancel_order(&signer, mkt.asset_index, oid)
+                                        .await
+                                    {
+                                        warn!(coin = %mkt.coin, oid, error = %err, "Failed cancelling unexpected Resting FR order");
+                                    }
+                                }
+                            }
                         }
                     }
                 } else {
@@ -59,25 +91,39 @@ impl HlLiveManager {
             }
             Some(pos) => {
                 let exit_apr = self.strategy_params.funding_exit_apr_pct;
-                if pos.szi < 0.0 && mkt.funding_apr_pct < exit_apr {
-                    let close_sz = format_hl_size(pos.szi.abs(), mkt.sz_decimals);
-                    if close_sz != "0" {
-                        let wire = HlOrderWire {
-                            asset: mkt.asset_index,
-                            is_buy: true,
-                            price: format_hl_price(mkt.mark_px * 1.006, mkt.sz_decimals),
-                            size: close_sz,
-                            reduce_only: true,
-                            tif: "Ioc",
-                        };
-                        self.client.place_order(&signer, &wire).await?;
+                if pos.szi > 0.0 {
+                    warn!(
+                        coin = %mkt.coin,
+                        szi = pos.szi,
+                        "Detected unexpected LONG position while running Funding Short strategy; closing"
+                    );
+                    if self.close_single_position_ioc(&signer, &mkt, &pos).await? {
                         self.daily_orders_placed += 1;
                         self.live_fills_count += 1;
-                        self.live_realized_pnl_usd += pos.unrealized_pnl_usd - pos.cum_funding_since_open;
+                        self.live_realized_pnl_usd +=
+                            pos.unrealized_pnl_usd - pos.cum_funding_since_open;
+                        self.last_status_message = Some(format!(
+                            "[FR想定外ロング決済] {} 不要ロング {:.4} を安全決済しました",
+                            mkt.coin, pos.szi
+                        ));
+                        let _synced = self.sync_account_checked(config, markets, "directional").await;
+                    }
+                } else if pos.szi < 0.0 && mkt.funding_apr_pct < exit_apr {
+                    if self.close_single_position_ioc(&signer, &mkt, &pos).await? {
+                        self.daily_orders_placed += 1;
+                        self.live_fills_count += 1;
+                        self.live_realized_pnl_usd +=
+                            pos.unrealized_pnl_usd - pos.cum_funding_since_open;
                         self.last_status_message = Some(format!(
                             "[FR低下→自動決済] {} FR年率 {:+.1}% < {:.1}% となったためショートを安全決済しました",
                             mkt.coin, mkt.funding_apr_pct, exit_apr
                         ));
+                        let _synced = self.sync_account_checked(config, markets, "directional").await;
+                    } else {
+                        warn!(
+                            coin = %mkt.coin,
+                            "Funding IOC close did not completely fill; will retry on next tick"
+                        );
                         let _synced = self.sync_account_checked(config, markets, "directional").await;
                     }
                 } else {

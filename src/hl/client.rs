@@ -113,6 +113,7 @@ pub struct HyperliquidClient {
     last_nonce_ms: Arc<AtomicU64>,
     /// 0 = unknown, 1 = classic (disabled), 2 = unifiedAccount / portfolioMargin
     unified_mode_cache: Arc<AtomicU8>,
+    is_mainnet: bool,
 }
 
 impl HyperliquidClient {
@@ -122,6 +123,7 @@ impl HyperliquidClient {
             clock_offset_ms: Arc::new(AtomicI64::new(0)),
             last_nonce_ms: Arc::new(AtomicU64::new(0)),
             unified_mode_cache: Arc::new(AtomicU8::new(0)),
+            is_mainnet: true,
         }
     }
 
@@ -131,9 +133,11 @@ impl HyperliquidClient {
         }
         let local = unix_now_ms() as i64;
         let offset = (server_ms as i64).saturating_sub(local);
-        // Only apply offset if clock drift exceeds 2 seconds
+        // Apply offset if clock drift >= 2s, and reset back to 0 once drift aligns within 500ms.
         if offset.abs() >= 2_000 {
             self.clock_offset_ms.store(offset, Ordering::Relaxed);
+        } else if offset.abs() <= 500 && self.clock_offset_ms.load(Ordering::Relaxed) != 0 {
+            self.clock_offset_ms.store(0, Ordering::Relaxed);
         }
     }
 
@@ -519,7 +523,7 @@ impl HyperliquidClient {
         let nonce = self.next_nonce_ms();
         let mp = encode_msgpack_update_leverage(asset, is_cross, leverage);
         let hash = compute_action_hash(&mp, nonce, None);
-        let sig = sign_l1_action(signer, hash, true)?;
+        let sig = sign_l1_action(signer, hash, self.is_mainnet)?;
         let action = json!({
             "type": "updateLeverage",
             "asset": asset,
@@ -541,7 +545,7 @@ impl HyperliquidClient {
         let nonce = self.next_nonce_ms();
         let mp = encode_msgpack_order(order);
         let hash = compute_action_hash(&mp, nonce, None);
-        let sig = sign_l1_action(signer, hash, true)?;
+        let sig = sign_l1_action(signer, hash, self.is_mainnet)?;
         let action = json!({
             "type": "order",
             "orders": [{
@@ -585,7 +589,7 @@ impl HyperliquidClient {
         let nonce = self.next_nonce_ms();
         let mp = encode_msgpack_cancel(asset, oid);
         let hash = compute_action_hash(&mp, nonce, None);
-        let sig = sign_l1_action(signer, hash, true)?;
+        let sig = sign_l1_action(signer, hash, self.is_mainnet)?;
         let action = json!({
             "type": "cancel",
             "cancels": [{
@@ -618,19 +622,20 @@ impl HyperliquidClient {
             "signature": signature,
             "vaultAddress": Value::Null,
         });
-        let val: Value = self
+        let resp = self
             .http
             .post(HL_EXCHANGE_URL)
             .json(&body)
             .send()
             .await
-            .context("Hyperliquid /exchange POST failed")?
-            .error_for_status()
-            .context("Hyperliquid /exchange HTTP error")?
-            .json()
-            .await
-            .context("Hyperliquid /exchange invalid JSON")?;
-        Ok(val)
+            .context("Hyperliquid /exchange POST failed")?;
+        let status = resp.status();
+        let raw = resp.text().await.unwrap_or_default();
+        if !status.is_success() {
+            let preview: String = raw.chars().take(500).collect();
+            return Err(anyhow!("Hyperliquid /exchange HTTP {status}: {preview}"));
+        }
+        serde_json::from_str(&raw).context("Hyperliquid /exchange invalid JSON")
     }
 }
 
@@ -847,7 +852,8 @@ pub fn format_hl_size(sz: f64, sz_decimals: u32) -> String {
     }
     let dec = sz_decimals as usize;
     let scale = 10_f64.powi(dec as i32);
-    let floored = (sz * scale).floor() / scale;
+    // Tiny epsilon avoids binary IEEE-754 underflow (e.g., 0.29 * 100.0 = 28.999999999999996 -> "0.28").
+    let floored = (sz * scale + 1e-9).floor() / scale;
     strip_trailing_zeros(format!("{floored:.dec$}"))
 }
 
@@ -1022,7 +1028,23 @@ mod tests {
         // DOGE: szDecimals=0 -> max_dec = 6, 5 sig figs: 0.0564656 -> 0.056466
         assert_eq!(format_hl_price(0.056465, 0), "0.056465");
         assert_eq!(format_hl_price(0.0564656, 0), "0.056466");
+        // BTC >= 100k: Hyperliquid allows integer prices (6 digits) cleanly
+        assert_eq!(format_hl_price(105_432.0, 5), "105432");
         assert_eq!(format_hl_size(199.9, 0), "199");
+        // Binary float artifact 0.29 * 100.0 must format cleanly as "0.29"
+        assert_eq!(format_hl_size(0.29, 2), "0.29");
+    }
+
+    #[test]
+    fn updates_and_resets_clock_offset_on_drift_recovery() {
+        let client = HyperliquidClient::new(Client::new());
+        assert!(client.is_mainnet);
+        let now = unix_now_ms();
+        client.update_clock_offset(now + 4_500);
+        assert!(client.clock_offset_ms.load(Ordering::Relaxed) >= 2_000);
+
+        client.update_clock_offset(unix_now_ms() + 100);
+        assert_eq!(client.clock_offset_ms.load(Ordering::Relaxed), 0);
     }
 
     #[test]

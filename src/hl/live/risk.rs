@@ -164,9 +164,15 @@ impl HlLiveManager {
                 ));
             }
             self.critical_exec_error_streak = 0;
-            let _synced = self
+            let synced = self
                 .sync_account_checked(config, markets, "apply_auto_best_candidate")
                 .await;
+            if !synced || self.last_account.positions.iter().any(|p| p.szi.abs() > 1e-8) {
+                return Err(
+                    "決済後の口座同期失敗または建玉が残留しているため戦略切替を中断しました"
+                        .to_string(),
+                );
+            }
         }
 
         self.strategy_mode = next_mode;
@@ -266,27 +272,48 @@ impl HlLiveManager {
         match decision {
             RegimeSwitchDecision::NoChange => {}
             RegimeSwitchDecision::EvacuateToUsdc => {
-                let (cancelled, closed) = self
-                    .close_all_orders_and_positions(markets)
-                    .await
-                    .unwrap_or((0, 0));
-                let _synced = self.sync_account_checked(config, markets, "risk_regime_best").await;
-                self.mode = HlExecutionMode::DryRun;
-                self.grid_lower_usd = None;
-                self.grid_upper_usd = None;
-                self.mm_bid_order = None;
-                self.mm_ask_order = None;
-                self.crash_shield_cancelled_buys = false;
-                self.squeeze_shield_cancelled_sells = false;
-                self.auto_entered_mn = false;
-                self.last_regime_switch_unix = now_unix;
-                self.auto_regime_switches = self.auto_regime_switches.saturating_add(1);
-                self.last_auto_evacuate_unix = now_unix;
-                self.last_auto_evacuate_reason = Some(reason.clone());
-                self.last_status_message = Some(format!(
-                    "[急変退避 → USDC待機] 急変検知のため注文 {cancelled}件取消・建玉 {closed}件決済し DRY_RUN へ安全停止 ({reason})"
-                ));
-                self.persist_live_state_checked(config, markets, "risk_regime_best").await;
+                match self.close_all_orders_and_positions(markets).await {
+                    Ok((cancelled, closed)) => {
+                        self.critical_exec_error_streak = 0;
+                        let synced = self
+                            .sync_account_checked(config, markets, "regime_evacuate")
+                            .await;
+                        if !synced || self.last_account.positions.iter().any(|p| p.szi.abs() > 1e-8) {
+                            self.trip_breaker_and_close_all(
+                                config,
+                                markets,
+                                format!("急変退避後に建玉残留を検知したため安全停止 ({reason})"),
+                            )
+                            .await;
+                            return;
+                        }
+                        self.mode = HlExecutionMode::DryRun;
+                        self.grid_lower_usd = None;
+                        self.grid_upper_usd = None;
+                        self.mm_bid_order = None;
+                        self.mm_ask_order = None;
+                        self.crash_shield_cancelled_buys = false;
+                        self.squeeze_shield_cancelled_sells = false;
+                        self.auto_entered_mn = false;
+                        self.last_regime_switch_unix = now_unix;
+                        self.auto_regime_switches = self.auto_regime_switches.saturating_add(1);
+                        self.last_auto_evacuate_unix = now_unix;
+                        self.last_auto_evacuate_reason = Some(reason.clone());
+                        self.last_status_message = Some(format!(
+                            "[急変退避 → USDC待機] 急変検知のため注文 {cancelled}件取消・建玉 {closed}件決済し DRY_RUN へ安全停止 ({reason})"
+                        ));
+                        self.persist_live_state_checked(config, markets, "risk_regime_best")
+                            .await;
+                    }
+                    Err(err) => {
+                        self.trip_breaker_and_close_all(
+                            config,
+                            markets,
+                            format!("急変退避決済に失敗したため安全停止 ({reason}): {err:#}"),
+                        )
+                        .await;
+                    }
+                }
             }
             RegimeSwitchDecision::SwitchToMmDefensive => {
                 let Some(mkt) = markets.get(&self.symbol).cloned() else {
@@ -309,6 +336,88 @@ impl HlLiveManager {
                 .is_err()
                 {
                     return;
+                }
+                let foreign_positions: Vec<HlPosition> = self
+                    .last_account
+                    .positions
+                    .iter()
+                    .filter(|p| p.szi.abs() > 1e-8 && !p.coin.eq_ignore_ascii_case(&mkt.coin))
+                    .cloned()
+                    .collect();
+                if !foreign_positions.is_empty() {
+                    let Some(signer) = self.signer.clone() else {
+                        return;
+                    };
+                    for fpos in &foreign_positions {
+                        let Some(fmkt) = markets.get(&fpos.coin).cloned() else {
+                            let msg = format!(
+                                "DynamicMm 移行前の他銘柄建玉 {} の市場情報が無く決済不可",
+                                fpos.coin
+                            );
+                            self.record_critical_exec_error(
+                                config,
+                                markets,
+                                "regime_switch_foreign_close",
+                                &msg,
+                            )
+                            .await;
+                            return;
+                        };
+                        match self.close_single_position_ioc(&signer, &fmkt, fpos).await {
+                            Ok(true) => {
+                                self.daily_orders_placed += 1;
+                                self.live_fills_count += 1;
+                            }
+                            Ok(false) => {
+                                let msg = format!(
+                                    "DynamicMm 移行前の他銘柄建玉 {} の IOC 全量決済に失敗",
+                                    fpos.coin
+                                );
+                                self.record_critical_exec_error(
+                                    config,
+                                    markets,
+                                    "regime_switch_foreign_close",
+                                    &msg,
+                                )
+                                .await;
+                                return;
+                            }
+                            Err(err) => {
+                                let msg = format!(
+                                    "DynamicMm 移行前の他銘柄建玉 {} 決済エラー: {err:#}",
+                                    fpos.coin
+                                );
+                                self.record_critical_exec_error(
+                                    config,
+                                    markets,
+                                    "regime_switch_foreign_close",
+                                    &msg,
+                                )
+                                .await;
+                                return;
+                            }
+                        }
+                    }
+                    tokio::time::sleep(Duration::from_millis(200)).await;
+                    let synced = self
+                        .sync_account_checked(config, markets, "regime_switch_foreign_verify")
+                        .await;
+                    if !synced
+                        || self
+                            .last_account
+                            .positions
+                            .iter()
+                            .any(|p| p.szi.abs() > 1e-8 && !p.coin.eq_ignore_ascii_case(&mkt.coin))
+                    {
+                        self.record_critical_exec_error(
+                            config,
+                            markets,
+                            "regime_switch_foreign_verify",
+                            "DynamicMm 移行前の他銘柄建玉が残留しているため切替を中断しました",
+                        )
+                        .await;
+                        return;
+                    }
                 }
                 let _cancelled = self.cancel_all_open_orders_checked(config, markets, "regime_switch").await;
                 if let Some(signer) = self.signer.clone() {
@@ -499,8 +608,10 @@ impl HlLiveManager {
             self.client.fetch_clearinghouse_state(user),
             self.client.fetch_open_orders(user),
         );
-        self.last_account = acc_res?;
-        self.last_open_orders = ord_res?;
+        let acc = acc_res?;
+        let ord = ord_res?;
+        self.last_account = acc;
+        self.last_open_orders = ord;
         self.last_sync_at = Instant::now();
         Ok(())
     }

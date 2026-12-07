@@ -337,6 +337,17 @@ impl HlLiveManager {
         self.mn_maker_fills_count = d.mn_maker_fills_count;
         self.mn_ioc_fills_count = d.mn_ioc_fills_count;
         self.auto_resume_live = d.auto_resume_live;
+        self.circuit_breaker_tripped = d.last_breaker_tripped;
+        self.circuit_breaker_reason = if d.last_breaker_tripped {
+            d.circuit_breaker_reason
+                .filter(|s| !s.trim().is_empty())
+                .or_else(|| Some("再起動前のサーキットブレーカー発動状態を維持".to_string()))
+        } else {
+            None
+        };
+        if self.circuit_breaker_tripped {
+            self.mode = HlExecutionMode::DryRun;
+        }
         // Never auto-resume if the previous session stopped due to circuit breaker
         self.was_live = d.was_live && !d.last_breaker_tripped;
         Ok(true)
@@ -404,21 +415,52 @@ impl HlLiveManager {
             auto_resume_live: self.auto_resume_live,
             was_live: self.mode == HlExecutionMode::Live && !self.circuit_breaker_tripped,
             last_breaker_tripped: self.circuit_breaker_tripped,
+            circuit_breaker_reason: self.circuit_breaker_reason.clone(),
         };
         let json = serde_json::to_string_pretty(&payload)?;
         let tmp = path.with_extension("json.tmp");
-        if fs::write(&tmp, &json).is_err() || fs::rename(&tmp, path).is_err() {
-            fs::write(path, &json)?;
+        let write_res = (|| -> Result<()> {
+            use std::io::Write;
+            let mut file = fs::File::create(&tmp)?;
+            file.write_all(json.as_bytes())?;
+            file.sync_all()?;
+            fs::rename(&tmp, path)?;
+            Ok(())
+        })();
+        if let Err(err) = write_res {
             if let Err(remove_err) = fs::remove_file(&tmp) {
                 warn!(
                     path = %tmp.display(),
                     error = %remove_err,
-                    "Failed removing temporary state file after fallback write"
+                    "Failed cleaning up temporary state file after atomic save error"
                 );
             }
+            return Err(err);
         }
         Ok(())
     }
+}
+
+/// Returns `true` when an IOC order filled at least `min_fill_ratio` of requested size.
+pub fn is_ioc_fill_complete(filled_sz: f64, requested_sz: f64, min_fill_ratio: f64) -> bool {
+    requested_sz.is_finite()
+        && requested_sz > 0.0
+        && filled_sz.is_finite()
+        && filled_sz >= requested_sz * min_fill_ratio
+}
+
+/// Re-baselines peak equity on live start only on clean initial starts (never after losses or while holding positions).
+pub fn should_rebaseline_peak_on_start(
+    initial_equity: Option<f64>,
+    peak_equity: f64,
+    current_equity: f64,
+    has_open_positions: bool,
+    live_fills_count: u64,
+) -> bool {
+    if initial_equity.is_none() || peak_equity <= 0.0 {
+        return true;
+    }
+    !has_open_positions && live_fills_count == 0 && current_equity > 0.0 && peak_equity > current_equity * 1.20
 }
 
 pub fn should_auto_resume_live(
@@ -881,5 +923,54 @@ mod tests {
         assert!(!should_clear_shield_restore_flag(false, 4, 3, false));
         assert!(should_clear_shield_restore_flag(false, 4, 4, false));
         assert!(should_clear_shield_restore_flag(false, 0, 0, false));
+    }
+
+    #[test]
+    fn checks_ioc_partial_vs_complete_fill_threshold() {
+        assert!(is_ioc_fill_complete(1.0, 1.0, 0.95));
+        assert!(is_ioc_fill_complete(0.96, 1.0, 0.95));
+        assert!(!is_ioc_fill_complete(0.50, 1.0, 0.95));
+        assert!(!is_ioc_fill_complete(0.0, 1.0, 0.95));
+        assert!(!is_ioc_fill_complete(1.0, 0.0, 0.95));
+    }
+
+    #[test]
+    fn preserves_peak_equity_drawdown_baseline_after_losses_or_open_positions() {
+        // Initial start -> baseline
+        assert!(should_rebaseline_peak_on_start(None, 0.0, 200.0, false, 0));
+        // Realized losses with prior fills -> preserve previous peak even below SL threshold
+        assert!(!should_rebaseline_peak_on_start(Some(200.0), 210.0, 160.0, false, 5));
+        // Holding an open position with unrealized loss -> preserve previous peak
+        assert!(!should_rebaseline_peak_on_start(Some(200.0), 210.0, 160.0, true, 0));
+        // Clean flat external withdrawal (>20% drop with 0 fills and 0 positions) -> safe to re-baseline
+        assert!(should_rebaseline_peak_on_start(Some(200.0), 210.0, 150.0, false, 0));
+    }
+
+    #[test]
+    fn persists_and_restores_circuit_breaker_state_atomically() {
+        let dir = std::env::temp_dir().join(format!("hl_breaker_test_{}", unix_now_secs()));
+        let _ = fs::create_dir_all(&dir);
+        let state_path = dir.join("hl_state.json");
+
+        let mut cfg = HlBotConfig::from_env().unwrap();
+        cfg.live_state_path = state_path.clone();
+
+        let mut mgr = HlLiveManager::initialize(Client::new(), &cfg).unwrap();
+        mgr.circuit_breaker_tripped = true;
+        mgr.circuit_breaker_reason = Some("テスト安全停止理由".to_string());
+        mgr.save_to_disk(&state_path).unwrap();
+        assert!(!state_path.with_extension("json.tmp").exists());
+
+        let mut restored = HlLiveManager::initialize(Client::new(), &cfg).unwrap();
+        restored.mode = HlExecutionMode::Live;
+        assert!(restored.load_from_disk(&state_path).unwrap());
+        assert!(restored.circuit_breaker_tripped);
+        assert_eq!(
+            restored.circuit_breaker_reason.as_deref(),
+            Some("テスト安全停止理由")
+        );
+        assert_eq!(restored.mode, HlExecutionMode::DryRun);
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }
