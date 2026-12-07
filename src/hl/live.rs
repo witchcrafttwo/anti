@@ -28,13 +28,14 @@ use crate::{
         check_macro_trend_exit_with_params, check_mn_basket_exit_with_params,
         check_pair_exit_with_params, check_wick_exit_with_params, compute_mm_quote,
         compute_mn_plan, compute_mn_plan_with_vol_brake, compute_short_vol_and_mom,
-        decide_auto_regime_switch, evaluate_auto_best, evaluate_bb_reversion_with_params,
-        evaluate_crash_shield, evaluate_dip_buyer_with_params, evaluate_macro_tsmom_with_params,
-        evaluate_market_regime, evaluate_pair_spread_with_params, evaluate_portfolio_readiness,
+        auto_predict_effective_leverage, decide_auto_regime_switch, evaluate_auto_best,
+        evaluate_auto_predict, evaluate_bb_reversion_with_params, evaluate_crash_shield,
+        evaluate_dip_buyer_with_params, evaluate_macro_tsmom_with_params, evaluate_market_regime,
+        evaluate_pair_spread_with_params, evaluate_portfolio_readiness,
         evaluate_wick_catcher_with_params, mm_preset_spec, mn_preset_spec, needs_requote,
         resolve_pair_alt_coin, validate_hl_mm_order_size, AutoBestCandidate, AutoBestConfig,
-        AutoBestEval, AutoBestLaneInput, BrakedMnPlan, CrashShieldConfig, CrashShieldEval,
-        HlStrategyParams, MarketRegime, MnVolBrakeOpts, PortfolioConfig,
+        AutoBestEval, AutoBestLaneInput, AutoPredictAssessment, BrakedMnPlan, CrashShieldConfig,
+        CrashShieldEval, HlStrategyParams, MarketRegime, MnVolBrakeOpts, PortfolioConfig,
         PortfolioReadinessTelemetry, RangeReturnAction, RegimeAssessment, RegimeSwitchDecision,
         VolatileAction,
     },
@@ -144,6 +145,22 @@ struct HlLiveDiskState {
     last_auto_best_switch_unix: u64,
     #[serde(default)]
     auto_best_switches: u64,
+    #[serde(default)]
+    auto_predict_sub_mode: String,
+    #[serde(default)]
+    auto_predict_active_coin: String,
+    #[serde(default)]
+    auto_predict_sl_pct: f64,
+    #[serde(default)]
+    auto_predict_trail_pct: f64,
+    #[serde(default)]
+    auto_predict_grid_center: f64,
+    #[serde(default)]
+    auto_predict_grid_start_equity_usd: f64,
+    #[serde(default)]
+    auto_predict_last_switch_unix: u64,
+    #[serde(default)]
+    auto_predict_switches: u64,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -238,6 +255,11 @@ pub struct HlLiveTelemetry {
     pub auto_best_eval: AutoBestEval,
     pub auto_best_switches: u64,
     pub last_auto_best_switch_unix: u64,
+    // Feature 5: 7-Coin Predictive Regime Auto-Switcher
+    pub auto_predict_eval: AutoPredictAssessment,
+    pub auto_predict_sub_mode: String,
+    pub auto_predict_active_coin: String,
+    pub auto_predict_switches: u64,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -416,6 +438,16 @@ pub struct HlLiveManager {
     last_auto_best_eval: AutoBestEval,
     last_auto_best_switch_unix: u64,
     auto_best_switches: u64,
+    // Feature 5: 7-Coin Predictive Regime Auto-Switcher
+    last_auto_predict_eval: AutoPredictAssessment,
+    auto_predict_sub_mode: String,
+    auto_predict_active_coin: String,
+    auto_predict_sl_pct: f64,
+    auto_predict_trail_pct: f64,
+    auto_predict_grid_center: f64,
+    auto_predict_grid_start_equity_usd: f64,
+    auto_predict_last_switch_unix: u64,
+    auto_predict_switches: u64,
     mn_target_shorts: Vec<String>,
     mn_preview_summary: Option<String>,
     mn_vol_brake_enabled: bool,
@@ -544,6 +576,15 @@ impl HlLiveManager {
             last_auto_best_eval: AutoBestEval::default(),
             last_auto_best_switch_unix: 0,
             auto_best_switches: 0,
+            last_auto_predict_eval: AutoPredictAssessment::default(),
+            auto_predict_sub_mode: "cash".to_string(),
+            auto_predict_active_coin: String::new(),
+            auto_predict_sl_pct: 2.5,
+            auto_predict_trail_pct: 3.2,
+            auto_predict_grid_center: 0.0,
+            auto_predict_grid_start_equity_usd: 0.0,
+            auto_predict_last_switch_unix: 0,
+            auto_predict_switches: 0,
             mn_target_shorts: Vec::new(),
             mn_preview_summary: None,
             mn_vol_brake_enabled: true,
@@ -714,6 +755,10 @@ impl HlLiveManager {
                 self.tracked_orders.values().filter(|o| o.is_buy).count(),
                 self.tracked_orders.values().filter(|o| !o.is_buy).count(),
             ),
+            HlStrategyMode::AutoPredict if self.auto_predict_sub_mode == "grid" => (
+                self.tracked_orders.values().filter(|o| o.is_buy).count(),
+                self.tracked_orders.values().filter(|o| !o.is_buy).count(),
+            ),
             HlStrategyMode::DynamicMm => (
                 usize::from(self.mm_bid_order.is_some()),
                 usize::from(self.mm_ask_order.is_some()),
@@ -835,6 +880,10 @@ impl HlLiveManager {
             auto_best_eval: self.last_auto_best_eval.clone(),
             auto_best_switches: self.auto_best_switches,
             last_auto_best_switch_unix: self.last_auto_best_switch_unix,
+            auto_predict_eval: self.last_auto_predict_eval.clone(),
+            auto_predict_sub_mode: self.auto_predict_sub_mode.clone(),
+            auto_predict_active_coin: self.auto_predict_active_coin.clone(),
+            auto_predict_switches: self.auto_predict_switches,
         }
     }
 
@@ -896,6 +945,10 @@ impl HlLiveManager {
                     HlStrategyMode::MarketNeutral => format!(
                         "12銘柄 (最大{}x)",
                         self.leverage.min(MAX_HL_MN_LEVERAGE)
+                    ),
+                    HlStrategyMode::AutoPredict => format!(
+                        "7銘柄・自動予測 (最大{}x)",
+                        self.leverage.clamp(1, MAX_HL_MACRO_TREND_LEVERAGE)
                     ),
                     HlStrategyMode::PairTrade => format!(
                         "{}/BTC サヤ取り (最大{}x)",
@@ -1407,6 +1460,19 @@ impl HlLiveManager {
                                 upnl_before
                             ));
                         }
+                        HlStrategyMode::AutoPredict => {
+                            self.auto_predict_sub_mode = "cash".to_string();
+                            self.auto_predict_active_coin.clear();
+                            self.auto_predict_last_switch_unix = now_unix;
+                            self.trend_peak_px = 0.0;
+                            self.grid_lower_usd = None;
+                            self.grid_upper_usd = None;
+                            self.tracked_orders.clear();
+                            self.last_status_message = Some(format!(
+                                "[手動利益確定完了] 注文 {cancelled}件取消 / {closed}件決済 (目安 {:+.2}$) → 現金待機・冷却後に次回予測 (LIVE継続)",
+                                upnl_before
+                            ));
+                        }
                         HlStrategyMode::Grid
                         | HlStrategyMode::DynamicMm
                         | HlStrategyMode::Funding => {
@@ -1699,6 +1765,7 @@ impl HlLiveManager {
             HlStrategyMode::DipBuyer => self.tick_live_dip_buyer(config, markets).await,
             HlStrategyMode::BbReversion => self.tick_live_bb_reversion(config, markets).await,
             HlStrategyMode::PairTrade => self.tick_live_pair_trade(config, markets).await,
+            HlStrategyMode::AutoPredict => self.tick_live_auto_predict(config, markets).await,
             HlStrategyMode::Funding => self.tick_live_funding(config, markets).await,
             HlStrategyMode::Trend => self.tick_live_trend(config, markets).await,
         };
@@ -1777,6 +1844,8 @@ impl HlLiveManager {
         );
         self.current_regime = assessment.regime;
         self.last_regime_eval = assessment;
+        self.last_auto_predict_eval =
+            evaluate_auto_predict(markets, &self.mn_candles, &self.strategy_params);
     }
 
     fn crash_buy_pause_effective(&self, pos_szi: f64) -> bool {
@@ -1857,7 +1926,10 @@ impl HlLiveManager {
         let was_live = self.mode == HlExecutionMode::Live;
         let next_mode = HlStrategyMode::from_str_loose(&cand.strategy_mode);
         let next_preset = normalize_hl_preset_id(&cand.preset_id, next_mode);
-        let next_symbol = if next_mode == HlStrategyMode::MarketNeutral {
+        let next_symbol = if matches!(
+            next_mode,
+            HlStrategyMode::MarketNeutral | HlStrategyMode::AutoPredict
+        ) {
             self.symbol.clone()
         } else {
             cand.symbol.clone()
@@ -1887,6 +1959,9 @@ impl HlLiveManager {
         self.trend_last_exit_unix = 0;
         self.strategy_entry_unix = 0;
         self.auto_entered_mn = false;
+        self.auto_predict_sub_mode = "cash".to_string();
+        self.auto_predict_active_coin.clear();
+        self.auto_predict_last_switch_unix = 0;
 
         let tag = if is_manual {
             "手動1クリック・ベスト切替"
@@ -2202,6 +2277,30 @@ impl HlLiveManager {
             .clone()
             .ok_or_else(|| anyhow!("No signer configured"))?;
 
+        if self.strategy_mode == HlStrategyMode::AutoPredict {
+            let effective_budget = self.budget_usd.min(equity * 0.90);
+            if effective_budget < 12.0 {
+                return Err(anyhow!(
+                    "運用予算が不足しています（実質証拠金 ${effective_budget:.1} < $12）"
+                ));
+            }
+            for &coin in MONITORED_HL_COINS {
+                self.ensure_coin_candles(coin, 200, 360).await?;
+            }
+            let _ = self.cancel_all_open_orders(markets).await;
+            self.grid_lower_usd = None;
+            self.grid_upper_usd = None;
+            self.tracked_orders.clear();
+            self.trend_peak_px = 0.0;
+            self.auto_predict_sub_mode = "cash".to_string();
+            self.auto_predict_active_coin.clear();
+            self.auto_predict_last_switch_unix = 0;
+            self.mode = HlExecutionMode::Live;
+            self.tick_live_auto_predict(config, markets).await?;
+            let _ = self.save_to_disk(&config.live_state_path);
+            return Ok(());
+        }
+
         if self.strategy_mode == HlStrategyMode::MarketNeutral {
             self.refresh_mn_candles_if_needed(true).await;
             let safe_lev = self.leverage.clamp(1, MAX_HL_MN_LEVERAGE);
@@ -2306,7 +2405,7 @@ impl HlLiveManager {
                 self.mode = HlExecutionMode::Live;
                 self.tick_live_dynamic_mm(config, markets).await?;
             }
-            HlStrategyMode::MarketNeutral => {}
+            HlStrategyMode::MarketNeutral | HlStrategyMode::AutoPredict => {}
             HlStrategyMode::MacroTrend => {
                 let effective_budget = self.budget_usd.min(equity * 0.90);
                 if effective_budget * (safe_lev as f64) < 10.5 {
@@ -3744,6 +3843,11 @@ impl HlLiveManager {
         if !targets.iter().any(|c| c == "BTC") {
             targets.push("BTC".to_string());
         }
+        for &coin in MONITORED_HL_COINS {
+            if !targets.iter().any(|c| c == coin) {
+                targets.push(coin.to_string());
+            }
+        }
         for coin in self.simulator.required_candle_coins() {
             if !targets.iter().any(|c| c == &coin) {
                 targets.push(coin);
@@ -3751,6 +3855,9 @@ impl HlLiveManager {
         }
         let min_bars_for = |coin: &str| -> usize {
             let mut min_b = self.simulator.required_candle_min_bars(coin);
+            if MONITORED_HL_COINS.contains(&coin) {
+                min_b = min_b.max(220);
+            }
             if MN_UNIVERSE_COINS.contains(&coin) {
                 min_b = min_b.max(338);
             }
@@ -3781,7 +3888,7 @@ impl HlLiveManager {
         let mut ok_any = false;
         for coin in targets {
             let need = min_bars_for(&coin);
-            let fetch_bars = if need >= 300 {
+            let fetch_bars = if need >= 200 {
                 360
             } else if need >= 65 {
                 96
@@ -3891,6 +3998,15 @@ impl HlLiveManager {
                 self.mm_inventory_ratio = dec.inventory_ratio;
                 self.mm_half_spread_pct = dec.half_spread_pct;
                 self.mm_vol_pct = dec.vol_1m_pct;
+            }
+            HlStrategyMode::AutoPredict => {
+                let ev = &self.last_auto_predict_eval;
+                if self.mode != HlExecutionMode::Live {
+                    self.last_status_message = Some(format!(
+                        "[7銘柄・相場予測] {} | {}",
+                        ev.phase_label, ev.reason
+                    ));
+                }
             }
             HlStrategyMode::MarketNeutral => {
                 if self.mn_candles.len() < 8 {
@@ -4181,6 +4297,316 @@ impl HlLiveManager {
                 }
             }
         }
+        Ok(())
+    }
+
+    async fn tick_live_auto_predict(
+        &mut self,
+        config: &HlBotConfig,
+        markets: &HashMap<String, HlAssetMarket>,
+    ) -> Result<()> {
+        let eval = evaluate_auto_predict(markets, &self.mn_candles, &self.strategy_params);
+        self.last_auto_predict_eval = eval.clone();
+
+        let signer = self
+            .signer
+            .clone()
+            .ok_or_else(|| anyhow!("No signer configured"))?;
+        let now_unix = unix_now_secs();
+        let base_eq = if self.last_account.account_value_usd > 0.0 {
+            self.budget_usd
+                .min(self.last_account.account_value_usd * 0.90)
+        } else {
+            self.budget_usd
+        };
+
+        if self.auto_predict_sub_mode == "trend" {
+            let active_coin = self.auto_predict_active_coin.clone();
+            let existing = if active_coin.is_empty() {
+                None
+            } else {
+                self.last_account
+                    .positions
+                    .iter()
+                    .find(|p| p.coin.eq_ignore_ascii_case(&active_coin) && p.szi.abs() > 1e-8)
+                    .cloned()
+            };
+            if let Some(pos) = existing {
+                if let Some(mkt) = markets.get(&pos.coin).cloned() {
+                    let is_long = pos.szi > 0.0;
+                    if self.trend_peak_px <= 0.0 {
+                        self.trend_peak_px = if is_long {
+                            pos.entry_px.max(mkt.mark_px)
+                        } else {
+                            pos.entry_px.min(mkt.mark_px)
+                        };
+                    }
+                    if (is_long && mkt.mark_px > self.trend_peak_px)
+                        || (!is_long && mkt.mark_px < self.trend_peak_px)
+                    {
+                        self.trend_peak_px = mkt.mark_px;
+                        let _ = self.save_to_disk(&config.live_state_path);
+                    }
+                    let sl_pct = if self.auto_predict_sl_pct > 0.0 {
+                        self.auto_predict_sl_pct
+                    } else {
+                        2.5
+                    };
+                    let trail_pct = if self.auto_predict_trail_pct > 0.0 {
+                        self.auto_predict_trail_pct
+                    } else {
+                        3.2
+                    };
+                    let (should_exit, reason, trail_stop_px, hard_stop_px) =
+                        check_trend_exit_with_pcts(
+                            is_long,
+                            pos.entry_px,
+                            self.trend_peak_px,
+                            mkt.mark_px,
+                            trail_pct,
+                            sl_pct,
+                        );
+                    if should_exit {
+                        let closed = self.close_single_position_ioc(&signer, &mkt, &pos).await?;
+                        if closed {
+                            self.daily_orders_placed += 1;
+                            self.live_fills_count += 1;
+                            self.live_realized_pnl_usd +=
+                                pos.unrealized_pnl_usd - pos.cum_funding_since_open;
+                        }
+                        self.trend_peak_px = 0.0;
+                        self.auto_predict_sub_mode = "cash".to_string();
+                        self.auto_predict_active_coin.clear();
+                        self.auto_predict_last_switch_unix = now_unix;
+                        self.last_status_message = Some(format!(
+                            "[予測・トレンド決済: {reason}] {} {} @ ${:.4} (確定目安 {:+.2}$) → 現金待機へ",
+                            mkt.coin,
+                            if is_long { "LONG" } else { "SHORT" },
+                            mkt.mark_px,
+                            pos.unrealized_pnl_usd
+                        ));
+                        let _ = self.sync_account().await;
+                        let _ = self.save_to_disk(&config.live_state_path);
+                    } else {
+                        self.last_status_message = Some(format!(
+                            "[予測・トレンド{}保有中] {} {:.4} | 現在 ${:.4} (含み {:+.2}$) | 利確 ${:.4} / 損切 ${:.4}",
+                            if is_long { "ロング" } else { "ショート" },
+                            mkt.coin,
+                            pos.szi.abs(),
+                            mkt.mark_px,
+                            pos.unrealized_pnl_usd,
+                            trail_stop_px,
+                            hard_stop_px
+                        ));
+                    }
+                    return Ok(());
+                }
+            } else {
+                self.trend_peak_px = 0.0;
+                self.auto_predict_sub_mode = "cash".to_string();
+                self.auto_predict_active_coin.clear();
+                self.auto_predict_last_switch_unix = now_unix;
+                let _ = self.save_to_disk(&config.live_state_path);
+            }
+        }
+
+        let cd_secs = (self.strategy_params.auto_predict_cooldown_hours as u64).saturating_mul(3600);
+        let can_switch = self.auto_predict_last_switch_unix == 0
+            || now_unix.saturating_sub(self.auto_predict_last_switch_unix) >= cd_secs;
+
+        if let (Some(cand), true) = (eval.best_trend.as_ref(), can_switch) {
+            if let Some(mkt) = markets.get(&cand.coin).cloned() {
+                let safe_lev = self
+                    .leverage
+                    .clamp(1, MAX_HL_MACRO_TREND_LEVERAGE)
+                    .min(mkt.max_leverage.max(1));
+                let eff_lev = auto_predict_effective_leverage(
+                    self.strategy_params.auto_predict_risk_pct,
+                    cand.sl_pct,
+                    safe_lev,
+                );
+                let target_notional = base_eq * eff_lev * 0.92;
+                if target_notional >= 10.5
+                    && self.daily_orders_placed < self.effective_max_daily_orders(config)
+                {
+                    if self.auto_predict_sub_mode == "grid" {
+                        let _ = self.close_all_orders_and_positions(markets).await;
+                        let _ = self.sync_account().await;
+                    }
+                    let sz_str = format_hl_size(target_notional / mkt.mark_px, mkt.sz_decimals);
+                    if sz_str != "0" {
+                        self.client
+                            .update_leverage(&signer, mkt.asset_index, true, safe_lev)
+                            .await
+                            .context("Failed setting AutoPredict trend leverage")?;
+                        let exec_px = if cand.is_long {
+                            mkt.mark_px * 1.006
+                        } else {
+                            mkt.mark_px * 0.994
+                        };
+                        let wire = HlOrderWire {
+                            asset: mkt.asset_index,
+                            is_buy: cand.is_long,
+                            price: format_hl_price(exec_px, mkt.sz_decimals),
+                            size: sz_str,
+                            reduce_only: false,
+                            tif: "Ioc",
+                        };
+                        self.client.place_order(&signer, &wire).await?;
+                        self.daily_orders_placed += 1;
+                        self.live_fills_count += 1;
+                        self.auto_predict_sub_mode = "trend".to_string();
+                        self.auto_predict_active_coin = cand.coin.clone();
+                        self.symbol = cand.coin.clone();
+                        self.trend_peak_px = mkt.mark_px;
+                        self.auto_predict_sl_pct = cand.sl_pct;
+                        self.auto_predict_trail_pct = cand.trail_pct;
+                        self.grid_lower_usd = None;
+                        self.grid_upper_usd = None;
+                        self.tracked_orders.clear();
+                        self.auto_predict_last_switch_unix = now_unix;
+                        self.auto_predict_switches = self.auto_predict_switches.saturating_add(1);
+                        self.last_status_message = Some(format!(
+                            "[予測・トレンド{}突入] {} 実効{:.2}x (${:.1}) | ATR損切 -{:.1}%・トレール -{:.1}%",
+                            if cand.is_long { "ロング" } else { "ショート" },
+                            mkt.coin,
+                            eff_lev,
+                            target_notional,
+                            cand.sl_pct,
+                            cand.trail_pct
+                        ));
+                        let _ = self.sync_account().await;
+                        let _ = self.save_to_disk(&config.live_state_path);
+                        return Ok(());
+                    }
+                }
+            }
+        } else if eval.phase == "CALM_GRID" && self.strategy_params.auto_predict_allow_calm_grid {
+            if let Some(bg) = eval.best_grid.as_ref() {
+                if self.auto_predict_sub_mode != "grid" && can_switch {
+                    if let Some(mkt) = markets.get(&bg.coin).cloned() {
+                        let grid_lev = self
+                            .leverage
+                            .clamp(1, 2)
+                            .min(mkt.max_leverage.max(1));
+                        let half_pct = 4.5;
+                        let mut chosen: Option<(usize, f64)> = None;
+                        for rungs in [8usize, 6, 4] {
+                            if let Ok(sz) = validate_hl_grid_feasibility(
+                                &mkt.coin,
+                                base_eq,
+                                grid_lev,
+                                rungs,
+                                half_pct,
+                                mkt.mid_px,
+                                mkt.sz_decimals,
+                            ) {
+                                chosen = Some((rungs, sz));
+                                break;
+                            }
+                        }
+                        if let Some((rungs, order_sz)) = chosen {
+                            let _ = self.cancel_all_open_orders(markets).await;
+                            self.client
+                                .update_leverage(&signer, mkt.asset_index, true, grid_lev)
+                                .await
+                                .context("Failed setting AutoPredict grid leverage")?;
+                            self.symbol = mkt.coin.clone();
+                            let lower = mkt.mid_px * (1.0 - half_pct / 100.0);
+                            let upper = mkt.mid_px * (1.0 + half_pct / 100.0);
+                            self.grid_lower_usd = Some(lower);
+                            self.grid_upper_usd = Some(upper);
+                            self.grid_count = rungs;
+                            self.order_size = order_sz;
+                            let (buys, sells) = self
+                                .populate_grid_orders(config, &mkt, lower, upper, rungs, order_sz)
+                                .await?;
+                            let _ = self.sync_account().await;
+                            self.auto_predict_sub_mode = "grid".to_string();
+                            self.auto_predict_active_coin = mkt.coin.clone();
+                            self.auto_predict_grid_center = mkt.mark_px;
+                            self.auto_predict_grid_start_equity_usd =
+                                self.last_account.account_value_usd;
+                            self.auto_predict_last_switch_unix = now_unix;
+                            self.auto_predict_switches = self.auto_predict_switches.saturating_add(1);
+                            self.last_status_message = Some(format!(
+                                "[予測・静穏グリッド開始] {} {}x ±4.5% ({rungs}本 / 買{buys}・売{sells}本 | 安全SL -{:.1}%)",
+                                mkt.coin,
+                                grid_lev,
+                                self.strategy_params.auto_predict_grid_stop_pct
+                            ));
+                            let _ = self.save_to_disk(&config.live_state_path);
+                            return Ok(());
+                        } else {
+                            self.last_status_message = Some(format!(
+                                "[予測・静穏レンジ] {} 候補も運用予算 ${:.0} が4本グリッド最小額未満のため現金待機",
+                                mkt.coin, base_eq
+                            ));
+                            return Ok(());
+                        }
+                    }
+                } else if self.auto_predict_sub_mode == "grid" {
+                    if !self.auto_predict_active_coin.is_empty() {
+                        self.symbol = self.auto_predict_active_coin.clone();
+                    }
+                    let eq_now = self.last_account.account_value_usd;
+                    let eq_chg_pct = if self.auto_predict_grid_start_equity_usd > 0.0 && eq_now > 0.0
+                    {
+                        (eq_now - self.auto_predict_grid_start_equity_usd)
+                            / self.auto_predict_grid_start_equity_usd
+                            * 100.0
+                    } else {
+                        0.0
+                    };
+                    let mark_px = markets
+                        .get(&self.symbol)
+                        .map(|m| m.mark_px)
+                        .unwrap_or(0.0);
+                    let drift_pct = if self.auto_predict_grid_center > 0.0 && mark_px > 0.0 {
+                        ((mark_px - self.auto_predict_grid_center) / self.auto_predict_grid_center)
+                            .abs()
+                            * 100.0
+                    } else {
+                        0.0
+                    };
+                    if eq_chg_pct <= -self.strategy_params.auto_predict_grid_stop_pct
+                        || drift_pct > 4.5
+                    {
+                        let _ = self.close_all_orders_and_positions(markets).await;
+                        let _ = self.sync_account().await;
+                        let exited_coin = self.symbol.clone();
+                        self.auto_predict_sub_mode = "cash".to_string();
+                        self.auto_predict_active_coin.clear();
+                        self.grid_lower_usd = None;
+                        self.grid_upper_usd = None;
+                        self.tracked_orders.clear();
+                        self.auto_predict_last_switch_unix = now_unix;
+                        self.last_status_message = Some(format!(
+                            "[予測・静穏グリッド撤退] {exited_coin} 損益 {eq_chg_pct:+.1}% / 中心乖離 {drift_pct:.1}% → 現金待機"
+                        ));
+                        let _ = self.save_to_disk(&config.live_state_path);
+                    } else {
+                        self.tick_live_grid(config, markets).await?;
+                    }
+                    return Ok(());
+                }
+            }
+        } else if self.auto_predict_sub_mode == "grid" {
+            let _ = self.close_all_orders_and_positions(markets).await;
+            let _ = self.sync_account().await;
+            self.auto_predict_sub_mode = "cash".to_string();
+            self.auto_predict_active_coin.clear();
+            self.grid_lower_usd = None;
+            self.grid_upper_usd = None;
+            self.tracked_orders.clear();
+            self.auto_predict_last_switch_unix = now_unix;
+            let _ = self.save_to_disk(&config.live_state_path);
+        }
+
+        self.last_status_message = Some(format!(
+            "[予測モード: {}] {}",
+            eval.phase_label, eval.reason
+        ));
         Ok(())
     }
 
@@ -5092,6 +5518,26 @@ impl HlLiveManager {
         self.auto_best_config.sanitize();
         self.last_auto_best_switch_unix = d.last_auto_best_switch_unix;
         self.auto_best_switches = d.auto_best_switches;
+        self.auto_predict_sub_mode = if d.auto_predict_sub_mode.is_empty() {
+            "cash".to_string()
+        } else {
+            d.auto_predict_sub_mode
+        };
+        self.auto_predict_active_coin = d.auto_predict_active_coin;
+        self.auto_predict_sl_pct = if d.auto_predict_sl_pct > 0.0 {
+            d.auto_predict_sl_pct
+        } else {
+            2.5
+        };
+        self.auto_predict_trail_pct = if d.auto_predict_trail_pct > 0.0 {
+            d.auto_predict_trail_pct
+        } else {
+            3.2
+        };
+        self.auto_predict_grid_center = d.auto_predict_grid_center;
+        self.auto_predict_grid_start_equity_usd = d.auto_predict_grid_start_equity_usd;
+        self.auto_predict_last_switch_unix = d.auto_predict_last_switch_unix;
+        self.auto_predict_switches = d.auto_predict_switches;
         self.mn_vol_brake_enabled = d.mn_vol_brake_enabled;
         self.mn_maker_fills_count = d.mn_maker_fills_count;
         self.mn_ioc_fills_count = d.mn_ioc_fills_count;
@@ -5149,6 +5595,14 @@ impl HlLiveManager {
             auto_best_config: self.auto_best_config.clone(),
             last_auto_best_switch_unix: self.last_auto_best_switch_unix,
             auto_best_switches: self.auto_best_switches,
+            auto_predict_sub_mode: self.auto_predict_sub_mode.clone(),
+            auto_predict_active_coin: self.auto_predict_active_coin.clone(),
+            auto_predict_sl_pct: self.auto_predict_sl_pct,
+            auto_predict_trail_pct: self.auto_predict_trail_pct,
+            auto_predict_grid_center: self.auto_predict_grid_center,
+            auto_predict_grid_start_equity_usd: self.auto_predict_grid_start_equity_usd,
+            auto_predict_last_switch_unix: self.auto_predict_last_switch_unix,
+            auto_predict_switches: self.auto_predict_switches,
             mn_vol_brake_enabled: self.mn_vol_brake_enabled,
             mn_maker_fills_count: self.mn_maker_fills_count,
             mn_ioc_fills_count: self.mn_ioc_fills_count,

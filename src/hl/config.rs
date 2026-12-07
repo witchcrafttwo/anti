@@ -55,6 +55,7 @@ pub enum HlStrategyMode {
     Grid,
     DynamicMm,
     MarketNeutral,
+    AutoPredict,
     MacroTrend,
     WickCatcher,
     DipBuyer,
@@ -69,6 +70,9 @@ impl HlStrategyMode {
         match value.trim().to_ascii_lowercase().as_str() {
             "mm" | "dynamic_mm" | "dynamic-mm" | "market_making" => Self::DynamicMm,
             "market_neutral" | "market-neutral" | "mn" | "neutral" => Self::MarketNeutral,
+            "auto_predict" | "auto-predict" | "predict" | "ai_predict" | "autopilot" => {
+                Self::AutoPredict
+            }
             "macro_trend" | "macro-trend" | "tsmom" | "long_trend" => Self::MacroTrend,
             "wick_catcher" | "wick-catcher" | "wick" | "cascade" => Self::WickCatcher,
             "dip_buyer" | "dip-buyer" | "dip" | "rsi_ema" => Self::DipBuyer,
@@ -85,6 +89,7 @@ impl HlStrategyMode {
             Self::Grid => "grid",
             Self::DynamicMm => "mm",
             Self::MarketNeutral => "market_neutral",
+            Self::AutoPredict => "auto_predict",
             Self::MacroTrend => "macro_trend",
             Self::WickCatcher => "wick_catcher",
             Self::DipBuyer => "dip_buyer",
@@ -100,6 +105,7 @@ impl HlStrategyMode {
             Self::Grid => "低レバ Perp グリッド",
             Self::DynamicMm => "在庫スキュー動的 MM",
             Self::MarketNeutral => "マーケットニュートラル (12銘柄)",
+            Self::AutoPredict => "相場予測・自動切替 (7銘柄 初動トレンド↔静穏グリッド)",
             Self::MacroTrend => "長期マクロ順張り (7日+14日 TSMOM)",
             Self::WickCatcher => "暴落ヒゲ刈りスナイパー (-4%待ち伏せ)",
             Self::DipBuyer => "上昇押し目買い (RSI+EMA60)",

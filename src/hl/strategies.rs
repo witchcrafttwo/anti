@@ -4,7 +4,7 @@ use anyhow::{anyhow, Result};
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    client::HlCandle,
+    client::{HlAssetMarket, HlCandle},
     config::{HlStrategyMode, MAX_HL_LEVERAGE, MAX_HL_MN_LEVERAGE, MN_UNIVERSE_COINS, MONITORED_HL_COINS},
 };
 
@@ -509,6 +509,15 @@ pub struct HlStrategyParams {
     // 8. Funding Rate Short
     pub funding_entry_apr_pct: f64,
     pub funding_exit_apr_pct: f64,
+    // 9. Predictive 7-Coin Auto-Switcher
+    pub auto_predict_allow_calm_grid: bool,
+    pub auto_predict_min_er: f64,
+    pub auto_predict_calm_hours: u32,
+    pub auto_predict_risk_pct: f64,
+    pub auto_predict_sl_atr_mult: f64,
+    pub auto_predict_trail_atr_mult: f64,
+    pub auto_predict_grid_stop_pct: f64,
+    pub auto_predict_cooldown_hours: u32,
 }
 
 impl Default for HlStrategyParams {
@@ -544,6 +553,14 @@ impl Default for HlStrategyParams {
             trend_cooldown_hours: 1,
             funding_entry_apr_pct: 25.0,
             funding_exit_apr_pct: 5.0,
+            auto_predict_allow_calm_grid: true,
+            auto_predict_min_er: 0.30,
+            auto_predict_calm_hours: 8,
+            auto_predict_risk_pct: 3.5,
+            auto_predict_sl_atr_mult: 2.2,
+            auto_predict_trail_atr_mult: 3.2,
+            auto_predict_grid_stop_pct: 2.0,
+            auto_predict_cooldown_hours: 4,
         }
     }
 }
@@ -611,6 +628,31 @@ impl HlStrategyParams {
         if self.funding_exit_apr_pct >= self.funding_entry_apr_pct {
             self.funding_exit_apr_pct = (self.funding_entry_apr_pct - 5.0).max(0.0);
         }
+
+        self.auto_predict_min_er =
+            clamp_finite(self.auto_predict_min_er, 0.18, 0.50, d.auto_predict_min_er);
+        self.auto_predict_calm_hours = self.auto_predict_calm_hours.clamp(4, 24);
+        self.auto_predict_risk_pct =
+            clamp_finite(self.auto_predict_risk_pct, 1.5, 6.0, d.auto_predict_risk_pct);
+        self.auto_predict_sl_atr_mult = clamp_finite(
+            self.auto_predict_sl_atr_mult,
+            1.5,
+            4.0,
+            d.auto_predict_sl_atr_mult,
+        );
+        self.auto_predict_trail_atr_mult = clamp_finite(
+            self.auto_predict_trail_atr_mult,
+            2.0,
+            6.0,
+            d.auto_predict_trail_atr_mult,
+        );
+        self.auto_predict_grid_stop_pct = clamp_finite(
+            self.auto_predict_grid_stop_pct,
+            1.0,
+            5.0,
+            d.auto_predict_grid_stop_pct,
+        );
+        self.auto_predict_cooldown_hours = self.auto_predict_cooldown_hours.clamp(1, 12);
     }
 }
 
@@ -2412,13 +2454,19 @@ pub fn map_sim_strategy_to_live(
         .unwrap_or(sim_symbol)
         .trim()
         .to_ascii_uppercase();
-    let norm_sym = if sim_strategy == "market_neutral" || base_sym.is_empty() || base_sym == "12銘柄" {
+    let norm_sym = if sim_strategy == "market_neutral"
+        || sim_strategy == "auto_predict"
+        || base_sym.is_empty()
+        || base_sym == "12銘柄"
+        || base_sym == "7銘柄"
+    {
         "BTC".to_string()
     } else {
         base_sym
     };
     match sim_strategy {
         "market_neutral" => ("market_neutral", "mn_24h", "BTC".to_string()),
+        "auto_predict" => ("auto_predict", "grid_std", "BTC".to_string()),
         "grid_tight" => ("grid", "grid_tight", norm_sym),
         "grid_std" => ("grid", "grid_std", norm_sym),
         "grid_wide" => ("grid", "grid_wide", norm_sym),
@@ -2447,7 +2495,7 @@ fn live_matches_candidate(
         return false;
     }
     match cur_mode {
-        HlStrategyMode::MarketNeutral => true,
+        HlStrategyMode::MarketNeutral | HlStrategyMode::AutoPredict => true,
         HlStrategyMode::Grid | HlStrategyMode::DynamicMm => {
             cur_preset == cand_preset && cur_symbol.eq_ignore_ascii_case(cand_symbol)
         }
@@ -2626,6 +2674,387 @@ pub fn evaluate_auto_best(
         cooldown_remaining_secs: 0,
         should_switch: cfg.enabled,
         reason,
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct AutoPredictCoinScan {
+    pub coin: String,
+    pub mark_px: f64,
+    pub macro_dir: String,
+    pub er_12: f64,
+    pub er_24: f64,
+    pub atr_14_pct: f64,
+    pub pos_20h_pct: f64,
+    pub zigzag_24_pct: f64,
+    pub ret_24h_pct: f64,
+    pub signal: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct AutoPredictTrendCandidate {
+    pub coin: String,
+    pub is_long: bool,
+    pub score: f64,
+    pub entry_px: f64,
+    pub atr_14_pct: f64,
+    pub sl_pct: f64,
+    pub trail_pct: f64,
+    pub er_12: f64,
+    pub er_24: f64,
+    pub ema_20: f64,
+    pub ema_168: f64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct AutoPredictGridCandidate {
+    pub coin: String,
+    pub grid_score: f64,
+    pub zigzag_24_pct: f64,
+    pub er_24: f64,
+    pub mark_px: f64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AutoPredictAssessment {
+    pub phase: String,
+    pub phase_label: String,
+    pub calm_hours: u32,
+    pub calm_hours_required: u32,
+    pub avg_er_24: f64,
+    pub btc_calm: bool,
+    pub best_trend: Option<AutoPredictTrendCandidate>,
+    pub best_grid: Option<AutoPredictGridCandidate>,
+    pub reason: String,
+    pub coins: Vec<AutoPredictCoinScan>,
+}
+
+impl Default for AutoPredictAssessment {
+    fn default() -> Self {
+        Self {
+            phase: "CASH_WAIT".to_string(),
+            phase_label: "🛡️ 方向感待ち (現金待機)".to_string(),
+            calm_hours: 0,
+            calm_hours_required: 8,
+            avg_er_24: 0.0,
+            btc_calm: false,
+            best_trend: None,
+            best_grid: None,
+            reason: "7銘柄の1h足データを取得中...".to_string(),
+            coins: Vec::new(),
+        }
+    }
+}
+
+/// Computes vol-targeted effective leverage capped by `max_lev`.
+pub fn auto_predict_effective_leverage(risk_pct: f64, sl_pct: f64, max_lev: u32) -> f64 {
+    let cap = max_lev.max(1) as f64;
+    (risk_pct / sl_pct.max(0.5)).clamp(0.6, cap)
+}
+
+fn bar_er_and_path(completed: &[HlCandle], end_idx: usize, win: usize) -> Option<(f64, f64)> {
+    if end_idx < win || end_idx >= completed.len() {
+        return None;
+    }
+    let mut path = 0.0;
+    for k in (end_idx - win + 1)..=end_idx {
+        path += (completed[k].close - completed[k - 1].close).abs();
+    }
+    let net = (completed[end_idx].close - completed[end_idx - win].close).abs();
+    let er = if path > 0.0 { net / path } else { 0.0 };
+    Some((er, path))
+}
+
+fn bar_ret_pct(completed: &[HlCandle], end_idx: usize, lookback: usize) -> Option<f64> {
+    if end_idx < lookback || end_idx >= completed.len() {
+        return None;
+    }
+    let base = completed[end_idx - lookback].close;
+    let cur = completed[end_idx].close;
+    if base > 0.0 && cur > 0.0 {
+        Some((cur - base) / base * 100.0)
+    } else {
+        None
+    }
+}
+
+/// Evaluates all 7 monitored coins to detect early trend breakouts aligned with 7d EMA168
+/// or sustained calm market conditions suitable for conservative range grids.
+pub fn evaluate_auto_predict(
+    markets: &HashMap<String, HlAssetMarket>,
+    candles_by_coin: &HashMap<String, Vec<HlCandle>>,
+    params: &HlStrategyParams,
+) -> AutoPredictAssessment {
+    let mut p = params.clone();
+    p.sanitize();
+
+    let mut coins_out = Vec::with_capacity(MONITORED_HL_COINS.len());
+    let mut best_trend: Option<AutoPredictTrendCandidate> = None;
+    let mut best_grid: Option<AutoPredictGridCandidate> = None;
+    let mut er24_sum = 0.0;
+    let mut er24_cnt = 0usize;
+
+    for &coin in MONITORED_HL_COINS {
+        let mark_px = markets.get(coin).map(|m| m.mark_px).unwrap_or(0.0);
+        let Some(bars) = candles_by_coin.get(coin) else {
+            coins_out.push(AutoPredictCoinScan {
+                coin: coin.to_string(),
+                mark_px,
+                macro_dir: "N/A".to_string(),
+                signal: "WAIT".to_string(),
+                ..Default::default()
+            });
+            continue;
+        };
+        if mark_px <= 0.0 || bars.len() < 175 {
+            coins_out.push(AutoPredictCoinScan {
+                coin: coin.to_string(),
+                mark_px,
+                macro_dir: "N/A".to_string(),
+                signal: "WAIT".to_string(),
+                ..Default::default()
+            });
+            continue;
+        }
+
+        let completed = &bars[..bars.len() - 1];
+        let last_idx = completed.len() - 1;
+        let last_close = completed[last_idx].close;
+
+        let alpha_20 = 2.0 / 21.0;
+        let alpha_168 = 2.0 / 169.0;
+        let mut ema_20 = completed[0].close;
+        let mut ema_168 = completed[0].close;
+        for c in &completed[1..] {
+            ema_20 = c.close * alpha_20 + ema_20 * (1.0 - alpha_20);
+            ema_168 = c.close * alpha_168 + ema_168 * (1.0 - alpha_168);
+        }
+
+        let mut hi_20h = f64::NEG_INFINITY;
+        let mut lo_20h = f64::INFINITY;
+        for c in &completed[completed.len() - 20..] {
+            if c.high > hi_20h {
+                hi_20h = c.high;
+            }
+            if c.low < lo_20h {
+                lo_20h = c.low;
+            }
+        }
+        let pos_20h_pct = ((mark_px - lo_20h) / (hi_20h - lo_20h).max(1e-9) * 100.0)
+            .clamp(-50.0, 150.0);
+
+        let mut atr_sum = 0.0;
+        let mut atr_cnt = 0usize;
+        for k in (completed.len() - 14)..completed.len() {
+            let prev_c = completed[k - 1].close;
+            if prev_c > 0.0 {
+                let c = &completed[k];
+                let tr = (c.high - c.low)
+                    .max((c.high - prev_c).abs())
+                    .max((c.low - prev_c).abs());
+                atr_sum += tr / prev_c * 100.0;
+                atr_cnt += 1;
+            }
+        }
+        let atr_14_pct = if atr_cnt > 0 {
+            atr_sum / atr_cnt as f64
+        } else {
+            0.0
+        };
+
+        let er_12 = bar_er_and_path(completed, last_idx, 12)
+            .map(|(er, _)| er)
+            .unwrap_or(0.0);
+        let (er_24, path_24) = bar_er_and_path(completed, last_idx, 24).unwrap_or((0.0, 0.0));
+        let zigzag_24_pct = if last_close > 0.0 {
+            path_24 / last_close * 100.0
+        } else {
+            0.0
+        };
+        let ret_24h_pct = bar_ret_pct(completed, last_idx, 24).unwrap_or(0.0);
+
+        er24_sum += er_24;
+        er24_cnt += 1;
+
+        let macro_dir = if mark_px >= ema_168 {
+            "UP".to_string()
+        } else {
+            "DOWN".to_string()
+        };
+
+        let mut coin_signal = "WAIT".to_string();
+        if atr_14_pct > 0.0 && er_12 >= p.auto_predict_min_er && ema_20 > 0.0 {
+            let long_ext = (mark_px - ema_20) / ema_20 * 100.0;
+            let short_ext = (ema_20 - mark_px) / ema_20 * 100.0;
+            let cand_dir = if mark_px > hi_20h
+                && mark_px > ema_20 * 1.002
+                && mark_px > ema_168
+                && long_ext <= 5.0
+            {
+                Some((true, long_ext))
+            } else if mark_px < lo_20h
+                && mark_px < ema_20 * 0.998
+                && mark_px < ema_168
+                && short_ext <= 5.0
+            {
+                Some((false, short_ext))
+            } else {
+                None
+            };
+
+            if let Some((is_long, ext_pct)) = cand_dir {
+                coin_signal = if is_long {
+                    "LONG_BREAK".to_string()
+                } else {
+                    "SHORT_BREAK".to_string()
+                };
+                let score = er_24 * 2.0 + er_12 + 1.0 / (1.0 + ext_pct.max(0.0));
+                let sl_pct = (atr_14_pct * p.auto_predict_sl_atr_mult).clamp(2.0, 4.5);
+                let trail_pct = (atr_14_pct * p.auto_predict_trail_atr_mult).clamp(2.5, 6.5);
+                if best_trend.as_ref().is_none_or(|b| score > b.score) {
+                    best_trend = Some(AutoPredictTrendCandidate {
+                        coin: coin.to_string(),
+                        is_long,
+                        score,
+                        entry_px: mark_px,
+                        atr_14_pct,
+                        sl_pct,
+                        trail_pct,
+                        er_12,
+                        er_24,
+                        ema_20,
+                        ema_168,
+                    });
+                }
+            }
+        }
+
+        if coin_signal == "WAIT" && er_24 <= 0.25 && ret_24h_pct.abs() < 3.5 {
+            coin_signal = "RANGE_OK".to_string();
+            let grid_score = zigzag_24_pct * (1.0 - er_24);
+            if best_grid.as_ref().is_none_or(|g| grid_score > g.grid_score) {
+                best_grid = Some(AutoPredictGridCandidate {
+                    coin: coin.to_string(),
+                    grid_score,
+                    zigzag_24_pct,
+                    er_24,
+                    mark_px,
+                });
+            }
+        }
+
+        coins_out.push(AutoPredictCoinScan {
+            coin: coin.to_string(),
+            mark_px,
+            macro_dir,
+            er_12,
+            er_24,
+            atr_14_pct,
+            pos_20h_pct,
+            zigzag_24_pct,
+            ret_24h_pct,
+            signal: coin_signal,
+        });
+    }
+
+    let avg_er_24 = if er24_cnt > 0 {
+        er24_sum / er24_cnt as f64
+    } else {
+        0.0
+    };
+
+    let mut calm_hours = 0u32;
+    let mut btc_calm = false;
+    for offset in 0..48usize {
+        let Some(btc_bars) = candles_by_coin.get("BTC").filter(|v| v.len() >= 175) else {
+            break;
+        };
+        let btc_comp = &btc_bars[..btc_bars.len() - 1];
+        if btc_comp.len() <= offset + 73 {
+            break;
+        }
+        let b_idx = btc_comp.len() - 1 - offset;
+        let b_r24 = bar_ret_pct(btc_comp, b_idx, 24).unwrap_or(99.0);
+        let b_r72 = bar_ret_pct(btc_comp, b_idx, 72).unwrap_or(99.0);
+        let b_er24 = bar_er_and_path(btc_comp, b_idx, 24)
+            .map(|(er, _)| er)
+            .unwrap_or(1.0);
+        let btc_ok = b_r24.abs() < 3.0 && b_r72.abs() < 5.5 && b_er24 < 0.28;
+        if offset == 0 {
+            btc_calm = btc_ok;
+        }
+        if !btc_ok {
+            break;
+        }
+
+        let mut s_er = 0.0;
+        let mut c_er = 0usize;
+        for &c in MONITORED_HL_COINS {
+            if let Some(bars) = candles_by_coin.get(c).filter(|v| v.len() >= 175) {
+                let comp = &bars[..bars.len() - 1];
+                if comp.len() > offset + 24 {
+                    if let Some((er, _)) = bar_er_and_path(comp, comp.len() - 1 - offset, 24) {
+                        s_er += er;
+                        c_er += 1;
+                    }
+                }
+            }
+        }
+        if c_er >= 4 && (s_er / c_er as f64) < 0.26 {
+            calm_hours += 1;
+        } else {
+            break;
+        }
+    }
+
+    let (phase, phase_label, reason) = if let Some(ref bt) = best_trend {
+        let dir_str = if bt.is_long { "ロング" } else { "ショート" };
+        (
+            "TREND_SIGNAL".to_string(),
+            "🚀 トレンド初動検知".to_string(),
+            format!(
+                "{} {dir_str}初動検知 (ER12 {:.2} ≥ {:.2} / EMA168順行 / SL -{:.1}%・トレール -{:.1}%)",
+                bt.coin, bt.er_12, p.auto_predict_min_er, bt.sl_pct, bt.trail_pct
+            ),
+        )
+    } else if let Some(bg) = best_grid
+        .as_ref()
+        .filter(|_| p.auto_predict_allow_calm_grid && calm_hours >= p.auto_predict_calm_hours)
+    {
+        (
+            "CALM_GRID".to_string(),
+            "🔄 静穏レンジ (グリッド向き)".to_string(),
+            format!(
+                "市場全体静穏 ({calm_hours}/{}h・BTC平静) → {} 往復トップ (24h揺れ {:.1}% / ER24 {:.2})",
+                p.auto_predict_calm_hours, bg.coin, bg.zigzag_24_pct, bg.er_24
+            ),
+        )
+    } else {
+        let grid_hint = best_grid
+            .as_ref()
+            .map(|g| format!(" | レンジ候補: {}", g.coin))
+            .unwrap_or_default();
+        (
+            "CASH_WAIT".to_string(),
+            "🛡️ 方向感待ち (現金待機)".to_string(),
+            format!(
+                "明確な7d順行ブレイク待ち (平均ER24 {:.2} / 静穏 {calm_hours}/{}h{grid_hint})",
+                avg_er_24, p.auto_predict_calm_hours
+            ),
+        )
+    };
+
+    AutoPredictAssessment {
+        phase,
+        phase_label,
+        calm_hours,
+        calm_hours_required: p.auto_predict_calm_hours,
+        avg_er_24,
+        btc_calm,
+        best_trend,
+        best_grid,
+        reason,
+        coins: coins_out,
     }
 }
 
@@ -3573,5 +4002,92 @@ mod tests {
                 preset_id: "grid_std"
             }
         );
+    }
+
+    #[test]
+    fn auto_predict_detects_macro_aligned_breakout_and_calm_grid_coin() {
+        let mut markets = HashMap::new();
+        let mut candles = HashMap::new();
+
+        for &coin in MONITORED_HL_COINS {
+            let mut bars = Vec::with_capacity(185);
+            for i in 0..185 {
+                let close = if coin == "SOL" {
+                    if i < 170 {
+                        100.0 + (i as f64) * 0.03
+                    } else {
+                        105.1 + ((i - 170) as f64) * 0.28
+                    }
+                } else {
+                    100.0 + if i % 2 == 0 { 0.8 } else { -0.8 }
+                };
+                bars.push(HlCandle {
+                    high: close + 0.35,
+                    low: close - 0.35,
+                    close,
+                });
+            }
+            let last_c = bars.last().unwrap().close;
+            let mark_px = if coin == "SOL" { last_c + 1.0 } else { last_c };
+            candles.insert(coin.to_string(), bars);
+            markets.insert(
+                coin.to_string(),
+                HlAssetMarket {
+                    coin: coin.to_string(),
+                    asset_index: 0,
+                    sz_decimals: 2,
+                    max_leverage: 20,
+                    mark_px,
+                    mid_px: mark_px,
+                    funding_1h: 0.0,
+                    funding_apr_pct: 5.0,
+                    day_ntl_vlm: 100_000_000.0,
+                },
+            );
+        }
+
+        let params = HlStrategyParams::default();
+        let eval_break = evaluate_auto_predict(&markets, &candles, &params);
+        assert_eq!(eval_break.coins.len(), MONITORED_HL_COINS.len());
+        assert_eq!(eval_break.phase, "TREND_SIGNAL");
+        let bt = eval_break.best_trend.as_ref().unwrap();
+        assert_eq!(bt.coin, "SOL");
+        assert!(bt.is_long);
+        assert!(bt.er_12 >= 0.30);
+
+        let mut calm_candles = HashMap::new();
+        let mut calm_markets = HashMap::new();
+        for &coin in MONITORED_HL_COINS {
+            let mut bars = Vec::with_capacity(185);
+            for i in 0..185 {
+                let amp = if coin == "HYPE" { 1.4 } else { 0.4 };
+                let close = 100.0 + if i % 2 == 0 { amp } else { -amp };
+                bars.push(HlCandle {
+                    high: 100.0 + amp + 0.1,
+                    low: 100.0 - amp - 0.1,
+                    close,
+                });
+            }
+            calm_candles.insert(coin.to_string(), bars);
+            calm_markets.insert(
+                coin.to_string(),
+                HlAssetMarket {
+                    coin: coin.to_string(),
+                    asset_index: 0,
+                    sz_decimals: 2,
+                    max_leverage: 20,
+                    mark_px: 100.0,
+                    mid_px: 100.0,
+                    funding_1h: 0.0,
+                    funding_apr_pct: 5.0,
+                    day_ntl_vlm: 100_000_000.0,
+                },
+            );
+        }
+        let eval_calm = evaluate_auto_predict(&calm_markets, &calm_candles, &params);
+        assert_eq!(eval_calm.phase, "CALM_GRID");
+        assert!(eval_calm.calm_hours >= params.auto_predict_calm_hours);
+        let bg = eval_calm.best_grid.as_ref().unwrap();
+        assert_eq!(bg.coin, "HYPE");
     }
 }
