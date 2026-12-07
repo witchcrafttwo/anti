@@ -432,8 +432,38 @@ pub fn should_auto_resume_live(
 pub fn hl_preset_spec(id: &str) -> (f64, usize, &'static str) {
     match id {
         "grid_tight" => (4.0, 8, "攻め・狭め (±4% / 8本)"),
+        "grid_wide" => (12.0, 10, "広め (±12% / 10本)"),
         _ => (7.0, 10, "標準 (±7% / 10本)"),
     }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MissingOrderDisposition {
+    Filled,
+    CancelledNotFilled,
+    IndeterminateSyncFailed,
+}
+
+/// Classifies a tracked grid order missing from `openOrders` using `userFills` OID confirmation.
+pub fn classify_missing_grid_order(
+    oid: u64,
+    filled_oids: Option<&HashSet<u64>>,
+) -> MissingOrderDisposition {
+    match filled_oids {
+        None => MissingOrderDisposition::IndeterminateSyncFailed,
+        Some(set) if set.contains(&oid) => MissingOrderDisposition::Filled,
+        Some(_) => MissingOrderDisposition::CancelledNotFilled,
+    }
+}
+
+/// Returns `true` only when every eligible missing grid rung was restored without hitting caps or limits.
+pub fn should_clear_shield_restore_flag(
+    blocked_by_cap_or_size: bool,
+    missing_eligible_rungs: usize,
+    restored_rungs: usize,
+    hit_daily_limit: bool,
+) -> bool {
+    !blocked_by_cap_or_size && !hit_daily_limit && restored_rungs >= missing_eligible_rungs
 }
 
 /// Validates that every Hyperliquid grid rung (including the lowest buy rung at `-half_pct`)
@@ -526,7 +556,43 @@ pub fn evaluate_trend_breakout(candles: &[HlCandle], current_px: f64) -> Option<
     })
 }
 
-/// Evaluates trailing take-profit and hard stop-loss with custom percentage thresholds.
+pub const TREND_TRAIL_ACTIVATE_PROFIT_PCT: f64 = 1.5;
+pub const TREND_BREAKEVEN_FEE_BUFFER_PCT: f64 = 0.10;
+pub const GRID_MAX_INVENTORY_EQUITY_MULT: f64 = 1.20;
+
+/// Checks whether a grid position has reached the conservative inventory ceiling
+/// (`min(85% of leveraged budget, 120% of account equity)`).
+pub fn grid_inventory_caps_reached(
+    pos_szi: f64,
+    mid_px: f64,
+    account_value_usd: f64,
+    max_notional_usd: f64,
+) -> (bool, bool) {
+    if !pos_szi.is_finite() || !mid_px.is_finite() || mid_px <= 0.0 {
+        return (false, false);
+    }
+    let pos_notional = pos_szi.abs() * mid_px;
+    let lev_cap = if max_notional_usd.is_finite() && max_notional_usd > 0.0 {
+        max_notional_usd * 0.85
+    } else {
+        f64::INFINITY
+    };
+    let equity_cap = if account_value_usd.is_finite() && account_value_usd > 0.0 {
+        account_value_usd * GRID_MAX_INVENTORY_EQUITY_MULT
+    } else {
+        f64::INFINITY
+    };
+    let effective_cap = lev_cap.min(equity_cap);
+    if !effective_cap.is_finite() {
+        return (false, false);
+    }
+    (
+        pos_szi > 0.0 && pos_notional >= effective_cap,
+        pos_szi < 0.0 && pos_notional >= effective_cap,
+    )
+}
+
+/// Evaluates trailing take-profit (activated only after +1.5% gain with breakeven floor) and hard stop-loss.
 pub fn check_trend_exit_with_pcts(
     is_long: bool,
     entry_px: f64,
@@ -537,25 +603,59 @@ pub fn check_trend_exit_with_pcts(
 ) -> (bool, &'static str, f64, f64) {
     let tr = trail_pct / 100.0;
     let sl = sl_pct / 100.0;
+    let act = TREND_TRAIL_ACTIVATE_PROFIT_PCT / 100.0;
+    let fee_buf = TREND_BREAKEVEN_FEE_BUFFER_PCT / 100.0;
     if is_long {
-        let trail_stop = peak_px * (1.0 - tr);
         let hard_stop = entry_px * (1.0 - sl);
-        if current_px <= hard_stop {
-            (true, "損切", trail_stop, hard_stop)
-        } else if current_px <= trail_stop {
-            (true, "トレーリング利確", trail_stop, hard_stop)
+        let peak_profit_pct = if entry_px > 0.0 && entry_px.is_finite() {
+            ((peak_px - entry_px) / entry_px) * 100.0
         } else {
-            (false, "", trail_stop, hard_stop)
+            0.0
+        };
+        if current_px <= hard_stop {
+            return (true, "損切", entry_px * (1.0 + act), hard_stop);
+        }
+        if peak_profit_pct < TREND_TRAIL_ACTIVATE_PROFIT_PCT {
+            return (false, "", entry_px * (1.0 + act), hard_stop);
+        }
+        let raw_trail = peak_px * (1.0 - tr);
+        let breakeven_stop = entry_px * (1.0 + fee_buf);
+        let effective_trail = raw_trail.max(breakeven_stop);
+        let reason = if raw_trail > breakeven_stop {
+            "トレーリング利確"
+        } else {
+            "建値撤退"
+        };
+        if current_px <= effective_trail {
+            (true, reason, effective_trail, hard_stop)
+        } else {
+            (false, "", effective_trail, hard_stop)
         }
     } else {
-        let trail_stop = peak_px * (1.0 + tr);
         let hard_stop = entry_px * (1.0 + sl);
-        if current_px >= hard_stop {
-            (true, "損切", trail_stop, hard_stop)
-        } else if current_px >= trail_stop {
-            (true, "トレーリング利確", trail_stop, hard_stop)
+        let peak_profit_pct = if entry_px > 0.0 && entry_px.is_finite() {
+            ((entry_px - peak_px) / entry_px) * 100.0
         } else {
-            (false, "", trail_stop, hard_stop)
+            0.0
+        };
+        if current_px >= hard_stop {
+            return (true, "損切", entry_px * (1.0 - act), hard_stop);
+        }
+        if peak_profit_pct < TREND_TRAIL_ACTIVATE_PROFIT_PCT {
+            return (false, "", entry_px * (1.0 - act), hard_stop);
+        }
+        let raw_trail = peak_px * (1.0 + tr);
+        let breakeven_stop = entry_px * (1.0 - fee_buf);
+        let effective_trail = raw_trail.min(breakeven_stop);
+        let reason = if raw_trail < breakeven_stop {
+            "トレーリング利確"
+        } else {
+            "建値撤退"
+        };
+        if current_px >= effective_trail {
+            (true, reason, effective_trail, hard_stop)
+        } else {
+            (false, "", effective_trail, hard_stop)
         }
     }
 }
@@ -692,5 +792,94 @@ mod tests {
         assert!(should_trip_critical_error_breaker(3, 3));
         assert!(should_trip_critical_error_breaker(5, 3));
         assert!(!should_trip_critical_error_breaker(3, 0));
+    }
+
+    #[test]
+    fn activates_breakeven_and_trailing_only_after_profit_threshold() {
+        // Before +1.5% profit, only hard SL (-2.5%) triggers; trailing stay disarmed even if trail_pct=0.5%
+        let (exit_pre, _, _, _) = check_trend_exit_with_pcts(true, 100.0, 101.0, 100.0, 0.5, 2.5);
+        assert!(!exit_pre);
+
+        // Once peak hits +1.8% (>= +1.5%), pulling back to +0.05% triggers breakeven stop (+0.10%)
+        let (exit_be, reason_be, stop_be, _) =
+            check_trend_exit_with_pcts(true, 100.0, 101.8, 100.05, 3.2, 2.5);
+        assert!(exit_be);
+        assert_eq!(reason_be, "建値撤退");
+        assert!((stop_be - 100.1).abs() < 1e-6);
+
+        // Once peak reaches +6.0%, trailing stop (106 * 0.968 = 102.608 > 100.1) is binding
+        let (exit_tr, reason_tr, stop_tr, _) =
+            check_trend_exit_with_pcts(true, 100.0, 106.0, 102.5, 3.2, 2.5);
+        assert!(exit_tr);
+        assert_eq!(reason_tr, "トレーリング利確");
+        assert!((stop_tr - 102.608).abs() < 1e-6);
+
+        // Short symmetry: peak down -2.0% arms breakeven floor at 99.9
+        let (exit_short_be, reason_short_be, stop_short_be, _) =
+            check_trend_exit_with_pcts(false, 100.0, 98.0, 99.95, 3.2, 2.5);
+        assert!(exit_short_be);
+        assert_eq!(reason_short_be, "建値撤退");
+        assert!((stop_short_be - 99.9).abs() < 1e-6);
+    }
+
+    #[test]
+    fn enforces_grid_inventory_cap_at_1_2x_equity() {
+        // Equity $164.48 -> 1.2x cap = $197.376; HYPE long ~$216 ($58.74 * 3.68) hits cap
+        let (at_long, at_short) = grid_inventory_caps_reached(3.68, 58.74, 164.48, 296.0);
+        assert!(at_long);
+        assert!(!at_short);
+
+        // Smaller long ($180 < $197.376) stays below cap
+        let (at_long_ok, at_short_ok) = grid_inventory_caps_reached(3.0, 60.0, 164.48, 296.0);
+        assert!(!at_long_ok);
+        assert!(!at_short_ok);
+
+        // Short > 1.2x equity hits short cap only
+        let (at_long_s, at_short_s) = grid_inventory_caps_reached(-3.5, 60.0, 164.48, 296.0);
+        assert!(!at_long_s);
+        assert!(at_short_s);
+    }
+
+    #[test]
+    fn supports_grid_wide_preset_spec_and_normalization() {
+        assert_eq!(
+            normalize_hl_preset_id("grid_wide", HlStrategyMode::Grid),
+            "grid_wide"
+        );
+        assert_eq!(
+            normalize_hl_preset_id("wide", HlStrategyMode::Grid),
+            "grid_wide"
+        );
+        let (half_pct, count, label) = hl_preset_spec("grid_wide");
+        assert!((half_pct - 12.0).abs() < 1e-9);
+        assert_eq!(count, 10);
+        assert!(label.contains("12%"));
+    }
+
+    #[test]
+    fn classifies_missing_grid_orders_against_user_fills_safely() {
+        let mut fills = HashSet::new();
+        fills.insert(42);
+        assert_eq!(
+            classify_missing_grid_order(42, Some(&fills)),
+            MissingOrderDisposition::Filled
+        );
+        assert_eq!(
+            classify_missing_grid_order(99, Some(&fills)),
+            MissingOrderDisposition::CancelledNotFilled
+        );
+        assert_eq!(
+            classify_missing_grid_order(42, None),
+            MissingOrderDisposition::IndeterminateSyncFailed
+        );
+    }
+
+    #[test]
+    fn clears_shield_restore_flag_only_when_all_missing_rungs_restored() {
+        assert!(!should_clear_shield_restore_flag(true, 0, 0, false));
+        assert!(!should_clear_shield_restore_flag(false, 4, 2, true));
+        assert!(!should_clear_shield_restore_flag(false, 4, 3, false));
+        assert!(should_clear_shield_restore_flag(false, 4, 4, false));
+        assert!(should_clear_shield_restore_flag(false, 0, 0, false));
     }
 }

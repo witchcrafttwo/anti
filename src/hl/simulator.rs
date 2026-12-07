@@ -2092,7 +2092,7 @@ impl SimAutoPredictLane {
                 let notional = eq * eff_lev * 0.92;
                 if notional >= 10.5 && cand.entry_px > 0.0 {
                     let sz = notional / cand.entry_px;
-                    self.apply_fill(cand.is_long, sz, cand.entry_px, true);
+                    self.apply_fill(cand.is_long, sz, cand.entry_px, false);
                     self.active_sub_mode = "trend".to_string();
                     self.active_coin = Some(cand.coin.clone());
                     self.peak_px = cand.entry_px;
@@ -3664,19 +3664,19 @@ mod tests {
                     if i < 170 {
                         100.0 + (i as f64) * 0.03
                     } else {
-                        105.1 + ((i - 170) as f64) * 0.30
+                        105.1 + ((i - 170) as f64) * 0.45
                     }
                 } else {
                     100.0 + if i % 2 == 0 { 0.7 } else { -0.7 }
                 };
                 bars.push(HlCandle {
-                    high: close + 0.3,
-                    low: close - 0.3,
+                    high: close + 0.25,
+                    low: close - 0.25,
                     close,
                 });
             }
             let last_c = bars.last().unwrap().close;
-            let px = if coin == "SOL" { last_c + 1.2 } else { last_c };
+            let px = if coin == "SOL" { last_c + 0.2 } else { last_c };
             candles.insert(coin.to_string(), bars);
             mkts.insert(coin.to_string(), mk_market(coin, px));
         }

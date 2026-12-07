@@ -326,8 +326,12 @@ impl HlLiveManager {
             .min(mkt.max_leverage.max(1));
         let max_notional = self.budget_usd.min(self.last_account.account_value_usd * 0.90)
             * (safe_lev as f64);
-        let at_max_long = cur_pos_szi > 0.0 && (cur_pos_szi * mkt.mid_px) >= max_notional * 0.85;
-        let at_max_short = cur_pos_szi < 0.0 && (cur_pos_szi.abs() * mkt.mid_px) >= max_notional * 0.85;
+        let (at_max_long, at_max_short) = grid_inventory_caps_reached(
+            cur_pos_szi,
+            mkt.mid_px,
+            self.last_account.account_value_usd,
+            max_notional,
+        );
         let pause_buys = self.crash_buy_pause_effective(cur_pos_szi);
         let pause_sells = self.squeeze_sell_pause_effective(cur_pos_szi);
 
@@ -344,12 +348,12 @@ impl HlLiveManager {
             if !is_buy && !is_sell {
                 continue;
             }
-            // Enforce strict max exposure cap & bidirectional Crash/Squeeze Shield
+            // Enforce strict max exposure cap (1.2x equity / 85% lev budget) & Crash/Squeeze Shield
             if (is_buy && (at_max_long || pause_buys)) || (is_sell && (at_max_short || pause_sells)) {
-                if is_buy && pause_buys {
+                if is_buy {
                     self.crash_shield_cancelled_buys = true;
                 }
-                if is_sell && pause_sells {
+                if is_sell {
                     self.squeeze_shield_cancelled_sells = true;
                 }
                 continue;
@@ -720,5 +724,145 @@ impl HlLiveManager {
             }
         }
         Ok(false)
+    }
+
+    pub(super) async fn place_post_only_entry_with_timeout(
+        &mut self,
+        signer: &PrivateKeySigner,
+        mkt: &HlAssetMarket,
+        is_long: bool,
+        notional_usd: f64,
+        wait_secs: u64,
+    ) -> Result<Option<f64>> {
+        let ref_px = if mkt.mid_px > 0.0 {
+            mkt.mid_px
+        } else {
+            mkt.mark_px
+        };
+        if ref_px <= 0.0 || !ref_px.is_finite() {
+            return Ok(None);
+        }
+        let sz_str = format_hl_size(notional_usd / ref_px, mkt.sz_decimals);
+        if sz_str == "0" {
+            return Ok(None);
+        }
+        let user = self
+            .account_address
+            .ok_or_else(|| anyhow!("No account address configured for Post-Only wait"))?;
+
+        let first_px = if is_long {
+            ref_px * 0.9997
+        } else {
+            ref_px * 1.0003
+        };
+        let wire1 = HlOrderWire {
+            asset: mkt.asset_index,
+            is_buy: is_long,
+            price: format_hl_price(first_px, mkt.sz_decimals),
+            size: sz_str.clone(),
+            reduce_only: false,
+            tif: "Alo",
+        };
+        let placed = match self.client.place_order(signer, &wire1).await {
+            Ok(res) => Ok(res),
+            Err(first_err) => {
+                warn!(
+                    coin = %mkt.coin,
+                    error = %first_err,
+                    "Initial Post-Only entry rejected; backing off 0.10% and retrying once"
+                );
+                tokio::time::sleep(Duration::from_millis(150)).await;
+                let fallback_px = if is_long {
+                    ref_px * 0.9990
+                } else {
+                    ref_px * 1.0010
+                };
+                let wire2 = HlOrderWire {
+                    asset: mkt.asset_index,
+                    is_buy: is_long,
+                    price: format_hl_price(fallback_px, mkt.sz_decimals),
+                    size: sz_str,
+                    reduce_only: false,
+                    tif: "Alo",
+                };
+                self.client.place_order(signer, &wire2).await
+            }
+        };
+
+        let oid = match placed {
+            Ok(HlOrderResult::Filled { total_sz, avg_px }) => {
+                if total_sz > 0.0 {
+                    return Ok(Some(if avg_px > 0.0 { avg_px } else { first_px }));
+                }
+                return Ok(None);
+            }
+            Ok(HlOrderResult::Resting { oid }) => oid,
+            Err(err) => {
+                warn!(
+                    coin = %mkt.coin,
+                    error = %err,
+                    "Post-Only Alo entry could not rest cleanly; skipping signal without Taker chase"
+                );
+                return Ok(None);
+            }
+        };
+
+        let polls = (wait_secs / 4).max(1);
+        for _ in 0..polls {
+            tokio::time::sleep(Duration::from_secs(4)).await;
+            let still_open = match self.client.fetch_open_orders(user).await {
+                Ok(orders) => orders.iter().any(|o| o.oid == oid),
+                Err(err) => {
+                    warn!(coin = %mkt.coin, oid, error = %err, "Failed polling open orders for Post-Only entry");
+                    true
+                }
+            };
+            if !still_open {
+                let _synced = self.sync_account_logged("auto_predict_maker_fill").await;
+                if let Some(pos) = self.last_account.positions.iter().find(|p| {
+                    p.coin.eq_ignore_ascii_case(&mkt.coin)
+                        && ((is_long && p.szi > 0.0) || (!is_long && p.szi < 0.0))
+                        && p.szi.abs() * ref_px >= 10.0
+                }) {
+                    return Ok(Some(if pos.entry_px > 0.0 {
+                        pos.entry_px
+                    } else {
+                        first_px
+                    }));
+                }
+                return Ok(None);
+            }
+        }
+
+        // Timed out without full fill: cancel resting Alo order instead of crossing spread with IOC.
+        let mut cancel_res = self.client.cancel_order(signer, mkt.asset_index, oid).await;
+        if cancel_res.is_err() {
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            cancel_res = self.client.cancel_order(signer, mkt.asset_index, oid).await;
+        }
+        if let Err(err) = cancel_res {
+            warn!(
+                coin = %mkt.coin,
+                oid,
+                error = %err,
+                "Failed cancelling timed-out Post-Only entry order"
+            );
+        }
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        let _synced = self
+            .sync_account_logged("auto_predict_maker_timeout_confirm")
+            .await;
+        if let Some(pos) = self.last_account.positions.iter().find(|p| {
+            p.coin.eq_ignore_ascii_case(&mkt.coin)
+                && ((is_long && p.szi > 0.0) || (!is_long && p.szi < 0.0))
+                && p.szi.abs() * ref_px >= 10.0
+        }) {
+            return Ok(Some(if pos.entry_px > 0.0 {
+                pos.entry_px
+            } else {
+                first_px
+            }));
+        }
+        Ok(None)
     }
 }

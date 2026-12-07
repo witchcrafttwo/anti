@@ -409,44 +409,50 @@ impl HlLiveManager {
                             .update_leverage(&signer, mkt.asset_index, true, safe_lev)
                             .await
                             .context("Failed setting AutoPredict trend leverage")?;
-                        let exec_px = if cand.is_long {
-                            mkt.mark_px * 1.006
+                        if let Some(fill_px) = self
+                            .place_post_only_entry_with_timeout(
+                                &signer,
+                                &mkt,
+                                cand.is_long,
+                                target_notional,
+                                20,
+                            )
+                            .await?
+                        {
+                            self.daily_orders_placed += 1;
+                            self.live_fills_count += 1;
+                            self.auto_predict_sub_mode = "trend".to_string();
+                            self.auto_predict_active_coin = cand.coin.clone();
+                            self.symbol = cand.coin.clone();
+                            self.trend_peak_px = fill_px;
+                            self.auto_predict_sl_pct = cand.sl_pct;
+                            self.auto_predict_trail_pct = cand.trail_pct;
+                            self.grid_lower_usd = None;
+                            self.grid_upper_usd = None;
+                            self.tracked_orders.clear();
+                            self.auto_predict_last_switch_unix = now_unix;
+                            self.auto_predict_switches = self.auto_predict_switches.saturating_add(1);
+                            self.last_status_message = Some(format!(
+                                "[予測・トレンド{}突入 (Post-Only Maker)] {} 実効{:.2}x (${:.1} @ ${:.4}) | ATR損切 -{:.1}%・建値+トレール -{:.1}%",
+                                if cand.is_long { "ロング" } else { "ショート" },
+                                mkt.coin,
+                                eff_lev,
+                                target_notional,
+                                fill_px,
+                                cand.sl_pct,
+                                cand.trail_pct
+                            ));
+                            let _synced = self.sync_account_checked(config, markets, "directional").await;
+                            self.persist_live_state_checked(config, markets, "directional").await;
                         } else {
-                            mkt.mark_px * 0.994
-                        };
-                        let wire = HlOrderWire {
-                            asset: mkt.asset_index,
-                            is_buy: cand.is_long,
-                            price: format_hl_price(exec_px, mkt.sz_decimals),
-                            size: sz_str,
-                            reduce_only: false,
-                            tif: "Ioc",
-                        };
-                        self.client.place_order(&signer, &wire).await?;
-                        self.daily_orders_placed += 1;
-                        self.live_fills_count += 1;
-                        self.auto_predict_sub_mode = "trend".to_string();
-                        self.auto_predict_active_coin = cand.coin.clone();
-                        self.symbol = cand.coin.clone();
-                        self.trend_peak_px = mkt.mark_px;
-                        self.auto_predict_sl_pct = cand.sl_pct;
-                        self.auto_predict_trail_pct = cand.trail_pct;
-                        self.grid_lower_usd = None;
-                        self.grid_upper_usd = None;
-                        self.tracked_orders.clear();
-                        self.auto_predict_last_switch_unix = now_unix;
-                        self.auto_predict_switches = self.auto_predict_switches.saturating_add(1);
-                        self.last_status_message = Some(format!(
-                            "[予測・トレンド{}突入] {} 実効{:.2}x (${:.1}) | ATR損切 -{:.1}%・トレール -{:.1}%",
-                            if cand.is_long { "ロング" } else { "ショート" },
-                            mkt.coin,
-                            eff_lev,
-                            target_notional,
-                            cand.sl_pct,
-                            cand.trail_pct
-                        ));
-                        let _synced = self.sync_account_checked(config, markets, "directional").await;
-                        self.persist_live_state_checked(config, markets, "directional").await;
+                            self.auto_predict_sub_mode = "cash".to_string();
+                            self.last_status_message = Some(format!(
+                                "[予測・Maker見送り] {} {} は20秒以内にPost-Only約定しなかったため見送り（Taker追従回避）",
+                                mkt.coin,
+                                if cand.is_long { "ロング" } else { "ショート" }
+                            ));
+                            self.persist_live_state_checked(config, markets, "directional").await;
+                        }
                         return Ok(());
                     }
                 }

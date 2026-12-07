@@ -554,7 +554,7 @@ impl Default for HlStrategyParams {
             funding_entry_apr_pct: 25.0,
             funding_exit_apr_pct: 5.0,
             auto_predict_allow_calm_grid: true,
-            auto_predict_min_er: 0.30,
+            auto_predict_min_er: 0.42,
             auto_predict_calm_hours: 8,
             auto_predict_risk_pct: 3.5,
             auto_predict_sl_atr_mult: 2.2,
@@ -630,7 +630,7 @@ impl HlStrategyParams {
         }
 
         self.auto_predict_min_er =
-            clamp_finite(self.auto_predict_min_er, 0.18, 0.50, d.auto_predict_min_er);
+            clamp_finite(self.auto_predict_min_er, 0.18, 0.65, d.auto_predict_min_er);
         self.auto_predict_calm_hours = self.auto_predict_calm_hours.clamp(4, 24);
         self.auto_predict_risk_pct =
             clamp_finite(self.auto_predict_risk_pct, 1.5, 6.0, d.auto_predict_risk_pct);
@@ -2832,7 +2832,8 @@ pub fn evaluate_auto_predict(
 
         let mut hi_20h = f64::NEG_INFINITY;
         let mut lo_20h = f64::INFINITY;
-        for c in &completed[completed.len() - 20..] {
+        // Compare the newly closed 1h bar against the prior 20 completed bars to avoid wick-only fakeouts.
+        for c in &completed[completed.len() - 21..completed.len() - 1] {
             if c.high > hi_20h {
                 hi_20h = c.high;
             }
@@ -2883,19 +2884,29 @@ pub fn evaluate_auto_predict(
         };
 
         let mut coin_signal = "WAIT".to_string();
-        if atr_14_pct > 0.0 && er_12 >= p.auto_predict_min_er && ema_20 > 0.0 {
-            let long_ext = (mark_px - ema_20) / ema_20 * 100.0;
-            let short_ext = (ema_20 - mark_px) / ema_20 * 100.0;
-            let cand_dir = if mark_px > hi_20h
-                && mark_px > ema_20 * 1.002
+        if atr_14_pct > 0.0 && er_12 >= p.auto_predict_min_er && ema_20 > 0.0 && ema_168 > 0.0 {
+            let long_ext = (last_close - ema_20) / ema_20 * 100.0;
+            let live_long_ext = (mark_px - ema_20) / ema_20 * 100.0;
+            let short_ext = (ema_20 - last_close) / ema_20 * 100.0;
+            let live_short_ext = (ema_20 - mark_px) / ema_20 * 100.0;
+            let cand_dir = if last_close > hi_20h
+                && mark_px > hi_20h
+                && last_close > ema_20 * 1.002
+                && ema_20 > ema_168
+                && last_close > ema_168
                 && mark_px > ema_168
                 && long_ext <= 5.0
+                && live_long_ext <= 5.5
             {
                 Some((true, long_ext))
-            } else if mark_px < lo_20h
-                && mark_px < ema_20 * 0.998
+            } else if last_close < lo_20h
+                && mark_px < lo_20h
+                && last_close < ema_20 * 0.998
+                && ema_20 < ema_168
+                && last_close < ema_168
                 && mark_px < ema_168
                 && short_ext <= 5.0
+                && live_short_ext <= 5.5
             {
                 Some((false, short_ext))
             } else {
@@ -3013,7 +3024,7 @@ pub fn evaluate_auto_predict(
             "TREND_SIGNAL".to_string(),
             "🚀 トレンド初動検知".to_string(),
             format!(
-                "{} {dir_str}初動検知 (ER12 {:.2} ≥ {:.2} / EMA168順行 / SL -{:.1}%・トレール -{:.1}%)",
+                "{} {dir_str}確定ブレイク (1h終値 / ER12 {:.2} ≥ {:.2} / EMA20・168順行 / SL -{:.1}%・トレール -{:.1}%)",
                 bt.coin, bt.er_12, p.auto_predict_min_er, bt.sl_pct, bt.trail_pct
             ),
         )
@@ -4016,19 +4027,19 @@ mod tests {
                     if i < 170 {
                         100.0 + (i as f64) * 0.03
                     } else {
-                        105.1 + ((i - 170) as f64) * 0.28
+                        105.1 + ((i - 170) as f64) * 0.45
                     }
                 } else {
                     100.0 + if i % 2 == 0 { 0.8 } else { -0.8 }
                 };
                 bars.push(HlCandle {
-                    high: close + 0.35,
-                    low: close - 0.35,
+                    high: close + 0.25,
+                    low: close - 0.25,
                     close,
                 });
             }
             let last_c = bars.last().unwrap().close;
-            let mark_px = if coin == "SOL" { last_c + 1.0 } else { last_c };
+            let mark_px = if coin == "SOL" { last_c + 0.2 } else { last_c };
             candles.insert(coin.to_string(), bars);
             markets.insert(
                 coin.to_string(),
@@ -4047,13 +4058,14 @@ mod tests {
         }
 
         let params = HlStrategyParams::default();
+        assert!((params.auto_predict_min_er - 0.42).abs() < 1e-9);
         let eval_break = evaluate_auto_predict(&markets, &candles, &params);
         assert_eq!(eval_break.coins.len(), MONITORED_HL_COINS.len());
         assert_eq!(eval_break.phase, "TREND_SIGNAL");
         let bt = eval_break.best_trend.as_ref().unwrap();
         assert_eq!(bt.coin, "SOL");
         assert!(bt.is_long);
-        assert!(bt.er_12 >= 0.30);
+        assert!(bt.er_12 >= 0.42);
 
         let mut calm_candles = HashMap::new();
         let mut calm_markets = HashMap::new();
@@ -4089,5 +4101,66 @@ mod tests {
         assert!(eval_calm.calm_hours >= params.auto_predict_calm_hours);
         let bg = eval_calm.best_grid.as_ref().unwrap();
         assert_eq!(bg.coin, "HYPE");
+    }
+
+    #[test]
+    fn auto_predict_rejects_wick_only_breakout_counter_trend_and_low_er() {
+        let mut candles = HashMap::new();
+        let mut markets = HashMap::new();
+        for &coin in MONITORED_HL_COINS {
+            let mut bars = Vec::with_capacity(185);
+            for i in 0..185 {
+                let close = if coin == "BTC" {
+                    // Counter-trend bounce: long downtrend where last_close rallies above 20h high while EMA20 < EMA168
+                    if i < 170 {
+                        200.0 - (i as f64) * 0.25
+                    } else {
+                        157.5 + ((i - 170) as f64) * 0.35
+                    }
+                } else if coin == "ETH" {
+                    // Wick-only breakout: prior completed bar had high spike, current closed bar is inside 20h high even though live mark_px poked above
+                    100.0
+                } else {
+                    100.0
+                };
+                let high = if coin == "ETH" && i == 180 {
+                    103.0
+                } else {
+                    close + 0.2
+                };
+                bars.push(HlCandle {
+                    high,
+                    low: close - 0.2,
+                    close,
+                });
+            }
+            let mark_px = if coin == "ETH" {
+                104.5
+            } else {
+                bars.last().unwrap().close + 0.3
+            };
+            candles.insert(coin.to_string(), bars);
+            markets.insert(
+                coin.to_string(),
+                HlAssetMarket {
+                    coin: coin.to_string(),
+                    asset_index: 0,
+                    sz_decimals: 2,
+                    max_leverage: 20,
+                    mark_px,
+                    mid_px: mark_px,
+                    funding_1h: 0.0,
+                    funding_apr_pct: 5.0,
+                    day_ntl_vlm: 100_000_000.0,
+                },
+            );
+        }
+        let params = HlStrategyParams {
+            auto_predict_allow_calm_grid: false,
+            ..Default::default()
+        };
+        let eval = evaluate_auto_predict(&markets, &candles, &params);
+        assert_eq!(eval.phase, "CASH_WAIT");
+        assert!(eval.best_trend.is_none());
     }
 }

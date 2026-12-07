@@ -59,8 +59,9 @@ use persistence::{current_utc_day, derive_sim_state_path};
 #[allow(unused_imports)]
 pub use persistence::{
     build_hl_grid_levels, check_trend_exit, check_trend_exit_with_pcts,
-    evaluate_trend_breakout, hl_preset_spec, should_auto_resume_live, unix_now_secs,
-    validate_hl_grid_feasibility,
+    classify_missing_grid_order, evaluate_trend_breakout, grid_inventory_caps_reached,
+    hl_preset_spec, should_auto_resume_live, should_clear_shield_restore_flag, unix_now_secs,
+    validate_hl_grid_feasibility, MissingOrderDisposition,
 };
 #[allow(unused_imports)]
 pub use risk::should_trip_critical_error_breaker;

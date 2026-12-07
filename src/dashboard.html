@@ -1385,6 +1385,7 @@ docker compose --profile hl up -d --build</div>
               <select id="hlPresetSelect" class="form-select" onchange="setHlConfig()">
                 <option value="grid_tight">狭め (±4% / 8本)</option>
                 <option value="grid_std" selected>標準 (±7% / 10本)</option>
+                <option value="grid_wide">広め (±12% / 10本)</option>
               </select>
               <button id="hlBtnDryRun" class="btn-ghost" onclick="setHlMode('dry_run')">ドライラン (停止＆取消)</button>
               <button id="hlBtnVerify" class="btn-sim" onclick="hlAction('verify')">残高＆FR確認</button>
@@ -2932,7 +2933,8 @@ docker compose --profile hl up -d --build</div>
             ]
             : [
               { value: "grid_tight", label: "狭め (±4% / 8本)" },
-              { value: "grid_std", label: "標準 (±7% / 10本)" }
+              { value: "grid_std", label: "標準 (±7% / 10本)" },
+              { value: "grid_wide", label: "広め (±12% / 10本)" }
             ];
         preSel.innerHTML = opts.map(o => `<option value="${o.value}">${escapeHtml(o.label)}</option>`).join("");
         hlPresetModeKey = modeKey;
@@ -4266,7 +4268,7 @@ docker compose --profile hl up -d --build</div>
       funding_entry_apr_pct: 25.0,
       funding_exit_apr_pct: 5.0,
       auto_predict_allow_calm_grid: true,
-      auto_predict_min_er: 0.30,
+      auto_predict_min_er: 0.42,
       auto_predict_calm_hours: 8,
       auto_predict_risk_pct: 3.5,
       auto_predict_sl_atr_mult: 2.2,
@@ -4413,7 +4415,7 @@ docker compose --profile hl up -d --build</div>
       } else if (plan === "auto_predict") {
         box.innerHTML = `<div class="plan-param-grid">
           ${chkCard("hlP_apCalmGrid", "🔄 静穏レンジ時の自動グリッド ON", p.auto_predict_allow_calm_grid !== false, "トレンド初動が無く8h以上完全静穏な相場だけ最優秀レンジ銘柄で±4.5%安全グリッドを動かします（OFFにするとトレンド初動時のみ稼働）。")}
-          ${numCard("hlP_apMinEr", "トレンド初動 ER12 しきい値", "ER", p.auto_predict_min_er, 0.18, 0.50, 0.01, "12h方向性効率比がこの値以上で綺麗と判定（初期値: 0.30 / プラトー中心）")}
+          ${numCard("hlP_apMinEr", "トレンド初動 ER12 しきい値", "ER", p.auto_predict_min_er, 0.18, 0.65, 0.01, "12h方向性効率比がこの値以上で綺麗と判定（初期値: 0.42 / ダマシ排除重視）")}
           ${numCard("hlP_apCalmH", "静穏レンジ連続確認時間", "時間", p.auto_predict_calm_hours, 4, 24, 1, "市場全体が静穏な状態がこの時間続いて初めてグリッド起動（初期値: 8h）")}
           ${numCard("hlP_apRiskPct", "1回あたりボラ目標リスク", "%", p.auto_predict_risk_pct, 1.5, 6.0, 0.5, "ATR損切幅に対して損失が資産のこの%前後になるよう実効レバ自動調整（初期値: 3.5%）")}
           ${numCard("hlP_apSlMult", "ATR 損切倍率 (SL)", "×ATR", p.auto_predict_sl_atr_mult, 1.5, 4.0, 0.1, "ハード損切 = ATR14% × この倍率 (2.0〜4.5%範囲 / 初期値: 2.2)")}

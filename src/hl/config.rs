@@ -130,6 +130,7 @@ pub fn normalize_hl_preset_id(raw: &str, strategy: HlStrategyMode) -> String {
         },
         _ => match lc.as_str() {
             "grid_tight" => "grid_tight".to_string(),
+            "grid_wide" | "wide" => "grid_wide".to_string(),
             _ => "grid_std".to_string(),
         },
     }

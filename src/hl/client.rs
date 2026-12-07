@@ -60,6 +60,17 @@ pub struct HlOpenOrder {
     pub sz: f64,
 }
 
+#[allow(dead_code)]
+#[derive(Debug, Clone)]
+pub struct HlUserFill {
+    pub oid: u64,
+    pub coin: String,
+    pub px: f64,
+    pub sz: f64,
+    pub closed_pnl: f64,
+    pub fee: f64,
+}
+
 #[derive(Debug, Clone)]
 pub struct HlCandle {
     pub high: f64,
@@ -408,6 +419,23 @@ impl HyperliquidClient {
             }
         }
         Ok(out)
+    }
+
+    pub async fn fetch_user_fills(&self, user: Address) -> Result<Vec<HlUserFill>> {
+        let user_str = format!("{user:#x}");
+        let val: Value = self
+            .http
+            .post(HL_INFO_URL)
+            .json(&json!({ "type": "userFills", "user": user_str }))
+            .send()
+            .await
+            .context("Hyperliquid userFills request failed")?
+            .error_for_status()
+            .context("Hyperliquid userFills HTTP error")?
+            .json()
+            .await
+            .context("Hyperliquid userFills invalid JSON")?;
+        Ok(parse_user_fills_value(&val))
     }
 
     pub async fn fetch_candles_1h(&self, coin: &str, hours: u64) -> Result<Vec<HlCandle>> {
@@ -922,6 +950,30 @@ pub fn unix_now_ms() -> u64 {
         .unwrap_or(0)
 }
 
+fn parse_user_fills_value(val: &Value) -> Vec<HlUserFill> {
+    let mut out = Vec::new();
+    if let Some(arr) = val.as_array() {
+        for item in arr {
+            let Some(oid) = item.get("oid").and_then(|v| v.as_u64()) else {
+                continue;
+            };
+            out.push(HlUserFill {
+                oid,
+                coin: item
+                    .get("coin")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or_default()
+                    .to_string(),
+                px: parse_f64(item.get("px")),
+                sz: parse_f64(item.get("sz")),
+                closed_pnl: parse_f64(item.get("closedPnl")),
+                fee: parse_f64(item.get("fee")),
+            });
+        }
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use std::str::FromStr;
@@ -1018,5 +1070,31 @@ mod tests {
         let cancel_mp = encode_msgpack_cancel(5, 617_424_794_452);
         assert!(cancel_mp.windows(2).any(|w| w == [0xa1, b'o']));
         assert!(!cancel_mp.windows(4).any(|w| w == [0xa3, b'o', b'i', b'd']));
+    }
+
+    #[test]
+    fn parses_user_fills_with_oids_and_pnl() {
+        let raw = serde_json::json!([
+            {
+                "coin": "HYPE",
+                "oid": 123456789u64,
+                "px": "60.5",
+                "sz": "0.50",
+                "closedPnl": "1.25",
+                "fee": "0.01"
+            },
+            {
+                "coin": "SOL",
+                "px": "100.0"
+            }
+        ]);
+        let fills = parse_user_fills_value(&raw);
+        assert_eq!(fills.len(), 1);
+        assert_eq!(fills[0].oid, 123456789);
+        assert_eq!(fills[0].coin, "HYPE");
+        assert!((fills[0].px - 60.5).abs() < 1e-9);
+        assert!((fills[0].sz - 0.50).abs() < 1e-9);
+        assert!((fills[0].closed_pnl - 1.25).abs() < 1e-9);
+        assert!((fills[0].fee - 0.01).abs() < 1e-9);
     }
 }
