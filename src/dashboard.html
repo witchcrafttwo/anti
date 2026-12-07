@@ -209,6 +209,87 @@
       line-height: 1.4;
     }
 
+    .sim-top-bar {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 8px;
+      padding: 8px 12px;
+      margin-bottom: 10px;
+      background: rgba(16, 185, 129, 0.08);
+      border: 1px solid rgba(16, 185, 129, 0.3);
+      border-radius: 9px;
+      font-size: 0.79rem;
+    }
+    .sim-top-chip {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      padding: 4px 10px;
+      border-radius: 999px;
+      background: rgba(15, 23, 42, 0.78);
+      border: 1px solid rgba(51, 65, 85, 0.9);
+      color: var(--text);
+      cursor: pointer;
+      font-size: 0.76rem;
+    }
+    .sim-top-chip:hover { border-color: rgba(56, 189, 248, 0.7); }
+    .sim-groups-wrap {
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+    }
+    .sim-plan-group {
+      border: 1px solid rgba(51, 65, 85, 0.85);
+      border-radius: 10px;
+      background: rgba(15, 23, 42, 0.45);
+      overflow: hidden;
+    }
+    .sim-plan-group.has-global-top {
+      border-color: rgba(16, 185, 129, 0.55);
+    }
+    .sim-plan-head {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      padding: 10px 14px;
+      cursor: pointer;
+      user-select: none;
+      background: rgba(30, 41, 59, 0.52);
+    }
+    .sim-plan-head:hover { background: rgba(30, 41, 59, 0.8); }
+    .sim-plan-title-wrap {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      flex-wrap: wrap;
+    }
+    .sim-plan-title {
+      font-weight: 700;
+      font-size: 0.86rem;
+      color: #f1f5f9;
+    }
+    .sim-plan-metrics {
+      display: flex;
+      align-items: center;
+      gap: 12px;
+      flex-wrap: wrap;
+      font-size: 0.79rem;
+    }
+    .sim-plan-chevron {
+      font-size: 0.75rem;
+      color: #7dd3fc;
+      font-weight: 700;
+      min-width: 72px;
+      text-align: right;
+    }
+    .sim-plan-body {
+      border-top: 1px solid rgba(51, 65, 85, 0.7);
+      padding: 0;
+    }
+
     button.btn-power-off {
       background: rgba(148, 163, 184, 0.14);
       color: #cbd5e1;
@@ -1474,11 +1555,14 @@ docker compose --profile hl up -d --build</div>
         <div class="section" id="hlSimSection">
           <div class="section-header">
             <div>
-              <h2 class="section-title">リアルタイム仮想シミュレーション（1レーンずつ自由カスタム＆何個でも追加 / 資金リスク $0）</h2>
-              <div class="text-muted" style="font-size:0.78rem; margin-top:2px;">戦略・銘柄・レバレッジ・元本・急変ガードをレーンごとに自由設定して最大 24 レーンまで同時比較できます（Maker 0.015% / Taker 0.045% 控除）</div>
+              <h2 class="section-title">リアルタイム仮想シミュレーション（全プラン別プルダウン比較 / 資金リスク $0）</h2>
+              <div class="text-muted" style="font-size:0.78rem; margin-top:2px;">各プランをクリックして展開すると、そのプランの全コイン成績を勝ち順で一覧比較できます（最大 128 レーン / Maker 0.015%・Taker 0.045% 控除）</div>
             </div>
             <div class="exec-toolbar">
-              <button class="btn-chip" style="padding:5px 10px;" onclick="downloadExcelCsv('/api/export/hl-simulator.csv', this)">📥 シミュレーターCSV書き出し</button>
+              <button id="hlBtnSimPopulateAll" class="btn-live" style="font-size:0.76rem; padding:5px 10px;" onclick="populateAllHlSimPlans()">✨ 全プラン×全コイン一括追加</button>
+              <button class="btn-chip" style="padding:5px 9px;" onclick="toggleAllHlSimGroups(true)">▼ すべて開く</button>
+              <button class="btn-chip" style="padding:5px 9px;" onclick="toggleAllHlSimGroups(false)">▲ すべて閉じる</button>
+              <button class="btn-chip" style="padding:5px 10px;" onclick="downloadExcelCsv('/api/export/hl-simulator.csv', this)">📥 CSV書き出し</button>
               <button class="btn-ghost" style="font-size:0.76rem; padding:5px 10px;" onclick="resetHlSimDefaultFour()">標準4レーンに初期化</button>
             </div>
           </div>
@@ -1537,25 +1621,10 @@ docker compose --profile hl up -d --build</div>
             <div id="hlSimStrategyHint" class="sim-hint-bar"></div>
           </div>
 
-          <div class="card-sub mono" id="hlSimSummaryLine" style="margin-bottom:10px;">仮想シミュレーション読み込み中...</div>
-          <div class="table-wrap">
-            <table>
-              <thead>
-                <tr>
-                  <th>比較戦略レーン</th>
-                  <th class="num">仮想評価額</th>
-                  <th class="num">純損益 ($ / %)</th>
-                  <th class="num">確定益 / 手数料</th>
-                  <th class="num">約定・再配分</th>
-                  <th class="num">最大 DD (損切)</th>
-                  <th>仮想建玉 / 指値・状態</th>
-                  <th class="num">操作</th>
-                </tr>
-              </thead>
-              <tbody id="hlSimTbody">
-                <tr><td colspan="8" class="empty-msg">仮想シミュレーション準備中...</td></tr>
-              </tbody>
-            </table>
+          <div class="card-sub mono" id="hlSimSummaryLine" style="margin-bottom:8px;">仮想シミュレーション読み込み中...</div>
+          <div id="hlSimTopBar" class="sim-top-bar hidden"></div>
+          <div id="hlSimGroupsWrap" class="sim-groups-wrap">
+            <div class="empty-msg">仮想シミュレーション準備中...</div>
           </div>
         </div>
 
@@ -4259,6 +4328,75 @@ docker compose --profile hl up -d --build</div>
       }
     }
 
+    const HL_SIM_PLAN_META = [
+      { key: "market_neutral", label: "🏆 マーケットニュートラル v2.5 (12銘柄)" },
+      { key: "grid_std", label: "📐 標準グリッド ±7% (10本)" },
+      { key: "grid_tight", label: "📐 固定グリッド ±4% (8本)" },
+      { key: "grid_wide", label: "📐 広幅グリッド ±12% (10本)" },
+      { key: "mm_defensive", label: "🛡 動的 MM 防御 (±0.35%)" },
+      { key: "mm_std", label: "🛡 動的 MM 標準 (±0.25%)" },
+      { key: "macro_trend", label: "📈 長期マクロ順張り (7日+14日 TSMOM)" },
+      { key: "trend", label: "⚡ 短期トレンド順張り (20h ブレイク)" },
+      { key: "wick_catcher", label: "🎯 暴落ヒゲ刈りスナイパー (-4%待ち伏せ)" },
+      { key: "dip_buyer", label: "🪝 上昇押し目買い (RSI+EMA60)" },
+      { key: "bb_reversion", label: "🧲 ボリンジャー逆張り (BB 2.2σ)" },
+      { key: "pair_trade", label: "⚖️ ペアトレード / サヤ取り (対BTC両建て)" },
+      { key: "funding", label: "💰 FR 金利獲得ショート (Funding)" },
+    ];
+    let hlSimOpenGroups = new Set();
+    let hlSimGroupsInitialized = false;
+
+    function toggleHlSimGroup(stratKey) {
+      if (hlSimOpenGroups.has(stratKey)) {
+        hlSimOpenGroups.delete(stratKey);
+      } else {
+        hlSimOpenGroups.add(stratKey);
+      }
+      const hlData = (latestOverview?.hl_bots || []).find(b => b.name === selectedHlTab);
+      if (hlData) renderHlSimPanel(hlData, Number(latestOverview?.usd_jpy_rate || 155));
+    }
+
+    function openAndScrollHlSimGroup(stratKey) {
+      hlSimOpenGroups.add(stratKey);
+      const hlData = (latestOverview?.hl_bots || []).find(b => b.name === selectedHlTab);
+      if (hlData) renderHlSimPanel(hlData, Number(latestOverview?.usd_jpy_rate || 155));
+      const el = document.getElementById(`hlSimGroup_${stratKey}`);
+      if (el) el.scrollIntoView({ behavior: "smooth", block: "nearest" });
+    }
+
+    function toggleAllHlSimGroups(openAll) {
+      hlSimGroupsInitialized = true;
+      if (openAll) {
+        HL_SIM_PLAN_META.forEach(m => hlSimOpenGroups.add(m.key));
+      } else {
+        hlSimOpenGroups.clear();
+      }
+      const hlData = (latestOverview?.hl_bots || []).find(b => b.name === selectedHlTab);
+      if (hlData) renderHlSimPanel(hlData, Number(latestOverview?.usd_jpy_rate || 155));
+    }
+
+    async function populateAllHlSimPlans() {
+      const cap = Number(document.getElementById("hlSimAddCapital")?.value || 200);
+      const lev = Number(document.getElementById("hlSimAddLev")?.value || 2);
+      const safeCap = Number.isFinite(cap) && cap >= 10 ? cap : 200;
+      const safeLev = Number.isFinite(lev) && lev >= 1 ? lev : 2;
+      if (!confirm(`全 13 プラン × 主要 7 銘柄（BTC/ETH/SOL/DOGE/XRP/SUI/HYPE）の未追加レーンを一括追加しますか？\n設定: 元本 $${safeCap} / ${safeLev}x（既存レーンの成績は消えずそのまま保持されます）`)) {
+        return;
+      }
+      const btn = document.getElementById("hlBtnSimPopulateAll");
+      const orig = btn ? btn.textContent : "";
+      if (btn) { btn.disabled = true; btn.textContent = "追加中..."; }
+      try {
+        await postHlModePayload({
+          action: "sim_populate_all",
+          sim_capital_usd: safeCap,
+          sim_leverage: safeLev,
+        });
+      } finally {
+        if (btn) { btn.disabled = false; btn.textContent = orig; }
+      }
+    }
+
     function renderHlSimPanel(data, jpyRate) {
       const sim = data.sim;
       if (!sim) return;
@@ -4269,45 +4407,145 @@ docker compose --profile hl up -d --build</div>
       }
 
       const lanes = Array.isArray(sim.lanes) ? sim.lanes : [];
-      const maxLanes = Number(sim.max_lanes || 24);
-      document.getElementById("hlSimSummaryLine").textContent =
-        `稼働中 ${lanes.length} / ${maxLanes} レーン | 上のフォームから戦略・銘柄・レバ・元本・ガードを自由カスタムして何個でも追加可 | 本番口座への影響: なし ($0)`;
+      const maxLanes = Number(sim.max_lanes || 128);
+      const grouped = new Map();
+      for (const lane of lanes) {
+        const key = String(lane.strategy || "other");
+        if (!grouped.has(key)) grouped.set(key, []);
+        grouped.get(key).push(lane);
+      }
 
-      const tbody = document.getElementById("hlSimTbody");
-      if (!tbody) return;
+      document.getElementById("hlSimSummaryLine").textContent =
+        `稼働中 ${lanes.length} / ${maxLanes} レーン (${grouped.size} プラン展開可能) | プラン見出しをクリックすると全コイン一覧が開閉します | 本番口座への影響: なし ($0)`;
+
+      const topBar = document.getElementById("hlSimTopBar");
+      const wrap = document.getElementById("hlSimGroupsWrap");
+      if (!wrap) return;
+
       if (lanes.length === 0) {
-        tbody.innerHTML = `<tr><td colspan="8" class="empty-msg">レーンがありません。上の「+ レーン追加」から好きな戦略を追加してください。</td></tr>`;
+        if (topBar) topBar.classList.add("hidden");
+        wrap.innerHTML = `<div class="empty-msg">レーンがありません。上の「✨ 全プラン×全コイン一括追加」または「+ レーン追加」から追加してください。</div>`;
         return;
       }
-      const bestId = lanes.slice().sort((a, b) => Number(b.pnl_pct || 0) - Number(a.pnl_pct || 0))[0]?.id;
-      tbody.innerHTML = lanes.map(lane => {
-        const pnl = Number(lane.pnl_usd || 0);
-        const pct = Number(lane.pnl_pct || 0);
-        const pnlClass = pnl > 0.0001 ? "text-green" : (pnl < -0.0001 ? "text-red" : "text-muted");
-        const isBest = lane.id === bestId && pnl > 0;
-        const unitLabel = lane.strategy === "market_neutral" ? "回リバランス" : "回約定";
-        const guardTag = ["grid_tight", "grid_std", "grid_wide", "mm_std", "mm_defensive"].includes(lane.strategy)
-          ? (lane.shields_enabled ? " / ガードON" : " / ガードOFF")
-          : "";
-        const safeId = escapeHtml(lane.id);
+
+      const rankedAll = lanes.slice().sort((a, b) => Number(b.pnl_pct || 0) - Number(a.pnl_pct || 0));
+      const bestGlobal = rankedAll[0];
+      const bestId = bestGlobal?.id;
+
+      if (!hlSimGroupsInitialized && bestGlobal?.strategy) {
+        hlSimOpenGroups.add(String(bestGlobal.strategy));
+        hlSimGroupsInitialized = true;
+      }
+
+      if (topBar) {
+        const medals = ["🥇", "🥈", "🥉"];
+        const metaMap = new Map(HL_SIM_PLAN_META.map(m => [m.key, m.label]));
+        const top3 = rankedAll.slice(0, 3);
+        topBar.classList.remove("hidden");
+        topBar.innerHTML = `<strong style="color:#6ee7b7;">🏆 全体 TOP 3:</strong>` + top3.map((l, idx) => {
+          const pct = Number(l.pnl_pct || 0);
+          const pnl = Number(l.pnl_usd || 0);
+          const cls = pnl > 0.0001 ? "text-green" : (pnl < -0.0001 ? "text-red" : "text-muted");
+          const shortPlan = (metaMap.get(l.strategy) || l.strategy).replace(/\s*\([^)]*\)/g, "");
+          const safeStrat = escapeHtml(String(l.strategy || ""));
+          return `<span class="sim-top-chip" onclick="openAndScrollHlSimGroup('${safeStrat}')">
+            <span>${medals[idx]} ${escapeHtml(shortPlan)} <strong>${escapeHtml(l.symbol || "-")}</strong></span>
+            <span class="mono ${cls}"><strong>${pct >= 0 ? "+" : ""}${pct.toFixed(2)}%</strong> (${pnl >= 0 ? "+" : ""}${fmtUsd(pnl, 2)})</span>
+          </span>`;
+        }).join("");
+      }
+
+      const orderedKeys = HL_SIM_PLAN_META.map(m => m.key).filter(k => grouped.has(k));
+      for (const k of grouped.keys()) {
+        if (!orderedKeys.includes(k)) orderedKeys.push(k);
+      }
+      const metaLabel = new Map(HL_SIM_PLAN_META.map(m => [m.key, m.label]));
+
+      wrap.innerHTML = orderedKeys.map(stratKey => {
+        const groupLanes = (grouped.get(stratKey) || []).slice().sort((a, b) => Number(b.pnl_pct || 0) - Number(a.pnl_pct || 0));
+        const isOpen = hlSimOpenGroups.has(stratKey);
+        const topLane = groupLanes[0];
+        const hasGlobalTop = groupLanes.some(l => l.id === bestId && Number(l.pnl_usd || 0) > 0);
+        const avgPct = groupLanes.reduce((s, l) => s + Number(l.pnl_pct || 0), 0) / Math.max(1, groupLanes.length);
+        const totalFills = groupLanes.reduce((s, l) => s + Number(l.fills_count || 0), 0);
+        const topPct = Number(topLane?.pnl_pct || 0);
+        const topPnl = Number(topLane?.pnl_usd || 0);
+        const topCls = topPnl > 0.0001 ? "text-green" : (topPnl < -0.0001 ? "text-red" : "text-muted");
+        const avgCls = avgPct > 0.0001 ? "text-green" : (avgPct < -0.0001 ? "text-red" : "text-muted");
+        const safeStrat = escapeHtml(stratKey);
+        const countLabel = stratKey === "market_neutral" ? `${groupLanes.length}件` : `${groupLanes.length}銘柄`;
+        const unitLabel = stratKey === "market_neutral" ? "回リバランス" : "回約定";
+
+        const rowsHtml = isOpen ? `
+          <div class="sim-plan-body">
+            <div class="table-wrap" style="border:none; border-radius:0;">
+              <table>
+                <thead>
+                  <tr>
+                    <th>コイン / 設定</th>
+                    <th class="num">仮想評価額</th>
+                    <th class="num">純損益 ($ / %)</th>
+                    <th class="num">確定益 / 手数料</th>
+                    <th class="num">約定・再配分</th>
+                    <th class="num">最大 DD (損切)</th>
+                    <th>仮想建玉 / 指値・状態</th>
+                    <th class="num">操作</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  ${groupLanes.map((lane, idx) => {
+                    const pnl = Number(lane.pnl_usd || 0);
+                    const pct = Number(lane.pnl_pct || 0);
+                    const pnlClass = pnl > 0.0001 ? "text-green" : (pnl < -0.0001 ? "text-red" : "text-muted");
+                    const isGlobalBest = lane.id === bestId && pnl > 0;
+                    const isPlanBest = idx === 0 && pnl > 0 && groupLanes.length > 1;
+                    const guardTag = ["grid_tight", "grid_std", "grid_wide", "mm_std", "mm_defensive"].includes(lane.strategy)
+                      ? (lane.shields_enabled ? " / ガードON" : " / ガードOFF")
+                      : "";
+                    const safeId = escapeHtml(lane.id);
+                    return `
+                      <tr class="${isGlobalBest ? "row-live" : ""}">
+                        <td>
+                          <strong>${escapeHtml(lane.symbol || "-")}</strong>
+                          ${isGlobalBest ? `<span class="pill pill-profit">🏆 全体1位</span>` : (isPlanBest ? `<span class="pill pill-chain">プラン1位</span>` : "")}
+                          <span class="dex-sub">元本 ${fmtUsd(lane.capital_usd || sim.capital_usd || 100, 0)} / ${Number(lane.leverage || 2)}x${guardTag} | 経過 ${fmtDuration(lane.elapsed_secs || 0)}</span>
+                        </td>
+                        <td class="num mono"><strong>${fmtUsd(lane.equity_usd, 2)}</strong><span class="dex-sub">${fmtJpy(lane.equity_usd, jpyRate, false)}</span></td>
+                        <td class="num mono ${pnlClass}"><strong>${pnl >= 0 ? "+" : ""}${fmtUsd(pnl, 2)} (${pct >= 0 ? "+" : ""}${pct.toFixed(2)}%)</strong><span class="dex-sub">${fmtJpy(pnl, jpyRate, true)}</span></td>
+                        <td class="num mono">${Number(lane.realized_pnl_usd || 0) >= 0 ? "+" : ""}${fmtUsd(lane.realized_pnl_usd, 2)}<span class="dex-sub">手数料 ${fmtUsd(lane.fees_usd, 3)}</span></td>
+                        <td class="num mono">${Number(lane.fills_count || 0)}${unitLabel}</td>
+                        <td class="num mono">-${Number(lane.max_drawdown_pct || 0).toFixed(2)}%<span class="dex-sub">損切 ${Number(lane.stop_loss_count || 0)}回</span></td>
+                        <td class="mono">${escapeHtml(lane.position_summary || "-")} <span class="text-muted">| ${escapeHtml(lane.quote_summary || "-")}</span><span class="dex-sub">${escapeHtml(lane.status_note || "")}</span></td>
+                        <td class="num" style="white-space:nowrap;">
+                          <button class="btn-chip" onclick="editHlSimLane('${safeId}')">編集</button>
+                          <button class="btn-chip" title="このレーンだけリセット" onclick="resetHlSimLane('${safeId}')">↺</button>
+                          <button class="btn-chip" title="このレーンを削除" style="color:#fca5a5;" onclick="removeHlSimLane('${safeId}')">✕</button>
+                        </td>
+                      </tr>
+                    `;
+                  }).join("")}
+                </tbody>
+              </table>
+            </div>
+          </div>` : "";
+
         return `
-          <tr class="${isBest ? "row-live" : ""}">
-            <td>
-              <strong>${escapeHtml(lane.name)}</strong> ${isBest ? `<span class="pill pill-profit">TOP</span>` : ""}
-              <span class="dex-sub">元本 ${fmtUsd(lane.capital_usd || sim.capital_usd || 100, 0)} / ${escapeHtml(lane.symbol || "-")} ${Number(lane.leverage || 2)}x${guardTag} | 経過 ${fmtDuration(lane.elapsed_secs || 0)}</span>
-            </td>
-            <td class="num mono"><strong>${fmtUsd(lane.equity_usd, 2)}</strong><span class="dex-sub">${fmtJpy(lane.equity_usd, jpyRate, false)}</span></td>
-            <td class="num mono ${pnlClass}"><strong>${pnl >= 0 ? "+" : ""}${fmtUsd(pnl, 2)} (${pct >= 0 ? "+" : ""}${pct.toFixed(2)}%)</strong><span class="dex-sub">${fmtJpy(pnl, jpyRate, true)}</span></td>
-            <td class="num mono">${Number(lane.realized_pnl_usd || 0) >= 0 ? "+" : ""}${fmtUsd(lane.realized_pnl_usd, 2)}<span class="dex-sub">手数料 ${fmtUsd(lane.fees_usd, 3)}</span></td>
-            <td class="num mono">${Number(lane.fills_count || 0)}${unitLabel}</td>
-            <td class="num mono">-${Number(lane.max_drawdown_pct || 0).toFixed(2)}%<span class="dex-sub">損切 ${Number(lane.stop_loss_count || 0)}回</span></td>
-            <td class="mono">${escapeHtml(lane.position_summary || "-")} <span class="text-muted">| ${escapeHtml(lane.quote_summary || "-")}</span><span class="dex-sub">${escapeHtml(lane.status_note || "")}</span></td>
-            <td class="num" style="white-space:nowrap;">
-              <button class="btn-chip" onclick="editHlSimLane('${safeId}')">編集</button>
-              <button class="btn-chip" title="このレーンだけリセット" onclick="resetHlSimLane('${safeId}')">↺</button>
-              <button class="btn-chip" title="このレーンを削除" style="color:#fca5a5;" onclick="removeHlSimLane('${safeId}')">✕</button>
-            </td>
-          </tr>
+          <div class="sim-plan-group ${hasGlobalTop ? "has-global-top" : ""}" id="hlSimGroup_${safeStrat}">
+            <div class="sim-plan-head" onclick="toggleHlSimGroup('${safeStrat}')">
+              <div class="sim-plan-title-wrap">
+                <span class="sim-plan-title">${escapeHtml(metaLabel.get(stratKey) || stratKey)}</span>
+                <span class="pill pill-chain">${countLabel}</span>
+                ${hasGlobalTop ? `<span class="pill pill-profit">🏆 全体1位</span>` : ""}
+              </div>
+              <div class="sim-plan-metrics mono">
+                <span>最良: <strong class="${topCls}">${escapeHtml(topLane?.symbol || "-")} ${topPct >= 0 ? "+" : ""}${topPct.toFixed(2)}%</strong></span>
+                <span>平均: <strong class="${avgCls}">${avgPct >= 0 ? "+" : ""}${avgPct.toFixed(2)}%</strong></span>
+                <span class="text-muted">約定 ${totalFills}回</span>
+                <span class="sim-plan-chevron">${isOpen ? "▲ 閉じる" : "▼ コイン一覧"}</span>
+              </div>
+            </div>
+            ${rowsHtml}
+          </div>
         `;
       }).join("");
     }

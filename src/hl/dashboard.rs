@@ -306,6 +306,10 @@ async fn mode_handler(
                 };
                 HlControlAction::SimRemoveLane { lane_id }
             }
+            "sim_populate_all" => HlControlAction::SimPopulateAll {
+                capital_usd: req.sim_capital_usd.unwrap_or(200.0),
+                leverage: req.sim_leverage.unwrap_or(2),
+            },
             "set_initial_equity" => HlControlAction::SetInitialEquity {
                 initial_equity_usd: req.initial_equity_usd,
                 reset_pnl_stats: req.reset_pnl_stats.unwrap_or(false),

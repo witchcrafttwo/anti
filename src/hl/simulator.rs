@@ -27,7 +27,7 @@ const SIM_MAKER_FEE: f64 = 0.00015; // 0.015% Hyperliquid base maker
 const SIM_TAKER_FEE: f64 = 0.00045; // 0.045% Hyperliquid base taker
 const SIM_MN_MAKER_CHASE_COST: f64 = 0.00020; // 0.015% maker + 0.005% chase adverse selection
 const SIM_STOP_LOSS_DD_PCT: f64 = 12.0;
-pub const MAX_SIM_LANES: usize = 24;
+pub const MAX_SIM_LANES: usize = 128;
 
 fn default_true_sim() -> bool {
     true
@@ -2358,6 +2358,10 @@ impl HlPaperSimulator {
         Ok(())
     }
 
+    pub fn lane_count(&self) -> usize {
+        self.lanes.len()
+    }
+
     pub fn reset_with(&mut self, cfg: HlSimConfig, now_unix: u64) {
         *self = Self::new(cfg, now_unix);
     }
@@ -2411,6 +2415,76 @@ impl HlPaperSimulator {
         });
         self.lanes.push(lane);
         Ok(id)
+    }
+
+    /// Non-destructively ensures every simulator strategy preset has a lane for every monitored coin
+    /// (1 lane for 12-coin Market Neutral, 6 non-BTC pairs for Pair Trade, 7 coins for all others).
+    /// Existing `(strategy, symbol)` lanes are preserved untouched; returns count of newly added lanes.
+    pub fn populate_all_plans(
+        &mut self,
+        capital_usd: f64,
+        leverage: u32,
+        now_unix: u64,
+    ) -> Result<usize> {
+        if !capital_usd.is_finite() || !(10.0..=100_000.0).contains(&capital_usd) {
+            return Err(anyhow!(
+                "仮想元本は $10 〜 $100,000 の範囲で指定してください"
+            ));
+        }
+        const ALL_SIM_STRATEGIES: &[&str] = &[
+            "market_neutral",
+            "grid_std",
+            "grid_tight",
+            "grid_wide",
+            "mm_defensive",
+            "mm_std",
+            "macro_trend",
+            "trend",
+            "wick_catcher",
+            "dip_buyer",
+            "bb_reversion",
+            "pair_trade",
+            "funding",
+        ];
+        const ALL_COINS: &[&str] = &["BTC", "ETH", "SOL", "DOGE", "XRP", "SUI", "HYPE"];
+
+        let mut added = 0usize;
+        for &strat in ALL_SIM_STRATEGIES {
+            let kind = SimStrategyKind::from_str_loose(strat);
+            if kind == SimStrategyKind::MarketNeutral {
+                let exists = self
+                    .lanes
+                    .iter()
+                    .any(|l| SimStrategyKind::from_str_loose(&l.spec.strategy) == kind);
+                if !exists && self.lanes.len() < MAX_SIM_LANES {
+                    self.add_lane(strat, "BTC", capital_usd, leverage, false, None, now_unix)?;
+                    added += 1;
+                }
+                continue;
+            }
+            for &coin in ALL_COINS {
+                if kind == SimStrategyKind::PairTrade && coin == "BTC" {
+                    continue;
+                }
+                let exists = self.lanes.iter().any(|l| {
+                    SimStrategyKind::from_str_loose(&l.spec.strategy) == kind
+                        && l.spec.symbol.eq_ignore_ascii_case(coin)
+                });
+                if !exists && self.lanes.len() < MAX_SIM_LANES {
+                    self.add_lane(
+                        strat,
+                        coin,
+                        capital_usd,
+                        leverage,
+                        kind.supports_shields(),
+                        None,
+                        now_unix,
+                    )?;
+                    added += 1;
+                }
+            }
+        }
+        Ok(added)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -3108,5 +3182,13 @@ mod tests {
             snap2.lanes.iter().find(|l| l.id == pair_id).unwrap().position_summary,
             p.position_summary
         );
+
+        // Bulk populate_all_plans adds all remaining plan x coin combinations up to 84 and is idempotent
+        let added1 = sim.populate_all_plans(200.0, 2, 1_700_000_500).unwrap();
+        assert!(added1 > 70);
+        assert_eq!(sim.lanes.len(), 84);
+        let added2 = sim.populate_all_plans(200.0, 2, 1_700_000_600).unwrap();
+        assert_eq!(added2, 0);
+        assert_eq!(sim.lanes.len(), 84);
     }
 }

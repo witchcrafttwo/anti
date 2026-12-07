@@ -310,6 +310,10 @@ pub enum HlControlAction {
     SimRemoveLane {
         lane_id: String,
     },
+    SimPopulateAll {
+        capital_usd: f64,
+        leverage: u32,
+    },
     SetInitialEquity {
         initial_equity_usd: Option<f64>,
         reset_pnl_stats: bool,
@@ -1003,6 +1007,27 @@ impl HlLiveManager {
                     .map_err(|e| format!("{e:#}"))?;
                 let _ = self.simulator.save_to_disk(&self.sim_state_path);
                 self.last_sim_save_at = Instant::now();
+                Ok(self.build_telemetry(config))
+            }
+            HlControlAction::SimPopulateAll {
+                capital_usd,
+                leverage,
+            } => {
+                let now_unix = unix_now_secs();
+                let added = self
+                    .simulator
+                    .populate_all_plans(capital_usd, leverage, now_unix)
+                    .map_err(|e| format!("{e:#}"))?;
+                if added > 0 {
+                    self.refresh_active_candles_if_needed().await;
+                    let _ = self.tick_simulator(now_unix, markets);
+                }
+                let _ = self.simulator.save_to_disk(&self.sim_state_path);
+                self.last_sim_save_at = Instant::now();
+                self.last_status_message = Some(format!(
+                    "[シミュレーター全プラン一括追加] 新規 {added} レーンを追加しました（既存レーンはそのまま保持 / 合計 {} レーン稼働中）",
+                    self.simulator.lane_count()
+                ));
                 Ok(self.build_telemetry(config))
             }
             HlControlAction::SetInitialEquity {
