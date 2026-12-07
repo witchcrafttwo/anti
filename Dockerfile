@@ -35,6 +35,7 @@ WORKDIR /app
 RUN apt-get update && apt-get install -y --no-install-recommends \
     ca-certificates \
     libssl3 \
+    curl \
     && rm -rf /var/lib/apt/lists/* \
     && mkdir -p /app/data \
     && chmod 0777 /app/data
@@ -45,5 +46,8 @@ COPY --from=builder /out/trade-bot /usr/local/bin/trade-bot
 COPY --from=builder /out/hl-bot /usr/local/bin/hl-bot
 
 EXPOSE 18080
+
+HEALTHCHECK --interval=30s --timeout=5s --start-period=20s --retries=3 \
+    CMD curl -fsS http://127.0.0.1:18080/healthz || exit 1
 
 ENTRYPOINT ["dashboard-hub"]

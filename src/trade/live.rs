@@ -15,7 +15,11 @@ use crate::{
     bitbank_private::{AssetBalance, BitbankOrder, BitbankPrivateClient},
     config::{TradeBotConfig, TradeExecutionMode},
     engine::{unix_now_secs, TradeState},
+    market::fetch_bitbank_tickers,
 };
+
+const MAX_MARKET_FALLBACK_SPREAD_PCT: f64 = 0.50;
+const MAX_MARKET_FALLBACK_DRIFT_PCT: f64 = 0.80;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TradeLiveTelemetry {
@@ -143,6 +147,7 @@ pub struct TradeModeCommand {
 }
 
 pub struct TradeLiveManager {
+    http: Client,
     client: Option<BitbankPrivateClient>,
     mode: TradeExecutionMode,
     selected_pair: String,
@@ -175,11 +180,12 @@ impl TradeLiveManager {
             config.bitbank_api_key.clone(),
             config.bitbank_api_secret.clone(),
         ) {
-            (Some(k), Some(s)) => Some(BitbankPrivateClient::new(http, k, s)),
+            (Some(k), Some(s)) => Some(BitbankPrivateClient::new(http.clone(), k, s)),
             _ => None,
         };
 
         let mut mgr = Self {
+            http,
             client,
             mode: if config.execution_mode == TradeExecutionMode::Live
                 && config.bitbank_api_key.is_some()
@@ -213,7 +219,13 @@ impl TradeLiveManager {
             last_sync_at: Instant::now() - Duration::from_secs(120),
         };
 
-        let _ = mgr.load_from_disk(&config.live_state_path, config);
+        if let Err(err) = mgr.load_from_disk(&config.live_state_path, config) {
+            warn!(
+                path = %config.live_state_path.display(),
+                error = %err,
+                "Failed loading bitbank live state from disk; starting with defaults"
+            );
+        }
         if mgr.client.is_none() {
             mgr.mode = TradeExecutionMode::DryRun;
             mgr.last_status_message = Some(
@@ -668,7 +680,14 @@ impl TradeLiveManager {
                 }
             }
             if !filled {
-                let _ = client.cancel_order(&self.selected_pair, placed.order_id).await;
+                if let Err(err) = client.cancel_order(&self.selected_pair, placed.order_id).await {
+                    warn!(
+                        pair = %self.selected_pair,
+                        order_id = placed.order_id,
+                        error = %err,
+                        "Failed cancelling unfilled maker order before market fallback"
+                    );
+                }
                 tokio::time::sleep(Duration::from_millis(300)).await;
                 if let Ok(status) = client.fetch_order(&self.selected_pair, placed.order_id).await {
                     remaining_qty = floor_4_decimals(status.remaining_amount);
@@ -677,6 +696,44 @@ impl TradeLiveManager {
         }
 
         if remaining_qty >= 0.0001 {
+            let tickers = fetch_bitbank_tickers(&self.http).await.map_err(|err| {
+                warn!(pair = %self.selected_pair, error = %err, "Aborted market fallback: failed fetching fresh ticker");
+                let msg = format!("板状況取得失敗のため成行フォールバックを中止しました: {err:#}");
+                self.last_status_message = Some(format!("⚠️ 初期調達成行見送り: {msg}"));
+                anyhow!(msg)
+            })?;
+            let quote = tickers.get(&self.selected_pair).ok_or_else(|| {
+                let msg = format!("{} の最新板情報が見つからないため成行フォールバックを中止しました", self.selected_pair);
+                warn!(pair = %self.selected_pair, "Aborted market fallback: pair ticker missing");
+                self.last_status_message = Some(format!("⚠️ 初期調達成行見送り: {msg}"));
+                anyhow!(msg)
+            })?;
+            let (spread_pct, drift_pct) = validate_market_fallback_slippage(
+                ask,
+                quote.bid,
+                quote.ask,
+                MAX_MARKET_FALLBACK_SPREAD_PCT,
+                MAX_MARKET_FALLBACK_DRIFT_PCT,
+            )
+            .map_err(|err| {
+                warn!(
+                    pair = %self.selected_pair,
+                    reference_ask = ask,
+                    live_bid = quote.bid,
+                    live_ask = quote.ask,
+                    error = %err,
+                    "Aborted bitbank market fallback due to slippage/spread guard"
+                );
+                self.last_status_message = Some(format!("⚠️ 初期調達成行見送り: {err:#}"));
+                err
+            })?;
+            info!(
+                pair = %self.selected_pair,
+                remaining_qty,
+                spread_pct,
+                drift_pct,
+                "Executing guarded bitbank market fallback for remaining initial coin"
+            );
             client
                 .place_market_order(&self.selected_pair, "buy", remaining_qty)
                 .await?;
@@ -959,9 +1016,19 @@ impl TradeLiveManager {
                         grid_count,
                         mid,
                     ) {
-                        let _ = self
+                        if let Err(err) = self
                             .acquire_initial_coin_maker_first(eff_budget, coin_sym, bid, ask)
-                            .await;
+                            .await
+                        {
+                            warn!(
+                                pair = %self.selected_pair,
+                                error = %err,
+                                "Initial coin acquisition during recenter aborted or failed"
+                            );
+                            self.last_status_message = Some(format!(
+                                "[上抜け再配置: 初期調達見送り] {err:#}"
+                            ));
+                        }
                         let new_lo = round_to_digits(mid * (1.0 - half_pct / 100.0), digits);
                         let new_hi = round_to_digits(mid * (1.0 + half_pct / 100.0), digits);
                         self.grid_lower_jpy = Some(new_lo);
@@ -1269,6 +1336,38 @@ fn current_utc_day() -> u64 {
     unix_now_secs() / 86_400
 }
 
+/// Validates live bid/ask spread and upward price drift before falling back from Maker to a bitbank Market buy.
+pub fn validate_market_fallback_slippage(
+    reference_ask: f64,
+    live_bid: f64,
+    live_ask: f64,
+    max_spread_pct: f64,
+    max_drift_pct: f64,
+) -> Result<(f64, f64)> {
+    if !live_bid.is_finite() || !live_ask.is_finite() || live_bid <= 0.0 || live_ask < live_bid {
+        return Err(anyhow!(
+            "板価格が不正なため成行フォールバックを中止しました (bid={live_bid}, ask={live_ask})"
+        ));
+    }
+    let spread_pct = ((live_ask - live_bid) / live_bid) * 100.0;
+    let upward_drift_pct = if reference_ask.is_finite() && reference_ask > 0.0 {
+        ((live_ask - reference_ask) / reference_ask) * 100.0
+    } else {
+        0.0
+    };
+    if spread_pct > max_spread_pct {
+        return Err(anyhow!(
+            "スプレッド拡大のため成行フォールバック中止 ({spread_pct:.2}% > 上限 {max_spread_pct:.2}%)"
+        ));
+    }
+    if upward_drift_pct > max_drift_pct {
+        return Err(anyhow!(
+            "急騰・スリッページ超過のため成行フォールバック中止 (+{upward_drift_pct:.2}% > 上限 +{max_drift_pct:.2}%)"
+        ));
+    }
+    Ok((spread_pct, upward_drift_pct))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1377,5 +1476,25 @@ mod tests {
         mgr.utc_day = mgr.utc_day.saturating_sub(1);
         mgr.maybe_rollover_day();
         assert_eq!(mgr.daily_orders_placed, 0);
+    }
+
+    #[test]
+    fn guards_market_fallback_against_wide_spread_and_price_drift() {
+        let ok = validate_market_fallback_slippage(270_000.0, 269_800.0, 270_200.0, 0.50, 0.80)
+            .unwrap();
+        assert!(ok.0 < 0.20);
+        assert!(ok.1 < 0.10);
+
+        // Spread 1.48% > 0.50% -> rejected
+        let err_spread = validate_market_fallback_slippage(270_000.0, 270_000.0, 274_000.0, 0.50, 0.80)
+            .unwrap_err()
+            .to_string();
+        assert!(err_spread.contains("スプレッド"));
+
+        // Upward drift +1.2% > +0.80% -> rejected despite tight spread
+        let err_drift = validate_market_fallback_slippage(270_000.0, 273_200.0, 273_300.0, 0.50, 0.80)
+            .unwrap_err()
+            .to_string();
+        assert!(err_drift.contains("スリッページ"));
     }
 }

@@ -1,0 +1,696 @@
+use super::*;
+
+impl HlLiveManager {
+    pub(super) fn record_price_samples(&mut self, now_unix: u64, markets: &HashMap<String, HlAssetMarket>) {
+        for &coin in MONITORED_HL_COINS {
+            let Some(mkt) = markets.get(coin) else {
+                continue;
+            };
+            if !mkt.mid_px.is_finite() || mkt.mid_px <= 0.0 {
+                continue;
+            }
+            let ring = self
+                .price_history
+                .entry(coin.to_string())
+                .or_insert_with(|| VecDeque::with_capacity(910));
+            // Keep high-resolution 5s spacing on WS frames so 900 samples span ~75 full minutes
+            if let Some(&(last_ts, _)) = ring.back() {
+                if now_unix.saturating_sub(last_ts) < 5 {
+                    continue;
+                }
+            }
+            ring.push_back((now_unix, mkt.mid_px));
+            while ring.len() > 900 {
+                ring.pop_front();
+            }
+        }
+    }
+
+    pub(super) fn tick_simulator(
+        &mut self,
+        now_unix: u64,
+        markets: &HashMap<String, HlAssetMarket>,
+    ) -> bool {
+        let mut vol_mom_by_coin = HashMap::new();
+        for &coin in MONITORED_HL_COINS {
+            vol_mom_by_coin.insert(coin.to_string(), self.short_vol_and_mom(coin));
+        }
+        self.simulator.on_tick(
+            now_unix,
+            markets,
+            &vol_mom_by_coin,
+            &self.price_history,
+            &self.crash_shield_config,
+            &self.mn_candles,
+        )
+    }
+
+    /// Keeps 1h candles for the active symbol (including HYPE), BTC, and any custom simulator coins
+    /// fresh within 5 minutes so Crash Shield, Regime, and Trend lanes always have up-to-date bars.
+    pub(super) async fn refresh_active_candles_if_needed(&mut self) {
+        let mut targets: Vec<String> = vec![self.symbol.clone()];
+        if self.strategy_mode == HlStrategyMode::PairTrade {
+            let alt = resolve_pair_alt_coin(&self.symbol).to_string();
+            if !targets.iter().any(|c| c == &alt) {
+                targets.push(alt);
+            }
+        }
+        if !targets.iter().any(|c| c == "BTC") {
+            targets.push("BTC".to_string());
+        }
+        for &coin in MONITORED_HL_COINS {
+            if !targets.iter().any(|c| c == coin) {
+                targets.push(coin.to_string());
+            }
+        }
+        for coin in self.simulator.required_candle_coins() {
+            if !targets.iter().any(|c| c == &coin) {
+                targets.push(coin);
+            }
+        }
+        let min_bars_for = |coin: &str| -> usize {
+            let mut min_b = self.simulator.required_candle_min_bars(coin);
+            if MONITORED_HL_COINS.contains(&coin) {
+                min_b = min_b.max(220);
+            }
+            if MN_UNIVERSE_COINS.contains(&coin) {
+                min_b = min_b.max(338);
+            }
+            if coin.eq_ignore_ascii_case(&self.symbol) {
+                match self.strategy_mode {
+                    HlStrategyMode::MacroTrend => min_b = min_b.max(338),
+                    HlStrategyMode::DipBuyer | HlStrategyMode::PairTrade => min_b = min_b.max(74),
+                    _ => {}
+                }
+            }
+            if self.strategy_mode == HlStrategyMode::PairTrade
+                && (coin == "BTC" || coin.eq_ignore_ascii_case(resolve_pair_alt_coin(&self.symbol)))
+            {
+                min_b = min_b.max(74);
+            }
+            min_b
+        };
+        let missing_any = targets.iter().any(|c| {
+            let need = min_bars_for(c);
+            match self.mn_candles.get(c) {
+                None => true,
+                Some(bars) => bars.len() < need,
+            }
+        });
+        if !missing_any && self.last_active_candles_at.elapsed() < Duration::from_secs(300) {
+            return;
+        }
+        let mut ok_any = false;
+        for coin in targets {
+            let need = min_bars_for(&coin);
+            let fetch_bars = if need >= 200 {
+                360
+            } else if need >= 65 {
+                96
+            } else {
+                48
+            };
+            if let Ok(bars) = self.client.fetch_candles_1h(&coin, fetch_bars).await {
+                if bars.len() >= 26 {
+                    self.mn_candles.insert(coin, bars);
+                    ok_any = true;
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(60)).await;
+        }
+        if ok_any {
+            self.last_active_candles_at = Instant::now();
+        }
+    }
+
+    pub(super) async fn ensure_coin_candles(
+        &mut self,
+        coin: &str,
+        min_bars: usize,
+        fetch_bars: u64,
+    ) -> Result<()> {
+        if self.mn_candles.get(coin).is_some_and(|v| v.len() >= min_bars) {
+            return Ok(());
+        }
+        let bars = self
+            .client
+            .fetch_candles_1h(coin, fetch_bars)
+            .await
+            .with_context(|| format!("{coin} の 1時間足 ({fetch_bars}本) 取得に失敗しました"))?;
+        if bars.len() < min_bars {
+            return Err(anyhow!(
+                "{coin} の 1時間足履歴が不足しています ({}/{}本)",
+                bars.len(),
+                min_bars
+            ));
+        }
+        self.mn_candles.insert(coin.to_string(), bars);
+        Ok(())
+    }
+
+    pub(super) fn short_vol_and_mom(&self, coin: &str) -> (f64, f64) {
+        let Some(ring) = self.price_history.get(coin) else {
+            return (0.002, 0.0);
+        };
+        let slice: Vec<(u64, f64)> = ring.iter().copied().collect();
+        compute_short_vol_and_mom(&slice)
+    }
+
+    pub(super) async fn refresh_mn_candles_if_needed(&mut self, force: bool) {
+        if !force
+            && self.mn_candles.len() >= 10
+            && self.last_mn_candles_at.elapsed() < Duration::from_secs(3600)
+        {
+            return;
+        }
+        let mut updated = 0usize;
+        for &coin in MN_UNIVERSE_COINS {
+            match self.client.fetch_candles_1h(coin, 360).await {
+                Ok(bars) if bars.len() >= 176 => {
+                    self.mn_candles.insert(coin.to_string(), bars);
+                    updated += 1;
+                }
+                Ok(_) => {}
+                Err(err) => {
+                    warn!(coin, error = %err, "Failed fetching MN 1h candles");
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(90)).await;
+        }
+        if updated >= 8 {
+            self.last_mn_candles_at = Instant::now();
+        }
+    }
+
+    pub(super) fn refresh_dry_run_preview(&mut self, markets: &HashMap<String, HlAssetMarket>) {
+        match self.strategy_mode {
+            HlStrategyMode::DynamicMm => {
+                let Some(mkt) = markets.get(&self.symbol) else {
+                    return;
+                };
+                let spec = mm_preset_spec(&self.preset_id);
+                let safe_lev = self
+                    .leverage
+                    .clamp(1, MAX_HL_LEVERAGE)
+                    .min(mkt.max_leverage.max(1));
+                let base_eq = if self.last_account.account_value_usd > 0.0 {
+                    self.budget_usd.min(self.last_account.account_value_usd * 0.90)
+                } else {
+                    self.budget_usd
+                };
+                let max_ntl = (base_eq * safe_lev as f64).max(21.0);
+                let pos_szi = self
+                    .last_account
+                    .positions
+                    .iter()
+                    .find(|p| p.coin.eq_ignore_ascii_case(&mkt.coin))
+                    .map(|p| p.szi)
+                    .unwrap_or(0.0);
+                let (vol_1m, mom_10m) = self.short_vol_and_mom(&mkt.coin);
+                let dec = compute_mm_quote(spec, mkt.mid_px, pos_szi, max_ntl, vol_1m, mom_10m);
+                self.mm_preview_bid_usd = dec.bid_px;
+                self.mm_preview_ask_usd = dec.ask_px;
+                self.mm_inventory_ratio = dec.inventory_ratio;
+                self.mm_half_spread_pct = dec.half_spread_pct;
+                self.mm_vol_pct = dec.vol_1m_pct;
+            }
+            HlStrategyMode::AutoPredict => {
+                let ev = &self.last_auto_predict_eval;
+                if self.mode != HlExecutionMode::Live {
+                    self.last_status_message = Some(format!(
+                        "[7銘柄・相場予測] {} | {}",
+                        ev.phase_label, ev.reason
+                    ));
+                }
+            }
+            HlStrategyMode::MarketNeutral => {
+                if self.mn_candles.len() < 8 {
+                    return;
+                }
+                let safe_lev = self.leverage.clamp(1, MAX_HL_MN_LEVERAGE);
+                let base_eq = if self.last_account.account_value_usd > 0.0 {
+                    self.budget_usd.min(self.last_account.account_value_usd * 0.90)
+                } else {
+                    self.budget_usd
+                };
+                let target_gross = (base_eq * safe_lev as f64).max(48.0);
+                let (_, buffer_k, _) = mn_preset_spec(&self.preset_id);
+                if let Ok(braked) =
+                    self.evaluate_and_apply_mn_plan(markets, target_gross, safe_lev, buffer_k)
+                {
+                    self.mn_target_longs =
+                        braked.plan.longs.iter().map(|a| a.coin.clone()).collect();
+                    self.mn_target_shorts =
+                        braked.plan.shorts.iter().map(|a| a.coin.clone()).collect();
+                }
+            }
+            _ => {}
+        }
+    }
+
+    pub(super) fn maybe_rollover_day(&mut self) {
+        let today = current_utc_day();
+        if today != self.utc_day {
+            self.utc_day = today;
+            self.daily_orders_placed = 0;
+        }
+    }
+
+    pub(super) fn load_from_disk(&mut self, path: &Path) -> Result<bool> {
+        if !path.exists() {
+            return Ok(false);
+        }
+        let raw = fs::read_to_string(path)?;
+        if raw.trim().is_empty() {
+            return Ok(false);
+        }
+        let d: HlLiveDiskState = serde_json::from_str(&raw)?;
+        self.strategy_mode = HlStrategyMode::from_str_loose(&d.strategy_mode);
+        if MONITORED_HL_COINS.contains(&d.symbol.as_str()) {
+            self.symbol = d.symbol;
+        }
+        self.leverage = d.leverage.clamp(1, MAX_HL_LEVERAGE);
+        self.budget_usd = d.budget_usd.max(10.0);
+        self.preset_id = normalize_hl_preset_id(&d.preset_id, self.strategy_mode);
+        self.grid_lower_usd = d.grid_lower_usd;
+        self.grid_upper_usd = d.grid_upper_usd;
+        self.grid_count = d.grid_count.max(2);
+        self.order_size = d.order_size;
+        self.tracked_orders = d.tracked_orders;
+        self.live_fills_count = d.live_fills_count;
+        self.live_realized_pnl_usd = d.live_realized_pnl_usd;
+        self.initial_equity_usd = d.initial_equity_usd;
+        self.peak_equity_usd = d.peak_equity_usd;
+        if d.utc_day == self.utc_day {
+            self.daily_orders_placed = d.daily_orders_placed;
+        }
+        self.trend_peak_px = d.trend_peak_px;
+        self.trend_last_exit_unix = d.trend_last_exit_unix;
+        self.strategy_entry_unix = d.strategy_entry_unix;
+        self.mm_bid_order = d.mm_bid_order;
+        self.mm_ask_order = d.mm_ask_order;
+        self.mn_last_rebal_unix = d.mn_last_rebal_unix;
+        self.mn_basket_base_equity_usd = d.mn_basket_base_equity_usd;
+        self.mn_basket_peak_pnl_pct = d.mn_basket_peak_pnl_pct;
+        self.mn_locked_until_rebal_unix = d.mn_locked_until_rebal_unix;
+        self.mn_target_longs = d.mn_target_longs;
+        self.mn_target_shorts = d.mn_target_shorts;
+        self.crash_shield_config = d.crash_shield_config;
+        self.ws_enabled = d.ws_enabled;
+        self.ws_telemetry.enabled = d.ws_enabled;
+        self.auto_regime_enabled = d.auto_regime_enabled;
+        self.auto_regime_allow_mn = d.auto_regime_allow_mn;
+        self.volatile_action = d.volatile_action;
+        self.range_return_action = d.range_return_action;
+        self.auto_entered_mn = d.auto_entered_mn;
+        self.portfolio_config = d.portfolio_config;
+        self.portfolio_config.parallel_enabled = false;
+        self.max_daily_orders_override = d.max_daily_orders_override;
+        self.stop_loss_pct_override = d.stop_loss_pct_override.map(|v| v.clamp(3.0, 25.0));
+        self.strategy_params = d.strategy_params;
+        self.strategy_params.sanitize();
+        self.auto_best_config = d.auto_best_config;
+        self.auto_best_config.sanitize();
+        self.last_auto_best_switch_unix = d.last_auto_best_switch_unix;
+        self.auto_best_switches = d.auto_best_switches;
+        self.auto_predict_sub_mode = if d.auto_predict_sub_mode.is_empty() {
+            "cash".to_string()
+        } else {
+            d.auto_predict_sub_mode
+        };
+        self.auto_predict_active_coin = d.auto_predict_active_coin;
+        self.auto_predict_sl_pct = if d.auto_predict_sl_pct > 0.0 {
+            d.auto_predict_sl_pct
+        } else {
+            2.5
+        };
+        self.auto_predict_trail_pct = if d.auto_predict_trail_pct > 0.0 {
+            d.auto_predict_trail_pct
+        } else {
+            3.2
+        };
+        self.auto_predict_grid_center = d.auto_predict_grid_center;
+        self.auto_predict_grid_start_equity_usd = d.auto_predict_grid_start_equity_usd;
+        self.auto_predict_last_switch_unix = d.auto_predict_last_switch_unix;
+        self.auto_predict_switches = d.auto_predict_switches;
+        self.mn_vol_brake_enabled = d.mn_vol_brake_enabled;
+        self.mn_maker_fills_count = d.mn_maker_fills_count;
+        self.mn_ioc_fills_count = d.mn_ioc_fills_count;
+        self.auto_resume_live = d.auto_resume_live;
+        // Never auto-resume if the previous session stopped due to circuit breaker
+        self.was_live = d.was_live && !d.last_breaker_tripped;
+        Ok(true)
+    }
+
+    pub(super) fn save_to_disk(&self, path: &Path) -> Result<()> {
+        if let Some(parent) = path.parent() {
+            if !parent.as_os_str().is_empty() {
+                fs::create_dir_all(parent)?;
+            }
+        }
+        let payload = HlLiveDiskState {
+            strategy_mode: self.strategy_mode.id().to_string(),
+            symbol: self.symbol.clone(),
+            leverage: self.leverage,
+            budget_usd: self.budget_usd,
+            preset_id: self.preset_id.clone(),
+            grid_lower_usd: self.grid_lower_usd,
+            grid_upper_usd: self.grid_upper_usd,
+            grid_count: self.grid_count,
+            order_size: self.order_size,
+            tracked_orders: self.tracked_orders.clone(),
+            live_fills_count: self.live_fills_count,
+            live_realized_pnl_usd: self.live_realized_pnl_usd,
+            initial_equity_usd: self.initial_equity_usd,
+            peak_equity_usd: self.peak_equity_usd,
+            utc_day: self.utc_day,
+            daily_orders_placed: self.daily_orders_placed,
+            trend_peak_px: self.trend_peak_px,
+            trend_last_exit_unix: self.trend_last_exit_unix,
+            strategy_entry_unix: self.strategy_entry_unix,
+            mm_bid_order: self.mm_bid_order.clone(),
+            mm_ask_order: self.mm_ask_order.clone(),
+            mn_last_rebal_unix: self.mn_last_rebal_unix,
+            mn_basket_base_equity_usd: self.mn_basket_base_equity_usd,
+            mn_basket_peak_pnl_pct: self.mn_basket_peak_pnl_pct,
+            mn_locked_until_rebal_unix: self.mn_locked_until_rebal_unix,
+            mn_target_longs: self.mn_target_longs.clone(),
+            mn_target_shorts: self.mn_target_shorts.clone(),
+            crash_shield_config: self.crash_shield_config.clone(),
+            ws_enabled: self.ws_enabled,
+            auto_regime_enabled: self.auto_regime_enabled,
+            auto_regime_allow_mn: self.auto_regime_allow_mn,
+            volatile_action: self.volatile_action,
+            range_return_action: self.range_return_action,
+            auto_entered_mn: self.auto_entered_mn,
+            portfolio_config: self.portfolio_config.clone(),
+            max_daily_orders_override: self.max_daily_orders_override,
+            stop_loss_pct_override: self.stop_loss_pct_override,
+            strategy_params: self.strategy_params.clone(),
+            auto_best_config: self.auto_best_config.clone(),
+            last_auto_best_switch_unix: self.last_auto_best_switch_unix,
+            auto_best_switches: self.auto_best_switches,
+            auto_predict_sub_mode: self.auto_predict_sub_mode.clone(),
+            auto_predict_active_coin: self.auto_predict_active_coin.clone(),
+            auto_predict_sl_pct: self.auto_predict_sl_pct,
+            auto_predict_trail_pct: self.auto_predict_trail_pct,
+            auto_predict_grid_center: self.auto_predict_grid_center,
+            auto_predict_grid_start_equity_usd: self.auto_predict_grid_start_equity_usd,
+            auto_predict_last_switch_unix: self.auto_predict_last_switch_unix,
+            auto_predict_switches: self.auto_predict_switches,
+            mn_vol_brake_enabled: self.mn_vol_brake_enabled,
+            mn_maker_fills_count: self.mn_maker_fills_count,
+            mn_ioc_fills_count: self.mn_ioc_fills_count,
+            auto_resume_live: self.auto_resume_live,
+            was_live: self.mode == HlExecutionMode::Live && !self.circuit_breaker_tripped,
+            last_breaker_tripped: self.circuit_breaker_tripped,
+        };
+        let json = serde_json::to_string_pretty(&payload)?;
+        let tmp = path.with_extension("json.tmp");
+        if fs::write(&tmp, &json).is_err() || fs::rename(&tmp, path).is_err() {
+            fs::write(path, &json)?;
+            if let Err(remove_err) = fs::remove_file(&tmp) {
+                warn!(
+                    path = %tmp.display(),
+                    error = %remove_err,
+                    "Failed removing temporary state file after fallback write"
+                );
+            }
+        }
+        Ok(())
+    }
+}
+
+pub fn should_auto_resume_live(
+    auto_resume_live: bool,
+    was_live: bool,
+    breaker_tripped: bool,
+) -> bool {
+    auto_resume_live && was_live && !breaker_tripped
+}
+
+pub fn hl_preset_spec(id: &str) -> (f64, usize, &'static str) {
+    match id {
+        "grid_tight" => (4.0, 8, "攻め・狭め (±4% / 8本)"),
+        _ => (7.0, 10, "標準 (±7% / 10本)"),
+    }
+}
+
+/// Validates that every Hyperliquid grid rung (including the lowest buy rung at `-half_pct`)
+/// satisfies Hyperliquid's >= $10 minimum notional and rounds cleanly to `sz_decimals`.
+pub fn validate_hl_grid_feasibility(
+    coin: &str,
+    budget_usd: f64,
+    leverage: u32,
+    grid_count: usize,
+    half_pct: f64,
+    mark_px: f64,
+    sz_decimals: u32,
+) -> Result<f64> {
+    if !mark_px.is_finite() || mark_px <= 0.0 {
+        return Err(anyhow!("{coin} の価格をまだ取得できていません"));
+    }
+    let safe_lev = leverage.clamp(1, MAX_HL_LEVERAGE);
+    let total_notional = budget_usd * (safe_lev as f64);
+    let per_rung_usd = total_notional / (grid_count.max(2) as f64);
+    if per_rung_usd < 10.5 {
+        let min_budget = ((10.5 * grid_count as f64) / (safe_lev as f64)).ceil();
+        return Err(anyhow!(
+            "Hyperliquid は 1 注文あたり $10 以上必要です（現在 1本 ${per_rung_usd:.2}）。{}x / {}本なら証拠金 ${min_budget:.0} 以上（口座残高は10%余力含む）、または「FR金利獲得」モード（$10〜可）を選んでください。",
+            safe_lev,
+            grid_count
+        ));
+    }
+    let scale = 10_f64.powi(sz_decimals as i32);
+    let step_sz = 1.0 / scale;
+    let lowest_px = mark_px * (1.0 - half_pct / 100.0);
+    let mut sz = ((per_rung_usd / mark_px) * scale).floor() / scale;
+    // Ensure even the lowest buy rung clears Hyperliquid's strict $10 minimum notional
+    if sz * lowest_px < 10.10 {
+        let bumped = sz + step_sz;
+        if bumped * mark_px * (grid_count as f64) <= total_notional * 1.15 {
+            sz = bumped;
+        }
+    }
+    if sz * lowest_px < 10.05 {
+        return Err(anyhow!(
+            "{coin} の最安値買い注文が最小 $10 未満になるため、証拠金予算を少し上げるか銘柄を変更してください"
+        ));
+    }
+    Ok(sz)
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct TrendSignal {
+    pub high_20h: f64,
+    pub low_20h: f64,
+    pub ema_20: f64,
+    pub entry_is_long: Option<bool>,
+}
+
+/// Evaluates a 20-hour Donchian channel breakout confirmed by EMA-20 on completed 1h candles.
+pub fn evaluate_trend_breakout(candles: &[HlCandle], current_px: f64) -> Option<TrendSignal> {
+    if candles.len() < 22 || !current_px.is_finite() || current_px <= 0.0 {
+        return None;
+    }
+    // Exclude the currently forming last candle
+    let completed = &candles[..candles.len() - 1];
+    let window = &completed[completed.len() - 20..];
+    let mut high_20h = f64::NEG_INFINITY;
+    let mut low_20h = f64::INFINITY;
+    for c in window {
+        if c.high > high_20h {
+            high_20h = c.high;
+        }
+        if c.low < low_20h {
+            low_20h = c.low;
+        }
+    }
+    let alpha = 2.0 / (20.0 + 1.0);
+    let mut ema = completed[0].close;
+    for c in &completed[1..] {
+        ema = c.close * alpha + ema * (1.0 - alpha);
+    }
+    let entry_is_long = if current_px > high_20h && current_px > ema * 1.002 {
+        Some(true)
+    } else if current_px < low_20h && current_px < ema * 0.998 {
+        Some(false)
+    } else {
+        None
+    };
+    Some(TrendSignal {
+        high_20h,
+        low_20h,
+        ema_20: ema,
+        entry_is_long,
+    })
+}
+
+/// Evaluates trailing take-profit and hard stop-loss with custom percentage thresholds.
+pub fn check_trend_exit_with_pcts(
+    is_long: bool,
+    entry_px: f64,
+    peak_px: f64,
+    current_px: f64,
+    trail_pct: f64,
+    sl_pct: f64,
+) -> (bool, &'static str, f64, f64) {
+    let tr = trail_pct / 100.0;
+    let sl = sl_pct / 100.0;
+    if is_long {
+        let trail_stop = peak_px * (1.0 - tr);
+        let hard_stop = entry_px * (1.0 - sl);
+        if current_px <= hard_stop {
+            (true, "損切", trail_stop, hard_stop)
+        } else if current_px <= trail_stop {
+            (true, "トレーリング利確", trail_stop, hard_stop)
+        } else {
+            (false, "", trail_stop, hard_stop)
+        }
+    } else {
+        let trail_stop = peak_px * (1.0 + tr);
+        let hard_stop = entry_px * (1.0 + sl);
+        if current_px >= hard_stop {
+            (true, "損切", trail_stop, hard_stop)
+        } else if current_px >= trail_stop {
+            (true, "トレーリング利確", trail_stop, hard_stop)
+        } else {
+            (false, "", trail_stop, hard_stop)
+        }
+    }
+}
+
+/// Evaluates trailing take-profit (3.0% from peak/trough) and hard stop-loss (2.5% from entry).
+pub fn check_trend_exit(
+    is_long: bool,
+    entry_px: f64,
+    peak_px: f64,
+    current_px: f64,
+) -> (bool, &'static str, f64, f64) {
+    check_trend_exit_with_pcts(is_long, entry_px, peak_px, current_px, 3.0, 2.5)
+}
+
+pub fn build_hl_grid_levels(
+    lower: f64,
+    upper: f64,
+    grid_count: usize,
+    mid_px: f64,
+) -> Vec<(usize, f64)> {
+    let step = (upper - lower) / grid_count.max(1) as f64;
+    let anchor = ((mid_px - lower) / step).round().clamp(0.0, grid_count as f64) as usize;
+    (0..=grid_count)
+        .filter(|&lvl| lvl != anchor)
+        .map(|lvl| (lvl, lower + step * (lvl as f64)))
+        .collect()
+}
+
+pub fn unix_now_secs() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or_default()
+}
+
+pub(super) fn derive_sim_state_path(live_state_path: &Path) -> PathBuf {
+    match live_state_path.parent() {
+        Some(dir) if !dir.as_os_str().is_empty() => dir.join("hyperliquid_sim_state.json"),
+        _ => PathBuf::from("data/hl/hyperliquid_sim_state.json"),
+    }
+}
+
+pub(super) fn current_utc_day() -> u64 {
+    unix_now_secs() / 86_400
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn enforces_hyperliquid_10_usd_min_notional_per_grid_rung() {
+        // $30 * 3x = $90 / 8 rungs = $11.25/rung >= $10.5 -> OK even at lowest -4% buy rung!
+        let sz = validate_hl_grid_feasibility("SOL", 30.0, 3, 8, 4.0, 70.0, 2).unwrap();
+        assert!((sz - 0.16).abs() < 1e-9);
+        assert!(sz * (70.0 * 0.96) >= 10.10);
+
+        // Edge case where floor at mark_px is $10.50 -> lowest -4% rung is $10.08 -> bumps by 0.01 SOL to clear $10.10
+        let sz_edge = validate_hl_grid_feasibility("SOL", 30.0, 3, 8, 4.0, 105.0, 2).unwrap();
+        assert!(sz_edge * (105.0 * 0.96) >= 10.10);
+
+        // High leverage up to MAX_HL_LEVERAGE (40x) scales per-rung notional cleanly
+        let sz_high = validate_hl_grid_feasibility("BTC", 30.0, 40, 8, 4.0, 60_000.0, 5).unwrap();
+        assert!((sz_high - 0.0025).abs() < 1e-6);
+
+        // $20 * 2x = $40 / 8 rungs = $5/rung < $10.5 -> Rejected cleanly with hint
+        let err = validate_hl_grid_feasibility("SOL", 20.0, 2, 8, 4.0, 70.0, 2)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("$10"));
+        assert!(err.contains("FR金利獲得"));
+    }
+
+    #[test]
+    fn builds_strictly_increasing_hl_grid_levels() {
+        let lvls = build_hl_grid_levels(67.2, 72.8, 8, 70.0);
+        assert_eq!(lvls.len(), 8);
+        assert!(!lvls.iter().any(|(i, _)| *i == 4));
+        for w in lvls.windows(2) {
+            assert!(w[1].1 > w[0].1);
+        }
+    }
+
+    #[test]
+    fn detects_trend_breakout_and_trailing_stop_cleanly() {
+        let mut candles = Vec::new();
+        for _ in 0..25 {
+            candles.push(HlCandle {
+                high: 72.0,
+                low: 68.0,
+                close: 70.0,
+            });
+        }
+        // Inside channel -> no signal
+        let s_none = evaluate_trend_breakout(&candles, 71.0).unwrap();
+        assert_eq!(s_none.entry_is_long, None);
+        // Upward breakout above 72.0 & EMA20 -> LONG
+        let s_long = evaluate_trend_breakout(&candles, 72.5).unwrap();
+        assert_eq!(s_long.entry_is_long, Some(true));
+        // Downward breakdown below 68.0 & EMA20 -> SHORT
+        let s_short = evaluate_trend_breakout(&candles, 67.5).unwrap();
+        assert_eq!(s_short.entry_is_long, Some(false));
+
+        // Long entered at 72.5, rallied to 80.0, pulled back to 77.5 (<= 77.6) -> trailing exit!
+        let (exit_trail, reason_t, _, _) = check_trend_exit(true, 72.5, 80.0, 77.5);
+        assert!(exit_trail);
+        assert!(reason_t.contains("トレーリング"));
+        // Long entered at 72.5, dropped to 70.5 (<= 70.6875) -> hard stop!
+        let (exit_sl, reason_s, _, _) = check_trend_exit(true, 72.5, 72.5, 70.5);
+        assert!(exit_sl);
+        assert!(reason_s.contains("損切"));
+    }
+
+    #[test]
+    fn auto_resume_live_guards_against_manual_stop_and_breaker() {
+        assert!(should_auto_resume_live(true, true, false));
+        assert!(!should_auto_resume_live(false, true, false));
+        assert!(!should_auto_resume_live(true, false, false));
+        assert!(!should_auto_resume_live(true, true, true));
+    }
+
+    #[test]
+    fn pair_entry_outcome_classifies_both_none_and_single_leg_states() {
+        assert_eq!(classify_pair_entry_outcome(true, true), PairEntryOutcome::BothFilled);
+        assert_eq!(classify_pair_entry_outcome(false, false), PairEntryOutcome::NoneFilled);
+        assert_eq!(classify_pair_entry_outcome(true, false), PairEntryOutcome::RollbackAltOnly);
+        assert_eq!(classify_pair_entry_outcome(false, true), PairEntryOutcome::RollbackBtcOnly);
+    }
+
+    #[test]
+    fn critical_error_streak_trips_breaker_at_configured_threshold() {
+        assert!(!should_trip_critical_error_breaker(0, 3));
+        assert!(!should_trip_critical_error_breaker(2, 3));
+        assert!(should_trip_critical_error_breaker(3, 3));
+        assert!(should_trip_critical_error_breaker(5, 3));
+        assert!(!should_trip_critical_error_breaker(3, 0));
+    }
+}

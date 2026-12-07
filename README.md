@@ -1,251 +1,81 @@
-# Aave V3 Liquidation Detector Bot (Phase 1: Dry-Run Prototype)
+# crypto-trading-suite
 
-Arbitrum One / Base 上の **Aave V3** における清算チャンスを外部 RPC（WebSocket）経由でリアルタイム検知し、ガス代・プロトコル手数料・スリッページバッファを差し引いた期待純利益の計算と `eth_call` によるオンチェーン検証を行う **Rust（`alloy` + `tokio`）製高速非同期 Bot プロトタイプ** です。
+Hyperliquid Perpetuals / bitbank Spot / Uniswap v3 Base LP を統合管理する、Rust 製マルチストラテジー自動売買＆シミュレータースイートです。
 
-> **重要（Phase 1 の安全性について）**
-> 本プロトタイプは **完全ドライラン専用** です。秘密鍵の読み込み・ウォレット署名・トランザクション送信（`send_transaction` 等）のコードは一切含まれておらず、読み取り専用 RPC と `eth_call` シミュレーションのみを実行します。
+## 構成バイナリ一覧 (`Cargo.toml`)
 
----
+| バイナリ | エントリポイント | コンテナ名 | 役割 |
+|---|---|---|---|
+| `dashboard-hub` | [`src/main.rs`](src/main.rs) / [`src/dashboard/mod.rs`](src/dashboard/mod.rs) | `defi-dashboard-hub` | 各ボットのテレメトリ集約・操作プロキシ・CSV/XLSX エクスポート（`http://localhost:18080`） |
+| `hl-bot` | [`src/hl/main.rs`](src/hl/main.rs) | `hl-bot` | Hyperliquid Perp 自動売買 & 並列リアルタイムペーパートレードシミュレーター |
+| `lp-bot` | [`src/lp/main.rs`](src/lp/main.rs) | `lp-bot-base` | Base Mainnet Uniswap v3 集中流動性 LP 管理 & リバランス監視 |
+| `trade-bot` | [`src/trade/main.rs`](src/trade/main.rs) | `trade-bot-bitbank` | bitbank 現物グリッド自動売買（Post-Only Maker 優先 + スリッページガード付成行補完） |
 
-## 1. ディレクトリ構成とアーキテクチャ
+## ディレクトリ構成
 
 ```text
-.
-├── .gitattributes          # 改行コードを LF に統一（Windows開発機 ↔ Linuxコンテナ互換）
-├── .gitignore              # .env, target/, data/*.json などの除外設定
-├── .env.example            # 環境変数テンプレート（APIキー等の機密情報は空欄）
-├── Cargo.toml              # Rust プロジェクト定義（alloy, tokio, tracing 等）
-├── Dockerfile              # マルチステージビルド（軽量な debian:bookworm-slim 実行イメージ）
-├── docker-compose.yml      # Windows Docker Desktop 対応（bridge network, restart: unless-stopped）
-├── README.md               # 本ドキュメント（テスト・運用・デプロイ手順）
-└── src/
-    ├── main.rs             # エントリーポイント、自動再接続ループ、シグナル処理
-    ├── config.rs           # .env 読込、Arbitrum/Base プリセット、設定バリデーション
-    ├── contracts.rs        # alloy::sol! による Aave V3 / Multicall3 ABI 定義
-    ├── provider.rs         # WSS / HTTP プロバイダ構築
-    ├── state.rs            # リザーブ情報・Oracle価格・Tier別借り手管理・JSONキャッシュ
-    ├── monitor.rs          # 起動時バックフィル、WSS新規ブロック/Poolイベント監視
-    ├── scanner.rs          # Tier別 Multicall3 バッチスキャン（Hot / Warm / Cold）
-    ├── simulator.rs        # 最適ペア選定、利益計算、eth_call ドライラン検証＋単体テスト
-    ├── dashboard.rs        # 軽量Web管理画面サーバー（axum、ポート18080、読み取り専用）
-    ├── dashboard.html      # 単一ファイルHTMLダッシュボード（5秒自動更新対応）
-    └── notifier.rs         # 構造化ログ出力・定期ハートビート出力
+src/
+├── dashboard/
+│   ├── mod.rs          # 統合ダッシュボード UI 配信 & /healthz & /api/overview
+│   ├── proxy.rs        # 各サブボットへの制御プロキシ・Hyperliquid パブリック市場プロキシ
+│   └── export.rs       # 取引履歴 CSV / Excel (.xlsx) エクスポート生成
+├── dashboard.html      # 統合 Web UI
+├── hl/
+│   ├── main.rs         # Hyperliquid ボットメインループ・API サーバー
+│   ├── config.rs       # 戦略モード・レジーム・ポートフォリオ・環境変数設定
+│   ├── client.rs       # Hyperliquid Info / Exchange (EIP-712) クライアント
+│   ├── ws.rs           # allMids WebSocket リアルタイム価格購読
+│   ├── simulator.rs    # 並列ペーパートレードシミュレーター（戦略比較・ランキング）
+│   ├── strategies.rs   # 各種戦略シグナル判定・Vol Brake・Auto-Best / Auto-Predict 判定
+│   ├── dashboard.rs    # HL 個別ダッシュボード API & /healthz
+│   └── live/
+│       ├── mod.rs              # HlLiveManager 状態・コントロールハンドラ・メインティック
+│       ├── risk.rs             # クラッシュ/スクイーズ防御・エラー連続検知・安全停止連携
+│       ├── orders.rs           # 戦略起動・注文配置/取消・全決済・ペアトレード片足ロールバック
+│       ├── exec_mm_mn.rs       # Grid / Dynamic MM / Market Neutral 実行ロジック
+│       ├── exec_directional.rs # Trend / MacroTrend / AutoPredict / Reverters / PairTrade / Funding
+│       └── persistence.rs      # 状態永続化・日次ロールオーバー・PURE 判定関数・ユニットテスト
+├── lp/                 # Base Uniswap v3 LP ボット (config, contracts, live, simulator, dashboard)
+└── trade/              # bitbank 現物グリッドボット (config, bitbank_private, engine, live, market, dashboard)
 ```
 
-### 動作フローと工夫点
-1. **オンチェーン契約解決**: 起動時に `PoolAddressesProvider` から最新の `Pool`・`AaveOracle`・`PoolDataProvider` を自動取得（Arbitrum / Base / Optimism / Polygon に対応）。
-2. **借り手の4層発見 & 永続化**:
-   - **Subgraph 初期一括ロード（任意）**: `.env` に `SUBGRAPH_URL` を指定すると、カーソルページネーション（1,000 件ずつ最大 `SUBGRAPH_MAX_USERS` 件）で既存アクティブ借り手を一括取得。
-   - **起動時バックフィル**: 直近 `BACKFILL_BLOCKS` 分の `Pool` イベント（`Borrow` / `Repay` / `Withdraw` / `Supply` / `LiquidationCall`）を取得。
-   - **バックグラウンド過去探索クローラー**: 起動後も通常監視を止めずに `CRAWLER_INTERVAL_MS` 間隔（デフォルト 1.5 秒）で過去最大 `CRAWLER_MAX_DEPTH_BLOCKS` 分まで遡り続け、監視母数を自動で数千〜数万人規模へ育てます。
-   - **リアルタイム購読 & 永続化**: WSS で `Pool` イベントをリアルタイム購読し、発見済みアドレスと進捗（`oldest_crawled_block`）を `./data/` へ保存して再起動時に復元。
-3. **Tier 別 Multicall3 スキャン**:
-   - `Hot`（`HF < 1.05`）・`Warm`（`1.05 <= HF < 1.25`）・`Cold`（`HF >= 1.25`）に分類し、`Multicall3` で 1 リクエストあたり最大 `MULTICALL_BATCH_SIZE` 人を一括照会することで外部 RPC クォータを節約しつつ高速検知。
-4. **ドライラン利益計算 + `eth_call` 検証**:
-   - Aave V3 の動的 Close Factor（`HF < 0.95` または小口は 100%、それ以外は 50%）、担保上限クランプ、清算プロトコル手数料（ボナスの一定割合）、フラッシュローン手数料、スリッページバッファ、最新ブロックの `baseFee` ベースのガス代を控除。
-   - 最後に `Pool.liquidationCall` を `eth_call` で実行し、Aave 側の清算可能チェックを通過して ERC20 送金段階まで到達するかを検証。
+## 主な機能と安全機構
 
----
+- **Hyperliquid (`hl-bot`)**:
+  - 11 本番戦略（固定グリッド / 動的 MM / マーケットニュートラル / 短期トレンド / 長期マクロ順張り / 7銘柄予測自動切替 / ヒゲ拾い / 押し目買い / ボリンジャー逆張り / ALT・BTC ペアトレード / FR 金利獲得）と並列ペーパートレードシミュレーターを内蔵。
+  - **片足約定ロールバック保護**: ペアトレード両建て突入時に片足のみ約定（または BTC 注文エラー）した場合、成立した片足を即座に reduce-only IOC でロールバックし、補償失敗時はサーキットブレーカーを発動して緊急全決済します。
+  - **エラー検知とサーキットブレーカー**: 注文キャンセル・一括決済・ディスク永続化・口座同期のエラーを握り潰さず `tracing::error!` で記録し、連続失敗時は自動で全注文取消＆全ポジション決済して `DRY_RUN` へ停止します。
+- **bitbank (`trade-bot`)**:
+  - 初期コイン調達 (`acquire_initial_coin_maker_first`) は Post-Only 指値で最大 6 秒待機し、未約定分の成行フォールバック前に最新板のスプレッド幅（上限 `0.50%`）および基準価格からの上振れ（上限 `+0.80%`）を検証して悪約定を防止します。
+- **ヘルスチェック & CI**:
+  - 全バイナリが `GET /healthz`（ポート `18080`）を提供し、[`Dockerfile`](Dockerfile) および [`docker-compose.yml`](docker-compose.yml) に `HEALTHCHECK` を組み込んでいます。
+  - [`.github/workflows/ci.yml`](.github/workflows/ci.yml) で `cargo clippy --locked --all-targets -- -D warnings`、`cargo test --locked`、`src/dashboard.html` 内 JavaScript 構文チェックを自動実行します。
 
-## 2. 開発機（ノート PC）でのテスト手順
+## クイックスタート (Docker Compose)
 
-### 2.1 `.env` の作成
-リポジトリルートで `.env.example` をコピーして `.env` を作成し、外部 RPC の WebSocket URL（`RPC_WSS_URL`）を設定します。
+1. 環境変数テンプレートをコピーして必要なキー・設定を記入します（`.env*` は Git 管理外）。
+   - 共通ハブ: `.env.example` → `.env`
+   - Hyperliquid: `.env.hl.example` → `.env.hl`
+   - Base LP: `.env.lp.base.example` → `.env.lp.base`
+   - bitbank: `.env.trade.bitbank.example` → `.env.trade.bitbank`
+2. プロファイルを指定してビルド・起動します:
 
-```powershell
-Copy-Item .env.example .env
+```bash
+# Hyperliquid ボット + 統合ダッシュボードのみ起動
+docker compose --profile hl up -d --build
+
+# 特定サービスのみ再ビルド・起動（例: hl-bot と dashboard-hub）
+docker compose --profile hl up -d --build hl-bot dashboard-hub
+
+# 全ボットを起動
+docker compose --profile all up -d --build
 ```
 
-`.env` の最低限の編集箇所（Arbitrum One の例）:
-```dotenv
-CHAIN=arbitrum
-RPC_WSS_URL=wss://arb-mainnet.g.alchemy.com/v2/あなたのAPIキー
-```
+3. ブラウザで統合ダッシュボード `http://localhost:18080` を開きます。
 
-> **テストTips（動作確認用）**
-> 通常の相場では `HF < 1.0` のポジションは即座に他Botに清算されるため、ログ出力までの全パイプラインを手元で確認したい場合は、テスト時のみ一時的に `.env` で `SIMULATE_HF_THRESHOLD=1.08` のように少し緩めた閾値を設定して起動してみてください。`HF <= 1.08` のアカウントに対して利益計算と `eth_call` 検証が実行され、`[DRY-RUN SIMULATION - AAVE REJECTED (NOT LIQUIDATABLE)]`（コード `45: HEALTH_FACTOR_NOT_BELOW_THRESHOLD`）が正しく出力されることを確認できます。確認後は必ず `SIMULATE_HF_THRESHOLD=1.0` に戻してください。
+## ローカルテスト / Linter
 
-### 2.2 Rust（`cargo`）での単体テスト・ローカル実行
-
-```powershell
-# 1. 単体テストの実行（Close Factor・担保クランプ・利益計算・エラーコード分類）
-cargo test
-
-# 2. リリースビルド確認
-cargo check --release
-
-# 3. ローカル直接起動（Ctrl+C で停止）
-cargo run --release
-```
-
-> **Windows でのビルドトラブルシュート**
-> `cargo test` 等で `LINK : fatal error LNK1104: ファイル 'msvcrt.lib' を開くことができません。` が出た場合は、Visual Studio Installer で「C++ によるデスクトップ開発」ワークロードが未導入（または OneCore 用ライブラリのみ導入）の状態です。ワークロードを追加導入するか、2.3 の Docker Compose（`docker compose up --build`）から動作確認してください。
-
-### 2.3 Docker Compose でのローカル動作確認
-
-本番（Windows サーバー PC）と同じ Linux コンテナ環境でビルド・動作確認を行います。
-
-```powershell
-# ビルドしてフォアグラウンド起動（ログを直接確認）
-docker compose up --build
-
-# 停止する場合: Ctrl+C の後、必要に応じて
-docker compose down
-```
-
-起動すると、以下のようなログが順次出力されます。
-- `Resolved Aave V3 contracts on-chain`
-- `Loaded Aave V3 reserve configurations and oracle prices`
-- `Borrower backfill completed`
-- `WebSocket subscriptions active ...`
-- 30 秒ごとの `Heartbeat`（監視人数、Tier 内訳、最小 HF、最新ブロック番号など）
-
-### 2.4 Web 管理画面（ダッシュボード）の確認
-起動後、同じ PC のブラウザから **`http://localhost:18080`** にアクセスすると、稼働状況・Tier 別監視件数・危険ポジション上位 20 件・ドライラン履歴と累計予想利益をリアルタイム（5 秒自動更新）で確認できます（複数チェーンを並列起動している場合も `http://localhost:18080` に自動集約されます）。
-
-- 統合 JSON API: `http://localhost:18080/api/overview`
-- 単体 JSON API: `http://localhost:18080/api/status`
-- ヘルスチェック: `http://localhost:18080/healthz`
-
----
-
-## 3. Git 管理と Private リポジトリへの Push 手順（開発機）
-
-`.gitignore` で `.env` や `data/*.json` が除外されていること、および `.gitattributes` で改行コードが LF に統一されることを確認します。
-
-```powershell
-git init
-git add .
-git status   # .env が含まれていないことを必ず確認！
-git commit -m "Initial Aave V3 liquidation detector bot (Phase 1 dry-run)"
-git branch -M main
-git remote add origin https://github.com/あなたのユーザー名/リポジトリ名.git
-git push -u origin main
-```
-
----
-
-## 4. 本番機（Windows サーバー PC）でのデプロイ・運用手順
-
-本番機には **Docker Desktop（WSL2 バックエンド有効）** と **Git** のみ必要です（Rust / `cargo` のインストールは不要です）。
-
-### 4.1 初回セットアップ
-
-```powershell
-# 1. 作業フォルダへクローン
-git clone https://github.com/あなたのユーザー名/リポジトリ名.git
-cd リポジトリ名
-
-# 2. 本番機用の .env を手動作成（.env は Git に含まれないため）
-Copy-Item .env.example .env
-notepad .env   # 本番用の RPC_WSS_URL や CHAIN 等を入力して保存
-
-# 3. バックグラウンドでビルド＆起動
-docker compose up -d --build
-```
-
-### 4.2 稼働確認・ログ確認コマンド
-
-```powershell
-# コンテナの稼働ステータス確認（Status が Up であること）
-docker compose ps
-
-# リアルタイムログ追跡（直近100行＋追従）
-docker compose logs -f --tail=100
-
-# 黒字チャンス検知ログだけを抽出して確認
-docker compose logs | Select-String "PROFITABLE"
-```
-
-### 4.3 更新デプロイ手順（開発機で修正 → サーバー PC へ反映）
-
-1. **開発機**: 修正・`cargo test` 後に `git add` / `git commit` / `git push`。
-2. **本番機**:
-   ```powershell
-   git pull
-   docker compose up -d --build
-   docker compose logs -f --tail=50
-   ```
-   ※ `docker-compose.yml` のボリュームマウント `./data:/app/data` により、再ビルド後も発見済み借り手キャッシュ（`data/borrowers.json`）は引き継がれます。
-
-### 4.4 Windows 再起動後の自動復帰について
-- `docker-compose.yml` に `restart: unless-stopped` を設定済みです。
-- Windows サーバー PC 再起動後に自動で Bot を復帰させるため、Docker Desktop の設定で以下を有効にしておいてください:
-  - **Settings → General → "Start Docker Desktop when you sign in to your computer"** を ON
-  - サーバー PC を無人再起動（Windows Update 等）後もサインインなしで動かしたい場合は、Windows の自動サインイン設定または Docker Desktop のサービス常駐構成を確認してください。
-
----
-
-## 5. 複数チェーン並列稼働（Base / Optimism / Polygon 追加）
-
-[docker-compose.yml](docker-compose.yml) は 1 つのビルド済みイメージを共有しつつ、プロファイル指定で他チェーンの Bot コンテナを並列稼働できます。
-複数チェーンを起動した場合でも、**`http://localhost:18080` の統合ダッシュボードに全チェーンの状況（`全チェーン統合` タブ＋チェーン別切替タブ）が自動でまとまって表示されます**（個別画面 `18081`〜`18083` もそのまま利用可能です）。
-
-| サービス名 | チェーン | 用意する設定ファイル | 管理画面 URL |
-| :--- | :--- | :--- | :--- |
-| `aave-liq-bot`（標準） | Arbitrum One | `.env`（`.env.example` からコピー） | `http://localhost:18080` |
-| `aave-liq-bot-base` | Base | `.env.base`（`.env.base.example` からコピー） | `http://localhost:18081` |
-| `aave-liq-bot-optimism` | Optimism | `.env.optimism`（`.env.optimism.example` からコピー） | `http://localhost:18082` |
-| `aave-liq-bot-polygon` | Polygon | `.env.polygon`（`.env.polygon.example` からコピー） | `http://localhost:18083` |
-
-### 起動例
-```powershell
-# 1. 追加したいチェーンの設定ファイルを作成し、RPC_WSS_URL を入力
-Copy-Item .env.base.example .env.base
-Copy-Item .env.optimism.example .env.optimism
-Copy-Item .env.polygon.example .env.polygon
-
-# 2. Arbitrum + Base の2体を並列起動する場合
-docker compose --profile base up -d --build
-
-# 3. Arbitrum + Base + Optimism + Polygon の全4体を並列起動する場合
-docker compose --profile multi up -d --build
-
-# 4. 特定コンテナのログだけを見る場合
-docker compose logs -f --tail=100 aave-liq-bot-base
-```
-
-> **Subgraph で一瞬で数千人ロードしたい場合**
-> The Graph（無料枠あり）の API キーを取得して各 `.env*` の `SUBGRAPH_URL` に設定すると、バックグラウンド探索を待たずに起動後数秒で数千〜1 万人のアクティブ借り手を一気に監視対象へ取り込めます。
-
----
-
-## 6. DEX アービトラージ監視 Bot（Phase 1 Dry-Run / Base Mainnet）
-
-同じリポジトリ・同一 Docker イメージ内に、**Base Mainnet 上の複数 DEX（Uniswap V3 / Aerodrome Slipstream CL / Aerodrome V2 / PancakeSwap V3 / SushiSwap V3）** の価格差を毎ブロック監視する第 2 バイナリ `dex-arb-bot` を同梱しています。こちらも **秘密鍵なし・実取引ゼロの完全ドライラン専用** です。
-
-- **監視内容**: 1 回の `Multicall3` で全プール状態を取得し、手数料控除後スプレッドが閾値を超えたペアに対し `QuoterV2` / `AeroV2.getAmountOut` で 2 レッグ実スリッページ試算を実行。
-- **実運用可否の判断指標**: 黒字チャンスが **「何ブロック・何ミリ秒残存したか（特に 2 ブロック以上残存した回数）」** を計測・永続化（`data/arb/base_history.json`）します。
-- **管理画面**: 起動すると自動で統合管理画面 **`http://localhost:18080`** の「統合ホーム」および「DEX アービトラージ」タブに表示されます（単体起動時は `http://localhost:18084` からも直接閲覧可能）。
-
-### 起動手順
-```powershell
-# 1. 設定ファイルを作成し、Base 用 RPC_WSS_URL / RPC_HTTP_URL を入力
-#    （既に .env.base がある場合は同じ Chainstack 等の Base URL をそのまま流用できます）
-Copy-Item .env.arb.base.example .env.arb.base
-
-# 2. DEX アービトラージ監視のみ起動する場合
-docker compose --profile arb up -d --build dex-arb-bot-base
-
-# 3. Aave 清算監視（Arbitrum + Base）と DEX アービトラージ監視をまとめて並列起動する場合
-docker compose --profile base --profile arb up -d --build
-
-# 4. ログ確認
-docker compose logs -f --tail=100 dex-arb-bot-base
-```
-
----
-
-## 7. Morpho Blue 清算監視 Bot（Phase 1 Dry-Run / マルチチェーン対応）
-
-第 3 バイナリ `morpho-liq-bot` は、Base・World Chain・HyperEVM などをはじめとする **Morpho Blue** の清算チャンスを毎ブロック監視し、「1 回の機会が何ブロック・何ミリ秒残存するか」「ゼロ原資コールバック清算＋スリッページ＋L2 ガス代差し引き後の予想純利益」を自動計測します（秘密鍵不要の完全ドライラン専用）。
-
-- **監視方式**: Morpho 公式 GraphQL API（`https://blue-api.morpho.org/graphql`）からダスト除外済み危険ポジションを定期シードし、`Multicall3` でオンチェーン実測 `HF` と清算ボーナス（LIF）を計算。オラクル乖離のある不良債権は自動除外します。
-- **対応チェーン**: `base`, `worldchain`, `hyperevm`, `arbitrum`, `polygon`, `katana`, `monad`, `optimism`, `ethereum`（**全 9 チェーンが無料公開 RPC 複数本＆自動フェイルオーバー入り**）
-- **管理画面**: 起動すると自動で統合管理画面 **`http://localhost:18080`** の「統合ホーム」および「Morpho Blue 清算」タブへ全チェーン集約表示されます。
-
-### 起動手順
-```powershell
-# start-all.bat を実行すると、全9チェーンの .env.morpho.* が未作成なら自動生成して一斉起動します
-.\start-all.bat
+```bash
+cargo clippy --locked --all-targets -- -D warnings
+cargo test --locked
 ```

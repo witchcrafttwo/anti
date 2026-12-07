@@ -1,0 +1,1194 @@
+use super::*;
+
+impl HlLiveManager {
+    pub(super) async fn tick_live_grid(
+        &mut self,
+        config: &HlBotConfig,
+        markets: &HashMap<String, HlAssetMarket>,
+    ) -> Result<()> {
+        let Some(mkt) = markets.get(&self.symbol).cloned() else {
+            return Ok(());
+        };
+        let signer = self
+            .signer
+            .clone()
+            .ok_or_else(|| anyhow!("No signer configured"))?;
+        let open_oids: HashSet<u64> = self.last_open_orders.iter().map(|o| o.oid).collect();
+        let missing: Vec<(usize, HlTrackedOrder)> = self
+            .tracked_orders
+            .iter()
+            .filter(|(_, o)| !open_oids.contains(&o.oid))
+            .map(|(lvl, o)| (*lvl, o.clone()))
+            .collect();
+
+        let mut changed = false;
+        let Some((lo, hi)) = self.grid_lower_usd.zip(self.grid_upper_usd) else {
+            return Ok(());
+        };
+        let step = (hi - lo) / self.grid_count.max(1) as f64;
+        let pos_szi = self
+            .last_account
+            .positions
+            .iter()
+            .find(|p| p.coin.eq_ignore_ascii_case(&mkt.coin))
+            .map(|p| p.szi)
+            .unwrap_or(0.0);
+        let pause_buys = self.crash_buy_pause_effective(pos_szi);
+        let pause_sells = self.squeeze_sell_pause_effective(pos_szi);
+
+        // Feature 1: Crash-Buy-Pause Shield — cancel resting BUY rungs while keeping SELL take-profits intact
+        if pause_buys {
+            let buy_rungs: Vec<(usize, HlTrackedOrder)> = self
+                .tracked_orders
+                .iter()
+                .filter(|(_, o)| o.is_buy)
+                .map(|(lvl, o)| (*lvl, o.clone()))
+                .collect();
+            if !buy_rungs.is_empty() {
+                let mut cancelled_cnt = 0usize;
+                for (lvl_idx, ord) in buy_rungs {
+                    let mut res = self.client.cancel_order(&signer, mkt.asset_index, ord.oid).await;
+                    if res.is_err() {
+                        tokio::time::sleep(Duration::from_millis(200)).await;
+                        res = self.client.cancel_order(&signer, mkt.asset_index, ord.oid).await;
+                    }
+                    if res.is_ok() || !open_oids.contains(&ord.oid) {
+                        self.tracked_orders.remove(&lvl_idx);
+                        cancelled_cnt += 1;
+                    }
+                    tokio::time::sleep(Duration::from_millis(90)).await;
+                }
+                if cancelled_cnt > 0 {
+                    self.crash_shield_cancelled_buys = true;
+                    changed = true;
+                    let reason = self
+                        .crash_shield_eval
+                        .reason
+                        .as_deref()
+                        .unwrap_or("急落検知");
+                    let sell_left = self.tracked_orders.values().filter(|o| !o.is_buy).count();
+                    self.last_status_message = Some(format!(
+                        "[急落買停止ガード発動] {} 買指値 {}本を一時取消（売利確 {}本は維持）| 理由: {reason}",
+                        mkt.coin, cancelled_cnt, sell_left
+                    ));
+                }
+            }
+        } else if self.crash_shield_cancelled_buys && mkt.mid_px >= lo && mkt.mid_px <= hi {
+            // Crash shield cleared — restore missing BUY rungs cleanly below current mid
+            let safe_lev = self
+                .leverage
+                .clamp(1, MAX_HL_LEVERAGE)
+                .min(mkt.max_leverage.max(1));
+            let max_notional = self
+                .budget_usd
+                .min(self.last_account.account_value_usd * 0.90)
+                * (safe_lev as f64);
+            let at_max_long = pos_szi > 0.0 && (pos_szi * mkt.mid_px) >= max_notional * 0.85;
+            let mut restored = 0usize;
+            if !at_max_long && self.order_size > 0.0 {
+                let levels = build_hl_grid_levels(lo, hi, self.grid_count, mkt.mid_px);
+                let sz_str = format_hl_size(self.order_size, mkt.sz_decimals);
+                for (lvl_idx, px) in levels {
+                    if self.daily_orders_placed >= self.effective_max_daily_orders(config) {
+                        break;
+                    }
+                    if px >= mkt.mid_px * 0.9985 || self.tracked_orders.contains_key(&lvl_idx) {
+                        continue;
+                    }
+                    let wire = HlOrderWire {
+                        asset: mkt.asset_index,
+                        is_buy: true,
+                        price: format_hl_price(px, mkt.sz_decimals),
+                        size: sz_str.clone(),
+                        reduce_only: false,
+                        tif: "Alo",
+                    };
+                    if let Ok(HlOrderResult::Resting { oid }) =
+                        self.client.place_order(&signer, &wire).await
+                    {
+                        self.daily_orders_placed += 1;
+                        self.tracked_orders.insert(
+                            lvl_idx,
+                            HlTrackedOrder {
+                                oid,
+                                level_idx: lvl_idx,
+                                is_buy: true,
+                                price_usd: px,
+                                size: self.order_size,
+                            },
+                        );
+                        restored += 1;
+                    }
+                    tokio::time::sleep(Duration::from_millis(90)).await;
+                }
+            }
+            self.crash_shield_cancelled_buys = false;
+            if restored > 0 {
+                changed = true;
+                self.last_status_message = Some(format!(
+                    "[急落買停止解除] {} の下げ止まり確認 → 買指値 {}本を自動復旧しました",
+                    mkt.coin, restored
+                ));
+            }
+        }
+
+        // Feature 1b: Upward Squeeze-Sell-Pause Shield — cancel resting SELL rungs when flat/short on V-rebounds
+        if pause_sells {
+            let sell_rungs: Vec<(usize, HlTrackedOrder)> = self
+                .tracked_orders
+                .iter()
+                .filter(|(_, o)| !o.is_buy)
+                .map(|(lvl, o)| (*lvl, o.clone()))
+                .collect();
+            if !sell_rungs.is_empty() {
+                let mut cancelled_cnt = 0usize;
+                for (lvl_idx, ord) in sell_rungs {
+                    let mut res = self.client.cancel_order(&signer, mkt.asset_index, ord.oid).await;
+                    if res.is_err() {
+                        tokio::time::sleep(Duration::from_millis(200)).await;
+                        res = self.client.cancel_order(&signer, mkt.asset_index, ord.oid).await;
+                    }
+                    if res.is_ok() || !open_oids.contains(&ord.oid) {
+                        self.tracked_orders.remove(&lvl_idx);
+                        cancelled_cnt += 1;
+                    }
+                    tokio::time::sleep(Duration::from_millis(90)).await;
+                }
+                if cancelled_cnt > 0 {
+                    self.squeeze_shield_cancelled_sells = true;
+                    changed = true;
+                    let reason = self
+                        .crash_shield_eval
+                        .squeeze_reason
+                        .as_deref()
+                        .unwrap_or("急反発検知");
+                    let buy_left = self.tracked_orders.values().filter(|o| o.is_buy).count();
+                    self.last_status_message = Some(format!(
+                        "[急騰売停止ガード発動] {} 売指値 {}本を一時取消（買指値 {}本は維持）| 理由: {reason}",
+                        mkt.coin, cancelled_cnt, buy_left
+                    ));
+                }
+            }
+        } else if self.squeeze_shield_cancelled_sells && mkt.mid_px >= lo && mkt.mid_px <= hi {
+            let safe_lev = self
+                .leverage
+                .clamp(1, MAX_HL_LEVERAGE)
+                .min(mkt.max_leverage.max(1));
+            let max_notional = self
+                .budget_usd
+                .min(self.last_account.account_value_usd * 0.90)
+                * (safe_lev as f64);
+            let at_max_short = pos_szi < 0.0 && (pos_szi.abs() * mkt.mid_px) >= max_notional * 0.85;
+            let mut restored = 0usize;
+            if !at_max_short && self.order_size > 0.0 {
+                let levels = build_hl_grid_levels(lo, hi, self.grid_count, mkt.mid_px);
+                let sz_str = format_hl_size(self.order_size, mkt.sz_decimals);
+                for (lvl_idx, px) in levels {
+                    if self.daily_orders_placed >= self.effective_max_daily_orders(config) {
+                        break;
+                    }
+                    if px <= mkt.mid_px * 1.0015 || self.tracked_orders.contains_key(&lvl_idx) {
+                        continue;
+                    }
+                    let wire = HlOrderWire {
+                        asset: mkt.asset_index,
+                        is_buy: false,
+                        price: format_hl_price(px, mkt.sz_decimals),
+                        size: sz_str.clone(),
+                        reduce_only: false,
+                        tif: "Alo",
+                    };
+                    if let Ok(HlOrderResult::Resting { oid }) =
+                        self.client.place_order(&signer, &wire).await
+                    {
+                        self.daily_orders_placed += 1;
+                        self.tracked_orders.insert(
+                            lvl_idx,
+                            HlTrackedOrder {
+                                oid,
+                                level_idx: lvl_idx,
+                                is_buy: false,
+                                price_usd: px,
+                                size: self.order_size,
+                            },
+                        );
+                        restored += 1;
+                    }
+                    tokio::time::sleep(Duration::from_millis(90)).await;
+                }
+            }
+            self.squeeze_shield_cancelled_sells = false;
+            if restored > 0 {
+                changed = true;
+                self.last_status_message = Some(format!(
+                    "[急騰売停止解除] {} の急反発一服確認 → 売指値 {}本を自動復旧しました",
+                    mkt.coin, restored
+                ));
+            }
+        }
+
+        for (lvl_idx, old_ord) in missing {
+            self.tracked_orders.remove(&lvl_idx);
+            changed = true;
+            self.live_fills_count += 1;
+
+            if self.daily_orders_placed >= self.effective_max_daily_orders(config) {
+                continue;
+            }
+            let (counter_lvl, counter_is_buy) = if old_ord.is_buy {
+                (lvl_idx + 1, false)
+            } else if lvl_idx > 0 {
+                self.live_realized_pnl_usd += step * old_ord.size;
+                (lvl_idx - 1, true)
+            } else {
+                continue;
+            };
+            if counter_is_buy && pause_buys {
+                self.crash_shield_cancelled_buys = true;
+                continue;
+            }
+            if !counter_is_buy && pause_sells {
+                self.squeeze_shield_cancelled_sells = true;
+                continue;
+            }
+            if counter_lvl > self.grid_count || self.tracked_orders.contains_key(&counter_lvl) {
+                continue;
+            }
+
+            let raw_px = lo + step * (counter_lvl as f64);
+            let mut safe_px = if counter_is_buy {
+                raw_px.min(mkt.mid_px * 0.9992)
+            } else {
+                raw_px.max(mkt.mid_px * 1.0008)
+            };
+            let sz_str = format_hl_size(old_ord.size, mkt.sz_decimals);
+            let mut placed = self
+                .client
+                .place_order(
+                    &signer,
+                    &HlOrderWire {
+                        asset: mkt.asset_index,
+                        is_buy: counter_is_buy,
+                        price: format_hl_price(safe_px, mkt.sz_decimals),
+                        size: sz_str.clone(),
+                        reduce_only: false,
+                        tif: "Alo",
+                    },
+                )
+                .await;
+            // If price moved during HTTP transit and Post-Only (Alo) crossed the book, back off 0.15% and retry once
+            if placed.is_err() {
+                safe_px = if counter_is_buy {
+                    safe_px.min(mkt.mid_px * 0.9980)
+                } else {
+                    safe_px.max(mkt.mid_px * 1.0020)
+                };
+                placed = self
+                    .client
+                    .place_order(
+                        &signer,
+                        &HlOrderWire {
+                            asset: mkt.asset_index,
+                            is_buy: counter_is_buy,
+                            price: format_hl_price(safe_px, mkt.sz_decimals),
+                            size: sz_str,
+                            reduce_only: false,
+                            tif: "Alo",
+                        },
+                    )
+                    .await;
+            }
+            if let Ok(HlOrderResult::Resting { oid }) = placed {
+                self.daily_orders_placed += 1;
+                self.tracked_orders.insert(
+                    counter_lvl,
+                    HlTrackedOrder {
+                        oid,
+                        level_idx: counter_lvl,
+                        is_buy: counter_is_buy,
+                        price_usd: safe_px,
+                        size: old_ord.size,
+                    },
+                );
+                self.last_status_message = Some(format!(
+                    "[HL約定＆反対注文] {} {} @ ${:.4} → {} @ ${:.4} (累計確定 {:+.2}$)",
+                    mkt.coin,
+                    if old_ord.is_buy { "BUY" } else { "SELL" },
+                    old_ord.price_usd,
+                    if counter_is_buy { "BUY" } else { "SELL" },
+                    safe_px,
+                    self.live_realized_pnl_usd
+                ));
+            }
+        }
+
+        // Auto-recenter grid if price broke > 1.5% past the outer edge and daily order budget allows.
+        // Suppress downward recentering during crash buy-pause & upward recentering during squeeze sell-pause.
+        let broke_down = mkt.mid_px < lo * 0.985;
+        let broke_up = mkt.mid_px > hi * 1.015;
+        if ((broke_down && !pause_buys) || (broke_up && !pause_sells))
+            && self.daily_orders_placed.saturating_add(self.grid_count as u32) <= self.effective_max_daily_orders(config)
+        {
+            let (half_pct, grid_count, preset_name) = hl_preset_spec(&self.preset_id);
+            let new_lo = mkt.mid_px * (1.0 - half_pct / 100.0);
+            let new_hi = mkt.mid_px * (1.0 + half_pct / 100.0);
+            let _cancelled = self
+                .cancel_all_open_orders_checked(config, markets, "grid_recenter_cancel")
+                .await;
+            if !self.circuit_breaker_tripped {
+                match self
+                    .populate_grid_orders(config, &mkt, new_lo, new_hi, grid_count, self.order_size)
+                    .await
+                {
+                    Ok((buys, sells)) => {
+                        self.critical_exec_error_streak = 0;
+                        self.grid_lower_usd = Some(new_lo);
+                        self.grid_upper_usd = Some(new_hi);
+                        self.grid_count = grid_count;
+                        changed = true;
+                        self.last_status_message = Some(format!(
+                            "[HL自動リセンター] {} {} | 新レンジ ${:.4}〜${:.4} (買{}・売{}本)",
+                            mkt.coin, preset_name, new_lo, new_hi, buys, sells
+                        ));
+                    }
+                    Err(err) => {
+                        let msg = format!("{err:#}");
+                        self.record_critical_exec_error(
+                            config,
+                            markets,
+                            "grid_recenter_populate",
+                            &msg,
+                        )
+                        .await;
+                    }
+                }
+            }
+        }
+
+        if changed {
+            self.persist_live_state_checked(config, markets, "mm_mn").await;
+        }
+        Ok(())
+    }
+
+    pub(super) async fn tick_live_dynamic_mm(
+        &mut self,
+        config: &HlBotConfig,
+        markets: &HashMap<String, HlAssetMarket>,
+    ) -> Result<()> {
+        let Some(mkt) = markets.get(&self.symbol).cloned() else {
+            return Ok(());
+        };
+        let signer = self
+            .signer
+            .clone()
+            .ok_or_else(|| anyhow!("No signer configured"))?;
+        let spec = mm_preset_spec(&self.preset_id);
+        let safe_lev = self
+            .leverage
+            .clamp(1, MAX_HL_LEVERAGE)
+            .min(mkt.max_leverage.max(1));
+        let equity = self.last_account.account_value_usd;
+        let effective_budget = self.budget_usd.min(equity * 0.90);
+        let (order_sz, max_notional) = validate_hl_mm_order_size(
+            &mkt.coin,
+            effective_budget,
+            safe_lev,
+            mkt.mark_px,
+            mkt.sz_decimals,
+        )?;
+        self.order_size = order_sz;
+
+        let pos_szi = self
+            .last_account
+            .positions
+            .iter()
+            .find(|p| p.coin.eq_ignore_ascii_case(&mkt.coin))
+            .map(|p| p.szi)
+            .unwrap_or(0.0);
+
+        let open_oids: HashSet<u64> = self.last_open_orders.iter().map(|o| o.oid).collect();
+        let mut changed = false;
+
+        if let Some(old_bid) = self.mm_bid_order.clone() {
+            if !open_oids.contains(&old_bid.oid) {
+                self.live_fills_count += 1;
+                if pos_szi <= 0.0 && self.mm_half_spread_pct > 0.0 {
+                    self.live_realized_pnl_usd +=
+                        old_bid.size * old_bid.price_usd * (self.mm_half_spread_pct / 100.0);
+                }
+                self.mm_bid_order = None;
+                changed = true;
+            }
+        }
+        if let Some(old_ask) = self.mm_ask_order.clone() {
+            if !open_oids.contains(&old_ask.oid) {
+                self.live_fills_count += 1;
+                if pos_szi >= 0.0 && self.mm_half_spread_pct > 0.0 {
+                    self.live_realized_pnl_usd +=
+                        old_ask.size * old_ask.price_usd * (self.mm_half_spread_pct / 100.0);
+                }
+                self.mm_ask_order = None;
+                changed = true;
+            }
+        }
+
+        let (vol_1m, mom_10m) = self.short_vol_and_mom(&mkt.coin);
+        let mut dec = compute_mm_quote(spec, mkt.mid_px, pos_szi, max_notional, vol_1m, mom_10m);
+        // Apply Feature 1 Crash-Buy-Pause (short-aware) & Squeeze-Sell-Pause (long-aware) to Dynamic MM
+        if self.crash_buy_pause_effective(pos_szi) {
+            dec.bid_px = None;
+            dec.paused_buy = true;
+        }
+        if self.squeeze_sell_pause_effective(pos_szi) {
+            dec.ask_px = None;
+            dec.paused_sell = true;
+        }
+        self.mm_preview_bid_usd = dec.bid_px;
+        self.mm_preview_ask_usd = dec.ask_px;
+        self.mm_inventory_ratio = dec.inventory_ratio;
+        self.mm_half_spread_pct = dec.half_spread_pct;
+        self.mm_vol_pct = dec.vol_1m_pct;
+
+        let mm_daily_limit = self.effective_max_daily_orders(config);
+        let sz_str = format_hl_size(order_sz, mkt.sz_decimals);
+
+        // Update Bid side if drifted beyond deadband or missing
+        let cur_bid_px = self.mm_bid_order.as_ref().map(|o| o.price_usd);
+        if needs_requote(cur_bid_px, dec.bid_px, spec.requote_drift_bps) {
+            if let Some(old) = self.mm_bid_order.take() {
+                let mut res = self.client.cancel_order(&signer, mkt.asset_index, old.oid).await;
+                if res.is_err() {
+                    tokio::time::sleep(Duration::from_millis(250)).await;
+                    res = self.client.cancel_order(&signer, mkt.asset_index, old.oid).await;
+                }
+                if res.is_err() {
+                    warn!(coin = %mkt.coin, oid = old.oid, "MM bid cancel failed");
+                }
+                tokio::time::sleep(Duration::from_millis(100)).await;
+                changed = true;
+            }
+            if let Some(tgt_px) = dec.bid_px {
+                let is_reducing = pos_szi < -1e-12;
+                if self.daily_orders_placed < mm_daily_limit || is_reducing {
+                    let mut safe_px = tgt_px.min(mkt.mid_px * 0.9994);
+                    let mut placed = self
+                        .client
+                        .place_order(
+                            &signer,
+                            &HlOrderWire {
+                                asset: mkt.asset_index,
+                                is_buy: true,
+                                price: format_hl_price(safe_px, mkt.sz_decimals),
+                                size: sz_str.clone(),
+                                reduce_only: false,
+                                tif: "Alo",
+                            },
+                        )
+                        .await;
+                    if placed.is_err() {
+                        safe_px = safe_px.min(mkt.mid_px * 0.9980);
+                        placed = self
+                            .client
+                            .place_order(
+                                &signer,
+                                &HlOrderWire {
+                                    asset: mkt.asset_index,
+                                    is_buy: true,
+                                    price: format_hl_price(safe_px, mkt.sz_decimals),
+                                    size: sz_str.clone(),
+                                    reduce_only: false,
+                                    tif: "Alo",
+                                },
+                            )
+                            .await;
+                    }
+                    if let Ok(HlOrderResult::Resting { oid }) = placed {
+                        self.daily_orders_placed += 1;
+                        self.mm_bid_order = Some(HlTrackedOrder {
+                            oid,
+                            level_idx: 0,
+                            is_buy: true,
+                            price_usd: safe_px,
+                            size: order_sz,
+                        });
+                        changed = true;
+                    }
+                }
+            }
+        }
+
+        // Update Ask side if drifted beyond deadband or missing
+        let cur_ask_px = self.mm_ask_order.as_ref().map(|o| o.price_usd);
+        if needs_requote(cur_ask_px, dec.ask_px, spec.requote_drift_bps) {
+            if let Some(old) = self.mm_ask_order.take() {
+                let mut res = self.client.cancel_order(&signer, mkt.asset_index, old.oid).await;
+                if res.is_err() {
+                    tokio::time::sleep(Duration::from_millis(250)).await;
+                    res = self.client.cancel_order(&signer, mkt.asset_index, old.oid).await;
+                }
+                if res.is_err() {
+                    warn!(coin = %mkt.coin, oid = old.oid, "MM ask cancel failed");
+                }
+                tokio::time::sleep(Duration::from_millis(100)).await;
+                changed = true;
+            }
+            if let Some(tgt_px) = dec.ask_px {
+                let is_reducing = pos_szi > 1e-12;
+                if self.daily_orders_placed < mm_daily_limit || is_reducing {
+                    let mut safe_px = tgt_px.max(mkt.mid_px * 1.0006);
+                    let mut placed = self
+                        .client
+                        .place_order(
+                            &signer,
+                            &HlOrderWire {
+                                asset: mkt.asset_index,
+                                is_buy: false,
+                                price: format_hl_price(safe_px, mkt.sz_decimals),
+                                size: sz_str.clone(),
+                                reduce_only: false,
+                                tif: "Alo",
+                            },
+                        )
+                        .await;
+                    if placed.is_err() {
+                        safe_px = safe_px.max(mkt.mid_px * 1.0020);
+                        placed = self
+                            .client
+                            .place_order(
+                                &signer,
+                                &HlOrderWire {
+                                    asset: mkt.asset_index,
+                                    is_buy: false,
+                                    price: format_hl_price(safe_px, mkt.sz_decimals),
+                                    size: sz_str,
+                                    reduce_only: false,
+                                    tif: "Alo",
+                                },
+                            )
+                            .await;
+                    }
+                    if let Ok(HlOrderResult::Resting { oid }) = placed {
+                        self.daily_orders_placed += 1;
+                        self.mm_ask_order = Some(HlTrackedOrder {
+                            oid,
+                            level_idx: 1,
+                            is_buy: false,
+                            price_usd: safe_px,
+                            size: order_sz,
+                        });
+                        changed = true;
+                    }
+                }
+            }
+        }
+
+        let bid_disp = self
+            .mm_bid_order
+            .as_ref()
+            .map(|o| format!("${:.4}", o.price_usd))
+            .unwrap_or_else(|| if dec.paused_buy { "急落停止".to_string() } else { "休止".to_string() });
+        let ask_disp = self
+            .mm_ask_order
+            .as_ref()
+            .map(|o| format!("${:.4}", o.price_usd))
+            .unwrap_or_else(|| if dec.paused_sell { "急騰停止".to_string() } else { "休止".to_string() });
+        self.last_status_message = Some(format!(
+            "[LIVE 動的 MM] {} {}x {} | Bid {bid_disp} / Ask {ask_disp} | 幅±{:.2}% | 在庫 {:+.0}% | ボラ {:.2}%",
+            mkt.coin,
+            safe_lev,
+            spec.label,
+            dec.half_spread_pct,
+            dec.inventory_ratio * 100.0,
+            dec.vol_1m_pct
+        ));
+
+        if changed {
+            let _synced = self.sync_account_checked(config, markets, "mm_mn").await;
+            self.persist_live_state_checked(config, markets, "mm_mn").await;
+        }
+        Ok(())
+    }
+
+    /// Executes a single Market Neutral leg via Post-Only Maker (`Alo`) top-of-book chase
+    /// (up to 3 attempts × 4.5s) with authoritative position verification after every cancel
+    /// to prevent double-fills, falling back to `Ioc` only for any meaningful unfilled remainder.
+    pub(super) async fn execute_mn_maker_chase_order(
+        &mut self,
+        signer: &PrivateKeySigner,
+        mkt: &HlAssetMarket,
+        is_buy: bool,
+        target_sz: f64,
+        reduce_only: bool,
+        max_daily_orders: u32,
+    ) -> Result<MnExecResult> {
+        let user = self
+            .account_address
+            .ok_or_else(|| anyhow!("No account address configured"))?;
+        let scale = 10_f64.powi(mkt.sz_decimals as i32);
+        let step_sz = 1.0 / scale;
+        let mut remaining_sz = (target_sz * scale).floor() / scale;
+        if remaining_sz < step_sz {
+            return Ok(MnExecResult {
+                filled: false,
+                used_maker: false,
+                used_ioc: false,
+            });
+        }
+
+        let start_szi = self
+            .last_account
+            .positions
+            .iter()
+            .find(|p| p.coin.eq_ignore_ascii_case(&mkt.coin))
+            .map(|p| p.szi)
+            .unwrap_or(0.0);
+
+        let mut used_maker = false;
+        let mut used_ioc = false;
+        let mut filled_any = false;
+
+        for attempt in 0..MN_MAKER_MAX_ATTEMPTS {
+            if !reduce_only && self.daily_orders_placed >= max_daily_orders {
+                break;
+            }
+            if remaining_sz < step_sz {
+                break;
+            }
+            if !reduce_only && remaining_sz * mkt.mark_px < 10.10 {
+                break;
+            }
+            let Ok((best_bid, best_ask)) = self.client.fetch_l2_best_bid_ask(&mkt.coin).await else {
+                break;
+            };
+            let maker_px = if is_buy { best_bid } else { best_ask };
+            let sz_str = format_hl_size(remaining_sz, mkt.sz_decimals);
+            if sz_str == "0" {
+                break;
+            }
+            let wire = HlOrderWire {
+                asset: mkt.asset_index,
+                is_buy,
+                price: format_hl_price(maker_px, mkt.sz_decimals),
+                size: sz_str,
+                reduce_only,
+                tif: "Alo",
+            };
+            match self.client.place_order(signer, &wire).await {
+                Ok(HlOrderResult::Filled { .. }) => {
+                    self.daily_orders_placed += 1;
+                    used_maker = true;
+                    filled_any = true;
+                    remaining_sz = 0.0;
+                    break;
+                }
+                Ok(HlOrderResult::Resting { oid }) => {
+                    self.daily_orders_placed += 1;
+                    tokio::time::sleep(Duration::from_millis(MN_MAKER_WAIT_MS)).await;
+                    let still_open = match self.client.fetch_open_orders(user).await {
+                        Ok(orders) => orders.iter().any(|o| o.oid == oid),
+                        Err(_) => true,
+                    };
+                    if !still_open {
+                        used_maker = true;
+                        filled_any = true;
+                        remaining_sz = 0.0;
+                        break;
+                    }
+                    // Cancel unfilled remainder before next chase attempt or IOC fallback
+                    if self.client.cancel_order(signer, mkt.asset_index, oid).await.is_err() {
+                        tokio::time::sleep(Duration::from_millis(200)).await;
+                        if let Err(err) = self.client.cancel_order(signer, mkt.asset_index, oid).await {
+                            warn!(
+                                coin = %mkt.coin,
+                                oid,
+                                error = %err,
+                                "Retry cancel_order failed during MN maker chase"
+                            );
+                        }
+                    }
+                    tokio::time::sleep(Duration::from_millis(120)).await;
+                    // Authoritative exchange position check prevents race-condition double fills
+                    if self.sync_account().await.is_ok() {
+                        let cur_szi = self
+                            .last_account
+                            .positions
+                            .iter()
+                            .find(|p| p.coin.eq_ignore_ascii_case(&mkt.coin))
+                            .map(|p| p.szi)
+                            .unwrap_or(0.0);
+                        let progress = if is_buy {
+                            (cur_szi - start_szi).max(0.0)
+                        } else {
+                            (start_szi - cur_szi).max(0.0)
+                        };
+                        if progress >= step_sz * 0.5 {
+                            used_maker = true;
+                            filled_any = true;
+                        }
+                        remaining_sz = ((target_sz - progress).max(0.0) * scale).floor() / scale;
+                        if reduce_only {
+                            let max_close = (cur_szi.abs() * scale).floor() / scale;
+                            remaining_sz = remaining_sz.min(max_close);
+                        }
+                        if remaining_sz < step_sz {
+                            break;
+                        }
+                    }
+                }
+                Err(err) => {
+                    if attempt + 1 == MN_MAKER_MAX_ATTEMPTS {
+                        warn!(coin = %mkt.coin, attempt, error = %err, "MN Maker Alo attempt rejected; falling back to IOC");
+                    }
+                    tokio::time::sleep(Duration::from_millis(300)).await;
+                }
+            }
+        }
+
+        // IOC fallback ONLY for actionable unfilled remainder so hedge is never left one-sided
+        let need_ioc = remaining_sz >= step_sz
+            && (reduce_only || remaining_sz * mkt.mark_px >= 10.05)
+            && (reduce_only || self.daily_orders_placed < max_daily_orders);
+        if need_ioc {
+            let sz_str = format_hl_size(remaining_sz, mkt.sz_decimals);
+            if sz_str != "0" {
+                let ref_px = match self.client.fetch_l2_best_bid_ask(&mkt.coin).await {
+                    Ok((bid, ask)) => {
+                        if is_buy {
+                            ask
+                        } else {
+                            bid
+                        }
+                    }
+                    Err(_) => mkt.mark_px,
+                };
+                let slip = if reduce_only { 0.008 } else { 0.006 };
+                let px = if is_buy {
+                    ref_px * (1.0 + slip)
+                } else {
+                    ref_px * (1.0 - slip)
+                };
+                let wire = HlOrderWire {
+                    asset: mkt.asset_index,
+                    is_buy,
+                    price: format_hl_price(px, mkt.sz_decimals),
+                    size: sz_str,
+                    reduce_only,
+                    tif: "Ioc",
+                };
+                match self.client.place_order(signer, &wire).await {
+                    Ok(_) => {
+                        self.daily_orders_placed += 1;
+                        used_ioc = true;
+                        filled_any = true;
+                    }
+                    Err(err) => {
+                        if !filled_any {
+                            return Err(err);
+                        }
+                        warn!(coin = %mkt.coin, error = %err, "MN IOC remainder fallback failed after partial maker fill");
+                    }
+                }
+            }
+        }
+
+        Ok(MnExecResult {
+            filled: filled_any,
+            used_maker,
+            used_ioc,
+        })
+    }
+
+    pub(super) fn build_mn_inputs(
+        &self,
+        markets: &HashMap<String, HlAssetMarket>,
+    ) -> (HashMap<String, f64>, HashMap<String, f64>) {
+        let fr_map = markets
+            .iter()
+            .map(|(k, m)| (k.clone(), m.funding_apr_pct))
+            .collect();
+        let cur_signed = self
+            .last_account
+            .positions
+            .iter()
+            .map(|p| (p.coin.clone(), p.szi))
+            .collect();
+        (fr_map, cur_signed)
+    }
+
+    pub(super) fn evaluate_and_apply_mn_plan(
+        &mut self,
+        markets: &HashMap<String, HlAssetMarket>,
+        base_target_gross: f64,
+        safe_lev: u32,
+        buffer_k: usize,
+    ) -> Result<BrakedMnPlan> {
+        let (fr_map, cur_signed) = self.build_mn_inputs(markets);
+        let braked = compute_mn_plan_with_vol_brake(
+            &self.mn_candles,
+            &fr_map,
+            &cur_signed,
+            base_target_gross,
+            buffer_k,
+            MnVolBrakeOpts {
+                enabled: self.mn_vol_brake_enabled,
+                base_leverage: safe_lev as f64,
+                threshold_ann_vol_pct: self.strategy_params.mn_vol_brake_threshold_pct,
+            },
+        )?;
+        self.mn_basket_ann_vol_pct = braked.vol_brake.realized_ann_vol_pct;
+        self.mn_vol_brake_active = braked.brake_active;
+        self.mn_effective_leverage = braked.effective_leverage;
+        self.mn_preview_summary = Some(braked.summary_with_brake.clone());
+        Ok(braked)
+    }
+
+    pub(super) async fn tick_live_market_neutral(
+        &mut self,
+        config: &HlBotConfig,
+        markets: &HashMap<String, HlAssetMarket>,
+    ) -> Result<()> {
+        let signer = self
+            .signer
+            .clone()
+            .ok_or_else(|| anyhow!("No signer configured"))?;
+        let now_unix = unix_now_secs();
+        let (rebal_secs, buffer_k, preset_label) = mn_preset_spec(&self.preset_id);
+        let due = self.mn_last_rebal_unix == 0
+            || now_unix.saturating_sub(self.mn_last_rebal_unix) >= rebal_secs;
+
+        if !due {
+            // Keep 12-coin 1h candles fresh (<= 1x/hr) so live 7d basket vol & Vol-Brake telemetry stay up to date
+            self.refresh_mn_candles_if_needed(false).await;
+            if self.mn_candles.len() >= 8 {
+                let safe_lev = self.leverage.clamp(1, MAX_HL_MN_LEVERAGE);
+                let base_eq = self
+                    .budget_usd
+                    .min(self.last_account.account_value_usd * 0.90)
+                    .max(10.0);
+                let target_gross = (base_eq * safe_lev as f64).max(48.0);
+                let _applied = self.evaluate_and_apply_mn_plan(markets, target_gross, safe_lev, buffer_k);
+            }
+            let rem = rebal_secs.saturating_sub(now_unix.saturating_sub(self.mn_last_rebal_unix));
+
+            // If profit-lock or basket SL already triggered in this cycle, stay 100% cash until next scheduled rebalance
+            if self.mn_locked_until_rebal_unix > now_unix && self.last_account.positions.is_empty() {
+                self.last_status_message = Some(format!(
+                    "[LIVE MN 勝ち逃げ/防御 現金待機中] {} | 建玉 0件 (現金100%待機) | 次回リバランス {}h{:02}m後",
+                    preset_label,
+                    rem / 3600,
+                    (rem % 3600) / 60
+                ));
+                return Ok(());
+            }
+
+            let mn_positions: Vec<_> = self
+                .last_account
+                .positions
+                .iter()
+                .filter(|p| {
+                    MN_UNIVERSE_COINS
+                        .iter()
+                        .any(|c| c.eq_ignore_ascii_case(&p.coin))
+                })
+                .cloned()
+                .collect();
+            let pos_count = mn_positions.len();
+            let upnl: f64 = mn_positions.iter().map(|p| p.unrealized_pnl_usd).sum();
+
+            // Check intraday basket trailing profit-lock (+2.0% -> -0.7% pullback) & hard SL (-2.5%)
+            if pos_count > 0 {
+                let cycle_base_eq = if self.mn_basket_base_equity_usd > 1.0 {
+                    self.mn_basket_base_equity_usd
+                } else {
+                    self.last_account.account_value_usd.max(1.0)
+                };
+                let basket_pnl_pct = (upnl / cycle_base_eq) * 100.0;
+                if basket_pnl_pct > self.mn_basket_peak_pnl_pct {
+                    self.mn_basket_peak_pnl_pct = basket_pnl_pct;
+                }
+                let (should_lock, lock_reason) = check_mn_basket_exit_with_params(
+                    basket_pnl_pct,
+                    self.mn_basket_peak_pnl_pct,
+                    &self.strategy_params,
+                );
+                if should_lock {
+                    if !self.last_open_orders.is_empty() {
+                        let _cancelled = self.cancel_all_open_orders_checked(config, markets, "mm_mn").await;
+                    }
+                    let max_daily = self.effective_max_daily_orders(config);
+                    let mut closed_legs = 0usize;
+                    for pos in mn_positions {
+                        let Some(mkt) = markets.get(&pos.coin).cloned() else {
+                            continue;
+                        };
+                        let is_buy = pos.szi < 0.0;
+                        match self
+                            .execute_mn_maker_chase_order(
+                                &signer,
+                                &mkt,
+                                is_buy,
+                                pos.szi.abs(),
+                                true,
+                                max_daily,
+                            )
+                            .await
+                        {
+                            Ok(res) if res.filled => {
+                                self.live_fills_count += 1;
+                                self.live_realized_pnl_usd += pos.unrealized_pnl_usd;
+                                if res.used_maker {
+                                    self.mn_maker_fills_count += 1;
+                                }
+                                if res.used_ioc {
+                                    self.mn_ioc_fills_count += 1;
+                                }
+                                closed_legs += 1;
+                            }
+                            Ok(_) => {}
+                            Err(err) => {
+                                warn!(coin = %pos.coin, error = %err, "MN basket lock close failed");
+                            }
+                        }
+                        tokio::time::sleep(Duration::from_millis(120)).await;
+                    }
+                    self.mn_locked_until_rebal_unix = self.mn_last_rebal_unix.saturating_add(rebal_secs);
+                    self.mn_basket_peak_pnl_pct = 0.0;
+                    let _synced = self.sync_account_checked(config, markets, "mm_mn").await;
+                    if !self.last_open_orders.is_empty() {
+                        let _cancelled = self.cancel_all_open_orders_checked(config, markets, "mm_mn").await;
+                        let _synced = self.sync_account_checked(config, markets, "mm_mn").await;
+                    }
+                    self.last_status_message = Some(format!(
+                        "[LIVE MN {lock_reason}] 確定 {:+.2}$ ({:+.2}%) | 決済 {closed_legs}件 → 次回リバランス ({}h{:02}m後) まで現金待機",
+                        upnl,
+                        basket_pnl_pct,
+                        rem / 3600,
+                        (rem % 3600) / 60
+                    ));
+                    self.persist_live_state_checked(config, markets, "mm_mn").await;
+                    return Ok(());
+                }
+            }
+
+            let brake_tag = if self.mn_vol_brake_active {
+                format!(
+                    " | ボラ減速 {:.2}x (7d {:.0}%)",
+                    self.mn_effective_leverage, self.mn_basket_ann_vol_pct
+                )
+            } else {
+                String::new()
+            };
+            let lock_tag = if self.strategy_params.mn_profit_lock_enabled
+                && self.mn_basket_peak_pnl_pct >= self.strategy_params.mn_trail_activate_pct
+            {
+                format!(
+                    " | 🎯トレール稼働 (最高 {:+.2}% / 利確 {:+.2}%)",
+                    self.mn_basket_peak_pnl_pct,
+                    self.mn_basket_peak_pnl_pct - self.strategy_params.mn_trail_pullback_pct
+                )
+            } else {
+                String::new()
+            };
+            self.last_status_message = Some(format!(
+                "[LIVE マーケットニュートラル] {} | L:[{}] / S:[{}] | 建玉 {}件 (含み {:+.2}$){}{} | 次回リバランス {}h{}m後",
+                preset_label,
+                self.mn_target_longs.join(","),
+                self.mn_target_shorts.join(","),
+                pos_count,
+                upnl,
+                brake_tag,
+                lock_tag,
+                rem / 3600,
+                (rem % 3600) / 60
+            ));
+            return Ok(());
+        }
+
+        // Refresh 12-coin 1h candles before rebalancing
+        self.refresh_mn_candles_if_needed(true).await;
+
+        let equity = self.last_account.account_value_usd;
+        let safe_lev = self.leverage.clamp(1, MAX_HL_MN_LEVERAGE);
+        let effective_budget = self.budget_usd.min(equity * 0.90);
+        let base_target_gross = effective_budget * (safe_lev as f64);
+
+        let braked =
+            self.evaluate_and_apply_mn_plan(markets, base_target_gross, safe_lev, buffer_k)?;
+        let plan = braked.plan;
+        let summary_with_brake = braked.summary_with_brake;
+
+        let mut desired: HashMap<String, f64> = HashMap::new();
+        for a in &plan.longs {
+            desired.insert(a.coin.clone(), a.target_notional_usd);
+        }
+        for a in &plan.shorts {
+            desired.insert(a.coin.clone(), -a.target_notional_usd);
+        }
+
+        // Clear any stray open orders first
+        if !self.last_open_orders.is_empty() {
+            let _cancelled = self.cancel_all_open_orders_checked(config, markets, "mm_mn").await;
+        }
+
+        let max_daily = self.effective_max_daily_orders(config);
+        let mut executed = 0usize;
+        let mut maker_legs = 0usize;
+        let mut ioc_legs = 0usize;
+
+        // Step 1: Close positions dropped from basket or flipped in direction (Post-Only Maker chase + IOC fallback)
+        let existing_positions = self.last_account.positions.clone();
+        for pos in existing_positions {
+            let target_signed = desired.get(&pos.coin).copied().unwrap_or(0.0);
+            let should_close = target_signed == 0.0 || target_signed.signum() != pos.szi.signum();
+            if !should_close {
+                continue;
+            }
+            let Some(mkt) = markets.get(&pos.coin).cloned() else {
+                continue;
+            };
+            let is_buy = pos.szi < 0.0;
+            match self
+                .execute_mn_maker_chase_order(&signer, &mkt, is_buy, pos.szi.abs(), true, max_daily)
+                .await
+            {
+                Ok(res) if res.filled => {
+                    self.live_fills_count += 1;
+                    self.live_realized_pnl_usd += pos.unrealized_pnl_usd;
+                    if res.used_maker {
+                        self.mn_maker_fills_count += 1;
+                        maker_legs += 1;
+                    }
+                    if res.used_ioc {
+                        self.mn_ioc_fills_count += 1;
+                        ioc_legs += 1;
+                    }
+                    executed += 1;
+                }
+                Ok(_) => {}
+                Err(err) => {
+                    warn!(coin = %pos.coin, error = %err, "MN close position failed");
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(120)).await;
+        }
+
+        let _synced = self.sync_account_checked(config, markets, "mm_mn").await;
+
+        // Step 2: Interleave Long & Short allocations (L0, S0, L1, S1, ...) to prevent one-sided exposure
+        let max_pairs = plan.longs.len().max(plan.shorts.len());
+        let mut ordered_legs = Vec::with_capacity(plan.longs.len() + plan.shorts.len());
+        for idx in 0..max_pairs {
+            if let Some(a) = plan.longs.get(idx) {
+                ordered_legs.push(a.clone());
+            }
+            if let Some(a) = plan.shorts.get(idx) {
+                ordered_legs.push(a.clone());
+            }
+        }
+
+        for leg in ordered_legs {
+            if self.daily_orders_placed >= max_daily {
+                break;
+            }
+            let Some(mkt) = markets.get(&leg.coin).cloned() else {
+                continue;
+            };
+            let coin_lev = safe_lev.min(mkt.max_leverage.max(1));
+            if let Err(err) = self
+                .client
+                .update_leverage(&signer, mkt.asset_index, true, coin_lev)
+                .await
+            {
+                warn!(
+                    coin = %mkt.coin,
+                    leverage = coin_lev,
+                    error = %err,
+                    "Failed updating MN leg leverage"
+                );
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+
+            let target_signed = if leg.is_long {
+                leg.target_notional_usd
+            } else {
+                -leg.target_notional_usd
+            };
+            let cur_ntl = self
+                .last_account
+                .positions
+                .iter()
+                .find(|p| p.coin.eq_ignore_ascii_case(&leg.coin))
+                .map(|p| p.szi * mkt.mark_px)
+                .unwrap_or(0.0);
+            let delta_usd = target_signed - cur_ntl;
+
+            // Skip tiny adjustments below Hyperliquid $10.50 minimum or < 10% deadband of target leg
+            if delta_usd.abs() < 10.50
+                || (cur_ntl.abs() > 1.0 && delta_usd.abs() < target_signed.abs() * MN_REBAL_DEADBAND_PCT)
+            {
+                continue;
+            }
+
+            let scale = 10_f64.powi(mkt.sz_decimals as i32);
+            let step_sz = 1.0 / scale;
+            let mut sz = ((delta_usd.abs() / mkt.mark_px) * scale).floor() / scale;
+            if sz * mkt.mark_px < 10.10 {
+                sz += step_sz;
+            }
+            if sz * mkt.mark_px < 10.05 {
+                continue;
+            }
+
+            let is_buy = delta_usd > 0.0;
+            match self
+                .execute_mn_maker_chase_order(&signer, &mkt, is_buy, sz, false, max_daily)
+                .await
+            {
+                Ok(res) if res.filled => {
+                    self.live_fills_count += 1;
+                    if res.used_maker {
+                        self.mn_maker_fills_count += 1;
+                        maker_legs += 1;
+                    }
+                    if res.used_ioc {
+                        self.mn_ioc_fills_count += 1;
+                        ioc_legs += 1;
+                    }
+                    executed += 1;
+                }
+                Ok(_) => {}
+                Err(err) => {
+                    warn!(coin = %leg.coin, error = %err, "MN leg order failed");
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(120)).await;
+        }
+
+        self.mn_last_rebal_unix = now_unix;
+        self.mn_target_longs = plan.longs.iter().map(|a| a.coin.clone()).collect();
+        self.mn_target_shorts = plan.shorts.iter().map(|a| a.coin.clone()).collect();
+        let _synced = self.sync_account_checked(config, markets, "mm_mn").await;
+        // Defensive cleanup: never leave any stray open limit order after rebalance finishes
+        if !self.last_open_orders.is_empty() {
+            let _cancelled = self.cancel_all_open_orders_checked(config, markets, "mm_mn").await;
+            let _synced = self.sync_account_checked(config, markets, "mm_mn").await;
+        }
+        self.mn_basket_base_equity_usd = self.last_account.account_value_usd.max(1.0);
+        self.mn_basket_peak_pnl_pct = 0.0;
+        self.mn_locked_until_rebal_unix = 0;
+        self.last_status_message = Some(format!(
+            "[LIVE マーケットニュートラル リバランス完了] {} ({}L/{}S, 実効{:.2}x, 執行{}件: Maker {}/IOC {}) | {}",
+            preset_label,
+            plan.top_k,
+            plan.top_k,
+            self.mn_effective_leverage,
+            executed,
+            maker_legs,
+            ioc_legs,
+            summary_with_brake
+        ));
+        self.persist_live_state_checked(config, markets, "mm_mn").await;
+        Ok(())
+    }
+}

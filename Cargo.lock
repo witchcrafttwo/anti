@@ -3,7 +3,7 @@
 version = 4
 
 [[package]]
-name = "aave-liq-bot"
+name = "crypto-trading-suite"
 version = "0.1.0"
 dependencies = [
  "alloy",
