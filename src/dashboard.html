@@ -234,6 +234,23 @@
       font-size: 0.76rem;
     }
     .sim-top-chip:hover { border-color: rgba(56, 189, 248, 0.7); }
+    .sim-autobest-bar {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      padding: 9px 12px;
+      margin-bottom: 10px;
+      background: rgba(56, 189, 248, 0.08);
+      border: 1px solid rgba(56, 189, 248, 0.35);
+      border-radius: 9px;
+      font-size: 0.8rem;
+    }
+    .sim-autobest-bar.is-enabled {
+      background: rgba(16, 185, 129, 0.11);
+      border-color: rgba(16, 185, 129, 0.5);
+    }
     .sim-groups-wrap {
       display: flex;
       flex-direction: column;
@@ -1344,6 +1361,7 @@ docker compose --profile hl up -d --build</div>
             <span id="hlCrashBadge" class="pill pill-cold">買停止ガード 監視中</span>
             <span id="hlRegimeBadge" class="pill pill-chain">レジーム: RANGE</span>
             <span id="hlResumeBadge" class="pill pill-unknown">再起動復帰: OFF</span>
+            <span id="hlAutoBestBadge" class="pill pill-unknown" style="cursor:pointer;" onclick="openHlAutoBestSettings()">🤖 自動ベスト: OFF</span>
             <span class="card-sub mono" id="hlAutoCompactSummary" style="margin:0;">監視ステータス読込中...</span>
             <div class="exec-toolbar" style="margin-left:auto; gap:6px;">
               <button class="btn-chip" style="padding:5px 9px;" onclick="downloadExcelCsv('/api/export/all.xlsx', this)">📗 全データExcel (.xlsx)</button>
@@ -1529,8 +1547,61 @@ docker compose --profile hl up -d --build</div>
               </div>
             </div>
 
+            <div class="modal-group" id="hlAutoBestGroup">
+              <div class="section-header" style="margin-bottom: 8px;">
+                <div>
+                  <div class="modal-group-title" style="margin-bottom:2px;">3. 🤖 シミュレーター連動・自動ベスト戦略切替（提案モード / 全自動 ON・OFF）</div>
+                  <div class="card-sub" style="margin:0;">全シミュレーターからリスク調整スコア <code>損益率(%) − DD係数 × 最大DD(%)</code> の1位を常時判定し、条件達成時だけ安全に自動乗換します</div>
+                </div>
+                <button id="hlBtnSaveAutoBest" class="btn-live" style="padding:5px 12px; font-size:0.78rem;" onclick="saveHlAutoBest()">💾 自動ベスト設定を保存</button>
+              </div>
+              <div class="exec-toolbar" style="margin-bottom: 8px;">
+                <label class="toggle" style="font-size:0.84rem; font-weight:700;">
+                  <input type="checkbox" id="hlAutoBestEnabledCheck" onchange="saveHlAutoBest()" />
+                  <span>🤖 全自動ベスト乗換 ON（OFF の間は「おすすめ提案のみ」で安全監視）</span>
+                </label>
+                <label class="toggle" style="font-size:0.78rem; color:var(--muted); margin-left:8px;">
+                  <input type="checkbox" id="hlAutoBestPosOnlyCheck" checked onchange="saveHlAutoBest()" />
+                  <span>プラス損益のみ対象</span>
+                </label>
+              </div>
+              <div class="plan-param-grid">
+                <div class="plan-param-card">
+                  <div class="plan-param-label"><span>最低稼働時間</span><span class="text-muted mono">時間</span></div>
+                  <input id="hlAutoBestMinHours" type="number" class="form-input" style="width:100%;" min="1" max="168" step="1" value="12" />
+                  <div class="plan-param-hint">出来立てのまぐれレーンを除外する最低経過時間（推奨: 12〜24h）</div>
+                </div>
+                <div class="plan-param-card">
+                  <div class="plan-param-label"><span>最低約定 / 再配分回数</span><span class="text-muted mono">回</span></div>
+                  <input id="hlAutoBestMinFills" type="number" class="form-input" style="width:100%;" min="1" max="50" step="1" value="2" />
+                  <div class="plan-param-hint">実際に売買して勝っているレーンだけ候補にします（初期値: 2回）</div>
+                </div>
+                <div class="plan-param-card">
+                  <div class="plan-param-label"><span>乗換スコア優位差</span><span class="text-muted mono">+%</span></div>
+                  <input id="hlAutoBestMinAdv" type="number" class="form-input" style="width:100%;" min="0.3" max="10" step="0.1" value="1.5" />
+                  <div class="plan-param-hint">現行戦略よりこのスコア差以上ハッキリ上回った時だけ乗換（往復ビンタ防止）</div>
+                </div>
+                <div class="plan-param-card">
+                  <div class="plan-param-label"><span>切替後クールダウン</span><span class="text-muted mono">時間</span></div>
+                  <input id="hlAutoBestCooldown" type="number" class="form-input" style="width:100%;" min="1" max="72" step="1" value="12" />
+                  <div class="plan-param-hint">一度乗換えたら最低この時間は固定します（推奨: 12〜24h）</div>
+                </div>
+                <div class="plan-param-card">
+                  <div class="plan-param-label"><span>DD ペナルティ係数</span><span class="text-muted mono">倍率</span></div>
+                  <input id="hlAutoBestDdWeight" type="number" class="form-input" style="width:100%;" min="0" max="2" step="0.1" value="0.5" />
+                  <div class="plan-param-hint">大きいほど最大DDが小さい安定戦略を優先（初期値: 0.5）</div>
+                </div>
+                <div class="plan-param-card">
+                  <div class="plan-param-label"><span>自動乗換時の最大レバ</span><span class="text-muted mono">倍</span></div>
+                  <input id="hlAutoBestMaxLev" type="number" class="form-input" style="width:100%;" min="1" max="3" step="1" value="2" />
+                  <div class="plan-param-hint">自動切替時の安全レバレッジ上限（1x〜3x / 推奨: 2x）</div>
+                </div>
+              </div>
+              <div class="card-sub mono" id="hlAutoBestModalNote" style="margin-top:8px;">自動ベスト判定を読み込み中...</div>
+            </div>
+
             <div class="modal-group" style="margin-bottom: 0;">
-              <div class="modal-group-title">3. 将来用・2戦略同時稼働プリセット（現在: 単一稼働固定 / いつでも拡張可）</div>
+              <div class="modal-group-title">4. 将来用・2戦略同時稼働プリセット（現在: 単一稼働固定 / いつでも拡張可）</div>
               <div class="exec-toolbar">
                 <select id="hlPortfolioPrimarySelect" class="form-select" onchange="saveHlAutomation()">
                   <option value="grid">主レーン: 固定グリッド</option>
@@ -1622,6 +1693,13 @@ docker compose --profile hl up -d --build</div>
           </div>
 
           <div class="card-sub mono" id="hlSimSummaryLine" style="margin-bottom:8px;">仮想シミュレーション読み込み中...</div>
+          <div id="hlAutoBestBanner" class="sim-autobest-bar">
+            <div id="hlAutoBestBannerText" class="mono">🤖 自動ベスト判定: 読み込み中...</div>
+            <div class="exec-toolbar" style="gap:6px;">
+              <button id="hlBtnApplyAutoBest" class="btn-live" style="font-size:0.75rem; padding:4px 10px;" onclick="applyHlAutoBestNow()" disabled>⚡ おすすめ1位へ切替</button>
+              <button class="btn-sim" style="font-size:0.75rem; padding:4px 10px;" onclick="openHlAutoBestSettings()">⚙ 自動切替設定</button>
+            </div>
+          </div>
           <div id="hlSimTopBar" class="sim-top-bar hidden"></div>
           <div id="hlSimGroupsWrap" class="sim-groups-wrap">
             <div class="empty-msg">仮想シミュレーション準備中...</div>
@@ -3897,6 +3975,40 @@ docker compose --profile hl up -d --build</div>
         resBadge.textContent = autoResume ? "再起動復帰: ON" : "再起動復帰: OFF";
         resBadge.className = autoResume ? "pill pill-cold" : "pill pill-unknown";
       }
+      const abCfg = live.auto_best_config || {};
+      const abEval = live.auto_best_eval || {};
+      const abOn = Boolean(abCfg.enabled);
+      const abBadge = document.getElementById("hlAutoBestBadge");
+      if (abBadge) {
+        abBadge.textContent = abOn
+          ? `🤖 自動ベスト: ON (${Number(live.auto_best_switches || 0)}回)`
+          : "🤖 自動ベスト: OFF (提案のみ)";
+        abBadge.className = abOn ? "pill pill-profit" : "pill pill-unknown";
+      }
+      const abBanner = document.getElementById("hlAutoBestBanner");
+      const abBannerText = document.getElementById("hlAutoBestBannerText");
+      const abApplyBtn = document.getElementById("hlBtnApplyAutoBest");
+      if (abBanner) abBanner.classList.toggle("is-enabled", abOn);
+      if (abBannerText) {
+        const cand = abEval.best_candidate;
+        const modeTag = abOn ? "🤖 全自動乗換 ON" : "👀 おすすめ提案モード (自動OFF)";
+        if (cand) {
+          abBannerText.innerHTML = `<strong>${modeTag}</strong> | 候補 ${Number(abEval.qualified_count || 0)}件 | 1位: <strong>${escapeHtml(cand.display_name)}</strong> (${escapeHtml(cand.symbol)} / スコア <strong class="text-green">${Number(cand.score) >= 0 ? "+" : ""}${Number(cand.score).toFixed(2)}</strong>・損益 ${Number(cand.pnl_pct) >= 0 ? "+" : ""}${Number(cand.pnl_pct).toFixed(2)}%・DD -${Number(cand.max_drawdown_pct).toFixed(1)}%) — <span class="text-muted">${escapeHtml(abEval.reason || "")}</span>`;
+        } else {
+          abBannerText.innerHTML = `<strong>${modeTag}</strong> | <span class="text-muted">${escapeHtml(abEval.reason || "候補計測中...")}</span>`;
+        }
+      }
+      if (abApplyBtn) {
+        const canApply = Boolean(abEval.best_candidate) && !Boolean(abEval.is_same_as_current);
+        abApplyBtn.disabled = !canApply;
+        abApplyBtn.textContent = abEval.is_same_as_current
+          ? "✓ 現在ベスト1位稼働中"
+          : (canApply ? `⚡ ${abEval.best_candidate.symbol} 1位へ切替` : "⚡ おすすめ1位待ち");
+      }
+      const abModalNote = document.getElementById("hlAutoBestModalNote");
+      if (abModalNote) {
+        abModalNote.textContent = `現在判定: ${abEval.reason || "読み込み中"} | 累計切替 ${Number(live.auto_best_switches || 0)}回`;
+      }
       const compactSum = document.getElementById("hlAutoCompactSummary");
       if (compactSum) {
         const b15 = Number(live.crash_shield_btc_15m_pct || 0);
@@ -3967,6 +4079,14 @@ docker compose --profile hl up -d --build</div>
       syncInput("hlPortfolioAllocSelect", String(Number(pf.primary_alloc_pct || 60)));
       syncInput("hlMaxDailyOrdersInput", Number(live.max_daily_orders || 300));
       syncInput("hlStopLossPctInput", Number(live.stop_loss_pct || 12));
+      syncCheck("hlAutoBestEnabledCheck", Boolean(abCfg.enabled));
+      syncCheck("hlAutoBestPosOnlyCheck", abCfg.require_positive_pnl !== false);
+      syncInput("hlAutoBestMinHours", Number(abCfg.min_elapsed_hours || 12));
+      syncInput("hlAutoBestMinFills", Number(abCfg.min_fills || 2));
+      syncInput("hlAutoBestMinAdv", Number(abCfg.min_score_advantage_pct || 1.5));
+      syncInput("hlAutoBestCooldown", Number(abCfg.cooldown_hours || 12));
+      syncInput("hlAutoBestDdWeight", Number(abCfg.dd_penalty_weight ?? 0.5));
+      syncInput("hlAutoBestMaxLev", Number(abCfg.max_leverage || 2));
       hlAutoConfigSynced = true;
     }
 
@@ -4292,6 +4412,56 @@ docker compose --profile hl up -d --build</div>
           action: "update_automation",
           reset_daily_orders: true,
         });
+      } finally {
+        if (btn) btn.disabled = false;
+      }
+    }
+
+    function openHlAutoBestSettings() {
+      toggleHlSettingsModal(true);
+      const grp = document.getElementById("hlAutoBestGroup");
+      if (grp) grp.scrollIntoView({ behavior: "smooth", block: "start" });
+    }
+
+    async function saveHlAutoBest() {
+      const btn = document.getElementById("hlBtnSaveAutoBest");
+      if (btn) btn.disabled = true;
+      try {
+        const auto_best_config = {
+          enabled: Boolean(document.getElementById("hlAutoBestEnabledCheck")?.checked),
+          require_positive_pnl: Boolean(document.getElementById("hlAutoBestPosOnlyCheck")?.checked),
+          min_elapsed_hours: Math.max(1, Math.round(Number(document.getElementById("hlAutoBestMinHours")?.value || 12))),
+          min_fills: Math.max(1, Math.round(Number(document.getElementById("hlAutoBestMinFills")?.value || 2))),
+          min_score_advantage_pct: Number(document.getElementById("hlAutoBestMinAdv")?.value || 1.5),
+          cooldown_hours: Math.max(1, Math.round(Number(document.getElementById("hlAutoBestCooldown")?.value || 12))),
+          dd_penalty_weight: Number(document.getElementById("hlAutoBestDdWeight")?.value ?? 0.5),
+          max_leverage: Math.max(1, Math.min(3, Math.round(Number(document.getElementById("hlAutoBestMaxLev")?.value || 2)))),
+        };
+        await postHlModePayload({
+          action: "update_auto_best",
+          auto_best_config,
+        });
+        hlAutoConfigSynced = false;
+      } finally {
+        if (btn) btn.disabled = false;
+      }
+    }
+
+    async function applyHlAutoBestNow() {
+      const curLive = (latestOverview?.hl_bots || []).find(b => b.name === selectedHlTab)?.live || {};
+      const cand = curLive.auto_best_eval?.best_candidate;
+      if (!cand) return;
+      const modeHint = curLive.mode === "LIVE"
+        ? "※ 現在 LIVE 稼働中のため、保有建玉・注文を決済取消したあと自動で新プランを LIVE 開始します。"
+        : "※ 現在 DRY_RUN 中のため、新プランの設定へ切り替えます（自動開始はしません）。";
+      if (!confirm(`シミュレーターおすすめ1位へ切り替えますか？\n対象: ${cand.display_name} (${cand.symbol} / スコア ${Number(cand.score) >= 0 ? "+" : ""}${Number(cand.score).toFixed(2)}・損益 ${Number(cand.pnl_pct) >= 0 ? "+" : ""}${Number(cand.pnl_pct).toFixed(2)}%)\n\n${modeHint}`)) {
+        return;
+      }
+      const btn = document.getElementById("hlBtnApplyAutoBest");
+      if (btn) btn.disabled = true;
+      try {
+        await postHlModePayload({ action: "apply_auto_best_now" });
+        hlLiveConfigSynced = false;
       } finally {
         if (btn) btn.disabled = false;
       }

@@ -20,7 +20,7 @@ use tracing::{error, info, warn};
 use crate::{
     config::HlExecutionMode,
     live::{HlControlAction, HlDashboardSnapshot, HlModeCommand},
-    strategies::HlStrategyParams,
+    strategies::{AutoBestConfig, HlStrategyParams},
 };
 
 pub const PAUSED_STATUS_DETAIL: &str =
@@ -107,6 +107,8 @@ struct HlModeRequest {
     stop_loss_pct: Option<f64>,
     #[serde(default)]
     strategy_params: Option<HlStrategyParams>,
+    #[serde(default)]
+    auto_best_config: Option<AutoBestConfig>,
 }
 
 #[derive(Clone)]
@@ -237,6 +239,10 @@ async fn mode_handler(
                 preset_id: req.preset_id,
                 mn_vol_brake_enabled: req.mn_vol_brake_enabled,
             },
+            "update_auto_best" => {
+                HlControlAction::UpdateAutoBest(req.auto_best_config.unwrap_or_default())
+            }
+            "apply_auto_best_now" => HlControlAction::ApplyAutoBestNow,
             "update_sim" => {
                 let Some(cap) = req.sim_capital_usd else {
                     return (

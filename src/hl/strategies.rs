@@ -2309,6 +2309,326 @@ pub fn evaluate_portfolio_readiness(
     }
 }
 
+// =========================================================================
+// Feature 4: Simulator-Backed Auto-Best Strategy Selector (Meta-Selector)
+// =========================================================================
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct AutoBestConfig {
+    /// When false (default), evaluates and displays the best candidate in recommend-only mode without switching.
+    pub enabled: bool,
+    /// Minimum simulator lane runtime (hours) before a lane qualifies as a candidate.
+    pub min_elapsed_hours: u64,
+    /// Minimum fills / rebalances before a lane qualifies (filters out lucky single-tick flukes).
+    pub min_fills: u64,
+    /// Required risk-adjusted score advantage (%) over the current live strategy before auto-switching.
+    pub min_score_advantage_pct: f64,
+    /// Minimum hold duration (hours) after an auto-switch before switching again.
+    pub cooldown_hours: u64,
+    /// Drawdown penalty weight in `score = pnl_pct - dd_penalty_weight * max_drawdown_pct`.
+    pub dd_penalty_weight: f64,
+    /// Require positive PnL (%) for a candidate to be eligible.
+    pub require_positive_pnl: bool,
+    /// Hard safety cap on leverage applied when auto-switching (1..=3).
+    pub max_leverage: u32,
+}
+
+impl Default for AutoBestConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            min_elapsed_hours: 12,
+            min_fills: 2,
+            min_score_advantage_pct: 1.5,
+            cooldown_hours: 12,
+            dd_penalty_weight: 0.5,
+            require_positive_pnl: true,
+            max_leverage: 2,
+        }
+    }
+}
+
+impl AutoBestConfig {
+    pub fn sanitize(&mut self) {
+        let d = Self::default();
+        self.min_elapsed_hours = self.min_elapsed_hours.clamp(1, 168);
+        self.min_fills = self.min_fills.clamp(1, 50);
+        self.min_score_advantage_pct =
+            clamp_finite(self.min_score_advantage_pct, 0.3, 10.0, d.min_score_advantage_pct);
+        self.cooldown_hours = self.cooldown_hours.clamp(1, 72);
+        self.dd_penalty_weight =
+            clamp_finite(self.dd_penalty_weight, 0.0, 2.0, d.dd_penalty_weight);
+        self.max_leverage = self.max_leverage.clamp(1, 3);
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct AutoBestLaneInput {
+    pub lane_id: String,
+    pub display_name: String,
+    pub sim_strategy: String,
+    pub sim_symbol: String,
+    pub pnl_pct: f64,
+    pub max_drawdown_pct: f64,
+    pub fills_count: u64,
+    pub elapsed_secs: u64,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct AutoBestCandidate {
+    pub lane_id: String,
+    pub display_name: String,
+    pub sim_strategy: String,
+    pub strategy_mode: String,
+    pub preset_id: String,
+    pub symbol: String,
+    pub pnl_pct: f64,
+    pub max_drawdown_pct: f64,
+    pub score: f64,
+    pub fills_count: u64,
+    pub elapsed_secs: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Default)]
+pub struct AutoBestEval {
+    pub best_candidate: Option<AutoBestCandidate>,
+    pub current_score: Option<f64>,
+    pub qualified_count: usize,
+    pub is_same_as_current: bool,
+    pub cooldown_remaining_secs: u64,
+    pub should_switch: bool,
+    pub reason: String,
+}
+
+/// Maps a simulator strategy + display symbol to live `(strategy_mode_id, preset_id, symbol)`.
+pub fn map_sim_strategy_to_live(
+    sim_strategy: &str,
+    sim_symbol: &str,
+) -> (&'static str, &'static str, String) {
+    let base_sym = sim_symbol
+        .split('/')
+        .next()
+        .unwrap_or(sim_symbol)
+        .trim()
+        .to_ascii_uppercase();
+    let norm_sym = if sim_strategy == "market_neutral" || base_sym.is_empty() || base_sym == "12銘柄" {
+        "BTC".to_string()
+    } else {
+        base_sym
+    };
+    match sim_strategy {
+        "market_neutral" => ("market_neutral", "mn_24h", "BTC".to_string()),
+        "grid_tight" => ("grid", "grid_tight", norm_sym),
+        "grid_std" => ("grid", "grid_std", norm_sym),
+        "grid_wide" => ("grid", "grid_wide", norm_sym),
+        "mm_std" => ("mm", "mm_std", norm_sym),
+        "mm_defensive" => ("mm", "mm_defensive", norm_sym),
+        "macro_trend" => ("macro_trend", "grid_std", norm_sym),
+        "trend" => ("trend", "grid_std", norm_sym),
+        "wick_catcher" => ("wick_catcher", "grid_std", norm_sym),
+        "dip_buyer" => ("dip_buyer", "grid_std", norm_sym),
+        "bb_reversion" => ("bb_reversion", "grid_std", norm_sym),
+        "pair_trade" => ("pair_trade", "grid_std", norm_sym),
+        "funding" => ("funding", "grid_std", norm_sym),
+        _ => ("grid", "grid_std", norm_sym),
+    }
+}
+
+fn live_matches_candidate(
+    cur_mode: HlStrategyMode,
+    cur_preset: &str,
+    cur_symbol: &str,
+    cand_mode: &str,
+    cand_preset: &str,
+    cand_symbol: &str,
+) -> bool {
+    if cur_mode.id() != cand_mode {
+        return false;
+    }
+    match cur_mode {
+        HlStrategyMode::MarketNeutral => true,
+        HlStrategyMode::Grid | HlStrategyMode::DynamicMm => {
+            cur_preset == cand_preset && cur_symbol.eq_ignore_ascii_case(cand_symbol)
+        }
+        HlStrategyMode::PairTrade => {
+            resolve_pair_alt_coin(cur_symbol).eq_ignore_ascii_case(resolve_pair_alt_coin(cand_symbol))
+        }
+        _ => cur_symbol.eq_ignore_ascii_case(cand_symbol),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn evaluate_auto_best(
+    cfg: &AutoBestConfig,
+    lanes: &[AutoBestLaneInput],
+    cur_mode: HlStrategyMode,
+    cur_preset: &str,
+    cur_symbol: &str,
+    now_unix: u64,
+    last_switch_unix: u64,
+) -> AutoBestEval {
+    let min_secs = cfg.min_elapsed_hours.saturating_mul(3600);
+    let cd_secs = cfg.cooldown_hours.saturating_mul(3600);
+    let cooldown_remaining_secs = if last_switch_unix > 0 {
+        cd_secs.saturating_sub(now_unix.saturating_sub(last_switch_unix))
+    } else {
+        0
+    };
+
+    let mut current_score: Option<f64> = None;
+    let mut qualified: Vec<AutoBestCandidate> = Vec::new();
+
+    for lane in lanes {
+        if !lane.pnl_pct.is_finite() || !lane.max_drawdown_pct.is_finite() {
+            continue;
+        }
+        let (mode_id, preset_id, sym) =
+            map_sim_strategy_to_live(&lane.sim_strategy, &lane.sim_symbol);
+        let score = lane.pnl_pct - cfg.dd_penalty_weight * lane.max_drawdown_pct.max(0.0);
+
+        if live_matches_candidate(cur_mode, cur_preset, cur_symbol, mode_id, preset_id, &sym) {
+            current_score = Some(match current_score {
+                Some(prev) => prev.max(score),
+                None => score,
+            });
+        }
+
+        if lane.elapsed_secs < min_secs || lane.fills_count < cfg.min_fills {
+            continue;
+        }
+        if cfg.require_positive_pnl && lane.pnl_pct <= 0.0 {
+            continue;
+        }
+
+        qualified.push(AutoBestCandidate {
+            lane_id: lane.lane_id.clone(),
+            display_name: lane.display_name.clone(),
+            sim_strategy: lane.sim_strategy.clone(),
+            strategy_mode: mode_id.to_string(),
+            preset_id: preset_id.to_string(),
+            symbol: sym,
+            pnl_pct: lane.pnl_pct,
+            max_drawdown_pct: lane.max_drawdown_pct,
+            score,
+            fills_count: lane.fills_count,
+            elapsed_secs: lane.elapsed_secs,
+        });
+    }
+
+    qualified.sort_by(|a, b| {
+        b.score
+            .partial_cmp(&a.score)
+            .unwrap_or(std::cmp::Ordering::Equal)
+            .then_with(|| {
+                b.pnl_pct
+                    .partial_cmp(&a.pnl_pct)
+                    .unwrap_or(std::cmp::Ordering::Equal)
+            })
+    });
+
+    let qualified_count = qualified.len();
+    let Some(best) = qualified.into_iter().next() else {
+        return AutoBestEval {
+            best_candidate: None,
+            current_score,
+            qualified_count: 0,
+            is_same_as_current: false,
+            cooldown_remaining_secs,
+            should_switch: false,
+            reason: format!(
+                "条件（稼働≥{}h・約定≥{}回{}）を満たす候補を計測中",
+                cfg.min_elapsed_hours,
+                cfg.min_fills,
+                if cfg.require_positive_pnl {
+                    "・プラス圏"
+                } else {
+                    ""
+                }
+            ),
+        };
+    };
+
+    let is_same = live_matches_candidate(
+        cur_mode,
+        cur_preset,
+        cur_symbol,
+        &best.strategy_mode,
+        &best.preset_id,
+        &best.symbol,
+    );
+    if is_same {
+        return AutoBestEval {
+            best_candidate: Some(best.clone()),
+            current_score,
+            qualified_count,
+            is_same_as_current: true,
+            cooldown_remaining_secs,
+            should_switch: false,
+            reason: format!(
+                "現在の運用がベスト1位を維持中 (スコア {:+.2} / 損益 {:+.2}%)",
+                best.score, best.pnl_pct
+            ),
+        };
+    }
+
+    let base_cur = current_score.unwrap_or(0.0);
+    let advantage = best.score - base_cur;
+    if advantage < cfg.min_score_advantage_pct {
+        return AutoBestEval {
+            best_candidate: Some(best),
+            current_score,
+            qualified_count,
+            is_same_as_current: false,
+            cooldown_remaining_secs,
+            should_switch: false,
+            reason: format!(
+                "1位とのスコア差 {:+.2}% < 乗換基準 +{:.1}%（現行維持）",
+                advantage, cfg.min_score_advantage_pct
+            ),
+        };
+    }
+
+    if cooldown_remaining_secs > 0 {
+        return AutoBestEval {
+            best_candidate: Some(best),
+            current_score,
+            qualified_count,
+            is_same_as_current: false,
+            cooldown_remaining_secs,
+            should_switch: false,
+            reason: format!(
+                "乗換候補あり（差 {:+.2}%）| 切替クールダウン残り {}h{:02}m",
+                advantage,
+                cooldown_remaining_secs / 3600,
+                (cooldown_remaining_secs % 3600) / 60
+            ),
+        };
+    }
+
+    let reason = if cfg.enabled {
+        format!(
+            "自動乗換条件達成: {} (スコア {:+.2} / 現行差 {:+.2}%)",
+            best.display_name, best.score, advantage
+        )
+    } else {
+        format!(
+            "おすすめ1位: {} (スコア {:+.2} / 現行差 {:+.2}% | 提案モード中)",
+            best.display_name, best.score, advantage
+        )
+    };
+
+    AutoBestEval {
+        best_candidate: Some(best),
+        current_score,
+        qualified_count,
+        is_same_as_current: false,
+        cooldown_remaining_secs: 0,
+        should_switch: cfg.enabled,
+        reason,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2558,6 +2878,125 @@ mod tests {
         assert!(!braked_off.brake_active);
         assert!((braked_off.effective_leverage - 2.0).abs() < 1e-9);
         assert!(braked_off.vol_brake.realized_ann_vol_pct > 35.0);
+    }
+
+    #[test]
+    fn auto_best_selector_filters_ranks_and_enforces_hysteresis_and_cooldown() {
+        let mut cfg = AutoBestConfig {
+            enabled: true,
+            min_elapsed_hours: 12,
+            min_fills: 2,
+            min_score_advantage_pct: 1.5,
+            cooldown_hours: 12,
+            dd_penalty_weight: 0.5,
+            require_positive_pnl: true,
+            max_leverage: 2,
+        };
+        cfg.sanitize();
+
+        let lanes = vec![
+            // Too young (2h) -> filtered out even with huge PnL
+            AutoBestLaneInput {
+                lane_id: "l_young".into(),
+                display_name: "young".into(),
+                sim_strategy: "grid_tight".into(),
+                sim_symbol: "HYPE".into(),
+                pnl_pct: 10.0,
+                max_drawdown_pct: 0.5,
+                fills_count: 5,
+                elapsed_secs: 2 * 3600,
+            },
+            // Current strategy: grid_std SOL -> score = 1.0 - 0.5*0.4 = 0.8
+            AutoBestLaneInput {
+                lane_id: "l_cur".into(),
+                display_name: "標準グリッド SOL".into(),
+                sim_strategy: "grid_std".into(),
+                sim_symbol: "SOL".into(),
+                pnl_pct: 1.0,
+                max_drawdown_pct: 0.4,
+                fills_count: 6,
+                elapsed_secs: 20 * 3600,
+            },
+            // High PnL but huge DD -> score = 4.0 - 0.5*6.0 = 1.0
+            AutoBestLaneInput {
+                lane_id: "l_risky".into(),
+                display_name: "ハイリスク".into(),
+                sim_strategy: "macro_trend".into(),
+                sim_symbol: "BTC".into(),
+                pnl_pct: 4.0,
+                max_drawdown_pct: 6.0,
+                fills_count: 4,
+                elapsed_secs: 24 * 3600,
+            },
+            // Stable winner: MN -> score = 3.2 - 0.5*0.8 = 2.8 (advantage +2.0 >= 1.5!)
+            AutoBestLaneInput {
+                lane_id: "l_mn".into(),
+                display_name: "MN v2.5".into(),
+                sim_strategy: "market_neutral".into(),
+                sim_symbol: "12銘柄".into(),
+                pnl_pct: 3.2,
+                max_drawdown_pct: 0.8,
+                fills_count: 3,
+                elapsed_secs: 24 * 3600,
+            },
+        ];
+
+        // 1. Enabled + no cooldown -> picks MN over risky BTC & triggers switch
+        let ev1 = evaluate_auto_best(
+            &cfg,
+            &lanes,
+            HlStrategyMode::Grid,
+            "grid_std",
+            "SOL",
+            100_000,
+            0,
+        );
+        assert!(ev1.should_switch);
+        assert_eq!(ev1.qualified_count, 3);
+        let best = ev1.best_candidate.as_ref().unwrap();
+        assert_eq!(best.strategy_mode, "market_neutral");
+        assert_eq!(best.preset_id, "mn_24h");
+
+        // 2. Active cooldown (switched 2h ago) -> blocks switch
+        let ev2 = evaluate_auto_best(
+            &cfg,
+            &lanes,
+            HlStrategyMode::Grid,
+            "grid_std",
+            "SOL",
+            100_000,
+            100_000 - 2 * 3600,
+        );
+        assert!(!ev2.should_switch);
+        assert!(ev2.cooldown_remaining_secs > 9 * 3600);
+
+        // 3. Already running MN -> no switch
+        let ev3 = evaluate_auto_best(
+            &cfg,
+            &lanes,
+            HlStrategyMode::MarketNeutral,
+            "mn_24h",
+            "BTC",
+            100_000,
+            0,
+        );
+        assert!(!ev3.should_switch);
+        assert!(ev3.is_same_as_current);
+
+        // 4. Disabled (recommend-only mode) -> still returns best candidate, should_switch=false
+        let mut cfg_off = cfg.clone();
+        cfg_off.enabled = false;
+        let ev4 = evaluate_auto_best(
+            &cfg_off,
+            &lanes,
+            HlStrategyMode::Grid,
+            "grid_std",
+            "SOL",
+            100_000,
+            0,
+        );
+        assert!(!ev4.should_switch);
+        assert_eq!(ev4.best_candidate.unwrap().strategy_mode, "market_neutral");
     }
 
     #[test]

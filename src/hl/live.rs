@@ -28,12 +28,13 @@ use crate::{
         check_macro_trend_exit_with_params, check_mn_basket_exit_with_params,
         check_pair_exit_with_params, check_wick_exit_with_params, compute_mm_quote,
         compute_mn_plan, compute_mn_plan_with_vol_brake, compute_short_vol_and_mom,
-        decide_auto_regime_switch, evaluate_bb_reversion_with_params, evaluate_crash_shield,
-        evaluate_dip_buyer_with_params, evaluate_macro_tsmom_with_params, evaluate_market_regime,
-        evaluate_pair_spread_with_params, evaluate_portfolio_readiness,
+        decide_auto_regime_switch, evaluate_auto_best, evaluate_bb_reversion_with_params,
+        evaluate_crash_shield, evaluate_dip_buyer_with_params, evaluate_macro_tsmom_with_params,
+        evaluate_market_regime, evaluate_pair_spread_with_params, evaluate_portfolio_readiness,
         evaluate_wick_catcher_with_params, mm_preset_spec, mn_preset_spec, needs_requote,
-        resolve_pair_alt_coin, validate_hl_mm_order_size, BrakedMnPlan, CrashShieldConfig,
-        CrashShieldEval, HlStrategyParams, MarketRegime, MnVolBrakeOpts, PortfolioConfig,
+        resolve_pair_alt_coin, validate_hl_mm_order_size, AutoBestCandidate, AutoBestConfig,
+        AutoBestEval, AutoBestLaneInput, BrakedMnPlan, CrashShieldConfig, CrashShieldEval,
+        HlStrategyParams, MarketRegime, MnVolBrakeOpts, PortfolioConfig,
         PortfolioReadinessTelemetry, RangeReturnAction, RegimeAssessment, RegimeSwitchDecision,
         VolatileAction,
     },
@@ -137,6 +138,12 @@ struct HlLiveDiskState {
     stop_loss_pct_override: Option<f64>,
     #[serde(default)]
     strategy_params: HlStrategyParams,
+    #[serde(default)]
+    auto_best_config: AutoBestConfig,
+    #[serde(default)]
+    last_auto_best_switch_unix: u64,
+    #[serde(default)]
+    auto_best_switches: u64,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -226,6 +233,11 @@ pub struct HlLiveTelemetry {
     pub auto_resume_live: bool,
     // Per-plan customizable parameters
     pub strategy_params: HlStrategyParams,
+    // Feature 4: Simulator-backed Auto-Best Strategy Selector
+    pub auto_best_config: AutoBestConfig,
+    pub auto_best_eval: AutoBestEval,
+    pub auto_best_switches: u64,
+    pub last_auto_best_switch_unix: u64,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -281,6 +293,8 @@ pub enum HlControlAction {
         preset_id: Option<String>,
         mn_vol_brake_enabled: Option<bool>,
     },
+    UpdateAutoBest(AutoBestConfig),
+    ApplyAutoBestNow,
     UpdateSim {
         capital_usd: f64,
         symbol: Option<String>,
@@ -397,6 +411,11 @@ pub struct HlLiveManager {
     mn_locked_until_rebal_unix: u64,
     mn_target_longs: Vec<String>,
     strategy_params: HlStrategyParams,
+    // Feature 4: Simulator-backed Auto-Best Strategy Selector
+    auto_best_config: AutoBestConfig,
+    last_auto_best_eval: AutoBestEval,
+    last_auto_best_switch_unix: u64,
+    auto_best_switches: u64,
     mn_target_shorts: Vec<String>,
     mn_preview_summary: Option<String>,
     mn_vol_brake_enabled: bool,
@@ -521,6 +540,10 @@ impl HlLiveManager {
             mn_locked_until_rebal_unix: 0,
             mn_target_longs: Vec::new(),
             strategy_params: HlStrategyParams::default(),
+            auto_best_config: AutoBestConfig::default(),
+            last_auto_best_eval: AutoBestEval::default(),
+            last_auto_best_switch_unix: 0,
+            auto_best_switches: 0,
             mn_target_shorts: Vec::new(),
             mn_preview_summary: None,
             mn_vol_brake_enabled: true,
@@ -808,6 +831,10 @@ impl HlLiveManager {
             ),
             auto_resume_live: self.auto_resume_live,
             strategy_params: self.strategy_params.clone(),
+            auto_best_config: self.auto_best_config.clone(),
+            auto_best_eval: self.last_auto_best_eval.clone(),
+            auto_best_switches: self.auto_best_switches,
+            last_auto_best_switch_unix: self.last_auto_best_switch_unix,
         }
     }
 
@@ -1423,6 +1450,43 @@ impl HlLiveManager {
                 let _ = self.save_to_disk(&config.live_state_path);
                 Ok(self.build_telemetry(config))
             }
+            HlControlAction::UpdateAutoBest(mut cfg) => {
+                cfg.sanitize();
+                self.auto_best_config = cfg;
+                self.refresh_auto_best_eval(unix_now_secs(), markets);
+                self.last_status_message = Some(format!(
+                    "[自動ベスト切替設定を更新] 状態={} | 稼働≥{}h・約定≥{}回・差≥+{:.1}%・冷却{}h・最大{}x",
+                    if self.auto_best_config.enabled {
+                        "ON (全自動)"
+                    } else {
+                        "OFF (提案のみ)"
+                    },
+                    self.auto_best_config.min_elapsed_hours,
+                    self.auto_best_config.min_fills,
+                    self.auto_best_config.min_score_advantage_pct,
+                    self.auto_best_config.cooldown_hours,
+                    self.auto_best_config.max_leverage
+                ));
+                let _ = self.save_to_disk(&config.live_state_path);
+                Ok(self.build_telemetry(config))
+            }
+            HlControlAction::ApplyAutoBestNow => {
+                let now_unix = unix_now_secs();
+                self.refresh_auto_best_eval(now_unix, markets);
+                let Some(cand) = self.last_auto_best_eval.best_candidate.clone() else {
+                    return Err(format!(
+                        "現在適用できるベスト候補がありません: {}",
+                        self.last_auto_best_eval.reason
+                    ));
+                };
+                if self.last_auto_best_eval.is_same_as_current {
+                    return Err("すでに現在のおすすめ1位プランで運用中です".to_string());
+                }
+                self.apply_auto_best_candidate(&cand, now_unix, config, markets, true)
+                    .await?;
+                self.refresh_auto_best_eval(now_unix, markets);
+                Ok(self.build_telemetry(config))
+            }
             HlControlAction::SetMode(HlExecutionMode::Live) => {
                 if self.signer.is_none() {
                     return Err(
@@ -1513,6 +1577,7 @@ impl HlLiveManager {
             let _ = self.simulator.save_to_disk(&self.sim_state_path);
             self.last_sim_save_at = Instant::now();
         }
+        self.refresh_auto_best_eval(now_unix, markets);
 
         if self.account_address.is_none() {
             self.refresh_dry_run_preview(markets);
@@ -1619,6 +1684,12 @@ impl HlLiveManager {
             return;
         }
 
+        // Feature 4: Optional Simulator-Backed Auto-Best strategy switch (only active when explicitly enabled)
+        self.maybe_auto_switch_best(now_unix, config, markets).await;
+        if self.mode != HlExecutionMode::Live || self.circuit_breaker_tripped {
+            return;
+        }
+
         let res = match self.strategy_mode {
             HlStrategyMode::Grid => self.tick_live_grid(config, markets).await,
             HlStrategyMode::DynamicMm => self.tick_live_dynamic_mm(config, markets).await,
@@ -1718,6 +1789,139 @@ impl HlLiveManager {
         self.crash_shield_config.squeeze_enabled
             && self.crash_shield_eval.squeeze_active
             && pos_szi <= 1e-12
+    }
+
+    fn refresh_auto_best_eval(
+        &mut self,
+        now_unix: u64,
+        markets: &HashMap<String, HlAssetMarket>,
+    ) {
+        let snap = self.simulator.build_snapshot(now_unix, markets);
+        let inputs: Vec<AutoBestLaneInput> = snap
+            .lanes
+            .into_iter()
+            .map(|l| AutoBestLaneInput {
+                lane_id: l.id,
+                display_name: l.name,
+                sim_strategy: l.strategy,
+                sim_symbol: l.symbol,
+                pnl_pct: l.pnl_pct,
+                max_drawdown_pct: l.max_drawdown_pct,
+                fills_count: l.fills_count,
+                elapsed_secs: l.elapsed_secs,
+            })
+            .collect();
+        self.last_auto_best_eval = evaluate_auto_best(
+            &self.auto_best_config,
+            &inputs,
+            self.strategy_mode,
+            &self.preset_id,
+            &self.symbol,
+            now_unix,
+            self.last_auto_best_switch_unix,
+        );
+    }
+
+    async fn maybe_auto_switch_best(
+        &mut self,
+        now_unix: u64,
+        config: &HlBotConfig,
+        markets: &HashMap<String, HlAssetMarket>,
+    ) {
+        if self.mode != HlExecutionMode::Live
+            || self.circuit_breaker_tripped
+            || !self.auto_best_config.enabled
+            || !self.last_auto_best_eval.should_switch
+        {
+            return;
+        }
+        let Some(cand) = self.last_auto_best_eval.best_candidate.clone() else {
+            return;
+        };
+        if let Err(err) = self
+            .apply_auto_best_candidate(&cand, now_unix, config, markets, false)
+            .await
+        {
+            warn!(error = %err, target = %cand.display_name, "Auto-Best switch failed");
+        }
+    }
+
+    async fn apply_auto_best_candidate(
+        &mut self,
+        cand: &AutoBestCandidate,
+        now_unix: u64,
+        config: &HlBotConfig,
+        markets: &HashMap<String, HlAssetMarket>,
+        is_manual: bool,
+    ) -> Result<(), String> {
+        let was_live = self.mode == HlExecutionMode::Live;
+        let next_mode = HlStrategyMode::from_str_loose(&cand.strategy_mode);
+        let next_preset = normalize_hl_preset_id(&cand.preset_id, next_mode);
+        let next_symbol = if next_mode == HlStrategyMode::MarketNeutral {
+            self.symbol.clone()
+        } else {
+            cand.symbol.clone()
+        };
+        let safe_lev = self
+            .leverage
+            .clamp(1, self.auto_best_config.max_leverage.clamp(1, 3));
+
+        if was_live {
+            let _ = self.close_all_orders_and_positions(markets).await;
+            let _ = self.sync_account().await;
+        }
+
+        self.strategy_mode = next_mode;
+        self.preset_id = next_preset;
+        self.symbol = next_symbol;
+        self.leverage = safe_lev;
+        self.grid_lower_usd = None;
+        self.grid_upper_usd = None;
+        self.mm_bid_order = None;
+        self.mm_ask_order = None;
+        self.mn_last_rebal_unix = 0;
+        self.mn_basket_base_equity_usd = 0.0;
+        self.mn_basket_peak_pnl_pct = 0.0;
+        self.mn_locked_until_rebal_unix = 0;
+        self.trend_peak_px = 0.0;
+        self.trend_last_exit_unix = 0;
+        self.strategy_entry_unix = 0;
+        self.auto_entered_mn = false;
+
+        let tag = if is_manual {
+            "手動1クリック・ベスト切替"
+        } else {
+            "自動ベスト戦略切替"
+        };
+
+        if was_live {
+            if let Err(err) = self.start_live_strategy(config, markets).await {
+                self.mode = HlExecutionMode::DryRun;
+                let msg = format!(
+                    "[{tag} 開始失敗 → DRY_RUN] {} への切替失敗: {err:#}",
+                    cand.display_name
+                );
+                self.last_status_message = Some(msg.clone());
+                let _ = self.save_to_disk(&config.live_state_path);
+                return Err(msg);
+            }
+        } else {
+            self.refresh_dry_run_preview(markets);
+        }
+
+        self.last_auto_best_switch_unix = now_unix;
+        self.auto_best_switches = self.auto_best_switches.saturating_add(1);
+        self.last_status_message = Some(format!(
+            "[{tag}完了] {} ({} {}x / スコア {:+.2}・損益 {:+.2}%) へ移行しました{}",
+            cand.display_name,
+            self.symbol,
+            self.leverage,
+            cand.score,
+            cand.pnl_pct,
+            if was_live { " (LIVE継続)" } else { " (DRY_RUN設定反映)" }
+        ));
+        let _ = self.save_to_disk(&config.live_state_path);
+        Ok(())
     }
 
     async fn maybe_auto_switch_regime(
@@ -4884,6 +5088,10 @@ impl HlLiveManager {
         self.stop_loss_pct_override = d.stop_loss_pct_override.map(|v| v.clamp(3.0, 25.0));
         self.strategy_params = d.strategy_params;
         self.strategy_params.sanitize();
+        self.auto_best_config = d.auto_best_config;
+        self.auto_best_config.sanitize();
+        self.last_auto_best_switch_unix = d.last_auto_best_switch_unix;
+        self.auto_best_switches = d.auto_best_switches;
         self.mn_vol_brake_enabled = d.mn_vol_brake_enabled;
         self.mn_maker_fills_count = d.mn_maker_fills_count;
         self.mn_ioc_fills_count = d.mn_ioc_fills_count;
@@ -4938,6 +5146,9 @@ impl HlLiveManager {
             max_daily_orders_override: self.max_daily_orders_override,
             stop_loss_pct_override: self.stop_loss_pct_override,
             strategy_params: self.strategy_params.clone(),
+            auto_best_config: self.auto_best_config.clone(),
+            last_auto_best_switch_unix: self.last_auto_best_switch_unix,
+            auto_best_switches: self.auto_best_switches,
             mn_vol_brake_enabled: self.mn_vol_brake_enabled,
             mn_maker_fills_count: self.mn_maker_fills_count,
             mn_ioc_fills_count: self.mn_ioc_fills_count,
