@@ -71,8 +71,9 @@ pub struct HlUserFill {
     pub fee: f64,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct HlCandle {
+    pub open_time_ms: u64,
     pub high: f64,
     pub low: f64,
     pub close: f64,
@@ -469,11 +470,17 @@ impl HyperliquidClient {
         let mut out = Vec::new();
         if let Some(arr) = val.as_array() {
             for item in arr {
+                let open_time_ms = item.get("t").and_then(|v| v.as_u64()).unwrap_or(0);
                 let high = parse_f64(item.get("h"));
                 let low = parse_f64(item.get("l"));
                 let close = parse_f64(item.get("c"));
                 if high > 0.0 && low > 0.0 && close > 0.0 {
-                    out.push(HlCandle { high, low, close });
+                    out.push(HlCandle {
+                        open_time_ms,
+                        high,
+                        low,
+                        close,
+                    });
                 }
             }
         }

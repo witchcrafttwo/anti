@@ -13,14 +13,15 @@ use crate::{
     config::{MAX_HL_MACRO_TREND_LEVERAGE, MAX_HL_MN_LEVERAGE, MONITORED_HL_COINS},
     live::{check_trend_exit, check_trend_exit_with_pcts, evaluate_trend_breakout},
     strategies::{
-        check_bb_reversion_exit, check_dip_buyer_exit, check_macro_trend_exit,
-        check_mn_basket_exit, check_pair_exit, check_wick_exit, compute_mm_quote,
-        compute_mn_plan_with_vol_brake, evaluate_bb_reversion, evaluate_crash_shield,
-        evaluate_dip_buyer, evaluate_macro_tsmom, evaluate_pair_spread, evaluate_wick_catcher,
-        auto_predict_effective_leverage, evaluate_auto_predict, mm_preset_spec, needs_requote,
-        resolve_pair_alt_coin, CrashShieldConfig, HlStrategyParams, MnVolBrakeOpts,
-        DEFAULT_MN_VOL_BRAKE_THRESHOLD_ANN_PCT, MACRO_TREND_COOLDOWN_SECS,
-        MN_BASKET_TRAIL_ACTIVATE_PCT, MN_BASKET_TRAIL_PULLBACK_PCT,
+        check_bb_reversion_exit, check_dip_buyer_exit, check_funding_short_exit_with_params,
+        check_macro_trend_exit, check_mn_basket_exit, check_pair_exit, check_wick_exit,
+        compute_mm_quote, compute_mn_plan_with_vol_brake, evaluate_bb_reversion,
+        evaluate_crash_shield, evaluate_dip_buyer, evaluate_macro_tsmom, evaluate_pair_spread,
+        evaluate_wick_catcher, funding_short_entry_allowed, auto_predict_effective_leverage,
+        evaluate_auto_predict, mm_preset_spec, needs_requote, resolve_pair_alt_coin,
+        CrashShieldConfig, HlStrategyParams, MnVolBrakeOpts, DEFAULT_MN_VOL_BRAKE_THRESHOLD_ANN_PCT,
+        FUNDING_SL_COOLDOWN_SECS, MACRO_TREND_COOLDOWN_SECS, MN_BASKET_TRAIL_ACTIVATE_PCT,
+        MN_BASKET_TRAIL_PULLBACK_PCT,
     },
 };
 
@@ -726,7 +727,11 @@ impl SimTrendLane {
             self.last_high_20h = sig.high_20h;
             self.last_low_20h = sig.low_20h;
 
-            let cd = 3600u64.saturating_sub(now_unix.saturating_sub(self.last_exit_unix));
+            let cd = if self.last_exit_unix > 0 {
+                (4 * 3600u64).saturating_sub(now_unix.saturating_sub(self.last_exit_unix))
+            } else {
+                0
+            };
             if cd > 0 {
                 self.note = format!("冷却中 (残り{}分) | 上>${:.2} / 下<${:.2}", cd.div_ceil(60), sig.high_20h, sig.low_20h);
                 return false;
@@ -789,6 +794,8 @@ struct SimFundingLane {
     acc: SimSingleAssetAccount,
     last_funding_unix: u64,
     funding_pnl_usd: f64,
+    #[serde(default)]
+    last_sl_exit_unix: u64,
     note: String,
 }
 
@@ -798,11 +805,19 @@ impl SimFundingLane {
             acc: SimSingleAssetAccount::new(capital_usd),
             last_funding_unix: 0,
             funding_pnl_usd: 0.0,
+            last_sl_exit_unix: 0,
             note: "FR年率 ≥ +25% 待機中".to_string(),
         }
     }
 
-    fn on_tick(&mut self, now_unix: u64, mkt: &HlAssetMarket, leverage: u32) -> bool {
+    fn on_tick(
+        &mut self,
+        now_unix: u64,
+        mkt: &HlAssetMarket,
+        leverage: u32,
+        candles_1h: Option<&[HlCandle]>,
+        params: &HlStrategyParams,
+    ) -> bool {
         let px = mkt.mark_px;
         if px <= 0.0 {
             return false;
@@ -824,34 +839,53 @@ impl SimFundingLane {
                     changed = true;
                 }
             }
-            if mkt.funding_apr_pct < 5.0 {
+            let (should_exit, reason, sl_px) =
+                check_funding_short_exit_with_params(self.acc.avg_entry, px, mkt.funding_apr_pct, params);
+            if should_exit {
                 self.acc.fill(true, self.acc.qty.abs(), px, true);
-                self.note = format!("FR低下 ({:+.1}%) のため決済待機", mkt.funding_apr_pct);
+                if reason.contains("損切") {
+                    self.last_sl_exit_unix = now_unix;
+                }
+                self.note = format!("{reason} ({:+.1}%) @ ${px:.2}", mkt.funding_apr_pct);
                 changed = true;
             } else {
                 self.note = format!(
-                    "FR受取中 ({:+.1}% / 累計FR {:+.2}$)",
+                    "FR受取中 ({:+.1}% / SL ${sl_px:.2} / 累計FR {:+.2}$)",
                     mkt.funding_apr_pct, self.funding_pnl_usd
                 );
             }
         } else {
             self.last_funding_unix = now_unix;
-            if mkt.funding_apr_pct >= 25.0 {
+            let cd = if self.last_sl_exit_unix > 0 {
+                FUNDING_SL_COOLDOWN_SECS.saturating_sub(now_unix.saturating_sub(self.last_sl_exit_unix))
+            } else {
+                0
+            };
+            let peak_out_ok = funding_short_entry_allowed(candles_1h, px);
+            if cd > 0 {
+                self.note = format!("損切冷却中 (残り{}分)", cd.div_ceil(60));
+            } else if mkt.funding_apr_pct >= params.funding_entry_apr_pct && peak_out_ok {
                 let ntl = self.acc.equity_at(px).max(0.0) * 0.90 * (safe_lev as f64);
                 if ntl >= 10.5 {
                     self.acc.fill(false, ntl / px, px, true);
-                    self.note = format!("FR {:+.1}% でショート開始", mkt.funding_apr_pct);
+                    self.note = format!("FR {:+.1}% (EMA20下抜け) でショート開始", mkt.funding_apr_pct);
                     changed = true;
                 }
+            } else if mkt.funding_apr_pct >= params.funding_entry_apr_pct {
+                self.note = format!(
+                    "過熱待機 (FR {:+.1}% ≥ +{:.0}% / ピークアウト待ち)",
+                    mkt.funding_apr_pct, params.funding_entry_apr_pct
+                );
             } else {
                 self.note = format!(
-                    "待機中 (現在FR {:+.1}% < +25% / 累計FR {:+.2}$)",
-                    mkt.funding_apr_pct, self.funding_pnl_usd
+                    "待機中 (現在FR {:+.1}% < +{:.0}% / 累計FR {:+.2}$)",
+                    mkt.funding_apr_pct, params.funding_entry_apr_pct, self.funding_pnl_usd
                 );
             }
         }
 
         if self.acc.mark_and_check_sl(px) {
+            self.last_sl_exit_unix = now_unix;
             changed = true;
         }
         changed
@@ -1257,8 +1291,11 @@ impl SimMacroTrendLane {
         let mut changed = false;
         if self.acc.qty.abs() < 1e-12 {
             self.peak_px = 0.0;
-            let cd_left = MACRO_TREND_COOLDOWN_SECS
-                .saturating_sub(now_unix.saturating_sub(self.last_exit_unix));
+            let cd_left = if self.last_exit_unix > 0 {
+                MACRO_TREND_COOLDOWN_SECS.saturating_sub(now_unix.saturating_sub(self.last_exit_unix))
+            } else {
+                0
+            };
             if cd_left > 0 {
                 let hrs = cd_left / 3600;
                 let mins = (cd_left % 3600) / 60;
@@ -1285,7 +1322,7 @@ impl SimMacroTrendLane {
                 }
             } else {
                 self.note = format!(
-                    "待機中 (7d {:+.1}% / 14d {:+.1}% | 両方±2%超で突入)",
+                    "待機中 (7d {:+.1}% / 14d {:+.1}% | 両方±6%超で突入)",
                     sig.ret_7d_pct, sig.ret_14d_pct
                 );
             }
@@ -1314,7 +1351,7 @@ impl SimMacroTrendLane {
                 self.acc.fill(!is_long, self.acc.qty.abs(), px, true);
                 self.peak_px = 0.0;
                 self.last_exit_unix = now_unix;
-                self.note = format!("{brake_reason} @ ${:.2} (6h冷却)", px);
+                self.note = format!("{brake_reason} @ ${:.2} (24h冷却)", px);
                 changed = true;
             } else if let Some(target_dir) = sig.signal_dir {
                 if target_dir != cur_dir {
@@ -3253,7 +3290,8 @@ impl HlPaperSimulator {
                 }
                 SimLaneEngine::Funding(f) => {
                     if let Some(mkt) = markets.get(&sym) {
-                        if f.on_tick(now_unix, mkt, lev) {
+                        let c1h = mn_candles.get(&sym).map(|v| v.as_slice());
+                        if f.on_tick(now_unix, mkt, lev, c1h, strategy_params) {
                             changed = true;
                         }
                     }
@@ -3381,16 +3419,29 @@ mod tests {
         assert_eq!(snap.lanes[4].name, "BTC順張り");
         assert_eq!(snap.lanes[5].strategy, "grid_wide");
 
-        // Feed 1h candles + breakout price so custom Trend lane enters LONG!
+        // Feed 1h candles + completed breakout bar (ER12 >= 0.40) so custom Trend lane enters LONG!
         let mut candles_map = HashMap::new();
         let mut btc_bars = Vec::new();
-        for _ in 0..25 {
+        for _ in 0..24 {
             btc_bars.push(HlCandle {
+                open_time_ms: 0,
                 high: 53_000.0,
                 low: 51_000.0,
                 close: 52_000.0,
             });
         }
+        btc_bars.push(HlCandle {
+            open_time_ms: 0,
+            high: 53_600.0,
+            low: 52_000.0,
+            close: 53_400.0,
+        });
+        btc_bars.push(HlCandle {
+            open_time_ms: 0,
+            high: 53_600.0,
+            low: 53_200.0,
+            close: 53_500.0,
+        });
         candles_map.insert("BTC".to_string(), btc_bars);
         let mut mkts = HashMap::new();
         mkts.insert("BTC".to_string(), mk_market("BTC", 53_500.0));
@@ -3554,7 +3605,7 @@ mod tests {
         let mut px = 60_000.0;
         for _ in 0..350 {
             px *= 0.9994;
-            bars.push(HlCandle { high: px * 1.004, low: px * 0.996, close: px });
+            bars.push(HlCandle { open_time_ms: 0, high: px * 1.004, low: px * 0.996, close: px });
         }
         let mut candles = HashMap::new();
         candles.insert("BTC".to_string(), bars);
@@ -3649,9 +3700,9 @@ mod tests {
         candles.insert(
             "SOL".to_string(),
             vec![
-                HlCandle { high: 101.0, low: 99.0, close: 100.0 },
-                HlCandle { high: 101.0, low: 99.0, close: 100.0 },
-                HlCandle { high: 100.0, low: 94.0, close: 95.0 },
+                HlCandle { open_time_ms: 0, high: 101.0, low: 99.0, close: 100.0 },
+                HlCandle { open_time_ms: 0, high: 101.0, low: 99.0, close: 100.0 },
+                HlCandle { open_time_ms: 0, high: 100.0, low: 94.0, close: 95.0 },
             ],
         );
         // ETH & BTC tight pair history (80h), then ETH dips 6% vs BTC for PairTrade
@@ -3660,21 +3711,22 @@ mod tests {
         for i in 0..80 {
             let b = 50_000.0;
             let e = if i % 2 == 0 { 1506.0 } else { 1494.0 };
-            btc_c.push(HlCandle { high: b + 50.0, low: b - 50.0, close: b });
-            eth_c.push(HlCandle { high: e + 3.0, low: e - 3.0, close: e });
+            btc_c.push(HlCandle { open_time_ms: 0, high: b + 50.0, low: b - 50.0, close: b });
+            eth_c.push(HlCandle { open_time_ms: 0, high: e + 3.0, low: e - 3.0, close: e });
         }
         candles.insert("ETH".to_string(), eth_c);
         candles.insert("BTC".to_string(), btc_c);
-        // DOGE oversold BB bars (12 flat at 0.1000 + 14 small down bars -> RSI=0, |4h|<6%, px < lower_bb)
+        // DOGE oversold BB bars inside choppy range (15 alternating 0.1005/0.0995 + 10 down -> ER24 < 0.35, RSI <= 32, px < lower_bb)
         let mut doge_c = Vec::new();
-        for _ in 0..12 {
-            doge_c.push(HlCandle { high: 0.1003, low: 0.0997, close: 0.1000 });
+        for i in 0..15 {
+            let p = if i % 2 == 0 { 0.1005 } else { 0.0995 };
+            doge_c.push(HlCandle { open_time_ms: 0, high: p + 0.0003, low: p - 0.0003, close: p });
         }
-        for k in 1..=14 {
-            let p = 0.1000 - (k as f64) * 0.00018;
-            doge_c.push(HlCandle { high: p + 0.0002, low: p - 0.0002, close: p });
+        for k in 1..=10 {
+            let p = 0.1000 - (k as f64) * 0.00025;
+            doge_c.push(HlCandle { open_time_ms: 0, high: p + 0.0002, low: p - 0.0002, close: p });
         }
-        doge_c.push(HlCandle { high: 0.0975, low: 0.0968, close: 0.0970 });
+        doge_c.push(HlCandle { open_time_ms: 0, high: 0.0975, low: 0.0968, close: 0.0970 });
         candles.insert("DOGE".to_string(), doge_c);
 
         let mut mkts = HashMap::new();
@@ -3739,6 +3791,7 @@ mod tests {
                     100.0 + if i % 2 == 0 { 0.7 } else { -0.7 }
                 };
                 bars.push(HlCandle {
+                    open_time_ms: 0,
                     high: close + 0.25,
                     low: close - 0.25,
                     close,

@@ -563,14 +563,16 @@ pub struct TrendSignal {
     pub entry_is_long: Option<bool>,
 }
 
-/// Evaluates a 20-hour Donchian channel breakout confirmed by EMA-20 on completed 1h candles.
+/// Evaluates a 20-hour Donchian channel breakout confirmed by completed-bar close, EMA-20, and ER12 >= 0.40.
 pub fn evaluate_trend_breakout(candles: &[HlCandle], current_px: f64) -> Option<TrendSignal> {
-    if candles.len() < 22 || !current_px.is_finite() || current_px <= 0.0 {
+    if candles.len() < 23 || !current_px.is_finite() || current_px <= 0.0 {
         return None;
     }
     // Exclude the currently forming last candle
     let completed = &candles[..candles.len() - 1];
-    let window = &completed[completed.len() - 20..];
+    let last_idx = completed.len() - 1;
+    let last_close = completed[last_idx].close;
+    let window = &completed[completed.len() - 21..last_idx];
     let mut high_20h = f64::NEG_INFINITY;
     let mut low_20h = f64::INFINITY;
     for c in window {
@@ -586,9 +588,25 @@ pub fn evaluate_trend_breakout(candles: &[HlCandle], current_px: f64) -> Option<
     for c in &completed[1..] {
         ema = c.close * alpha + ema * (1.0 - alpha);
     }
-    let entry_is_long = if current_px > high_20h && current_px > ema * 1.002 {
+    let er_start = completed.len() - 13;
+    let mut path_12 = 0.0;
+    for k in (er_start + 1)..completed.len() {
+        path_12 += (completed[k].close - completed[k - 1].close).abs();
+    }
+    let net_12 = (last_close - completed[er_start].close).abs();
+    let er_12 = if path_12 > 0.0 { net_12 / path_12 } else { 0.0 };
+
+    let entry_is_long = if er_12 >= 0.40
+        && last_close > high_20h
+        && current_px > high_20h
+        && current_px > ema * 1.002
+    {
         Some(true)
-    } else if current_px < low_20h && current_px < ema * 0.998 {
+    } else if er_12 >= 0.40
+        && last_close < low_20h
+        && current_px < low_20h
+        && current_px < ema * 0.998
+    {
         Some(false)
     } else {
         None
@@ -1167,8 +1185,9 @@ mod tests {
     #[test]
     fn detects_trend_breakout_and_trailing_stop_cleanly() {
         let mut candles = Vec::new();
-        for _ in 0..25 {
+        for _ in 0..24 {
             candles.push(HlCandle {
+                open_time_ms: 0,
                 high: 72.0,
                 low: 68.0,
                 close: 70.0,
@@ -1177,11 +1196,34 @@ mod tests {
         // Inside channel -> no signal
         let s_none = evaluate_trend_breakout(&candles, 71.0).unwrap();
         assert_eq!(s_none.entry_is_long, None);
-        // Upward breakout above 72.0 & EMA20 -> LONG
-        let s_long = evaluate_trend_breakout(&candles, 72.5).unwrap();
+        // Intrabar wick-only poke (completed last_close == 70.0 still inside channel) -> suppressed
+        let s_wick = evaluate_trend_breakout(&candles, 73.5).unwrap();
+        assert_eq!(s_wick.entry_is_long, None);
+
+        // Completed bar closes cleanly above 72.0 with high ER12 -> LONG
+        let mut up_candles = candles.clone();
+        let form = up_candles.pop().unwrap();
+        up_candles.push(HlCandle {
+            open_time_ms: 0,
+            high: 73.0,
+            low: 70.0,
+            close: 72.8,
+        });
+        up_candles.push(form);
+        let s_long = evaluate_trend_breakout(&up_candles, 73.1).unwrap();
         assert_eq!(s_long.entry_is_long, Some(true));
-        // Downward breakdown below 68.0 & EMA20 -> SHORT
-        let s_short = evaluate_trend_breakout(&candles, 67.5).unwrap();
+
+        // Completed bar closes cleanly below 68.0 with high ER12 -> SHORT
+        let mut dn_candles = candles;
+        let form_dn = dn_candles.pop().unwrap();
+        dn_candles.push(HlCandle {
+            open_time_ms: 0,
+            high: 70.0,
+            low: 67.0,
+            close: 67.2,
+        });
+        dn_candles.push(form_dn);
+        let s_short = evaluate_trend_breakout(&dn_candles, 66.9).unwrap();
         assert_eq!(s_short.entry_is_long, Some(false));
 
         // Long entered at 72.5, rallied to 80.0, pulled back to 77.5 (<= 77.6) -> trailing exit!

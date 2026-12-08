@@ -509,6 +509,7 @@ pub struct HlStrategyParams {
     // 8. Funding Rate Short
     pub funding_entry_apr_pct: f64,
     pub funding_exit_apr_pct: f64,
+    pub funding_sl_pct: f64,
     // 9. Predictive 7-Coin Auto-Switcher
     pub auto_predict_allow_calm_grid: bool,
     pub auto_predict_min_er: f64,
@@ -528,13 +529,13 @@ impl Default for HlStrategyParams {
             mn_trail_activate_pct: MN_BASKET_TRAIL_ACTIVATE_PCT,
             mn_trail_pullback_pct: MN_BASKET_TRAIL_PULLBACK_PCT,
             mn_basket_sl_pct: MN_BASKET_STOP_LOSS_PCT,
-            macro_threshold_pct: 2.0,
+            macro_threshold_pct: 6.0,
             macro_hard_stop_pct: MACRO_TREND_HARD_STOP_PCT,
             macro_trailing_stop_pct: MACRO_TREND_TRAILING_STOP_PCT,
-            macro_cooldown_hours: 6,
+            macro_cooldown_hours: 24,
             wick_drop_pct: 4.0,
-            wick_tp_pct: 2.5,
-            wick_sl_pct: 3.0,
+            wick_tp_pct: 3.0,
+            wick_sl_pct: 2.5,
             wick_timeout_hours: 6,
             dip_entry_rsi: 35.0,
             dip_exit_rsi: 68.0,
@@ -544,15 +545,16 @@ impl Default for HlStrategyParams {
             bb_max_4h_move_pct: 6.0,
             bb_sl_pct: 2.5,
             bb_timeout_hours: 24,
-            pair_entry_z: 2.0,
+            pair_entry_z: 2.3,
             pair_exit_z: 0.35,
             pair_sl_z: 4.2,
             pair_timeout_hours: 72,
             trend_trail_pct: 3.0,
             trend_sl_pct: 2.5,
-            trend_cooldown_hours: 1,
+            trend_cooldown_hours: 4,
             funding_entry_apr_pct: 25.0,
             funding_exit_apr_pct: 5.0,
+            funding_sl_pct: 5.5,
             auto_predict_allow_calm_grid: true,
             auto_predict_min_er: 0.42,
             auto_predict_calm_hours: 8,
@@ -586,7 +588,7 @@ impl HlStrategyParams {
             clamp_finite(self.mn_basket_sl_pct, 0.5, 10.0, d.mn_basket_sl_pct);
 
         self.macro_threshold_pct =
-            clamp_finite(self.macro_threshold_pct, 0.5, 8.0, d.macro_threshold_pct);
+            clamp_finite(self.macro_threshold_pct, 0.5, 15.0, d.macro_threshold_pct);
         self.macro_hard_stop_pct =
             clamp_finite(self.macro_hard_stop_pct, 2.0, 15.0, d.macro_hard_stop_pct);
         self.macro_trailing_stop_pct =
@@ -628,6 +630,7 @@ impl HlStrategyParams {
         if self.funding_exit_apr_pct >= self.funding_entry_apr_pct {
             self.funding_exit_apr_pct = (self.funding_entry_apr_pct - 5.0).max(0.0);
         }
+        self.funding_sl_pct = clamp_finite(self.funding_sl_pct, 2.0, 15.0, d.funding_sl_pct);
 
         self.auto_predict_min_er =
             clamp_finite(self.auto_predict_min_er, 0.18, 0.65, d.auto_predict_min_er);
@@ -1093,7 +1096,7 @@ pub struct MacroTsmomSignal {
 
 pub const MACRO_TREND_HARD_STOP_PCT: f64 = 6.0;
 pub const MACRO_TREND_TRAILING_STOP_PCT: f64 = 7.0;
-pub const MACRO_TREND_COOLDOWN_SECS: u64 = 6 * 3600;
+pub const MACRO_TREND_COOLDOWN_SECS: u64 = 24 * 3600;
 
 /// Evaluates the MacroTrend protective brake using custom parameters.
 pub fn check_macro_trend_exit_with_params(
@@ -1161,7 +1164,7 @@ pub fn check_macro_trend_exit(
     )
 }
 
-/// Evaluates a dual-horizon 7-day (168h) + 14-day (336h) TSMOM signal with custom hysteresis threshold.
+/// Evaluates a dual-horizon 7-day (168h) + 14-day (336h) TSMOM signal gated by EMA-20 alignment.
 pub fn evaluate_macro_tsmom_with_params(
     candles: &[HlCandle],
     current_px: f64,
@@ -1178,12 +1181,14 @@ pub fn evaluate_macro_tsmom_with_params(
     if p_now <= 0.0 || p_7d <= 0.0 || p_14d <= 0.0 {
         return None;
     }
+    let closes: Vec<f64> = comp.iter().map(|c| c.close).collect();
+    let ema_20 = compute_ema_series(&closes, 20)?;
     let ret_7d_pct = (p_now / p_7d - 1.0) * 100.0;
     let ret_14d_pct = (p_now / p_14d - 1.0) * 100.0;
     let th = params.macro_threshold_pct;
-    let signal_dir = if ret_7d_pct >= th && ret_14d_pct >= th {
+    let signal_dir = if ret_7d_pct >= th && ret_14d_pct >= th && current_px > ema_20 {
         Some(1)
-    } else if ret_7d_pct <= -th && ret_14d_pct <= -th {
+    } else if ret_7d_pct <= -th && ret_14d_pct <= -th && current_px < ema_20 {
         Some(-1)
     } else {
         None
@@ -1195,7 +1200,7 @@ pub fn evaluate_macro_tsmom_with_params(
     })
 }
 
-/// Evaluates a dual-horizon 7-day + 14-day TSMOM signal with standard ±2.0% threshold.
+/// Evaluates a dual-horizon 7-day + 14-day TSMOM signal with standard ±6.0% threshold.
 pub fn evaluate_macro_tsmom(candles: &[HlCandle], current_px: f64) -> Option<MacroTsmomSignal> {
     evaluate_macro_tsmom_with_params(candles, current_px, &HlStrategyParams::default())
 }
@@ -1240,7 +1245,7 @@ pub struct WickCatcherSignal {
     pub trigger_buy: bool,
 }
 
-/// Liquidation cascade wick catcher with custom trigger threshold.
+/// Liquidation cascade wick catcher: triggers LONG after a `wick_drop_pct` plunge AND >= +0.45% rebound off the wick low.
 pub fn evaluate_wick_catcher_with_params(
     candles: &[HlCandle],
     current_px: f64,
@@ -1250,13 +1255,29 @@ pub fn evaluate_wick_catcher_with_params(
         return None;
     }
     let prev_close = candles[candles.len() - 2].close;
+    let cur_bar = &candles[candles.len() - 1];
     if prev_close <= 0.0 {
         return None;
     }
     let drop_pct = (current_px / prev_close - 1.0) * 100.0;
+    let wick_low = if cur_bar.low.is_finite() && cur_bar.low > 0.0 {
+        cur_bar.low.min(current_px)
+    } else {
+        current_px
+    };
+    let low_drop_pct = (wick_low / prev_close - 1.0) * 100.0;
+    let bounce_from_low_pct = if wick_low > 0.0 && current_px > wick_low {
+        (current_px / wick_low - 1.0) * 100.0
+    } else {
+        0.0
+    };
+    let max_entry_drop_pct = (params.wick_drop_pct - 0.8).max(2.0);
+    let trigger_buy = low_drop_pct <= -params.wick_drop_pct
+        && drop_pct <= -max_entry_drop_pct
+        && bounce_from_low_pct >= 0.45;
     Some(WickCatcherSignal {
         drop_pct,
-        trigger_buy: drop_pct <= -params.wick_drop_pct,
+        trigger_buy,
     })
 }
 
@@ -1336,7 +1357,7 @@ pub fn evaluate_dip_buyer(candles: &[HlCandle], current_px: f64) -> Option<DipBu
     evaluate_dip_buyer_with_params(candles, current_px, &HlStrategyParams::default())
 }
 
-/// Evaluates Dip Buyer exit with custom RSI TP, trailing stop, and hard SL.
+/// Evaluates Dip Buyer exit with +2.0% breakeven floor, RSI TP, trailing stop, and hard SL.
 pub fn check_dip_buyer_exit_with_params(
     entry_px: f64,
     peak_px: f64,
@@ -1344,14 +1365,29 @@ pub fn check_dip_buyer_exit_with_params(
     rsi_14: f64,
     params: &HlStrategyParams,
 ) -> (bool, &'static str, f64, f64) {
-    let trail_px = peak_px * (1.0 - params.dip_trail_pct / 100.0);
+    let raw_trail_px = peak_px * (1.0 - params.dip_trail_pct / 100.0);
     let hard_px = entry_px * (1.0 - params.dip_sl_pct / 100.0);
+    let breakeven_active = entry_px.is_finite()
+        && entry_px > 0.0
+        && peak_px.is_finite()
+        && peak_px >= entry_px * 1.02;
+    let breakeven_px = entry_px * 1.001;
+    let trail_px = if breakeven_active {
+        raw_trail_px.max(breakeven_px)
+    } else {
+        raw_trail_px
+    };
     if current_px <= hard_px {
         (true, "押し目損切", trail_px, hard_px)
     } else if rsi_14 >= params.dip_exit_rsi {
         (true, "RSI利確", trail_px, hard_px)
     } else if current_px <= trail_px {
-        (true, "トレール利確", trail_px, hard_px)
+        let reason = if breakeven_active && raw_trail_px <= breakeven_px {
+            "建値撤退"
+        } else {
+            "トレール利確"
+        };
+        (true, reason, trail_px, hard_px)
     } else {
         (false, "", trail_px, hard_px)
     }
@@ -1384,7 +1420,7 @@ pub struct BbReversionSignal {
     pub entry_dir: Option<i8>,
 }
 
-/// Two-sided Bollinger Band + RSI(14) mean reversion with custom sigma and 4h runaway guard.
+/// Two-sided Bollinger Band + RSI(14) mean reversion gated by 4h runaway guard and 24h range filter (ER24 < 0.35).
 pub fn evaluate_bb_reversion_with_params(
     candles: &[HlCandle],
     current_px: f64,
@@ -1393,10 +1429,8 @@ pub fn evaluate_bb_reversion_with_params(
     if candles.len() < 26 || !current_px.is_finite() || current_px <= 0.0 {
         return None;
     }
-    let comp: Vec<f64> = candles[..candles.len() - 1]
-        .iter()
-        .map(|c| c.close)
-        .collect();
+    let completed_bars = &candles[..candles.len() - 1];
+    let comp: Vec<f64> = completed_bars.iter().map(|c| c.close).collect();
     let n = comp.len();
     if n < 25 {
         return None;
@@ -1417,10 +1451,14 @@ pub fn evaluate_bb_reversion_with_params(
     } else {
         0.0
     };
+    let er_24 = bar_er_and_path(completed_bars, n - 1, 24)
+        .map(|(er, _)| er)
+        .unwrap_or(1.0);
     let calm_4h = ret_4h_pct.abs() < params.bb_max_4h_move_pct;
-    let entry_dir = if calm_4h && current_px < lower_bb && rsi_14 <= 32.0 {
+    let range_ok = er_24 < 0.35;
+    let entry_dir = if calm_4h && range_ok && current_px < lower_bb && rsi_14 <= 32.0 {
         Some(1)
-    } else if calm_4h && current_px > upper_bb && rsi_14 >= 68.0 {
+    } else if calm_4h && range_ok && current_px > upper_bb && rsi_14 >= 68.0 {
         Some(-1)
     } else {
         None
@@ -1506,7 +1544,7 @@ pub fn resolve_pair_alt_coin(selected_symbol: &str) -> &str {
     }
 }
 
-/// Evaluates 72h log-ratio spread z-score between `alt` and `BTC` with custom entry threshold.
+/// Evaluates timestamp-aligned, OLS-beta-hedged 72h log spread z-score between `alt` and `BTC`.
 pub fn evaluate_pair_spread_with_params(
     alt_candles: &[HlCandle],
     btc_candles: &[HlCandle],
@@ -1525,30 +1563,79 @@ pub fn evaluate_pair_spread_with_params(
     }
     let a_comp = &alt_candles[..alt_candles.len() - 1];
     let b_comp = &btc_candles[..btc_candles.len() - 1];
-    let a_win = &a_comp[a_comp.len() - 72..];
-    let b_win = &b_comp[b_comp.len() - 72..];
 
-    let mut log_ratios = Vec::with_capacity(72);
-    for (ac, bc) in a_win.iter().zip(b_win.iter()) {
-        if ac.close > 0.0 && bc.close > 0.0 {
-            log_ratios.push((ac.close / bc.close).ln());
+    let use_timestamps = a_comp.iter().any(|c| c.open_time_ms > 0)
+        && b_comp.iter().any(|c| c.open_time_ms > 0);
+    let pairs: Vec<(f64, f64)> = if use_timestamps {
+        let btc_by_ts: HashMap<u64, f64> = b_comp
+            .iter()
+            .filter(|c| c.open_time_ms > 0 && c.close > 0.0)
+            .map(|c| (c.open_time_ms, c.close))
+            .collect();
+        let mut matched: Vec<(f64, f64)> = a_comp
+            .iter()
+            .filter_map(|ac| {
+                (ac.open_time_ms > 0 && ac.close > 0.0)
+                    .then(|| btc_by_ts.get(&ac.open_time_ms).copied().map(|bc| (ac.close, bc)))
+                    .flatten()
+            })
+            .collect();
+        if matched.len() > 72 {
+            matched.drain(..matched.len() - 72);
         }
-    }
-    if log_ratios.len() < 48 {
+        matched
+    } else {
+        let a_win = &a_comp[a_comp.len() - 72..];
+        let b_win = &b_comp[b_comp.len() - 72..];
+        a_win
+            .iter()
+            .zip(b_win.iter())
+            .filter(|(ac, bc)| ac.close > 0.0 && bc.close > 0.0)
+            .map(|(ac, bc)| (ac.close, bc.close))
+            .collect()
+    };
+    if pairs.len() < 48 {
         return None;
     }
-    let mean = log_ratios.iter().sum::<f64>() / log_ratios.len() as f64;
-    let var = log_ratios
+
+    // Estimate OLS beta of alt hourly log-returns on BTC hourly log-returns.
+    let mut ra = Vec::with_capacity(pairs.len().saturating_sub(1));
+    let mut rb = Vec::with_capacity(pairs.len().saturating_sub(1));
+    for w in pairs.windows(2) {
+        ra.push((w[1].0 / w[0].0).ln());
+        rb.push((w[1].1 / w[0].1).ln());
+    }
+    let beta = if ra.len() >= 12 {
+        let n_ret = ra.len() as f64;
+        let mean_a = ra.iter().sum::<f64>() / n_ret;
+        let mean_b = rb.iter().sum::<f64>() / n_ret;
+        let cov: f64 = ra
+            .iter()
+            .zip(rb.iter())
+            .map(|(&a, &b)| (a - mean_a) * (b - mean_b))
+            .sum();
+        let var_b: f64 = rb.iter().map(|&b| (b - mean_b).powi(2)).sum();
+        if var_b > 1e-10 {
+            (cov / var_b).clamp(0.5, 2.0)
+        } else {
+            1.0
+        }
+    } else {
+        1.0
+    };
+
+    let spreads: Vec<f64> = pairs.iter().map(|&(a, b)| a.ln() - beta * b.ln()).collect();
+    let mean = spreads.iter().sum::<f64>() / spreads.len() as f64;
+    let var = spreads
         .iter()
         .map(|&r| (r - mean).powi(2))
         .sum::<f64>()
-        / log_ratios.len() as f64;
+        / spreads.len() as f64;
     let std = var.sqrt();
     if std <= 1e-6 {
         return None;
     }
-    let ratio = alt_px / btc_px;
-    let z_score = (ratio.ln() - mean) / std;
+    let z_score = (alt_px.ln() - beta * btc_px.ln() - mean) / std;
     let entry_dir = if z_score <= -params.pair_entry_z {
         Some(1)
     } else if z_score >= params.pair_entry_z {
@@ -1610,6 +1697,47 @@ pub fn check_pair_exit_with_params(
 /// Evaluates Pair Trade exit: spread convergence (|z| <= 0.35), cointegration break (|z| >= 4.2), or 72h timeout.
 pub fn check_pair_exit(is_long_alt: bool, z_score: f64, held_secs: u64) -> (bool, &'static str) {
     check_pair_exit_with_params(is_long_alt, z_score, held_secs, &HlStrategyParams::default())
+}
+
+pub const FUNDING_SL_COOLDOWN_SECS: u64 = 4 * 3600;
+
+/// Allows entering a naked FR short only after 1h price has peaked out below EMA(20).
+pub fn funding_short_entry_allowed(candles_1h: Option<&[HlCandle]>, current_px: f64) -> bool {
+    let Some(candles) = candles_1h else {
+        return false;
+    };
+    if candles.len() < 22 || !current_px.is_finite() || current_px <= 0.0 {
+        return false;
+    }
+    let closes: Vec<f64> = candles[..candles.len() - 1]
+        .iter()
+        .map(|c| c.close)
+        .collect();
+    let Some(ema_20) = compute_ema_series(&closes, 20) else {
+        return false;
+    };
+    current_px < ema_20
+}
+
+/// Evaluates Funding Short exit: hard squeeze SL (`+funding_sl_pct` above entry) or FR cooling below `funding_exit_apr_pct`.
+pub fn check_funding_short_exit_with_params(
+    entry_px: f64,
+    current_px: f64,
+    funding_apr_pct: f64,
+    params: &HlStrategyParams,
+) -> (bool, &'static str, f64) {
+    let sl_px = if entry_px.is_finite() && entry_px > 0.0 {
+        entry_px * (1.0 + params.funding_sl_pct / 100.0)
+    } else {
+        f64::INFINITY
+    };
+    if current_px.is_finite() && current_px > 0.0 && current_px >= sl_px {
+        (true, "FRショート急騰損切", sl_px)
+    } else if funding_apr_pct < params.funding_exit_apr_pct {
+        (true, "FR低下決済", sl_px)
+    } else {
+        (false, "", sl_px)
+    }
 }
 
 // =========================================================================
@@ -3143,6 +3271,7 @@ mod tests {
                 let osc = if step % 2 == 0 { 0.004 } else { -0.004 };
                 px *= 1.0 + drift + osc;
                 vec.push(HlCandle {
+                    open_time_ms: 0,
                     high: px * 1.005,
                     low: px * 0.995,
                     close: px,
@@ -3191,6 +3320,7 @@ mod tests {
                 let osc = if step % 2 == 0 { amp } else { -amp };
                 px *= 1.0 + drift + osc;
                 vec.push(HlCandle {
+                    open_time_ms: 0,
                     high: px * (1.0 + amp),
                     low: px * (1.0 - amp),
                     close: px,
@@ -3246,6 +3376,7 @@ mod tests {
                 let r = beta * rb + idio;
                 px *= 1.0 + r;
                 vec.push(HlCandle {
+                    open_time_ms: 0,
                     high: px * 1.005,
                     low: px * 0.995,
                     close: px,
@@ -3275,6 +3406,7 @@ mod tests {
                 let drift = 0.0020 * sign;
                 px *= 1.0 + drift + shock;
                 vec.push(HlCandle {
+                    open_time_ms: 0,
                     high: px * 1.02,
                     low: px * 0.98,
                     close: px,
@@ -3485,7 +3617,7 @@ mod tests {
     fn macro_tsmom_detects_sustained_trends_and_holds_in_chop() {
         // Too short -> None
         let short_bars: Vec<HlCandle> = (0..100)
-            .map(|_| HlCandle { high: 101.0, low: 99.0, close: 100.0 })
+            .map(|_| HlCandle { open_time_ms: 0, high: 101.0, low: 99.0, close: 100.0 })
             .collect();
         assert!(evaluate_macro_tsmom(&short_bars, 100.0).is_none());
 
@@ -3494,7 +3626,7 @@ mod tests {
         let mut px = 100.0;
         for _ in 0..350 {
             px *= 0.9995;
-            down_bars.push(HlCandle { high: px * 1.005, low: px * 0.995, close: px });
+            down_bars.push(HlCandle { open_time_ms: 0, high: px * 1.005, low: px * 0.995, close: px });
         }
         let sig_down = evaluate_macro_tsmom(&down_bars, px).unwrap();
         assert_eq!(sig_down.signal_dir, Some(-1));
@@ -3505,7 +3637,7 @@ mod tests {
         let mut px_u = 100.0;
         for _ in 0..350 {
             px_u *= 1.0005;
-            up_bars.push(HlCandle { high: px_u * 1.005, low: px_u * 0.995, close: px_u });
+            up_bars.push(HlCandle { open_time_ms: 0, high: px_u * 1.005, low: px_u * 0.995, close: px_u });
         }
         let sig_up = evaluate_macro_tsmom(&up_bars, px_u).unwrap();
         assert_eq!(sig_up.signal_dir, Some(1));
@@ -3515,11 +3647,21 @@ mod tests {
         let flat_bars: Vec<HlCandle> = (0..350)
             .map(|i| {
                 let p = if i % 2 == 0 { 100.4 } else { 99.6 };
-                HlCandle { high: p + 0.5, low: p - 0.5, close: p }
+                HlCandle { open_time_ms: 0, high: p + 0.5, low: p - 0.5, close: p }
             })
             .collect();
         let sig_flat = evaluate_macro_tsmom(&flat_bars, 100.0).unwrap();
         assert_eq!(sig_flat.signal_dir, None);
+
+        // Mild +3.0% 7d/14d move (< ±6.0% threshold) must stay neutral, and EMA20 bounce against downtrend stays None
+        let mut mild_up = Vec::with_capacity(350);
+        let mut px_m = 100.0;
+        for _ in 0..350 {
+            px_m *= 1.00018;
+            mild_up.push(HlCandle { open_time_ms: 0, high: px_m * 1.003, low: px_m * 0.997, close: px_m });
+        }
+        assert_eq!(evaluate_macro_tsmom(&mild_up, px_m).unwrap().signal_dir, None);
+        assert_eq!(evaluate_macro_tsmom(&down_bars, 120.0).unwrap().signal_dir, None);
 
         // Protective brake: SHORT squeeze hard stop (+6%) & wide trailing stop (+7% from trough)
         let (hold_s, _, stop_s) = check_macro_trend_exit(false, 50_000.0, 50_000.0, 52_000.0);
@@ -3545,17 +3687,23 @@ mod tests {
     #[test]
     fn wick_catcher_triggers_only_on_4pct_plunge_and_respects_exits() {
         let bars = vec![
-            HlCandle { high: 101.0, low: 99.0, close: 100.0 },
-            HlCandle { high: 101.0, low: 99.0, close: 100.0 },
-            HlCandle { high: 100.0, low: 95.0, close: 95.5 },
+            HlCandle { open_time_ms: 0, high: 101.0, low: 99.0, close: 100.0 },
+            HlCandle { open_time_ms: 0, high: 101.0, low: 99.0, close: 100.0 },
+            HlCandle { open_time_ms: 0, high: 100.0, low: 95.0, close: 95.5 },
         ];
         let mild = evaluate_wick_catcher(&bars, 97.5).unwrap();
         assert!(!mild.trigger_buy);
+        // Falling knife still pinned at wick low (0% bounce) must NOT trigger
+        let falling = evaluate_wick_catcher(&bars, 95.0).unwrap();
+        assert!(!falling.trigger_buy);
+        // Plunge <= -4% followed by +0.84% bounce off 95.0 wick low triggers LONG
         let crash = evaluate_wick_catcher(&bars, 95.8).unwrap();
         assert!(crash.trigger_buy);
 
-        assert!(check_wick_exit(95.8, 95.8 * 1.026, 600).0);
-        assert!(check_wick_exit(95.8, 95.8 * 0.969, 600).0);
+        // Inverted R:R: TP +3.0% / SL -2.5%
+        assert!(!check_wick_exit(95.8, 95.8 * 1.026, 600).0);
+        assert!(check_wick_exit(95.8, 95.8 * 1.031, 600).0);
+        assert!(check_wick_exit(95.8, 95.8 * 0.974, 600).0);
         assert!(check_wick_exit(95.8, 96.0, 6 * 3600).0);
         assert!(!check_wick_exit(95.8, 96.5, 3600).0);
     }
@@ -3567,18 +3715,18 @@ mod tests {
         let mut px = 100.0;
         for _ in 0..70 {
             px += 0.9; // rises smoothly to ~163
-            bars.push(HlCandle { high: px + 0.5, low: px - 0.5, close: px });
+            bars.push(HlCandle { open_time_ms: 0, high: px + 0.5, low: px - 0.5, close: px });
         }
         // Pull back gently for 14 bars (still above EMA60 ~140) so RSI drops below 35
         for _ in 0..14 {
             px -= 1.0;
-            bars.push(HlCandle { high: px + 0.3, low: px - 0.3, close: px });
+            bars.push(HlCandle { open_time_ms: 0, high: px + 0.3, low: px - 0.3, close: px });
         }
         // Rebound bar (+8.0) pushing RSI from 0.0 above 35 (~38.1) while staying > EMA60
         px += 8.0;
-        bars.push(HlCandle { high: px + 0.5, low: px - 0.5, close: px });
+        bars.push(HlCandle { open_time_ms: 0, high: px + 0.5, low: px - 0.5, close: px });
         // Forming candle
-        bars.push(HlCandle { high: px + 0.5, low: px - 0.5, close: px });
+        bars.push(HlCandle { open_time_ms: 0, high: px + 0.5, low: px - 0.5, close: px });
 
         let sig_up = evaluate_dip_buyer(&bars, px).unwrap();
         assert!(sig_up.uptrend);
@@ -3589,41 +3737,93 @@ mod tests {
         let sig_below = evaluate_dip_buyer(&bars, 110.0).unwrap();
         assert!(!sig_below.uptrend);
         assert!(!sig_below.trigger_buy);
+
+        // +2.0% peak activates breakeven floor (entry * 1.001)
+        assert!(!check_dip_buyer_exit(100.0, 101.5, 100.05, 50.0).0);
+        let (be_exit, be_reason, be_px, _) = check_dip_buyer_exit(100.0, 102.2, 100.05, 50.0);
+        assert!(be_exit);
+        assert_eq!(be_reason, "建値撤退");
+        assert!((be_px - 100.1).abs() < 1e-9);
     }
 
     #[test]
     fn bb_reversion_and_pair_spread_signals_behave_symmetrically() {
-        // BB reversion: flat around 100, then 14 steady small down bars (-0.18/hr => RSI=0, |4h|<6%)
-        let mut bb_bars = Vec::new();
+        // Monotonic downward band-walk (ER24 = 1.0 >= 0.35) must be suppressed
+        let mut bw_bars = Vec::new();
         for _ in 0..12 {
-            bb_bars.push(HlCandle { high: 100.3, low: 99.7, close: 100.0 });
+            bw_bars.push(HlCandle { open_time_ms: 0, high: 100.3, low: 99.7, close: 100.0 });
         }
         for k in 1..=14 {
             let p = 100.0 - (k as f64) * 0.18;
-            bb_bars.push(HlCandle { high: p + 0.2, low: p - 0.2, close: p });
+            bw_bars.push(HlCandle { open_time_ms: 0, high: p + 0.2, low: p - 0.2, close: p });
         }
-        bb_bars.push(HlCandle { high: 97.5, low: 96.8, close: 97.0 }); // forming
+        bw_bars.push(HlCandle { open_time_ms: 0, high: 97.5, low: 96.8, close: 97.0 });
+        assert_eq!(evaluate_bb_reversion(&bw_bars, 96.2).unwrap().entry_dir, None);
+
+        // Choppy range (15 alternating 100.5/99.5 + 10 small dips -0.25 -> ER24 ~0.18 < 0.35, RSI ~28.6 <= 32, px < lower_bb)
+        let mut bb_bars = Vec::new();
+        for i in 0..15 {
+            let p = if i % 2 == 0 { 100.5 } else { 99.5 };
+            bb_bars.push(HlCandle { open_time_ms: 0, high: p + 0.3, low: p - 0.3, close: p });
+        }
+        for k in 1..=10 {
+            let p = 100.0 - (k as f64) * 0.25;
+            bb_bars.push(HlCandle { open_time_ms: 0, high: p + 0.2, low: p - 0.2, close: p });
+        }
+        bb_bars.push(HlCandle { open_time_ms: 0, high: 97.5, low: 96.8, close: 97.0 }); // forming
         let bb_sig = evaluate_bb_reversion(&bb_bars, 96.2).unwrap();
         assert_eq!(bb_sig.entry_dir, Some(1));
         assert!(check_bb_reversion_exit(true, 96.2, bb_sig.sma_20 + 0.1, bb_sig.sma_20, 1200).0);
 
-        // Pair trade: ETH/BTC oscillating tightly around 0.030, then ETH drops 5% relative to BTC (z <= -2.0)
+        // Pair trade: timestamp-aligned and OLS-beta-hedged (missing middle BTC bar + 2x beta alt)
         let mut alt_c = Vec::new();
         let mut btc_c = Vec::new();
-        for i in 0..80 {
-            let b = 50_000.0;
-            let a = if i % 2 == 0 { 1506.0 } else { 1494.0 };
-            btc_c.push(HlCandle { high: b + 100.0, low: b - 100.0, close: b });
-            alt_c.push(HlCandle { high: a + 5.0, low: a - 5.0, close: a });
+        for i in 0..80u64 {
+            let b = 50_000.0 * (1.0 + 0.01 * ((i as f64) * 0.3).sin());
+            let osc = if i % 2 == 0 { 1.004 } else { 0.996 };
+            // 2.0x beta sensitivity to BTC move around 0.03 * 50k ratio
+            let a = 1500.0 * (b / 50_000.0).powf(2.0) * osc;
+            let ts = 1_700_000_000_000u64 + i * 3_600_000;
+            alt_c.push(HlCandle { open_time_ms: ts, high: a + 5.0, low: a - 5.0, close: a });
+            if i != 35 {
+                btc_c.push(HlCandle { open_time_ms: ts, high: b + 100.0, low: b - 100.0, close: b });
+            }
         }
-        let pair_sig = evaluate_pair_spread(&alt_c, &btc_c, 1450.0, 50_000.0).unwrap();
+        // BTC rallied +4% at entry, 2x-beta alt unchanged -> spread underperformed steeply -> LONG ALT (z <= -2.3)
+        let pair_sig = evaluate_pair_spread(&alt_c, &btc_c, 1500.0, 52_000.0).unwrap();
         assert_eq!(pair_sig.entry_dir, Some(1));
-        assert!(pair_sig.z_score < -2.0);
+        assert!(pair_sig.z_score < -2.3);
         assert!(check_pair_exit(true, -0.2, 3600).0);
         assert!(check_pair_exit(true, -4.5, 3600).0);
         assert!(!check_pair_exit(true, -1.5, 3600).0);
         assert_eq!(resolve_pair_alt_coin("BTC"), "ETH");
         assert_eq!(resolve_pair_alt_coin("SOL"), "SOL");
+    }
+
+    #[test]
+    fn funding_short_requires_ema20_peak_out_and_enforces_hard_sl() {
+        let mut bars = Vec::new();
+        for i in 0..25 {
+            let p = 100.0 + (i as f64) * 0.5;
+            bars.push(HlCandle { open_time_ms: 0, high: p + 0.3, low: p - 0.3, close: p });
+        }
+        // Uptrend still above EMA20 -> must NOT enter naked FR short
+        assert!(!funding_short_entry_allowed(Some(&bars), 115.0));
+        // Peaked out below EMA20 -> allowed
+        assert!(funding_short_entry_allowed(Some(&bars), 102.0));
+        assert!(!funding_short_entry_allowed(None, 102.0));
+
+        let params = HlStrategyParams::default();
+        // +5.6% squeeze from 100.0 triggers hard SL even if FR is still high (+40%)
+        let (sl_exit, sl_reason, sl_px) = check_funding_short_exit_with_params(100.0, 105.6, 40.0, &params);
+        assert!(sl_exit);
+        assert!(sl_reason.contains("損切"));
+        assert!((sl_px - 105.5).abs() < 1e-9);
+
+        // FR cooling below 5% triggers clean exit
+        let (fr_exit, fr_reason, _) = check_funding_short_exit_with_params(100.0, 100.5, 4.2, &params);
+        assert!(fr_exit);
+        assert!(fr_reason.contains("FR低下"));
     }
 
     #[test]
@@ -4045,6 +4245,7 @@ mod tests {
                     100.0 + if i % 2 == 0 { 0.8 } else { -0.8 }
                 };
                 bars.push(HlCandle {
+                    open_time_ms: 0,
                     high: close + 0.25,
                     low: close - 0.25,
                     close,
@@ -4087,6 +4288,7 @@ mod tests {
                 let amp = if coin == "HYPE" { 1.4 } else { 0.4 };
                 let close = 100.0 + if i % 2 == 0 { amp } else { -amp };
                 bars.push(HlCandle {
+                    open_time_ms: 0,
                     high: 100.0 + amp + 0.1,
                     low: 100.0 - amp - 0.1,
                     close,
@@ -4141,6 +4343,7 @@ mod tests {
                     close + 0.2
                 };
                 bars.push(HlCandle {
+                    open_time_ms: 0,
                     high,
                     low: close - 0.2,
                     close,

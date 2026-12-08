@@ -4242,13 +4242,13 @@ docker compose --profile hl up -d --build</div>
       mn_trail_activate_pct: 2.0,
       mn_trail_pullback_pct: 0.7,
       mn_basket_sl_pct: 2.5,
-      macro_threshold_pct: 2.0,
+      macro_threshold_pct: 6.0,
       macro_hard_stop_pct: 6.0,
       macro_trailing_stop_pct: 7.0,
-      macro_cooldown_hours: 6,
+      macro_cooldown_hours: 24,
       wick_drop_pct: 4.0,
-      wick_tp_pct: 2.5,
-      wick_sl_pct: 3.0,
+      wick_tp_pct: 3.0,
+      wick_sl_pct: 2.5,
       wick_timeout_hours: 6,
       dip_entry_rsi: 35.0,
       dip_exit_rsi: 68.0,
@@ -4258,15 +4258,16 @@ docker compose --profile hl up -d --build</div>
       bb_max_4h_move_pct: 6.0,
       bb_sl_pct: 2.5,
       bb_timeout_hours: 24,
-      pair_entry_z: 2.0,
+      pair_entry_z: 2.3,
       pair_exit_z: 0.35,
       pair_sl_z: 4.2,
       pair_timeout_hours: 72,
       trend_trail_pct: 3.0,
       trend_sl_pct: 2.5,
-      trend_cooldown_hours: 1,
+      trend_cooldown_hours: 4,
       funding_entry_apr_pct: 25.0,
       funding_exit_apr_pct: 5.0,
+      funding_sl_pct: 5.5,
       auto_predict_allow_calm_grid: true,
       auto_predict_min_er: 0.42,
       auto_predict_calm_hours: 8,
@@ -4340,16 +4341,16 @@ docker compose --profile hl up -d --build</div>
         </div>`;
       } else if (plan === "macro_trend") {
         box.innerHTML = `<div class="plan-param-grid">
-          ${numCard("hlP_macroThresh", "トレンド突入・反転しきい値", "±%", p.macro_threshold_pct, 0.5, 8, 0.1, "7日＆14日の両リターンがこの±%超で突入/反転（初期値: 2.0%）")}
+          ${numCard("hlP_macroThresh", "トレンド突入・反転しきい値", "±%", p.macro_threshold_pct, 0.5, 15, 0.1, "7日＆14日の両リターンがこの±%超で突入/反転（初期値: 6.0%）")}
           ${numCard("hlP_macroHardSl", "急騰・急落ハード損切", "±%", p.macro_hard_stop_pct, 2, 15, 0.5, "エントリー価格からこの%逆行で即撤退（初期値: 6.0%）")}
           ${numCard("hlP_macroTrail", "ワイド・トレーリング利確", "±%", p.macro_trailing_stop_pct, 2, 18, 0.5, "最有利価格からこの%反転したら勝ち逃げ決済（初期値: 7.0%）")}
-          ${numCard("hlP_macroCd", "ブレーキ後クールダウン", "時間", p.macro_cooldown_hours, 1, 24, 1, "損切/トレール撤退後に再エントリーを休む時間（初期値: 6h）")}
+          ${numCard("hlP_macroCd", "ブレーキ後クールダウン", "時間", p.macro_cooldown_hours, 1, 24, 1, "損切/トレール撤退後に再エントリーを休む時間（初期値: 24h）")}
         </div>`;
       } else if (plan === "wick_catcher") {
         box.innerHTML = `<div class="plan-param-grid">
-          ${numCard("hlP_wickDrop", "パニック急落トリガー", "-%", p.wick_drop_pct, 1.5, 12, 0.1, "直前1h終値からこの%以上急落した瞬間にロング突入（初期値: 4.0%）")}
-          ${numCard("hlP_wickTp", "ヒゲ反発 利確目標", "+%", p.wick_tp_pct, 0.8, 10, 0.1, "エントリーからこの%反発で即利確（初期値: 2.5%）")}
-          ${numCard("hlP_wickSl", "ハード損切ライン", "-%", p.wick_sl_pct, 1.0, 10, 0.1, "戻らず続落した場合の撤退ライン（初期値: 3.0%）")}
+          ${numCard("hlP_wickDrop", "パニック急落トリガー", "-%", p.wick_drop_pct, 1.5, 12, 0.1, "直前1h終値からこの%以上急落後に底打ち反発でロング突入（初期値: 4.0%）")}
+          ${numCard("hlP_wickTp", "ヒゲ反発 利確目標", "+%", p.wick_tp_pct, 0.8, 10, 0.1, "エントリーからこの%反発で即利確（初期値: 3.0%）")}
+          ${numCard("hlP_wickSl", "ハード損切ライン", "-%", p.wick_sl_pct, 1.0, 10, 0.1, "戻らず続落した場合の撤退ライン（初期値: 2.5%）")}
           ${numCard("hlP_wickTimeout", "最大保有タイムアウト", "時間", p.wick_timeout_hours, 1, 24, 1, "反発しない場合に強制撤退する時間（初期値: 6h）")}
         </div>`;
       } else if (plan === "dip_buyer") {
@@ -4368,7 +4369,7 @@ docker compose --profile hl up -d --build</div>
         </div>`;
       } else if (plan === "pair_trade") {
         box.innerHTML = `<div class="plan-param-grid">
-          ${numCard("hlP_pairEntryZ", "サヤ突入 Zスコア", "±z", p.pair_entry_z, 1.2, 3.5, 0.1, "72h対BTC比率の乖離がこの±z超で両建て突入（初期値: 2.0）")}
+          ${numCard("hlP_pairEntryZ", "サヤ突入 Zスコア", "±z", p.pair_entry_z, 1.2, 3.5, 0.1, "72h対BTC比率の乖離がこの±z超で両建て突入（初期値: 2.3）")}
           ${numCard("hlP_pairExitZ", "収束利確 Zスコア", "±z", p.pair_exit_z, 0.05, 1.0, 0.05, "乖離がこの±z以内へ戻ったら両脚同時利確（初期値: 0.35）")}
           ${numCard("hlP_pairSlZ", "相関崩壊 損切Zスコア", "±z", p.pair_sl_z, 2.5, 6.0, 0.1, "異常乖離が拡大し続けた場合の損切ライン（初期値: 4.2）")}
           ${numCard("hlP_pairTimeout", "最大保有タイムアウト", "時間", p.pair_timeout_hours, 12, 168, 6, "サヤが戻らない場合のタイムアウト決済（初期値: 72h）")}
@@ -4410,7 +4411,7 @@ docker compose --profile hl up -d --build</div>
         box.innerHTML = `<div class="plan-param-grid">
           ${numCard("hlP_trendTrail", "トレーリング利確幅", "±%", p.trend_trail_pct, 1.0, 10, 0.1, "最有利価格からこの%逆行したら自動で勝ち逃げ利確（初期値: 3.0%）")}
           ${numCard("hlP_trendSl", "ハード損切ライン", "±%", p.trend_sl_pct, 1.0, 8, 0.1, "エントリーからこの%逆行したら即損切り撤退（初期値: 2.5%）")}
-          ${numCard("hlP_trendCd", "決済後クールダウン", "時間", p.trend_cooldown_hours, 1, 12, 1, "撤退直後の往復ビンタを防ぐ待機時間（初期値: 1h）")}
+          ${numCard("hlP_trendCd", "決済後クールダウン", "時間", p.trend_cooldown_hours, 1, 12, 1, "撤退直後の往復ビンタを防ぐ待機時間（初期値: 4h）")}
         </div>`;
       } else if (plan === "auto_predict") {
         box.innerHTML = `<div class="plan-param-grid">
@@ -4427,6 +4428,7 @@ docker compose --profile hl up -d --build</div>
         box.innerHTML = `<div class="plan-param-grid">
           ${numCard("hlP_frEntry", "ショート参入 FR年率", "+%", p.funding_entry_apr_pct, 10, 100, 1, "FR年率がこの%以上に高騰したときだけショート構築（初期値: +25%）")}
           ${numCard("hlP_frExit", "自動決済 FR年率", "+%", p.funding_exit_apr_pct, 0, 30, 1, "FR年率がこの%未満に低下したら自動でショート決済（初期値: +5%）")}
+          ${numCard("hlP_frSl", "ハード損切ライン (急騰防御)", "+%", p.funding_sl_pct, 2, 15, 0.5, "ショート建値からこの%逆行したら即損切（初期値: 5.5%）")}
         </div>`;
       }
     }
@@ -4482,6 +4484,7 @@ docker compose --profile hl up -d --build</div>
       out.trend_cooldown_hours = getInt("hlP_trendCd", out.trend_cooldown_hours);
       out.funding_entry_apr_pct = getNum("hlP_frEntry", out.funding_entry_apr_pct);
       out.funding_exit_apr_pct = getNum("hlP_frExit", out.funding_exit_apr_pct);
+      out.funding_sl_pct = getNum("hlP_frSl", out.funding_sl_pct);
       out.auto_predict_allow_calm_grid = getChk("hlP_apCalmGrid", out.auto_predict_allow_calm_grid);
       out.auto_predict_min_er = getNum("hlP_apMinEr", out.auto_predict_min_er);
       out.auto_predict_calm_hours = getInt("hlP_apCalmH", out.auto_predict_calm_hours);
@@ -4534,7 +4537,7 @@ docker compose --profile hl up -d --build</div>
         bb_reversion: ["bb_sigma", "bb_max_4h_move_pct", "bb_sl_pct", "bb_timeout_hours"],
         pair_trade: ["pair_entry_z", "pair_exit_z", "pair_sl_z", "pair_timeout_hours"],
         trend: ["trend_trail_pct", "trend_sl_pct", "trend_cooldown_hours"],
-        funding: ["funding_entry_apr_pct", "funding_exit_apr_pct"],
+        funding: ["funding_entry_apr_pct", "funding_exit_apr_pct", "funding_sl_pct"],
       };
       for (const k of (keysByPlan[plan] || [])) {
         merged[k] = d[k];

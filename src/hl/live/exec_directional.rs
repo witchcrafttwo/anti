@@ -26,8 +26,31 @@ impl HlLiveManager {
 
         match existing {
             None => {
+                let now_unix = unix_now_secs();
+                let cd_left = FUNDING_SL_COOLDOWN_SECS
+                    .saturating_sub(now_unix.saturating_sub(self.trend_last_exit_unix));
+                if cd_left > 0 {
+                    self.last_status_message = Some(format!(
+                        "[FR損切冷却中 {}分] {} 現在FR {:+.1}%（急騰損切後の再突入待機）",
+                        cd_left.div_ceil(60),
+                        mkt.coin,
+                        mkt.funding_apr_pct
+                    ));
+                    return Ok(());
+                }
                 let entry_apr = self.strategy_params.funding_entry_apr_pct;
-                if mkt.funding_apr_pct >= entry_apr {
+                let peak_out_ok = funding_short_entry_allowed(
+                    self.mn_candles.get(&mkt.coin).map(|v| v.as_slice()),
+                    mkt.mark_px,
+                );
+                if mkt.funding_apr_pct >= entry_apr && !peak_out_ok {
+                    self.last_status_message = Some(format!(
+                        "[FR過熱待機中] {} FR年率 {:+.1}% ≥ {:.0}% だが EMA20 上側のためピークアウト待ち",
+                        mkt.coin, mkt.funding_apr_pct, entry_apr
+                    ));
+                    return Ok(());
+                }
+                if mkt.funding_apr_pct >= entry_apr && peak_out_ok {
                     let safe_lev = self.leverage.clamp(1, 2);
                     let notional = (self.budget_usd * safe_lev as f64)
                         .min(self.last_account.account_value_usd * safe_lev as f64 * 0.90);
@@ -57,8 +80,13 @@ impl HlLiveManager {
                                     self.daily_orders_placed += 1;
                                     self.live_fills_count += 1;
                                     self.last_status_message = Some(format!(
-                                        "[FRショート構築] {} FR年率 {:+.1}% ≥ {:.0}% → {}x ショート (${:.1}) で金利獲得開始",
-                                        mkt.coin, mkt.funding_apr_pct, entry_apr, safe_lev, notional
+                                        "[FRショート構築] {} FR年率 {:+.1}% ≥ {:.0}% & EMA20下抜け → {}x ショート (${:.1}) / 防御SL +{:.1}%",
+                                        mkt.coin,
+                                        mkt.funding_apr_pct,
+                                        entry_apr,
+                                        safe_lev,
+                                        notional,
+                                        self.strategy_params.funding_sl_pct
                                     ));
                                     let _synced = self.sync_account_checked(config, markets, "directional").await;
                                 }
@@ -108,29 +136,41 @@ impl HlLiveManager {
                         ));
                         let _synced = self.sync_account_checked(config, markets, "directional").await;
                     }
-                } else if pos.szi < 0.0 && mkt.funding_apr_pct < exit_apr {
-                    if self.close_single_position_ioc(&signer, &mkt, &pos).await? {
-                        self.daily_orders_placed += 1;
-                        self.live_fills_count += 1;
-                        self.live_realized_pnl_usd +=
-                            pos.unrealized_pnl_usd - pos.cum_funding_since_open;
-                        self.last_status_message = Some(format!(
-                            "[FR低下→自動決済] {} FR年率 {:+.1}% < {:.1}% となったためショートを安全決済しました",
-                            mkt.coin, mkt.funding_apr_pct, exit_apr
-                        ));
-                        let _synced = self.sync_account_checked(config, markets, "directional").await;
+                } else if pos.szi < 0.0 {
+                    let (should_exit, reason, sl_px) = check_funding_short_exit_with_params(
+                        pos.entry_px,
+                        mkt.mark_px,
+                        mkt.funding_apr_pct,
+                        &self.strategy_params,
+                    );
+                    if should_exit {
+                        if self.close_single_position_ioc(&signer, &mkt, &pos).await? {
+                            self.daily_orders_placed += 1;
+                            self.live_fills_count += 1;
+                            self.live_realized_pnl_usd +=
+                                pos.unrealized_pnl_usd - pos.cum_funding_since_open;
+                            if reason.contains("損切") {
+                                self.trend_last_exit_unix = unix_now_secs();
+                            }
+                            self.last_status_message = Some(format!(
+                                "[{reason}] {} FR年率 {:+.1}% | 建値 ${:.4} / 現在 ${:.4} / 防御SL ${:.4}",
+                                mkt.coin, mkt.funding_apr_pct, pos.entry_px, mkt.mark_px, sl_px
+                            ));
+                            let _synced = self.sync_account_checked(config, markets, "directional").await;
+                        } else {
+                            warn!(
+                                coin = %mkt.coin,
+                                reason,
+                                "Funding IOC close did not completely fill; will retry on next tick"
+                            );
+                            let _synced = self.sync_account_checked(config, markets, "directional").await;
+                        }
                     } else {
-                        warn!(
-                            coin = %mkt.coin,
-                            "Funding IOC close did not completely fill; will retry on next tick"
-                        );
-                        let _synced = self.sync_account_checked(config, markets, "directional").await;
+                        self.last_status_message = Some(format!(
+                            "[FR金利獲得中] {} ショート {:.4} | 現在FR {:+.1}% (決済<{:.1}% / SL ${:.4}) | 含み {:+.2}$",
+                            mkt.coin, pos.szi.abs(), mkt.funding_apr_pct, exit_apr, sl_px, pos.unrealized_pnl_usd
+                        ));
                     }
-                } else {
-                    self.last_status_message = Some(format!(
-                        "[FR金利獲得中] {} ショート {:.4} | 現在FR年率 {:+.1}% (決済<{:.1}%) | 含み損益 {:+.2}$",
-                        mkt.coin, pos.szi.abs(), mkt.funding_apr_pct, exit_apr, pos.unrealized_pnl_usd
-                    ));
                 }
             }
         }

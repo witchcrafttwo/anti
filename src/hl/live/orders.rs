@@ -313,6 +313,7 @@ impl HlLiveManager {
                 self.tick_live_pair_trade(config, markets).await?;
             }
             HlStrategyMode::Funding => {
+                let _ = self.ensure_coin_candles(&mkt.coin, 22, 48).await;
                 self.cancel_all_open_orders(markets).await?;
                 self.grid_lower_usd = None;
                 self.grid_upper_usd = None;
