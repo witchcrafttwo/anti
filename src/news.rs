@@ -138,8 +138,21 @@ impl NewsAggregator {
             }
         }
 
-        let snap = self.fetch_fresh().await;
+        let mut snap = self.fetch_fresh().await;
         let mut guard = self.cache.write().await;
+        if snap.sources_ok == 0 && snap.items.is_empty() {
+            if let Some(prev) = guard.as_ref() {
+                if !prev.items.is_empty() {
+                    snap.items = prev.items.clone();
+                    if snap.fear_greed.is_none() {
+                        snap.fear_greed = prev.fear_greed.clone();
+                    }
+                    snap.warnings
+                        .push("全ソース取得失敗のため前回キャッシュ記事を保持中".to_string());
+                    snap.fetched_at_unix = now.saturating_sub(CACHE_TTL_SECS.saturating_sub(60));
+                }
+            }
+        }
         *guard = Some(snap.clone());
         snap
     }
@@ -426,6 +439,31 @@ fn extract_atom_link_href(block: &str) -> Option<&str> {
     None
 }
 
+fn strip_raw_xml_tags(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let bytes = s.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'<' {
+            let next = bytes.get(i + 1).copied();
+            let looks_like_tag = next.is_some_and(|b| {
+                b.is_ascii_alphabetic() || matches!(b, b'/' | b'!' | b'?')
+            });
+            if looks_like_tag {
+                if let Some(gt_rel) = s[i + 1..].find('>') {
+                    i += 1 + gt_rel + 1;
+                    out.push(' ');
+                    continue;
+                }
+            }
+        }
+        let ch = s[i..].chars().next().unwrap();
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
+}
+
 fn clean_xml_text(raw: &str) -> String {
     let trimmed = raw.trim();
     let unwrapped = if let Some(s) = trimmed.strip_prefix("<![CDATA[") {
@@ -433,27 +471,19 @@ fn clean_xml_text(raw: &str) -> String {
     } else {
         trimmed
     };
-    let decoded = decode_xml_entities(unwrapped);
-    // Collapse whitespace & strip any stray HTML tags
+    let stripped = strip_raw_xml_tags(unwrapped);
+    let decoded = decode_xml_entities(&stripped);
     let mut out = String::with_capacity(decoded.len());
-    let mut in_tag = false;
     let mut prev_space = false;
     for ch in decoded.chars() {
-        match ch {
-            '<' => in_tag = true,
-            '>' => in_tag = false,
-            c if !in_tag => {
-                if c.is_whitespace() {
-                    if !prev_space {
-                        out.push(' ');
-                        prev_space = true;
-                    }
-                } else {
-                    out.push(c);
-                    prev_space = false;
-                }
+        if ch.is_whitespace() {
+            if !prev_space {
+                out.push(' ');
+                prev_space = true;
             }
-            _ => {}
+        } else {
+            out.push(ch);
+            prev_space = false;
         }
     }
     out.trim().to_string()
@@ -639,11 +669,20 @@ pub fn parse_feed_date(s: &str) -> Option<u64> {
 
 fn parse_iso8601(s: &str) -> Option<u64> {
     // Expected prefix: YYYY-MM-DDTHH:MM:SS (or space separator)
-    if s.len() < 19 {
+    let b = s.as_bytes();
+    if b.len() < 19 || !b[..19].iter().all(|c| c.is_ascii()) {
         return None;
     }
-    let b = s.as_bytes();
     if b[4] != b'-' || b[7] != b'-' || (b[10] != b'T' && b[10] != b' ') || b[13] != b':' || b[16] != b':' {
+        return None;
+    }
+    if !b[0..4].iter().all(|c| c.is_ascii_digit())
+        || !b[5..7].iter().all(|c| c.is_ascii_digit())
+        || !b[8..10].iter().all(|c| c.is_ascii_digit())
+        || !b[11..13].iter().all(|c| c.is_ascii_digit())
+        || !b[14..16].iter().all(|c| c.is_ascii_digit())
+        || !b[17..19].iter().all(|c| c.is_ascii_digit())
+    {
         return None;
     }
     let year: i64 = s[0..4].parse().ok()?;
@@ -811,5 +850,17 @@ mod tests {
         assert!(hit_ja_etf && tags_ja_etf.iter().any(|t| t == "ETF/規制"));
         let (hit_false, _) = classify_impact("SETF unrelated ticker", "CoinDesk");
         assert!(!hit_false);
+    }
+
+    #[test]
+    fn handles_multibyte_dates_without_panic_and_preserves_encoded_lt_text() {
+        assert_eq!(parse_feed_date("2026年12月04日 19:00:00 JST"), None);
+        assert_eq!(parse_feed_date("あいうえお1234-56-78T00:00:00Z"), None);
+
+        assert_eq!(clean_xml_text("BTC &lt; $90k support"), "BTC < $90k support");
+        assert_eq!(
+            clean_xml_text("<![CDATA[<b>Headline</b>: BTC &lt; $90k]]>"),
+            "Headline : BTC < $90k"
+        );
     }
 }

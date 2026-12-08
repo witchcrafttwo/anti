@@ -5,6 +5,7 @@ use std::{
 };
 
 use alloy::primitives::Address;
+use anyhow::anyhow;
 use futures_util::{SinkExt, StreamExt};
 use serde::Serialize;
 use serde_json::{json, Value};
@@ -17,6 +18,7 @@ use crate::config::{MN_UNIVERSE_COINS, MONITORED_HL_COINS};
 const HYPERLIQUID_WS_URL: &str = "wss://api.hyperliquid.xyz/ws";
 const WS_PING_INTERVAL_SECS: u64 = 25;
 const WS_IDLE_TIMEOUT_SECS: u64 = 65;
+const WS_SEND_TIMEOUT_SECS: u64 = 10;
 
 #[derive(Debug, Clone, Serialize)]
 pub struct HlWsTelemetry {
@@ -274,12 +276,20 @@ async fn run_ws_session(
             }
             res = power_rx.changed() => {
                 if res.is_err() {
-                    let _ = write.send(Message::Close(None)).await;
+                    let _ = tokio::time::timeout(
+                        Duration::from_secs(2),
+                        write.send(Message::Close(None)),
+                    )
+                    .await;
                     return Ok(WsExitReason::ChannelClosed);
                 }
                 if !*power_rx.borrow_and_update() {
                     info!("Hyperliquid bot paused; closing WebSocket");
-                    let _ = write.send(Message::Close(None)).await;
+                    let _ = tokio::time::timeout(
+                        Duration::from_secs(2),
+                        write.send(Message::Close(None)),
+                    )
+                    .await;
                     return Ok(WsExitReason::DisabledOrPaused);
                 }
             }
@@ -288,7 +298,12 @@ async fn run_ws_session(
                     anyhow::bail!("WebSocket idle timeout ({WS_IDLE_TIMEOUT_SECS}s without server message)");
                 }
                 let ping_msg = json!({ "method": "ping" }).to_string();
-                write.send(Message::Text(ping_msg.into())).await?;
+                tokio::time::timeout(
+                    Duration::from_secs(WS_SEND_TIMEOUT_SECS),
+                    write.send(Message::Text(ping_msg.into())),
+                )
+                .await
+                .map_err(|_| anyhow!("WebSocket ping send timed out ({WS_SEND_TIMEOUT_SECS}s)"))??;
             }
             incoming = read.next() => {
                 match incoming {
@@ -324,16 +339,29 @@ async fn run_ws_session(
                     }
                     Some(Ok(Message::Ping(payload))) => {
                         last_msg_at = Instant::now();
-                        let _ = write.send(Message::Pong(payload)).await;
+                        {
+                            let mut t = telemetry.write().await;
+                            t.last_message_unix = Some(unix_now_secs());
+                        }
+                        tokio::time::timeout(
+                            Duration::from_secs(WS_SEND_TIMEOUT_SECS),
+                            write.send(Message::Pong(payload)),
+                        )
+                        .await
+                        .map_err(|_| anyhow!("WebSocket pong send timed out ({WS_SEND_TIMEOUT_SECS}s)"))??;
                     }
                     Some(Ok(Message::Pong(_))) => {
                         last_msg_at = Instant::now();
+                        let mut t = telemetry.write().await;
+                        t.last_message_unix = Some(unix_now_secs());
                     }
                     Some(Ok(Message::Close(frame))) => {
                         anyhow::bail!("WebSocket closed by server: {frame:?}");
                     }
                     Some(Ok(_)) => {
                         last_msg_at = Instant::now();
+                        let mut t = telemetry.write().await;
+                        t.last_message_unix = Some(unix_now_secs());
                     }
                     Some(Err(err)) => {
                         return Err(err.into());
@@ -348,7 +376,14 @@ async fn run_ws_session(
 }
 
 pub fn parse_ws_text_frame(text: &str, tracked_coins: &HashSet<String>) -> Option<HlWsEvent> {
-    let val: Value = serde_json::from_str(text).ok()?;
+    let val: Value = match serde_json::from_str(text) {
+        Ok(v) => v,
+        Err(err) => {
+            let snippet: String = text.chars().take(160).collect();
+            warn!(error = %err, %snippet, "Failed parsing Hyperliquid WS JSON frame");
+            return None;
+        }
+    };
     let channel = val.get("channel")?.as_str()?;
 
     match channel {
@@ -381,7 +416,14 @@ pub fn parse_ws_text_frame(text: &str, tracked_coins: &HashSet<String>) -> Optio
                 // Exclude routine user "canceled" so our own requotes/shield cancels don't trigger redundant syncs.
                 if matches!(
                     status,
-                    "filled" | "marginCanceled" | "reduceOnlyCanceled"
+                    "filled"
+                        | "marginCanceled"
+                        | "reduceOnlyCanceled"
+                        | "rejected"
+                        | "minTradeNtlRejected"
+                        | "perpMarginRejected"
+                        | "reduceOnlyRejected"
+                        | "liquidated"
                 ) {
                     let coin = item
                         .get("order")
@@ -393,6 +435,9 @@ pub fn parse_ws_text_frame(text: &str, tracked_coins: &HashSet<String>) -> Optio
                         .and_then(|o| o.get("side"))
                         .and_then(|v| v.as_str())
                         .unwrap_or("?");
+                    if status != "filled" {
+                        warn!(coin, side, status, "Hyperliquid WS notable order status update");
+                    }
                     notable.push(format!("{coin}:{side}:{status}"));
                 }
             }
@@ -406,23 +451,38 @@ pub fn parse_ws_text_frame(text: &str, tracked_coins: &HashSet<String>) -> Optio
         }
         "userEvents" | "user" => {
             let data = val.get("data")?;
-            if let Some(fills) = data.get("fills").and_then(|v| v.as_array()) {
-                if !fills.is_empty() {
+            let fills_summary = data
+                .get("fills")
+                .and_then(|v| v.as_array())
+                .filter(|fills| !fills.is_empty())
+                .map(|fills| {
                     let coins: Vec<&str> = fills
                         .iter()
                         .filter_map(|f| f.get("coin").and_then(|v| v.as_str()))
                         .take(3)
                         .collect();
-                    return Some(HlWsEvent::AccountOrderOrFill {
-                        summary: format!("WS約定検知 ({}件: {})", fills.len(), coins.join(",")),
-                    });
-                }
-            }
-            if data.get("liquidation").is_some() {
-                return Some(HlWsEvent::AccountOrderOrFill {
-                    summary: "WS清算イベント検知".to_string(),
+                    format!("WS約定検知 ({}件: {})", fills.len(), coins.join(","))
                 });
+            let has_liq = data.get("liquidation").is_some_and(|v| !v.is_null());
+            if has_liq {
+                warn!(
+                    liquidation = ?data.get("liquidation"),
+                    "Hyperliquid WS liquidation event detected"
+                );
             }
+            match (has_liq, fills_summary) {
+                (true, Some(fs)) => Some(HlWsEvent::AccountOrderOrFill {
+                    summary: format!("WS清算イベント検知 + {fs}"),
+                }),
+                (true, None) => Some(HlWsEvent::AccountOrderOrFill {
+                    summary: "WS清算イベント検知".to_string(),
+                }),
+                (false, Some(fs)) => Some(HlWsEvent::AccountOrderOrFill { summary: fs }),
+                (false, None) => None,
+            }
+        }
+        "error" => {
+            warn!(data = ?val.get("data"), "Hyperliquid WS error channel message");
             None
         }
         "pong" | "subscriptionResponse" => {
@@ -486,5 +546,35 @@ mod tests {
 
         let raw_pong = r#"{"channel":"pong"}"#;
         assert!(parse_ws_text_frame(raw_pong, &tracked).is_none());
+    }
+
+    #[test]
+    fn handles_combined_fill_with_liquidation_rejections_and_errors() {
+        let tracked = HashSet::new();
+
+        // Both fills and liquidation in same userEvents frame -> preserves liquidation signal
+        let combined = r#"{"channel":"userEvents","data":{"fills":[{"coin":"HYPE","px":"20.1","sz":"1.0"}],"liquidation":{"lid":42}}}"#;
+        match parse_ws_text_frame(combined, &tracked) {
+            Some(HlWsEvent::AccountOrderOrFill { summary }) => {
+                assert!(summary.contains("清算"));
+                assert!(summary.contains("HYPE"));
+            }
+            _ => panic!("expected combined liquidation + fill event"),
+        }
+
+        // Rejected statuses must trigger account sync
+        for status in ["rejected", "minTradeNtlRejected"] {
+            let msg = format!(
+                r#"{{"channel":"orderUpdates","data":[{{"order":{{"coin":"HYPE","side":"B"}},"status":"{status}"}}]}}"#
+            );
+            match parse_ws_text_frame(&msg, &tracked) {
+                Some(HlWsEvent::AccountOrderOrFill { summary }) => assert!(summary.contains(status)),
+                _ => panic!("expected rejected order update for {status}"),
+            }
+        }
+
+        // Error channel & malformed JSON return None gracefully
+        assert!(parse_ws_text_frame(r#"{"channel":"error","data":"rate limit"}"#, &tracked).is_none());
+        assert!(parse_ws_text_frame("{not-json", &tracked).is_none());
     }
 }

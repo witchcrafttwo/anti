@@ -29,7 +29,7 @@ async fn post_peer_power(
     peer_url: &str,
     enabled: bool,
 ) -> (StatusCode, serde_json::Value) {
-    let url = format!("{peer_url}/api/power");
+    let url = format!("{}/api/power", peer_url.trim_end_matches('/'));
     match client
         .post(&url)
         .timeout(Duration::from_secs(5))
@@ -193,7 +193,7 @@ async fn proxy_bot_post(
         );
     };
 
-    let url = format!("{}{}", peer.url, endpoint_path);
+    let url = format!("{}{}", peer.url.trim_end_matches('/'), endpoint_path);
     let mut req_builder = client.post(&url).timeout(timeout);
     if let Some(payload) = body {
         req_builder = req_builder.json(payload);

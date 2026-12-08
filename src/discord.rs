@@ -1,6 +1,7 @@
 use std::{
     collections::{HashMap, VecDeque},
     fs,
+    io::Write as _,
     path::{Path, PathBuf},
     sync::Arc,
     time::{Duration, SystemTime, UNIX_EPOCH},
@@ -202,50 +203,52 @@ impl DiscordNotifier {
         req: DiscordConfigUpdateRequest,
     ) -> Result<DiscordStatusTelemetry, String> {
         let mut st = self.inner.write().await;
+        let mut next_cfg = st.config.clone();
         if req.clear_webhook.unwrap_or(false) {
-            st.config.webhook_url.clear();
+            next_cfg.webhook_url.clear();
         } else if let Some(raw_url) = req.webhook_url {
-            let trimmed = raw_url.trim();
+            let trimmed = raw_url.trim().trim_end_matches('/');
             if !trimmed.is_empty() {
                 validate_discord_webhook_url(trimmed).map_err(|e| e.to_string())?;
-                st.config.webhook_url = trimmed.to_string();
+                next_cfg.webhook_url = trimmed.to_string();
             }
         }
         if let Some(v) = req.enabled {
-            st.config.enabled = v;
+            next_cfg.enabled = v;
         }
         if let Some(v) = req.crash_alerts_enabled {
-            st.config.crash_alerts_enabled = v;
+            next_cfg.crash_alerts_enabled = v;
         }
         if let Some(v) = req.risk_alerts_enabled {
-            st.config.risk_alerts_enabled = v;
+            next_cfg.risk_alerts_enabled = v;
         }
         if let Some(h) = req.report_interval_hours {
             if h > 168 {
                 return Err("定期レポート間隔は 0〜168 時間で指定してください".to_string());
             }
-            st.config.report_interval_hours = h;
+            next_cfg.report_interval_hours = h;
         }
         if let Some(v) = req.drop_15m_threshold_pct {
             if !v.is_finite() || !(0.5..=15.0).contains(&v) {
                 return Err("15分急変閾値は 0.5% 〜 15.0% の範囲で指定してください".to_string());
             }
-            st.config.drop_15m_threshold_pct = v;
+            next_cfg.drop_15m_threshold_pct = v;
         }
         if let Some(v) = req.drop_1h_threshold_pct {
             if !v.is_finite() || !(1.0..=25.0).contains(&v) {
                 return Err("1時間急変閾値は 1.0% 〜 25.0% の範囲で指定してください".to_string());
             }
-            st.config.drop_1h_threshold_pct = v;
+            next_cfg.drop_1h_threshold_pct = v;
         }
         if let Some(v) = req.btc_lead_threshold_pct {
             if !v.is_finite() || !(0.5..=10.0).contains(&v) {
                 return Err("BTC先行急変閾値は 0.5% 〜 10.0% の範囲で指定してください".to_string());
             }
-            st.config.btc_lead_threshold_pct = v;
+            next_cfg.btc_lead_threshold_pct = v;
         }
-        save_config_to_disk(&self.state_path, &st.config)
+        save_config_to_disk(&self.state_path, &next_cfg)
             .map_err(|e| format!("Discord 設定の保存に失敗しました: {e}"))?;
+        st.config = next_cfg;
         st.last_message = if st.config.webhook_url.is_empty() {
             "Webhook URL をクリアしました".to_string()
         } else {
@@ -336,17 +339,16 @@ impl DiscordNotifier {
                 collect_risk_alerts(&mut st, overview, now, &mut alerts);
             }
 
-            // Apply per-key cooldown filter
+            // Apply per-key cooldown filter (cooldown timestamp committed only after webhook succeeds)
             let mut due_alerts = Vec::new();
             for alert in alerts {
                 let last = st.last_alert_sent.get(&alert.key).copied().unwrap_or(0);
                 if now.saturating_sub(last) >= alert.cooldown_secs {
-                    st.last_alert_sent.insert(alert.key.clone(), now);
                     due_alerts.push(alert);
                 }
             }
 
-            // Periodic report schedule
+            // Periodic report schedule (last_report_unix advances on delivery success)
             let interval_secs = st.config.report_interval_hours.saturating_mul(3600);
             let send_periodic = if interval_secs == 0 {
                 false
@@ -354,11 +356,8 @@ impl DiscordNotifier {
                 // Avoid sending a report immediately at container restart; start timer from now
                 st.last_report_unix = now;
                 false
-            } else if now.saturating_sub(st.last_report_unix) >= interval_secs {
-                st.last_report_unix = now;
-                true
             } else {
-                false
+                now.saturating_sub(st.last_report_unix) >= interval_secs
             };
 
             (st.config.webhook_url.clone(), due_alerts, send_periodic, changes)
@@ -369,9 +368,11 @@ impl DiscordNotifier {
             match self.post_webhook(&webhook, embed).await {
                 Ok(()) => {
                     info!(alert_key = %alert.key, "Sent Discord alert");
+                    let sent_now = unix_now_secs();
                     let mut st = self.inner.write().await;
+                    st.last_alert_sent.insert(alert.key, sent_now);
                     st.sent_count += 1;
-                    st.last_sent_unix = Some(unix_now_secs());
+                    st.last_sent_unix = Some(sent_now);
                     st.last_message = format!("アラート送信: {}", alert.title);
                 }
                 Err(err) => {
@@ -388,9 +389,11 @@ impl DiscordNotifier {
             match self.post_webhook(&webhook, embed).await {
                 Ok(()) => {
                     info!("Sent periodic Discord status report");
+                    let sent_now = unix_now_secs();
                     let mut st = self.inner.write().await;
                     st.sent_count += 1;
-                    st.last_sent_unix = Some(unix_now_secs());
+                    st.last_sent_unix = Some(sent_now);
+                    st.last_report_unix = sent_now;
                     st.last_message = "定期ステータスレポートを送信しました".to_string();
                 }
                 Err(err) => {
@@ -425,11 +428,24 @@ impl DiscordNotifier {
 
 pub fn validate_discord_webhook_url(url: &str) -> Result<()> {
     let trimmed = url.trim();
-    let valid_prefix = trimmed.starts_with("https://discord.com/api/webhooks/")
-        || trimmed.starts_with("https://discordapp.com/api/webhooks/")
-        || trimmed.starts_with("https://ptb.discord.com/api/webhooks/")
-        || trimmed.starts_with("https://canary.discord.com/api/webhooks/");
-    if !valid_prefix || trimmed.len() < 55 || trimmed.contains(char::is_whitespace) {
+    let base = trimmed
+        .split(['?', '#'])
+        .next()
+        .unwrap_or(trimmed)
+        .trim_end_matches('/');
+    let rest = base
+        .strip_prefix("https://discord.com/api/webhooks/")
+        .or_else(|| base.strip_prefix("https://discordapp.com/api/webhooks/"))
+        .or_else(|| base.strip_prefix("https://ptb.discord.com/api/webhooks/"))
+        .or_else(|| base.strip_prefix("https://canary.discord.com/api/webhooks/"));
+    let valid_segments = rest.is_some_and(|r| {
+        let mut segs = r.split('/');
+        matches!(
+            (segs.next(), segs.next(), segs.next()),
+            (Some(id), Some(tok), None) if !id.is_empty() && !tok.is_empty()
+        )
+    });
+    if !valid_segments || trimmed.len() < 55 || trimmed.contains(char::is_whitespace) {
         return Err(anyhow!(
             "Discord 公式の Webhook URL (https://discord.com/api/webhooks/...) を入力してください"
         ));
@@ -438,18 +454,38 @@ pub fn validate_discord_webhook_url(url: &str) -> Result<()> {
 }
 
 pub fn mask_webhook_url(url: &str) -> String {
-    if url.is_empty() {
+    let trimmed = url.trim();
+    if trimmed.is_empty() {
         return String::new();
     }
-    let parts: Vec<&str> = url.split('/').collect();
-    if parts.len() >= 2 {
-        let token = parts[parts.len() - 1];
-        let id = parts[parts.len() - 2];
-        let suffix: String = token.chars().rev().take(4).collect::<String>().chars().rev().collect();
-        format!("https://discord.com/api/webhooks/{id}/****{suffix}")
-    } else {
-        "設定済み (マスク)".to_string()
+    let base = trimmed
+        .split(['?', '#'])
+        .next()
+        .unwrap_or(trimmed)
+        .trim_end_matches('/');
+    let segs: Vec<&str> = base.split('/').collect();
+    if let Some(wh_idx) = segs.iter().rposition(|&s| s == "webhooks") {
+        if wh_idx + 2 < segs.len() {
+            let id = segs[wh_idx + 1];
+            let token = segs[wh_idx + 2];
+            if !id.is_empty() && !token.is_empty() {
+                let suffix: String = if token.chars().count() >= 12 {
+                    token
+                        .chars()
+                        .rev()
+                        .take(4)
+                        .collect::<String>()
+                        .chars()
+                        .rev()
+                        .collect()
+                } else {
+                    String::new()
+                };
+                return format!("https://discord.com/api/webhooks/{id}/****{suffix}");
+            }
+        }
     }
+    "設定済み (マスク)".to_string()
 }
 
 fn load_config_from_disk(path: &Path) -> Result<DiscordNotifyConfig> {
@@ -465,7 +501,14 @@ fn save_config_to_disk(path: &Path, cfg: &DiscordNotifyConfig) -> Result<()> {
     }
     let json = serde_json::to_string_pretty(cfg)?;
     let tmp = path.with_extension("json.tmp");
-    if fs::write(&tmp, &json).is_err() || fs::rename(&tmp, path).is_err() {
+    let write_atomic = (|| -> Result<()> {
+        let mut file = fs::File::create(&tmp)?;
+        file.write_all(json.as_bytes())?;
+        file.sync_all()?;
+        fs::rename(&tmp, path)?;
+        Ok(())
+    })();
+    if write_atomic.is_err() {
         fs::write(path, &json)?;
         let _ = fs::remove_file(&tmp);
     }
@@ -1276,5 +1319,75 @@ mod tests {
         let mut evac_stale = Vec::new();
         collect_risk_alerts(&mut st_restart, &evac_overview, t1 + 600, &mut evac_stale);
         assert!(evac_stale.is_empty());
+    }
+
+    #[test]
+    fn masks_webhook_tokens_even_with_trailing_slash_or_query() {
+        let with_slash = "https://discord.com/api/webhooks/123456789012345678/SecretTokenBody9999/";
+        let masked_slash = mask_webhook_url(with_slash);
+        assert!(masked_slash.contains("123456789012345678"));
+        assert!(!masked_slash.contains("SecretTokenBody"));
+        assert!(masked_slash.ends_with("****9999"));
+
+        let with_query = "https://discord.com/api/webhooks/123456789012345678/SecretTokenBody9999/?wait=true";
+        let masked_q = mask_webhook_url(with_query);
+        assert!(!masked_q.contains("SecretTokenBody"));
+        assert!(!masked_q.contains("wait=true"));
+        assert!(masked_q.ends_with("****9999"));
+    }
+
+    #[tokio::test]
+    async fn update_config_does_not_mutate_memory_when_validation_fails() {
+        let tmp_dir = std::env::temp_dir().join(format!("discord_cfg_test_{}", std::process::id()));
+        let state_path = tmp_dir.join("discord_notify.json");
+        let _ = fs::remove_dir_all(&tmp_dir);
+
+        let notifier = DiscordNotifier {
+            inner: Arc::new(RwLock::new(DiscordRuntimeState::default())),
+            http: reqwest::Client::new(),
+            state_path,
+        };
+
+        let ok_res = notifier
+            .update_config(DiscordConfigUpdateRequest {
+                webhook_url: Some(
+                    "https://discord.com/api/webhooks/123456789012345678/abcdefghijklmnopqrstuvwxyz123456/"
+                        .to_string(),
+                ),
+                clear_webhook: None,
+                enabled: Some(true),
+                crash_alerts_enabled: None,
+                risk_alerts_enabled: None,
+                report_interval_hours: Some(6),
+                drop_15m_threshold_pct: Some(2.0),
+                drop_1h_threshold_pct: None,
+                btc_lead_threshold_pct: None,
+            })
+            .await;
+        assert!(ok_res.is_ok());
+
+        // Invalid interval later in the request must leave webhook/enabled/thresholds completely untouched
+        let err_res = notifier
+            .update_config(DiscordConfigUpdateRequest {
+                webhook_url: None,
+                clear_webhook: Some(true),
+                enabled: Some(false),
+                crash_alerts_enabled: None,
+                risk_alerts_enabled: None,
+                report_interval_hours: Some(999),
+                drop_15m_threshold_pct: Some(3.5),
+                drop_1h_threshold_pct: None,
+                btc_lead_threshold_pct: None,
+            })
+            .await;
+        assert!(err_res.is_err());
+
+        let status = notifier.status().await;
+        assert!(status.configured);
+        assert!(status.enabled);
+        assert!((status.drop_15m_threshold_pct - 2.0).abs() < 1e-9);
+        assert_eq!(status.report_interval_hours, 6);
+
+        let _ = fs::remove_dir_all(&tmp_dir);
     }
 }

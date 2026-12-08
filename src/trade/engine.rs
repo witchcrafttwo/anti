@@ -1492,7 +1492,11 @@ pub fn run_pair_30d_backtest(
     let eval_slice = &candles[warmup_end..];
     let start_price = eval_slice[0].close;
     let end_price = eval_slice[eval_slice.len() - 1].close;
-    let days = ((eval_slice.last().unwrap().timestamp_ms - eval_slice[0].timestamp_ms) as f64
+    let days = (eval_slice
+        .last()
+        .unwrap()
+        .timestamp_ms
+        .saturating_sub(eval_slice[0].timestamp_ms) as f64
         / 86_400_000.0)
         .max(1.0);
     let hodl_pct = if start_price > 0.0 {

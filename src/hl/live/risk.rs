@@ -181,6 +181,7 @@ impl HlLiveManager {
         self.leverage = safe_lev;
         self.grid_lower_usd = None;
         self.grid_upper_usd = None;
+        self.grid_out_of_range_since_unix = None;
         self.mm_bid_order = None;
         self.mm_ask_order = None;
         self.mn_last_rebal_unix = 0;
@@ -290,6 +291,7 @@ impl HlLiveManager {
                         self.mode = HlExecutionMode::DryRun;
                         self.grid_lower_usd = None;
                         self.grid_upper_usd = None;
+                        self.grid_out_of_range_since_unix = None;
                         self.mm_bid_order = None;
                         self.mm_ask_order = None;
                         self.crash_shield_cancelled_buys = false;
@@ -438,6 +440,7 @@ impl HlLiveManager {
                 self.preset_id = "mm_defensive".to_string();
                 self.grid_lower_usd = None;
                 self.grid_upper_usd = None;
+                self.grid_out_of_range_since_unix = None;
                 self.mm_bid_order = None;
                 self.mm_ask_order = None;
                 self.crash_shield_cancelled_buys = false;
@@ -481,6 +484,7 @@ impl HlLiveManager {
                 self.preset_id = "mn_24h".to_string();
                 self.grid_lower_usd = None;
                 self.grid_upper_usd = None;
+                self.grid_out_of_range_since_unix = None;
                 self.mm_bid_order = None;
                 self.mm_ask_order = None;
                 self.crash_shield_cancelled_buys = false;
@@ -512,15 +516,19 @@ impl HlLiveManager {
                     .min(mkt.max_leverage.max(1));
                 let effective_budget =
                     self.budget_usd.min(self.last_account.account_value_usd * 0.90);
-                let (half_pct, grid_count, _) = hl_preset_spec(preset_id);
-                let Ok(order_sz) = validate_hl_grid_feasibility(
+                let atr_14_pct = self
+                    .mn_candles
+                    .get(&mkt.coin)
+                    .and_then(|c| compute_atr_14_pct(c));
+                let Ok(plan) = compute_dynamic_grid_plan(
+                    preset_id,
                     &mkt.coin,
                     effective_budget,
                     safe_lev,
-                    grid_count,
-                    half_pct,
                     mkt.mark_px,
                     mkt.sz_decimals,
+                    atr_14_pct,
+                    mkt.funding_apr_pct,
                 ) else {
                     return;
                 };
@@ -562,19 +570,25 @@ impl HlLiveManager {
                     self.persist_live_state_checked(config, markets, "risk_regime_best").await;
                 } else {
                     let _cancelled = self.cancel_all_open_orders_checked(config, markets, "regime_switch").await;
-                    let lo = mkt.mark_px * (1.0 - half_pct / 100.0);
-                    let hi = mkt.mark_px * (1.0 + half_pct / 100.0);
                     self.strategy_mode = HlStrategyMode::Grid;
                     self.preset_id = preset_id.to_string();
-                    self.grid_lower_usd = Some(lo);
-                    self.grid_upper_usd = Some(hi);
-                    self.grid_count = grid_count;
-                    self.order_size = order_sz;
+                    self.grid_lower_usd = Some(plan.lower_usd);
+                    self.grid_upper_usd = Some(plan.upper_usd);
+                    self.grid_out_of_range_since_unix = None;
+                    self.grid_count = plan.grid_count;
+                    self.order_size = plan.order_size;
                     self.crash_shield_cancelled_buys = false;
                     self.squeeze_shield_cancelled_sells = false;
                     self.auto_entered_mn = false;
                     if let Err(err) = self
-                        .populate_grid_orders(config, &mkt, lo, hi, grid_count, order_sz)
+                        .populate_grid_orders(
+                            config,
+                            &mkt,
+                            plan.lower_usd,
+                            plan.upper_usd,
+                            plan.grid_count,
+                            plan.order_size,
+                        )
                         .await
                     {
                         let msg = format!("{err:#}");

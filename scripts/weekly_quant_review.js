@@ -27,6 +27,7 @@ function jstDateTimeStr(ms = Date.now()) {
 }
 
 async function hlPost(body, retries = 6) {
+  let lastStatus = 0;
   for (let a = 0; a < retries; a++) {
     try {
       const res = await fetch('https://api.hyperliquid.xyz/info', {
@@ -35,6 +36,7 @@ async function hlPost(body, retries = 6) {
         body: JSON.stringify(body),
       });
       if (res.status === 429 || res.status >= 500) {
+        lastStatus = res.status;
         await sleep(700 * (a + 1));
         continue;
       }
@@ -45,6 +47,7 @@ async function hlPost(body, retries = 6) {
       await sleep(600 * (a + 1));
     }
   }
+  throw new Error(`HL HTTP ${lastStatus || 'unknown'} after ${retries} retries`);
 }
 
 async function fetchCandles(coin, interval, lookbackMs) {
@@ -118,6 +121,9 @@ function statsFromCurve(curve, barsPerYear) {
 
 function buildPanel(candlesByCoin) {
   const ref = candlesByCoin['BTC'];
+  if (!Array.isArray(ref) || ref.length === 0) {
+    throw new Error('buildPanel: missing BTC reference candles');
+  }
   const ts = ref.map((b) => b.t);
   const n = ts.length;
   const close = {}, ret = {};
@@ -136,26 +142,28 @@ function buildPanel(candlesByCoin) {
 }
 
 function coinVol(rt, i, win) {
+  if (!rt || i < win) return null;
   let s2 = 0, cnt = 0;
   for (let j = i - win; j < i; j++) {
     const r = rt[j];
-    if (!Number.isNaN(r)) { s2 += r * r; cnt++; }
+    if (Number.isFinite(r)) { s2 += r * r; cnt++; }
   }
   return cnt >= Math.floor(win * 0.6) ? Math.max(0.002, Math.sqrt(s2 / cnt)) : null;
 }
 
 function coinBetaResidual(rt, btcRt, i, win, skipBars) {
+  if (!rt || !btcRt || i < win || skipBars >= win) return null;
   let mC = 0, mB = 0, cnt = 0;
   for (let j = i - win; j < i; j++) {
     const rc = rt[j], rb = btcRt[j];
-    if (!Number.isNaN(rc) && !Number.isNaN(rb)) { mC += rc; mB += rb; cnt++; }
+    if (Number.isFinite(rc) && Number.isFinite(rb)) { mC += rc; mB += rb; cnt++; }
   }
   if (cnt < Math.floor(win * 0.65)) return null;
   mC /= cnt; mB /= cnt;
   let cov = 0, varB = 0;
   for (let j = i - win; j < i; j++) {
     const rc = rt[j], rb = btcRt[j];
-    if (!Number.isNaN(rc) && !Number.isNaN(rb)) {
+    if (Number.isFinite(rc) && Number.isFinite(rb)) {
       cov += (rc - mC) * (rb - mB);
       varB += (rb - mB) * (rb - mB);
     }
@@ -164,7 +172,7 @@ function coinBetaResidual(rt, btcRt, i, win, skipBars) {
   let rSum = 0, rSq = 0, rCnt = 0;
   for (let j = i - win; j < i - skipBars; j++) {
     const rc = rt[j], rb = btcRt[j];
-    if (!Number.isNaN(rc) && !Number.isNaN(rb)) {
+    if (Number.isFinite(rc) && Number.isFinite(rb)) {
       const eps = rc - beta * rb;
       rSum += eps; rSq += eps * eps; rCnt++;
     }
@@ -342,7 +350,8 @@ function runMnBacktest(panel, fundingMap, barsPerYear, opts) {
           }
         }
 
-        const gross = Math.max(48.0, eq * 0.90 * effLev);
+        const gross = eq * 0.90 * effLev;
+        if (!Number.isFinite(gross) || gross < 10.5 * topK * 2) continue;
         const minF = Math.min(0.5, Math.max(sideClampMin, (10.5 * topK) / gross));
         const lf = Math.max(minF, Math.min(1 - minF, vS / (vL + vS)));
         const desired = {};
@@ -351,14 +360,17 @@ function runMnBacktest(panel, fundingMap, barsPerYear, opts) {
 
         for (const c of coins) {
           if (posQty[c] === 0) continue;
+          const px = panel.close[c][i];
+          if (!(px > 0)) continue;
           const tgt = desired[c] || 0;
           if (tgt === 0 || Math.sign(tgt) !== Math.sign(posQty[c])) {
-            eq -= Math.abs(posQty[c] * panel.close[c][i]) * cost;
+            eq -= Math.abs(posQty[c] * px) * cost;
             posQty[c] = 0;
           }
         }
         for (const [c, tgt] of Object.entries(desired)) {
           const px = panel.close[c][i];
+          if (!(px > 0)) continue;
           const cur = posQty[c] * px;
           const delta = tgt - cur;
           if (Math.abs(delta) < 10.5 || (Math.abs(cur) > 1 && Math.abs(delta) < Math.abs(tgt) * deadbandPct)) continue;

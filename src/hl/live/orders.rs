@@ -64,6 +64,7 @@ impl HlLiveManager {
             self.cancel_all_open_orders(markets).await?;
             self.grid_lower_usd = None;
             self.grid_upper_usd = None;
+            self.grid_out_of_range_since_unix = None;
             self.tracked_orders.clear();
             self.trend_peak_px = 0.0;
             self.auto_predict_sub_mode = "cash".to_string();
@@ -88,6 +89,7 @@ impl HlLiveManager {
             self.cancel_all_open_orders(markets).await?;
             self.grid_lower_usd = None;
             self.grid_upper_usd = None;
+            self.grid_out_of_range_since_unix = None;
             self.mn_last_rebal_unix = 0;
             self.mn_basket_base_equity_usd = 0.0;
             self.mn_basket_peak_pnl_pct = 0.0;
@@ -125,38 +127,62 @@ impl HlLiveManager {
 
         match self.strategy_mode {
             HlStrategyMode::Grid => {
-                let (half_pct, grid_count, preset_name) = hl_preset_spec(&self.preset_id);
+                let _ = self.ensure_coin_candles(&mkt.coin, 16, 48).await;
+                let atr_14_pct = self
+                    .mn_candles
+                    .get(&mkt.coin)
+                    .and_then(|c| compute_atr_14_pct(c));
                 // Always keep >= 10% free margin cushion above grid margin allocation
                 let effective_budget = self.budget_usd.min(equity * 0.90);
-                let order_sz = validate_hl_grid_feasibility(
+                let plan = compute_dynamic_grid_plan(
+                    &self.preset_id,
                     &mkt.coin,
                     effective_budget,
                     safe_lev,
-                    grid_count,
-                    half_pct,
                     mkt.mark_px,
                     mkt.sz_decimals,
+                    atr_14_pct,
+                    mkt.funding_apr_pct,
                 )?;
                 self.cancel_all_open_orders(markets).await?;
-                let lower = mkt.mark_px * (1.0 - half_pct / 100.0);
-                let upper = mkt.mark_px * (1.0 + half_pct / 100.0);
-                self.grid_lower_usd = Some(lower);
-                self.grid_upper_usd = Some(upper);
-                self.grid_count = grid_count;
-                self.order_size = order_sz;
+                self.grid_lower_usd = Some(plan.lower_usd);
+                self.grid_upper_usd = Some(plan.upper_usd);
+                self.grid_out_of_range_since_unix = None;
+                self.grid_count = plan.grid_count;
+                self.order_size = plan.order_size;
                 let (buys, sells) = self
-                    .populate_grid_orders(config, &mkt, lower, upper, grid_count, order_sz)
+                    .populate_grid_orders(
+                        config,
+                        &mkt,
+                        plan.lower_usd,
+                        plan.upper_usd,
+                        plan.grid_count,
+                        plan.order_size,
+                    )
                     .await?;
                 let _synced = self.sync_account_checked(config, markets, "start_live_strategy").await;
                 self.mode = HlExecutionMode::Live;
+                let fr_note = if plan.fr_center_shift_pct.abs() >= 0.1 {
+                    format!(" | FR偏重 {:+.1}%", plan.fr_center_shift_pct)
+                } else {
+                    String::new()
+                };
+                let atr_note = plan
+                    .atr_14_pct
+                    .map(|a| format!(" / ATR {:.2}%", a))
+                    .unwrap_or_default();
                 self.last_status_message = Some(format!(
-                    "[LIVE {}] {} {}x {} | ${:.4}〜${:.4} | 買{}・売{}本 (Post-Only)",
+                    "[LIVE {}] {} {}x {} (±{:.1}% {}本{}{}) | ${:.4}〜${:.4} | 買{}・売{}本 (Post-Only)",
                     self.strategy_mode.label(),
                     mkt.coin,
                     safe_lev,
-                    preset_name,
-                    lower,
-                    upper,
+                    plan.preset_name,
+                    plan.half_pct,
+                    plan.grid_count,
+                    atr_note,
+                    fr_note,
+                    plan.lower_usd,
+                    plan.upper_usd,
                     buys,
                     sells
                 ));
@@ -173,6 +199,7 @@ impl HlLiveManager {
                 self.cancel_all_open_orders(markets).await?;
                 self.grid_lower_usd = None;
                 self.grid_upper_usd = None;
+                self.grid_out_of_range_since_unix = None;
                 self.order_size = order_sz;
                 self.mm_bid_order = None;
                 self.mm_ask_order = None;
@@ -192,6 +219,7 @@ impl HlLiveManager {
                 self.cancel_all_open_orders(markets).await?;
                 self.grid_lower_usd = None;
                 self.grid_upper_usd = None;
+                self.grid_out_of_range_since_unix = None;
                 self.trend_peak_px = 0.0;
                 self.mode = HlExecutionMode::Live;
                 self.tick_live_macro_trend(config, markets).await?;
@@ -208,6 +236,7 @@ impl HlLiveManager {
                 self.cancel_all_open_orders(markets).await?;
                 self.grid_lower_usd = None;
                 self.grid_upper_usd = None;
+                self.grid_out_of_range_since_unix = None;
                 self.strategy_entry_unix = 0;
                 self.mode = HlExecutionMode::Live;
                 self.tick_live_wick_catcher(config, markets).await?;
@@ -224,6 +253,7 @@ impl HlLiveManager {
                 self.cancel_all_open_orders(markets).await?;
                 self.grid_lower_usd = None;
                 self.grid_upper_usd = None;
+                self.grid_out_of_range_since_unix = None;
                 self.trend_peak_px = 0.0;
                 self.mode = HlExecutionMode::Live;
                 self.tick_live_dip_buyer(config, markets).await?;
@@ -240,6 +270,7 @@ impl HlLiveManager {
                 self.cancel_all_open_orders(markets).await?;
                 self.grid_lower_usd = None;
                 self.grid_upper_usd = None;
+                self.grid_out_of_range_since_unix = None;
                 self.strategy_entry_unix = 0;
                 self.mode = HlExecutionMode::Live;
                 self.tick_live_bb_reversion(config, markets).await?;
@@ -276,6 +307,7 @@ impl HlLiveManager {
                 self.cancel_all_open_orders(markets).await?;
                 self.grid_lower_usd = None;
                 self.grid_upper_usd = None;
+                self.grid_out_of_range_since_unix = None;
                 self.strategy_entry_unix = 0;
                 self.mode = HlExecutionMode::Live;
                 self.tick_live_pair_trade(config, markets).await?;
@@ -284,6 +316,7 @@ impl HlLiveManager {
                 self.cancel_all_open_orders(markets).await?;
                 self.grid_lower_usd = None;
                 self.grid_upper_usd = None;
+                self.grid_out_of_range_since_unix = None;
                 self.mode = HlExecutionMode::Live;
                 self.tick_live_funding(config, markets).await?;
             }
@@ -291,6 +324,7 @@ impl HlLiveManager {
                 self.cancel_all_open_orders(markets).await?;
                 self.grid_lower_usd = None;
                 self.grid_upper_usd = None;
+                self.grid_out_of_range_since_unix = None;
                 self.trend_peak_px = 0.0;
                 self.last_candles_at = Instant::now() - Duration::from_secs(300);
                 self.mode = HlExecutionMode::Live;
@@ -309,12 +343,34 @@ impl HlLiveManager {
         grid_count: usize,
         order_sz: f64,
     ) -> Result<(usize, usize)> {
+        self.populate_grid_orders_with_opts(
+            config,
+            mkt,
+            lower,
+            upper,
+            grid_count,
+            order_sz,
+            false,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) async fn populate_grid_orders_with_opts(
+        &mut self,
+        config: &HlBotConfig,
+        mkt: &HlAssetMarket,
+        lower: f64,
+        upper: f64,
+        grid_count: usize,
+        order_sz: f64,
+        underwater_recenter: bool,
+    ) -> Result<(usize, usize)> {
         let signer = self
             .signer
             .clone()
             .ok_or_else(|| anyhow!("No signer configured"))?;
-        let levels = build_hl_grid_levels(lower, upper, grid_count, mkt.mid_px);
-        let sz_str = format_hl_size(order_sz, mkt.sz_decimals);
+        let mut levels = build_hl_grid_levels(lower, upper, grid_count, mkt.mid_px);
         let cur_pos_szi = self
             .last_account
             .positions
@@ -337,16 +393,44 @@ impl HlLiveManager {
         let pause_buys = self.crash_buy_pause_effective(cur_pos_szi);
         let pause_sells = self.squeeze_sell_pause_effective(cur_pos_szi);
 
+        // When recentering with an underwater position, keep only the 2 deepest adding rungs
+        // (farther away from mid) and prioritize nearest reduce_only take-profit rungs.
+        let allowed_underwater_add_levels: HashSet<usize> = if underwater_recenter {
+            let mut add_lvls: Vec<usize> = levels
+                .iter()
+                .filter(|&&(_, px)| {
+                    (cur_pos_szi > 1e-8 && px < mkt.mid_px * 0.999)
+                        || (cur_pos_szi < -1e-8 && px > mkt.mid_px * 1.001)
+                })
+                .map(|&(lvl, _)| lvl)
+                .collect();
+            add_lvls.sort_unstable();
+            if cur_pos_szi > 1e-8 {
+                add_lvls.into_iter().take(2).collect()
+            } else {
+                add_lvls.into_iter().rev().take(2).collect()
+            }
+        } else {
+            HashSet::new()
+        };
+        levels.sort_by(|a, b| {
+            (a.1 - mkt.mid_px)
+                .abs()
+                .partial_cmp(&(b.1 - mkt.mid_px).abs())
+                .unwrap_or(std::cmp::Ordering::Equal)
+        });
+        let mut remaining_reduce_sz = cur_pos_szi.abs();
+
         let mut buys = 0usize;
         let mut sells = 0usize;
         let mut last_err: Option<String> = None;
 
-        for (lvl_idx, px) in levels {
+        for (lvl_idx, raw_px) in levels {
             if self.daily_orders_placed >= self.effective_max_daily_orders(config) {
                 break;
             }
-            let is_buy = px < mkt.mid_px * 0.999;
-            let is_sell = px > mkt.mid_px * 1.001;
+            let is_buy = raw_px < mkt.mid_px * 0.999;
+            let is_sell = raw_px > mkt.mid_px * 1.001;
             if !is_buy && !is_sell {
                 continue;
             }
@@ -360,17 +444,55 @@ impl HlLiveManager {
                 }
                 continue;
             }
+            let skew = compute_grid_inventory_skew(
+                cur_pos_szi,
+                mkt.mid_px,
+                self.last_account.account_value_usd,
+                max_notional,
+                is_buy,
+                raw_px,
+                order_sz,
+                mkt.sz_decimals,
+            );
+            if underwater_recenter
+                && skew.is_adding
+                && !allowed_underwater_add_levels.contains(&lvl_idx)
+            {
+                continue;
+            }
+            let px = if is_buy {
+                (raw_px * skew.price_mult).min(mkt.mid_px * 0.9990)
+            } else {
+                (raw_px * skew.price_mult).max(mkt.mid_px * 1.0010)
+            };
+            let mut rung_sz = skew.adjusted_size;
+            let mut reduce_only = false;
+            if underwater_recenter && skew.is_reducing && remaining_reduce_sz >= order_sz * 0.99 {
+                let scale = 10_f64.powi(mkt.sz_decimals as i32);
+                let boosted = ((order_sz * 1.20).min(remaining_reduce_sz) * scale).floor() / scale;
+                if boosted >= order_sz && boosted <= remaining_reduce_sz + 1e-9 {
+                    rung_sz = boosted;
+                }
+                reduce_only = true;
+            }
+            let sz_str = format_hl_size(rung_sz, mkt.sz_decimals);
+            if sz_str == "0" || (!reduce_only && rung_sz * px < 10.05) {
+                continue;
+            }
             let wire = HlOrderWire {
                 asset: mkt.asset_index,
                 is_buy,
                 price: format_hl_price(px, mkt.sz_decimals),
-                size: sz_str.clone(),
-                reduce_only: false,
+                size: sz_str,
+                reduce_only,
                 tif: "Alo",
             };
             match self.client.place_order(&signer, &wire).await {
                 Ok(HlOrderResult::Resting { oid }) => {
                     self.daily_orders_placed += 1;
+                    if reduce_only {
+                        remaining_reduce_sz = (remaining_reduce_sz - rung_sz).max(0.0);
+                    }
                     if is_buy {
                         buys += 1;
                     } else {
@@ -383,7 +505,7 @@ impl HlLiveManager {
                             level_idx: lvl_idx,
                             is_buy,
                             price_usd: px,
-                            size: order_sz,
+                            size: rung_sz,
                         },
                     );
                 }
@@ -391,6 +513,9 @@ impl HlLiveManager {
                     self.daily_orders_placed += 1;
                     if total_sz > 0.0 {
                         self.live_fills_count += 1;
+                        if reduce_only {
+                            remaining_reduce_sz = (remaining_reduce_sz - rung_sz).max(0.0);
+                        }
                         if is_buy {
                             buys += 1;
                         } else {
@@ -440,10 +565,10 @@ impl HlLiveManager {
             return Ok(false);
         }
         let sz_str = format_hl_size(notional_usd / mkt.mark_px, mkt.sz_decimals);
-        if sz_str == "0" {
+        let req_sz = sz_str.parse::<f64>().unwrap_or(0.0);
+        if sz_str == "0" || req_sz <= 0.0 {
             return Ok(false);
         }
-        let req_sz = sz_str.parse::<f64>().unwrap_or(0.0);
         let exec_px = if is_long {
             mkt.mark_px * 1.006
         } else {
@@ -494,10 +619,10 @@ impl HlLiveManager {
             return Ok(false);
         }
         let sz_str = format_hl_size(pos.szi.abs(), mkt.sz_decimals);
-        if sz_str == "0" {
+        let req_sz = sz_str.parse::<f64>().unwrap_or(0.0);
+        if sz_str == "0" || req_sz <= 0.0 {
             return Ok(false);
         }
-        let req_sz = sz_str.parse::<f64>().unwrap_or(0.0);
         let is_buy = pos.szi < 0.0;
         let close_px = if is_buy {
             mkt.mark_px * 1.015

@@ -26,7 +26,8 @@ use crate::{
     strategies::{
         check_bb_reversion_exit_with_params, check_dip_buyer_exit_with_params,
         check_macro_trend_exit_with_params, check_mn_basket_exit_with_params,
-        check_pair_exit_with_params, check_wick_exit_with_params, compute_mm_quote,
+        check_pair_exit_with_params, check_wick_exit_with_params, compute_atr_14_pct,
+        compute_mm_quote,
         compute_mn_plan, compute_mn_plan_with_vol_brake, compute_short_vol_and_mom,
         auto_predict_effective_leverage, decide_auto_regime_switch, evaluate_auto_best,
         evaluate_auto_predict, evaluate_bb_reversion_with_params, evaluate_crash_shield,
@@ -59,10 +60,12 @@ use persistence::{current_utc_day, derive_sim_state_path};
 #[allow(unused_imports)]
 pub use persistence::{
     build_hl_grid_levels, check_trend_exit, check_trend_exit_with_pcts,
-    classify_missing_grid_order, evaluate_trend_breakout, grid_inventory_caps_reached,
-    hl_preset_spec, is_ioc_fill_complete, should_auto_resume_live,
+    classify_missing_grid_order, compute_dynamic_grid_plan, compute_grid_inventory_skew,
+    evaluate_trend_breakout, grid_inventory_caps_reached, hl_grid_level_price, hl_preset_spec,
+    is_ioc_fill_complete, plan_skip_fill_consolidated_tp, should_auto_resume_live,
     should_clear_shield_restore_flag, should_rebaseline_peak_on_start, unix_now_secs,
-    validate_hl_grid_feasibility, MissingOrderDisposition,
+    update_grid_out_of_range_dwell, validate_hl_grid_feasibility, ConsolidatedTpOrder,
+    DynamicGridPlan, GridOrderSkew, MissingOrderDisposition, GRID_RECENTER_DWELL_SECS,
 };
 #[allow(unused_imports)]
 pub use risk::should_trip_critical_error_breaker;
@@ -95,6 +98,8 @@ struct HlLiveDiskState {
     preset_id: String,
     grid_lower_usd: Option<f64>,
     grid_upper_usd: Option<f64>,
+    #[serde(default)]
+    grid_out_of_range_since_unix: Option<u64>,
     grid_count: usize,
     order_size: f64,
     tracked_orders: BTreeMap<usize, HlTrackedOrder>,
@@ -417,6 +422,7 @@ pub struct HlLiveManager {
     preset_id: String,
     grid_lower_usd: Option<f64>,
     grid_upper_usd: Option<f64>,
+    grid_out_of_range_since_unix: Option<u64>,
     grid_count: usize,
     order_size: f64,
     tracked_orders: BTreeMap<usize, HlTrackedOrder>,
@@ -561,6 +567,7 @@ impl HlLiveManager {
             preset_id: config.preset_id.clone(),
             grid_lower_usd: None,
             grid_upper_usd: None,
+            grid_out_of_range_since_unix: None,
             grid_count: 10,
             order_size: 0.0,
             tracked_orders: BTreeMap::new(),
@@ -1532,6 +1539,7 @@ impl HlLiveManager {
                             self.trend_peak_px = 0.0;
                             self.grid_lower_usd = None;
                             self.grid_upper_usd = None;
+                            self.grid_out_of_range_since_unix = None;
                             self.tracked_orders.clear();
                             self.last_status_message = Some(format!(
                                 "[手動利益確定完了] 注文 {cancelled}件取消 / {closed}件決済 (目安 {:+.2}$) → 現金待機・冷却後に次回予測 (LIVE継続)",
@@ -1543,6 +1551,7 @@ impl HlLiveManager {
                         | HlStrategyMode::Funding => {
                             self.grid_lower_usd = None;
                             self.grid_upper_usd = None;
+                            self.grid_out_of_range_since_unix = None;
                             self.mm_bid_order = None;
                             self.mm_ask_order = None;
                             self.last_status_message = Some(format!(

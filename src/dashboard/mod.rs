@@ -10,7 +10,7 @@ use axum::{
 };
 use futures_util::future::join_all;
 use serde::Serialize;
-use tracing::{error, info};
+use tracing::{error, info, warn};
 
 mod export;
 mod proxy;
@@ -178,7 +178,7 @@ async fn fetch_json_peers(
     let futs = peers.iter().map(|peer| {
         let client = client.clone();
         let name = peer.name.clone();
-        let url = format!("{}/api/status", peer.url);
+        let url = format!("{}/api/status", peer.url.trim_end_matches('/'));
         async move {
             match client.get(&url).send().await {
                 Ok(resp) if resp.status().is_success() => match resp.json::<serde_json::Value>().await {
@@ -207,7 +207,13 @@ async fn collect_overview_snapshot(state: &DashboardAppState) -> OverviewSnapsho
 }
 
 pub(super) async fn collect_overview_value(state: &DashboardAppState) -> serde_json::Value {
-    serde_json::to_value(collect_overview_snapshot(state).await).unwrap_or(serde_json::Value::Null)
+    match serde_json::to_value(collect_overview_snapshot(state).await) {
+        Ok(v) => v,
+        Err(err) => {
+            error!(error = %err, "Failed serializing overview snapshot");
+            serde_json::json!({})
+        }
+    }
 }
 
 async fn overview_handler(State(state): State<DashboardAppState>) -> impl IntoResponse {
@@ -274,7 +280,17 @@ pub fn build_overview_snapshot(
         let mut inactive = Vec::new();
         for (name, maybe_snap) in results {
             match maybe_snap {
-                Some(snapshot) => active.push(BotEntry { name, snapshot }),
+                Some(snapshot) if snapshot.is_object() => {
+                    active.push(BotEntry { name, snapshot });
+                }
+                Some(other) => {
+                    warn!(
+                        peer = %name,
+                        payload = %other,
+                        "Ignoring non-object peer status payload"
+                    );
+                    inactive.push(name);
+                }
                 None => inactive.push(name),
             }
         }
@@ -331,6 +347,18 @@ mod tests {
         assert_eq!(overview.hl_bots.len(), 1);
         assert_eq!(overview.hl_bots[0].name, "hl-mainnet");
         assert!(overview.inactive_hl_peers.is_empty());
+
+        // Non-object peer snapshot must be marked inactive rather than breaking #[serde(flatten)]
+        let mixed = build_overview_snapshot(
+            10,
+            vec![("bad-lp".to_string(), Some(serde_json::json!([1, 2, 3])))],
+            vec![],
+            vec![("hl-ok".to_string(), Some(serde_json::json!({"ok": true})))],
+        );
+        assert!(mixed.lp_bots.is_empty());
+        assert_eq!(mixed.inactive_lp_peers, vec!["bad-lp".to_string()]);
+        let val = serde_json::to_value(mixed).unwrap();
+        assert!(val.is_object());
     }
 
     #[test]

@@ -26,6 +26,7 @@ use crate::{
 
 const SIM_MAKER_FEE: f64 = 0.00015; // 0.015% Hyperliquid base maker
 const SIM_TAKER_FEE: f64 = 0.00045; // 0.045% Hyperliquid base taker
+const SIM_TAKER_SLIPPAGE: f64 = 0.0005; // 5 bps market impact / slippage for simulated Taker orders
 const SIM_MN_MAKER_CHASE_COST: f64 = 0.00020; // 0.015% maker + 0.005% chase adverse selection
 const SIM_STOP_LOSS_DD_PCT: f64 = 12.0;
 pub const MAX_SIM_LANES: usize = 128;
@@ -263,11 +264,20 @@ impl SimSingleAssetAccount {
     }
 
     fn fill(&mut self, is_buy: bool, qty_abs: f64, px: f64, is_taker: bool) {
-        if qty_abs <= 0.0 || px <= 0.0 {
+        if !qty_abs.is_finite() || qty_abs <= 0.0 || !px.is_finite() || px <= 0.0 {
             return;
         }
+        let exec_px = if is_taker {
+            if is_buy {
+                px * (1.0 + SIM_TAKER_SLIPPAGE)
+            } else {
+                px * (1.0 - SIM_TAKER_SLIPPAGE)
+            }
+        } else {
+            px
+        };
         let signed = if is_buy { qty_abs } else { -qty_abs };
-        let fee = qty_abs * px * if is_taker { SIM_TAKER_FEE } else { SIM_MAKER_FEE };
+        let fee = qty_abs * exec_px * if is_taker { SIM_TAKER_FEE } else { SIM_MAKER_FEE };
         self.cash_usd -= fee;
         self.fees_usd += fee;
         self.fills_count += 1;
@@ -275,12 +285,13 @@ impl SimSingleAssetAccount {
         if self.qty.abs() < 1e-12 || self.qty.signum() == signed.signum() {
             let new_qty = self.qty + signed;
             if new_qty.abs() > 1e-12 {
-                self.avg_entry = (self.qty.abs() * self.avg_entry + qty_abs * px) / new_qty.abs();
+                self.avg_entry =
+                    (self.qty.abs() * self.avg_entry + qty_abs * exec_px) / new_qty.abs();
             }
             self.qty = new_qty;
         } else {
             let close_qty = self.qty.abs().min(qty_abs);
-            let pnl = self.qty.signum() * close_qty * (px - self.avg_entry);
+            let pnl = self.qty.signum() * close_qty * (exec_px - self.avg_entry);
             self.cash_usd += pnl;
             self.realized_pnl_usd += pnl;
             let rem = self.qty + signed;
@@ -289,7 +300,7 @@ impl SimSingleAssetAccount {
                 self.avg_entry = 0.0;
             } else if rem.signum() != self.qty.signum() {
                 self.qty = rem;
-                self.avg_entry = px;
+                self.avg_entry = exec_px;
             } else {
                 self.qty = rem;
             }
@@ -297,7 +308,20 @@ impl SimSingleAssetAccount {
     }
 
     fn mark_and_check_sl(&mut self, px: f64) -> bool {
+        if !px.is_finite() || px <= 0.0 {
+            return false;
+        }
         let eq = self.equity_at(px);
+        if eq <= 0.0 && self.qty.abs() > 1e-12 {
+            let is_buy = self.qty < 0.0;
+            self.fill(is_buy, self.qty.abs(), px, true);
+            self.cash_usd = self.cash_usd.max(0.0);
+            self.stop_loss_count += 1;
+            self.dd_streak = 0;
+            self.max_drawdown_pct = 100.0;
+            self.peak_equity_usd = 0.0;
+            return true;
+        }
         if eq > self.peak_equity_usd {
             self.peak_equity_usd = eq;
         }
@@ -904,25 +928,24 @@ impl SimMnLane {
     }
 
     fn apply_hourly_funding(&mut self, now_unix: u64, markets: &HashMap<String, HlAssetMarket>) {
-        if self.positions.is_empty() {
-            self.last_funding_unix = now_unix;
+        let cur_hour_start = (now_unix / 3600) * 3600;
+        if self.positions.is_empty() || self.last_funding_unix == 0 {
+            self.last_funding_unix = cur_hour_start;
             return;
         }
-        if self.last_funding_unix == 0 {
-            self.last_funding_unix = now_unix;
+        let prev_hour = self.last_funding_unix / 3600;
+        let cur_hour = now_unix / 3600;
+        if cur_hour <= prev_hour {
             return;
         }
-        let elapsed_secs = now_unix.saturating_sub(self.last_funding_unix);
-        if elapsed_secs < 3600 {
-            return;
-        }
-        let hours = (elapsed_secs / 3600) as f64;
-        self.last_funding_unix += (elapsed_secs / 3600) * 3600;
+        self.last_funding_unix = cur_hour_start;
         let mut fr_delta = 0.0;
         for (coin, pos) in &self.positions {
             if let Some(mkt) = markets.get(coin) {
-                let notional_signed = pos.qty * mkt.mark_px;
-                fr_delta += -notional_signed * mkt.funding_1h * hours;
+                if mkt.mark_px.is_finite() && mkt.mark_px > 0.0 && mkt.funding_1h.is_finite() {
+                    let notional_signed = pos.qty * mkt.mark_px;
+                    fr_delta += -notional_signed * mkt.funding_1h;
+                }
             }
         }
         self.cash_usd += fr_delta;
@@ -1879,6 +1902,8 @@ struct SimAutoPredictLane {
     trail_pct: f64,
     grid_center: f64,
     grid_levels: Vec<SimGridOrder>,
+    #[serde(default)]
+    grid_rungs: usize,
     grid_start_equity: f64,
     last_switch_unix: u64,
     realized_pnl_usd: f64,
@@ -1905,6 +1930,7 @@ impl SimAutoPredictLane {
             trail_pct: 3.2,
             grid_center: 0.0,
             grid_levels: Vec::new(),
+            grid_rungs: 0,
             grid_start_equity: capital_usd,
             last_switch_unix: 0,
             realized_pnl_usd: 0.0,
@@ -1939,11 +1965,20 @@ impl SimAutoPredictLane {
     }
 
     fn apply_fill(&mut self, is_buy: bool, qty_abs: f64, px: f64, is_taker: bool) {
-        if qty_abs <= 0.0 || px <= 0.0 {
+        if !qty_abs.is_finite() || qty_abs <= 0.0 || !px.is_finite() || px <= 0.0 {
             return;
         }
+        let exec_px = if is_taker {
+            if is_buy {
+                px * (1.0 + SIM_TAKER_SLIPPAGE)
+            } else {
+                px * (1.0 - SIM_TAKER_SLIPPAGE)
+            }
+        } else {
+            px
+        };
         let signed = if is_buy { qty_abs } else { -qty_abs };
-        let fee = qty_abs * px * if is_taker { SIM_TAKER_FEE } else { SIM_MAKER_FEE };
+        let fee = qty_abs * exec_px * if is_taker { SIM_TAKER_FEE } else { SIM_MAKER_FEE };
         self.cash_usd -= fee;
         self.fees_usd += fee;
         self.fills_count += 1;
@@ -1951,12 +1986,13 @@ impl SimAutoPredictLane {
         if self.qty.abs() < 1e-12 || self.qty.signum() == signed.signum() {
             let new_qty = self.qty + signed;
             if new_qty.abs() > 1e-12 {
-                self.avg_entry = (self.qty.abs() * self.avg_entry + qty_abs * px) / new_qty.abs();
+                self.avg_entry =
+                    (self.qty.abs() * self.avg_entry + qty_abs * exec_px) / new_qty.abs();
             }
             self.qty = new_qty;
         } else {
             let close_qty = self.qty.abs().min(qty_abs);
-            let pnl = self.qty.signum() * close_qty * (px - self.avg_entry);
+            let pnl = self.qty.signum() * close_qty * (exec_px - self.avg_entry);
             self.cash_usd += pnl;
             self.realized_pnl_usd += pnl;
             let rem = self.qty + signed;
@@ -1965,21 +2001,26 @@ impl SimAutoPredictLane {
                 self.avg_entry = 0.0;
             } else if rem.signum() != self.qty.signum() {
                 self.qty = rem;
-                self.avg_entry = px;
+                self.avg_entry = exec_px;
             } else {
                 self.qty = rem;
             }
         }
     }
 
-    fn close_active(&mut self, px: f64) {
-        if self.qty.abs() > 1e-12 && px > 0.0 {
+    fn close_active(&mut self, px: f64) -> bool {
+        if self.qty.abs() > 1e-12 {
+            if !px.is_finite() || px <= 0.0 {
+                return false;
+            }
             let is_buy = self.qty < 0.0;
             self.apply_fill(is_buy, self.qty.abs(), px, true);
         }
         self.qty = 0.0;
         self.avg_entry = 0.0;
         self.grid_levels.clear();
+        self.grid_rungs = 0;
+        true
     }
 
     fn init_calm_grid(&mut self, center_px: f64, eq_base: f64) {
@@ -2005,6 +2046,7 @@ impl SimAutoPredictLane {
         }
         self.grid_center = center_px;
         self.grid_levels = levels;
+        self.grid_rungs = rungs;
         self.grid_start_equity = eq_base;
     }
 
@@ -2014,9 +2056,9 @@ impl SimAutoPredictLane {
         max_lev: u32,
         markets: &HashMap<String, HlAssetMarket>,
         mn_candles: &HashMap<String, Vec<HlCandle>>,
+        params: &HlStrategyParams,
     ) -> bool {
-        let params = HlStrategyParams::default();
-        let eval = evaluate_auto_predict(markets, mn_candles, &params);
+        let eval = evaluate_auto_predict(markets, mn_candles, params);
         let ready_count = eval.coins.iter().filter(|c| c.macro_dir != "N/A").count();
         self.quote_summary = format!(
             "{} | 静穏 {}/{}h | ER平均 {:.2}",
@@ -2044,8 +2086,7 @@ impl SimAutoPredictLane {
                                 self.trail_pct,
                                 self.sl_pct,
                             );
-                        if should_exit {
-                            self.close_active(px);
+                        if should_exit && self.close_active(px) {
                             self.active_sub_mode = "cash".to_string();
                             self.active_coin = None;
                             self.last_switch_unix = now_unix;
@@ -2081,7 +2122,13 @@ impl SimAutoPredictLane {
                         .and_then(|c| markets.get(c))
                         .map(|m| m.mark_px)
                         .unwrap_or(self.avg_entry);
-                    self.close_active(close_px);
+                    if !self.close_active(close_px) {
+                        return changed;
+                    }
+                    self.active_sub_mode = "cash".to_string();
+                    self.active_coin = None;
+                    self.last_switch_unix = now_unix;
+                    changed = true;
                 }
                 let eq = self.equity(markets).max(0.0);
                 let eff_lev = auto_predict_effective_leverage(
@@ -2132,6 +2179,9 @@ impl SimAutoPredictLane {
                         if let Some(coin) = self.active_coin.clone() {
                             if let Some(mkt) = markets.get(&coin) {
                                 let px = mkt.mark_px;
+                                if !px.is_finite() || px <= 0.0 {
+                                    return changed;
+                                }
                                 let eq_now = self.equity(markets);
                                 let loss_pct = if self.grid_start_equity > 0.0 {
                                     (eq_now - self.grid_start_equity) / self.grid_start_equity
@@ -2147,17 +2197,22 @@ impl SimAutoPredictLane {
                                 if loss_pct <= -params.auto_predict_grid_stop_pct
                                     || drift_pct > 4.5
                                 {
-                                    self.close_active(px);
-                                    self.active_sub_mode = "cash".to_string();
-                                    self.active_coin = None;
-                                    self.last_switch_unix = now_unix;
-                                    self.stop_loss_count += 1;
-                                    self.status_note = format!(
-                                        "[静穏グリッド防御撤退] {coin} 損益 {loss_pct:+.1}% / 乖離 {drift_pct:.1}% → 現金退避"
-                                    );
-                                    changed = true;
-                                } else if px > 0.0 && eq_now > 10.0 {
-                                    let rung_count = self.grid_levels.len().max(4);
+                                    if self.close_active(px) {
+                                        self.active_sub_mode = "cash".to_string();
+                                        self.active_coin = None;
+                                        self.last_switch_unix = now_unix;
+                                        self.stop_loss_count += 1;
+                                        self.status_note = format!(
+                                            "[静穏グリッド防御撤退] {coin} 損益 {loss_pct:+.1}% / 乖離 {drift_pct:.1}% → 現金退避"
+                                        );
+                                        changed = true;
+                                    }
+                                } else if eq_now > 10.0 {
+                                    let rung_count = if self.grid_rungs >= 4 {
+                                        self.grid_rungs
+                                    } else {
+                                        self.grid_levels.len().max(4)
+                                    };
                                     let rung_notional =
                                         (eq_now * 1.5 * 0.85 / (rung_count as f64)).max(10.0);
                                     let cap_ntl = eq_now * 1.35;
@@ -2230,11 +2285,14 @@ impl SimAutoPredictLane {
                         .and_then(|c| markets.get(c))
                         .map(|m| m.mark_px)
                         .unwrap_or(self.avg_entry);
-                    self.close_active(close_px);
-                    self.active_sub_mode = "cash".to_string();
-                    self.active_coin = None;
-                    self.last_switch_unix = now_unix;
-                    changed = true;
+                    if self.close_active(close_px) {
+                        self.active_sub_mode = "cash".to_string();
+                        self.active_coin = None;
+                        self.last_switch_unix = now_unix;
+                        changed = true;
+                    } else {
+                        return changed;
+                    }
                 }
                 self.status_note = if ready_count < 7 {
                     format!("7銘柄 1h足読込中 ({ready_count}/7)")
@@ -3063,6 +3121,7 @@ impl HlPaperSimulator {
         min_b
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn on_tick(
         &mut self,
         now_unix: u64,
@@ -3071,6 +3130,7 @@ impl HlPaperSimulator {
         price_history: &HashMap<String, VecDeque<(u64, f64)>>,
         shield_cfg: &CrashShieldConfig,
         mn_candles: &HashMap<String, Vec<HlCandle>>,
+        strategy_params: &HlStrategyParams,
     ) -> bool {
         let mut changed = false;
         let mut shield_cache: HashMap<String, (bool, bool)> = HashMap::new();
@@ -3179,7 +3239,7 @@ impl HlPaperSimulator {
                     }
                 }
                 SimLaneEngine::AutoPredict(ap) => {
-                    if ap.on_tick(now_unix, lev, markets, mn_candles) {
+                    if ap.on_tick(now_unix, lev, markets, mn_candles, strategy_params) {
                         changed = true;
                     }
                 }
@@ -3272,6 +3332,7 @@ mod tests {
                 &empty_hist,
                 &shield_cfg,
                 &empty_candles,
+                &HlStrategyParams::default(),
             );
         }
         let mut m = HashMap::new();
@@ -3341,6 +3402,7 @@ mod tests {
             &HashMap::new(),
             &CrashShieldConfig::default(),
             &candles_map,
+            &HlStrategyParams::default(),
         );
         let snap2 = sim.build_snapshot(10_030, &mkts);
         let t_lane = snap2.lanes.iter().find(|l| l.id == trend_id).unwrap();
@@ -3426,6 +3488,7 @@ mod tests {
             &HashMap::new(),
             &CrashShieldConfig::default(),
             &HashMap::new(),
+            &HlStrategyParams::default(),
         );
         mkts.insert("SOL".to_string(), mk_market("SOL", 98.0));
         sim.on_tick(
@@ -3435,6 +3498,7 @@ mod tests {
             &HashMap::new(),
             &CrashShieldConfig::default(),
             &HashMap::new(),
+            &HlStrategyParams::default(),
         );
 
         let before = sim.build_snapshot(1_700_000_200, &mkts);
@@ -3504,6 +3568,7 @@ mod tests {
             &HashMap::new(),
             &CrashShieldConfig::default(),
             &candles,
+            &HlStrategyParams::default(),
         );
         // Price drops another 5% -> SHORT should profit cleanly!
         mkts.insert("BTC".to_string(), mk_market("BTC", px * 0.95));
@@ -3514,6 +3579,7 @@ mod tests {
             &HashMap::new(),
             &CrashShieldConfig::default(),
             &candles,
+            &HlStrategyParams::default(),
         );
 
         let snap = sim.build_snapshot(1_700_000_200, &mkts);
@@ -3537,6 +3603,7 @@ mod tests {
             &HashMap::new(),
             &CrashShieldConfig::default(),
             &candles,
+            &HlStrategyParams::default(),
         );
         let snap3 = sim.build_snapshot(1_700_000_300, &mkts);
         let lane3 = snap3.lanes.iter().find(|l| l.id == mt_id).unwrap();
@@ -3551,6 +3618,7 @@ mod tests {
             &HashMap::new(),
             &CrashShieldConfig::default(),
             &candles,
+            &HlStrategyParams::default(),
         );
         let snap4 = sim.build_snapshot(1_700_000_400, &mkts);
         let lane4 = snap4.lanes.iter().find(|l| l.id == mt_id).unwrap();
@@ -3622,6 +3690,7 @@ mod tests {
             &HashMap::new(),
             &CrashShieldConfig::default(),
             &candles,
+            &HlStrategyParams::default(),
         );
 
         let snap = sim.build_snapshot(1_700_000_100, &mkts);
@@ -3681,8 +3750,9 @@ mod tests {
             mkts.insert(coin.to_string(), mk_market(coin, px));
         }
 
+        let params = HlStrategyParams::default();
         let mut lane = SimAutoPredictLane::new(200.0);
-        let entered = lane.on_tick(1_700_100_000, 2, &mkts, &candles);
+        let entered = lane.on_tick(1_700_100_000, 2, &mkts, &candles, &params);
         assert!(entered);
         assert_eq!(lane.active_sub_mode, "trend");
         assert_eq!(lane.active_coin.as_deref(), Some("SOL"));
@@ -3690,13 +3760,80 @@ mod tests {
 
         let entry_px = lane.avg_entry;
         mkts.insert("SOL".to_string(), mk_market("SOL", entry_px * 1.12));
-        lane.on_tick(1_700_100_060, 2, &mkts, &candles);
+        lane.on_tick(1_700_100_060, 2, &mkts, &candles, &params);
         assert_eq!(lane.active_sub_mode, "trend");
 
         mkts.insert("SOL".to_string(), mk_market("SOL", entry_px * 1.04));
-        let exited = lane.on_tick(1_700_100_120, 2, &mkts, &candles);
+        let exited = lane.on_tick(1_700_100_120, 2, &mkts, &candles, &params);
         assert!(exited);
         assert_eq!(lane.active_sub_mode, "cash");
         assert!(lane.realized_pnl_usd > 0.0);
+    }
+
+    #[test]
+    fn auto_predict_grid_keeps_fixed_step_and_guards_non_positive_close() {
+        let mut lane = SimAutoPredictLane::new(200.0);
+        lane.active_sub_mode = "grid".to_string();
+        lane.active_coin = Some("SOL".to_string());
+        lane.init_calm_grid(100.0, 200.0);
+        assert_eq!(lane.grid_rungs, 8);
+        assert_eq!(lane.grid_levels.len(), 8);
+
+        // Removing half the levels must keep grid_rungs fixed at 8
+        lane.grid_levels.truncate(3);
+        assert_eq!(lane.grid_rungs, 8);
+
+        // Non-positive close price must refuse to clear an open position
+        lane.apply_fill(true, 1.0, 100.0, false);
+        assert!(!lane.close_active(0.0));
+        assert!((lane.qty - 1.0).abs() < 1e-12);
+        assert!(lane.close_active(100.0));
+        assert!(lane.qty.abs() < 1e-12);
+        assert_eq!(lane.grid_rungs, 0);
+    }
+
+    #[test]
+    fn single_asset_account_applies_taker_slippage_and_forced_liquidation() {
+        let mut acc = SimSingleAssetAccount::new(100.0);
+        acc.fill(true, 2.0, 100.0, true);
+        // 5 bps worse entry for taker buy
+        assert!((acc.avg_entry - 100.05).abs() < 1e-9);
+        assert!(acc.fees_usd > 0.0);
+
+        // Severe crash drives equity <= 0 -> triggers forced liquidation & clamps cash >= 0
+        assert!(acc.mark_and_check_sl(10.0));
+        assert!(acc.qty.abs() < 1e-12);
+        assert_eq!(acc.stop_loss_count, 1);
+        assert!(acc.cash_usd >= 0.0);
+    }
+
+    #[test]
+    fn mn_funding_settles_on_utc_hour_boundaries_without_multi_hour_extrapolation() {
+        let mut mn = SimMnLane::new(200.0);
+        mn.positions.insert(
+            "ETH".to_string(),
+            SimMnPosition {
+                qty: 1.0,
+                entry_px: 2000.0,
+            },
+        );
+        // 00:55 UTC
+        let t0 = 1_700_002_500;
+        let mut mkts = HashMap::new();
+        let mut eth = mk_market("ETH", 2000.0);
+        eth.funding_1h = 0.001; // +0.1%/h
+        mkts.insert("ETH".to_string(), eth);
+
+        // Initialize hour boundary on first call -> 0 funding
+        mn.apply_hourly_funding(t0, &mkts);
+        assert_eq!(mn.funding_pnl_usd, 0.0);
+
+        // 01:02 UTC (only 7 minutes later, crossed UTC :00 boundary!) -> settles 1h funding (-$2.0)
+        mn.apply_hourly_funding(t0 + 420, &mkts);
+        assert!((mn.funding_pnl_usd - (-2.0)).abs() < 1e-6);
+
+        // 01:45 UTC (same hour) -> no duplicate settlement
+        mn.apply_hourly_funding(t0 + 3000, &mkts);
+        assert!((mn.funding_pnl_usd - (-2.0)).abs() < 1e-6);
     }
 }

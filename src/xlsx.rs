@@ -67,14 +67,32 @@ fn sanitize_sheet_name(raw: &str) -> String {
     let cleaned: String = raw
         .chars()
         .filter(|&c| !matches!(c, '\\' | '/' | '?' | '*' | '[' | ']' | ':'))
-        .take(31)
         .collect();
-    let trimmed = cleaned.trim();
-    if trimmed.is_empty() {
+    let trimmed_outer = cleaned.trim().trim_matches('\'');
+    let truncated: String = trimmed_outer.chars().take(31).collect();
+    let final_name = truncated.trim().trim_matches('\'');
+    if final_name.is_empty() {
         "Sheet".to_string()
     } else {
-        trimmed.to_string()
+        final_name.to_string()
     }
+}
+
+fn dedup_sheet_name(raw: &str, used_lower: &mut std::collections::HashSet<String>) -> String {
+    let base = sanitize_sheet_name(raw);
+    if used_lower.insert(base.to_ascii_lowercase()) {
+        return base;
+    }
+    for n in 2..=999usize {
+        let suffix = format!("_{n}");
+        let max_prefix = 31usize.saturating_sub(suffix.len());
+        let prefix: String = base.chars().take(max_prefix).collect();
+        let candidate = sanitize_sheet_name(&format!("{prefix}{suffix}"));
+        if used_lower.insert(candidate.to_ascii_lowercase()) {
+            return candidate;
+        }
+    }
+    base
 }
 
 fn xml_escape(raw: &str) -> String {
@@ -188,7 +206,7 @@ fn build_sheet_xml(sheet: &XlsxSheet, is_first: bool) -> String {
                 }
                 XlsxCell::Text(s) => {
                     if !s.is_empty() {
-                        let safe = if s.starts_with('=') {
+                        let safe = if matches!(s.chars().next(), Some('=' | '+' | '-' | '@')) {
                             format!("'{s}")
                         } else {
                             s.clone()
@@ -243,11 +261,19 @@ fn build_styles_xml() -> &'static str {
 
 /// Builds a complete multi-sheet `.xlsx` file in memory.
 pub fn build_xlsx_workbook(sheets: &[XlsxSheet]) -> Vec<u8> {
-    let effective_sheets: Vec<XlsxSheet> = if sheets.is_empty() {
+    let raw_sheets: Vec<XlsxSheet> = if sheets.is_empty() {
         vec![XlsxSheet::new("Sheet1", vec!["データなし"])]
     } else {
         sheets.to_vec()
     };
+    let mut used_names = std::collections::HashSet::new();
+    let effective_sheets: Vec<XlsxSheet> = raw_sheets
+        .into_iter()
+        .map(|mut s| {
+            s.name = dedup_sheet_name(&s.name, &mut used_names);
+            s
+        })
+        .collect();
 
     let mut content_types = String::from(
         "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n\
@@ -424,5 +450,26 @@ mod tests {
         assert_eq!(col_letters(0), "A");
         assert_eq!(col_letters(25), "Z");
         assert_eq!(col_letters(26), "AA");
+    }
+
+    #[test]
+    fn deduplicates_sheet_names_trims_quotes_and_escapes_all_formula_prefixes() {
+        assert_eq!(sanitize_sheet_name("'Quotey'"), "Quotey");
+        assert_eq!(sanitize_sheet_name("''''"), "Sheet");
+
+        let mut s1 = XlsxSheet::new("LongDuplicateSheetNameOver25Chars", vec!["メモ"]);
+        s1.push_row(vec![
+            XlsxCell::text("+1+1"),
+            XlsxCell::text("-cmd"),
+            XlsxCell::text("@SUM"),
+        ]);
+        let s2 = XlsxSheet::new("longduplicatesheetnameover25chars", vec!["メモ"]);
+        let bytes = build_xlsx_workbook(&[s1, s2]);
+        let text = String::from_utf8_lossy(&bytes);
+        assert!(text.contains("&apos;+1+1"));
+        assert!(text.contains("&apos;-cmd"));
+        assert!(text.contains("&apos;@SUM"));
+        assert!(text.contains("LongDuplicateSheetNameOver25Cha"));
+        assert!(text.contains("_2"));
     }
 }

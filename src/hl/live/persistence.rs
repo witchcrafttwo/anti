@@ -42,6 +42,7 @@ impl HlLiveManager {
             &self.price_history,
             &self.crash_shield_config,
             &self.mn_candles,
+            &self.strategy_params,
         )
     }
 
@@ -274,6 +275,7 @@ impl HlLiveManager {
         self.preset_id = normalize_hl_preset_id(&d.preset_id, self.strategy_mode);
         self.grid_lower_usd = d.grid_lower_usd;
         self.grid_upper_usd = d.grid_upper_usd;
+        self.grid_out_of_range_since_unix = d.grid_out_of_range_since_unix;
         self.grid_count = d.grid_count.max(2);
         self.order_size = d.order_size;
         self.tracked_orders = d.tracked_orders;
@@ -367,6 +369,7 @@ impl HlLiveManager {
             preset_id: self.preset_id.clone(),
             grid_lower_usd: self.grid_lower_usd,
             grid_upper_usd: self.grid_upper_usd,
+            grid_out_of_range_since_unix: self.grid_out_of_range_since_unix,
             grid_count: self.grid_count,
             order_size: self.order_size,
             tracked_orders: self.tracked_orders.clone(),
@@ -712,18 +715,398 @@ pub fn check_trend_exit(
     check_trend_exit_with_pcts(is_long, entry_px, peak_px, current_px, 3.0, 2.5)
 }
 
+pub const GRID_RECENTER_DWELL_SECS: u64 = 1800;
+
+/// Computes geometric grid rung price `lo * (hi / lo)^(lvl_idx / grid_count)` so per-rung percentage profit
+/// remains uniform across the entire price range.
+pub fn hl_grid_level_price(lower: f64, upper: f64, grid_count: usize, lvl_idx: usize) -> f64 {
+    let count = grid_count.max(1) as f64;
+    if lower.is_finite() && upper.is_finite() && lower > 0.0 && upper > lower {
+        lower * (upper / lower).powf((lvl_idx as f64) / count)
+    } else {
+        let step = (upper - lower) / count;
+        lower + step * (lvl_idx as f64)
+    }
+}
+
 pub fn build_hl_grid_levels(
     lower: f64,
     upper: f64,
     grid_count: usize,
     mid_px: f64,
 ) -> Vec<(usize, f64)> {
-    let step = (upper - lower) / grid_count.max(1) as f64;
-    let anchor = ((mid_px - lower) / step).round().clamp(0.0, grid_count as f64) as usize;
-    (0..=grid_count)
+    let count = grid_count.max(1);
+    let anchor = if lower.is_finite()
+        && upper.is_finite()
+        && mid_px.is_finite()
+        && lower > 0.0
+        && upper > lower
+        && mid_px > 0.0
+    {
+        ((mid_px / lower).ln() / (upper / lower).ln() * (count as f64))
+            .round()
+            .clamp(0.0, count as f64) as usize
+    } else {
+        let step = (upper - lower) / count as f64;
+        if step.abs() > 1e-12 {
+            ((mid_px - lower) / step).round().clamp(0.0, count as f64) as usize
+        } else {
+            0
+        }
+    };
+    (0..=count)
         .filter(|&lvl| lvl != anchor)
-        .map(|lvl| (lvl, lower + step * (lvl as f64)))
+        .map(|lvl| (lvl, hl_grid_level_price(lower, upper, count, lvl)))
         .collect()
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct GridOrderSkew {
+    pub inv_ratio: f64,
+    pub adjusted_size: f64,
+    pub price_mult: f64,
+    pub is_adding: bool,
+    pub is_reducing: bool,
+}
+
+/// Applies inventory-coupled asymmetric skew: shrinks inventory-adding order sizes (while respecting
+/// Hyperliquid's $10 minimum notional floor) and tightens inventory-reducing take-profit prices toward `mid_px`.
+#[allow(clippy::too_many_arguments)]
+pub fn compute_grid_inventory_skew(
+    pos_szi: f64,
+    mid_px: f64,
+    account_value_usd: f64,
+    max_notional_usd: f64,
+    is_buy: bool,
+    order_px: f64,
+    base_size: f64,
+    sz_decimals: u32,
+) -> GridOrderSkew {
+    let is_adding = (pos_szi > 1e-8 && is_buy) || (pos_szi < -1e-8 && !is_buy);
+    let is_reducing = (pos_szi > 1e-8 && !is_buy) || (pos_szi < -1e-8 && is_buy);
+
+    let lev_cap = if max_notional_usd.is_finite() && max_notional_usd > 0.0 {
+        max_notional_usd * 0.85
+    } else {
+        f64::INFINITY
+    };
+    let equity_cap = if account_value_usd.is_finite() && account_value_usd > 0.0 {
+        account_value_usd * GRID_MAX_INVENTORY_EQUITY_MULT
+    } else {
+        f64::INFINITY
+    };
+    let effective_cap = lev_cap.min(equity_cap);
+    let inv_ratio = if pos_szi.is_finite()
+        && mid_px.is_finite()
+        && mid_px > 0.0
+        && effective_cap.is_finite()
+        && effective_cap > 0.0
+    {
+        ((pos_szi * mid_px) / effective_cap).clamp(-1.0, 1.0)
+    } else {
+        0.0
+    };
+
+    if !base_size.is_finite() || base_size <= 0.0 {
+        return GridOrderSkew {
+            inv_ratio,
+            adjusted_size: 0.0,
+            price_mult: 1.0,
+            is_adding,
+            is_reducing,
+        };
+    }
+
+    let abs_inv = inv_ratio.abs();
+    let size_mult = if !is_adding || abs_inv < 0.30 {
+        1.0
+    } else if abs_inv < 0.50 {
+        0.85
+    } else if abs_inv < 0.75 {
+        0.65
+    } else {
+        0.50
+    };
+
+    let scale = 10_f64.powi(sz_decimals as i32);
+    let mut adjusted_size = if is_adding {
+        ((base_size * size_mult) * scale).floor() / scale
+    } else {
+        base_size
+    };
+
+    if is_adding
+        && size_mult < 1.0
+        && order_px.is_finite()
+        && order_px > 0.0
+        && adjusted_size * order_px < 10.15
+    {
+        let min_valid_sz = ((10.15 / order_px) * scale).ceil() / scale;
+        adjusted_size = if min_valid_sz <= base_size + 1e-12 {
+            min_valid_sz.min(base_size)
+        } else {
+            base_size
+        };
+    }
+
+    let tighten_pct = if !is_reducing || abs_inv < 0.30 {
+        0.0
+    } else if abs_inv < 0.50 {
+        0.08
+    } else if abs_inv < 0.75 {
+        0.15
+    } else {
+        0.20
+    };
+    let price_mult = if is_reducing && !is_buy {
+        1.0 - tighten_pct / 100.0
+    } else if is_reducing && is_buy {
+        1.0 + tighten_pct / 100.0
+    } else {
+        1.0
+    };
+
+    GridOrderSkew {
+        inv_ratio,
+        adjusted_size,
+        price_mult,
+        is_adding,
+        is_reducing,
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct DynamicGridPlan {
+    pub lower_usd: f64,
+    pub upper_usd: f64,
+    pub half_pct: f64,
+    pub grid_count: usize,
+    pub order_size: f64,
+    pub fr_center_shift_pct: f64,
+    pub atr_14_pct: Option<f64>,
+    pub preset_name: &'static str,
+}
+
+/// Computes ATR-adapted range width, Funding-Rate center bias, equity-compounding rung count,
+/// and validates every rung (down to the shifted lower bound) against Hyperliquid's $10 minimum.
+#[allow(clippy::too_many_arguments)]
+pub fn compute_dynamic_grid_plan(
+    preset_id: &str,
+    coin: &str,
+    effective_budget_usd: f64,
+    leverage: u32,
+    anchor_px: f64,
+    sz_decimals: u32,
+    atr_14_pct: Option<f64>,
+    funding_apr_pct: f64,
+) -> Result<DynamicGridPlan> {
+    if !anchor_px.is_finite() || anchor_px <= 0.0 {
+        return Err(anyhow!("{coin} の価格をまだ取得できていません"));
+    }
+
+    let (base_half_pct, base_count, preset_name) = hl_preset_spec(preset_id);
+    let is_major = coin.eq_ignore_ascii_case("BTC") || coin.eq_ignore_ascii_case("ETH");
+    let valid_atr = atr_14_pct.filter(|v| v.is_finite() && *v > 0.05);
+
+    let half_pct = if let Some(atr) = valid_atr {
+        match preset_id {
+            "grid_tight" => {
+                if is_major {
+                    (atr * 4.5).clamp(3.5, 5.5)
+                } else {
+                    (atr * 5.0).clamp(5.0, 9.0)
+                }
+            }
+            "grid_wide" => (atr * 7.5).clamp(9.0, 15.0),
+            _ => (atr * 5.0).clamp(4.0, 12.0),
+        }
+    } else if preset_id == "grid_tight" && !is_major {
+        5.5
+    } else {
+        base_half_pct
+    };
+
+    let fr_center_shift_pct = if funding_apr_pct.is_finite() && funding_apr_pct.abs() >= 15.0 {
+        let raw_shift = (0.6 + (funding_apr_pct.abs() - 15.0) * 0.03).min(2.0);
+        raw_shift.min(half_pct * 0.25).copysign(funding_apr_pct)
+    } else {
+        0.0
+    };
+
+    let biased_center = anchor_px * (1.0 + fr_center_shift_pct / 100.0);
+    let lower_usd = biased_center * (1.0 - half_pct / 100.0);
+    let upper_usd = biased_center * (1.0 + half_pct / 100.0);
+    let effective_lower_pct = (((anchor_px - lower_usd) / anchor_px) * 100.0).max(0.0);
+
+    let target_step_pct = if preset_id == "grid_wide" { 1.6 } else { 1.0 };
+    let mut raw_target = ((2.0 * half_pct) / target_step_pct).round() as usize;
+    if raw_target % 2 == 1 {
+        raw_target += 1;
+    }
+    let clamped_target = match preset_id {
+        "grid_tight" => raw_target.clamp(8, 12),
+        "grid_wide" => raw_target.clamp(10, 16),
+        _ => raw_target.clamp(10, 14),
+    };
+
+    let safe_lev = leverage.clamp(1, MAX_HL_LEVERAGE);
+    let total_notional = effective_budget_usd * (safe_lev as f64);
+    let comfortable_rungs = ((total_notional / 18.0).floor() as usize / 2) * 2;
+    let start_cand = clamped_target.min(comfortable_rungs.max(base_count));
+    let start_even = if start_cand % 2 == 1 {
+        start_cand.saturating_sub(1).max(6)
+    } else {
+        start_cand.max(6)
+    };
+
+    let mut cand = start_even;
+    while cand >= 6 {
+        if let Ok(order_size) = validate_hl_grid_feasibility(
+            coin,
+            effective_budget_usd,
+            safe_lev,
+            cand,
+            effective_lower_pct,
+            anchor_px,
+            sz_decimals,
+        ) {
+            return Ok(DynamicGridPlan {
+                lower_usd,
+                upper_usd,
+                half_pct,
+                grid_count: cand,
+                order_size,
+                fr_center_shift_pct,
+                atr_14_pct: valid_atr,
+                preset_name,
+            });
+        }
+        cand = cand.saturating_sub(2);
+    }
+
+    let order_size = validate_hl_grid_feasibility(
+        coin,
+        effective_budget_usd,
+        safe_lev,
+        base_count,
+        effective_lower_pct,
+        anchor_px,
+        sz_decimals,
+    )?;
+    Ok(DynamicGridPlan {
+        lower_usd,
+        upper_usd,
+        half_pct,
+        grid_count: base_count,
+        order_size,
+        fr_center_shift_pct,
+        atr_14_pct: valid_atr,
+        preset_name,
+    })
+}
+
+/// Tracks continuous out-of-range dwell time before permitting a grid recenter.
+/// Returns `(next_since_unix, dwell_confirmed, state_changed)`.
+pub fn update_grid_out_of_range_dwell(
+    prev_since_unix: Option<u64>,
+    is_out_of_range: bool,
+    now_unix: u64,
+    dwell_secs: u64,
+) -> (Option<u64>, bool, bool) {
+    if !is_out_of_range {
+        (None, false, prev_since_unix.is_some())
+    } else if let Some(since) = prev_since_unix {
+        (Some(since), now_unix.saturating_sub(since) >= dwell_secs, false)
+    } else {
+        (Some(now_unix), dwell_secs == 0, true)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ConsolidatedTpOrder {
+    pub level_idx: usize,
+    pub is_buy: bool,
+    pub price_usd: f64,
+    pub size: f64,
+    pub reduce_only: bool,
+}
+
+/// When 2+ same-side grid orders fill in a single tick (skip-fill / gap move), consolidates their
+/// take-profit into a single `reduce_only` order anchored strictly on the profitable side of `pos_entry_px`.
+#[allow(clippy::too_many_arguments)]
+pub fn plan_skip_fill_consolidated_tp(
+    filled_were_buys: bool,
+    filled_levels_and_sizes: &[(usize, f64)],
+    lo: f64,
+    hi: f64,
+    grid_count: usize,
+    mid_px: f64,
+    pos_szi: f64,
+    pos_entry_px: f64,
+    sz_decimals: u32,
+) -> Option<ConsolidatedTpOrder> {
+    if filled_levels_and_sizes.len() < 2
+        || !mid_px.is_finite()
+        || mid_px <= 0.0
+        || !pos_entry_px.is_finite()
+        || pos_entry_px <= 0.0
+        || grid_count < 2
+    {
+        return None;
+    }
+
+    let total_filled_sz: f64 = filled_levels_and_sizes
+        .iter()
+        .map(|(_, s)| if s.is_finite() { s.max(0.0) } else { 0.0 })
+        .sum();
+    let scale = 10_f64.powi(sz_decimals as i32);
+
+    if filled_were_buys {
+        if !pos_szi.is_finite() || pos_szi <= 1e-8 {
+            return None;
+        }
+        let target_px = (pos_entry_px * 1.003).max(mid_px * 1.0015);
+        let (chosen_lvl, chosen_px) = (1..=grid_count)
+            .find_map(|lvl| {
+                let px = hl_grid_level_price(lo, hi, grid_count, lvl);
+                (px >= target_px).then_some((lvl, px))
+            })
+            .unwrap_or((grid_count, target_px));
+        let sz = ((total_filled_sz.min(pos_szi)) * scale).floor() / scale;
+        if sz <= 0.0 || sz * chosen_px < 10.10 {
+            return None;
+        }
+        Some(ConsolidatedTpOrder {
+            level_idx: chosen_lvl,
+            is_buy: false,
+            price_usd: chosen_px,
+            size: sz,
+            reduce_only: true,
+        })
+    } else {
+        if !pos_szi.is_finite() || pos_szi >= -1e-8 {
+            return None;
+        }
+        let target_px = (pos_entry_px * 0.997).min(mid_px * 0.9985);
+        let (chosen_lvl, chosen_px) = (0..grid_count)
+            .rev()
+            .find_map(|lvl| {
+                let px = hl_grid_level_price(lo, hi, grid_count, lvl);
+                (px <= target_px).then_some((lvl, px))
+            })
+            .unwrap_or((0, target_px));
+        let sz = ((total_filled_sz.min(pos_szi.abs())) * scale).floor() / scale;
+        if sz <= 0.0 || sz * chosen_px < 10.10 {
+            return None;
+        }
+        Some(ConsolidatedTpOrder {
+            level_idx: chosen_lvl,
+            is_buy: true,
+            price_usd: chosen_px,
+            size: sz,
+            reduce_only: true,
+        })
+    }
 }
 
 pub fn unix_now_secs() -> u64 {
@@ -970,6 +1353,217 @@ mod tests {
             Some("テスト安全停止理由")
         );
         assert_eq!(restored.mode, HlExecutionMode::DryRun);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn builds_uniform_percentage_geometric_grid_levels() {
+        let lo: f64 = 88.0;
+        let hi: f64 = 112.0;
+        let count = 10usize;
+        let expected_ratio = (hi / lo).powf(1.0 / (count as f64));
+        for i in 0..count {
+            let p0 = hl_grid_level_price(lo, hi, count, i);
+            let p1 = hl_grid_level_price(lo, hi, count, i + 1);
+            assert!(((p1 / p0) - expected_ratio).abs() < 1e-12);
+        }
+        let lvls = build_hl_grid_levels(lo, hi, count, 100.0);
+        assert_eq!(lvls.len(), count);
+        assert!(lvls.windows(2).all(|w| w[0].1 < w[1].1));
+        assert!(!lvls.iter().any(|&(idx, _)| idx == 5));
+    }
+
+    #[test]
+    fn applies_inventory_asymmetric_skew_with_hl_10_usd_floor() {
+        // Neutral inventory: unchanged size and price
+        let neutral = compute_grid_inventory_skew(0.0, 40.0, 163.0, 300.0, true, 38.0, 0.50, 2);
+        assert!((neutral.inv_ratio - 0.0).abs() < 1e-9);
+        assert!((neutral.adjusted_size - 0.50).abs() < 1e-9);
+        assert!((neutral.price_mult - 1.0).abs() < 1e-9);
+        assert!(!neutral.is_adding && !neutral.is_reducing);
+
+        // Long inventory ~61% (effective_cap = min(300*0.85, 163*1.2) = 195.6; pos = 120.0)
+        let add_buy = compute_grid_inventory_skew(3.0, 40.0, 163.0, 300.0, true, 38.0, 1.00, 2);
+        assert!(add_buy.is_adding);
+        assert!((add_buy.adjusted_size - 0.65).abs() < 1e-9);
+        assert!((add_buy.price_mult - 1.0).abs() < 1e-9);
+
+        let tp_sell = compute_grid_inventory_skew(3.0, 40.0, 163.0, 300.0, false, 42.0, 1.00, 2);
+        assert!(tp_sell.is_reducing);
+        assert!((tp_sell.adjusted_size - 1.00).abs() < 1e-9);
+        assert!((tp_sell.price_mult - 0.9985).abs() < 1e-12);
+
+        // Short inventory > 75% (pos = -160.0 / 195.6 = -0.818)
+        let add_sell = compute_grid_inventory_skew(-4.0, 40.0, 163.0, 300.0, false, 42.0, 1.00, 2);
+        assert!(add_sell.is_adding);
+        assert!((add_sell.adjusted_size - 0.50).abs() < 1e-9);
+
+        let tp_buy = compute_grid_inventory_skew(-4.0, 40.0, 163.0, 300.0, true, 38.0, 1.00, 2);
+        assert!(tp_buy.is_reducing);
+        assert!((tp_buy.price_mult - 1.0020).abs() < 1e-12);
+
+        // Min $10 notional floor clamp: 0.35 * 0.65 = 0.22 ($8.36 < $10.15) -> clamps up to 0.27 ($10.26)
+        let floored = compute_grid_inventory_skew(3.0, 40.0, 163.0, 300.0, true, 38.0, 0.35, 2);
+        assert!((floored.adjusted_size - 0.27).abs() < 1e-9);
+        assert!(floored.adjusted_size * 38.0 >= 10.15);
+        assert!(floored.adjusted_size < 0.35);
+    }
+
+    #[test]
+    fn computes_dynamic_atr_fr_and_compounding_grid_plan() {
+        // High ATR widens grid_std, low ATR BTC stays tight
+        let high_atr = compute_dynamic_grid_plan("grid_std", "HYPE", 170.0, 2, 40.0, 2, Some(2.0), 0.0).unwrap();
+        assert!((high_atr.half_pct - 10.0).abs() < 1e-9);
+        let btc_low = compute_dynamic_grid_plan("grid_std", "BTC", 170.0, 2, 95_000.0, 5, Some(0.8), 0.0).unwrap();
+        assert!((btc_low.half_pct - 4.0).abs() < 1e-9);
+
+        // grid_tight stays narrow on BTC and widens automatically on alts
+        let btc_tight = compute_dynamic_grid_plan("grid_tight", "BTC", 170.0, 2, 95_000.0, 5, Some(0.8), 0.0).unwrap();
+        assert!((btc_tight.half_pct - 3.6).abs() < 1e-9);
+        let alt_tight = compute_dynamic_grid_plan("grid_tight", "HYPE", 170.0, 2, 40.0, 2, Some(0.9), 0.0).unwrap();
+        assert!(alt_tight.half_pct >= 5.0);
+
+        // FR bias shifts center up on high positive APR (more sells) and down on negative APR (more buys)
+        let fr_pos = compute_dynamic_grid_plan("grid_std", "HYPE", 170.0, 2, 40.0, 2, Some(1.4), 30.0).unwrap();
+        assert!(fr_pos.fr_center_shift_pct > 0.0);
+        let lvls_pos = build_hl_grid_levels(fr_pos.lower_usd, fr_pos.upper_usd, fr_pos.grid_count, 40.0);
+        let buys_pos = lvls_pos.iter().filter(|&&(_, p)| p < 40.0 * 0.999).count();
+        let sells_pos = lvls_pos.iter().filter(|&&(_, p)| p > 40.0 * 1.001).count();
+        assert!(sells_pos > buys_pos);
+
+        let fr_neg = compute_dynamic_grid_plan("grid_std", "XRP", 170.0, 2, 2.5, 1, Some(1.4), -30.0).unwrap();
+        assert!(fr_neg.fr_center_shift_pct < 0.0);
+        let lvls_neg = build_hl_grid_levels(fr_neg.lower_usd, fr_neg.upper_usd, fr_neg.grid_count, 2.5);
+        let buys_neg = lvls_neg.iter().filter(|&&(_, p)| p < 2.5 * 0.999).count();
+        let sells_neg = lvls_neg.iter().filter(|&&(_, p)| p > 2.5 * 1.001).count();
+        assert!(buys_neg > sells_neg);
+        assert!(fr_neg.order_size * fr_neg.lower_usd >= 10.05);
+
+        // Equity compounding scales rung count up: 10 -> 12 -> 14
+        let p100 = compute_dynamic_grid_plan("grid_std", "HYPE", 100.0, 2, 40.0, 2, Some(1.4), 0.0).unwrap();
+        let p125 = compute_dynamic_grid_plan("grid_std", "HYPE", 125.0, 2, 40.0, 2, Some(1.4), 0.0).unwrap();
+        let p170 = compute_dynamic_grid_plan("grid_std", "HYPE", 170.0, 2, 40.0, 2, Some(1.4), 0.0).unwrap();
+        assert_eq!(p100.grid_count, 10);
+        assert_eq!(p125.grid_count, 12);
+        assert_eq!(p170.grid_count, 14);
+    }
+
+    #[test]
+    fn requires_continuous_dwell_before_recenter_and_resets_on_reentry() {
+        // Breakout starts timer
+        let (since, ready, changed) =
+            update_grid_out_of_range_dwell(None, true, 1_000, GRID_RECENTER_DWELL_SECS);
+        assert_eq!(since, Some(1_000));
+        assert!(!ready);
+        assert!(changed);
+
+        // 1 second short of 30m: not ready yet
+        let (since2, ready2, changed2) =
+            update_grid_out_of_range_dwell(since, true, 2_799, GRID_RECENTER_DWELL_SECS);
+        assert_eq!(since2, Some(1_000));
+        assert!(!ready2);
+        assert!(!changed2);
+
+        // Price returns inside range: clears timer
+        let (since3, ready3, changed3) =
+            update_grid_out_of_range_dwell(since2, false, 2_800, GRID_RECENTER_DWELL_SECS);
+        assert_eq!(since3, None);
+        assert!(!ready3);
+        assert!(changed3);
+
+        // Fresh breakout must dwell full 1800s
+        let (since4, _, _) =
+            update_grid_out_of_range_dwell(since3, true, 3_000, GRID_RECENTER_DWELL_SECS);
+        assert_eq!(since4, Some(3_000));
+        let (since5, ready5, changed5) =
+            update_grid_out_of_range_dwell(since4, true, 4_800, GRID_RECENTER_DWELL_SECS);
+        assert_eq!(since5, Some(3_000));
+        assert!(ready5);
+        assert!(!changed5);
+    }
+
+    #[test]
+    fn consolidates_skip_fill_tp_profitably_above_entry_px() {
+        // Single fill never consolidates
+        assert!(plan_skip_fill_consolidated_tp(
+            true,
+            &[(2, 0.5)],
+            35.0,
+            45.0,
+            10,
+            37.8,
+            0.5,
+            37.5,
+            2
+        )
+        .is_none());
+
+        // 2 buys filled -> single reduce_only sell strictly above entry_px * 1.003 and mid * 1.0015
+        let tp_long = plan_skip_fill_consolidated_tp(
+            true,
+            &[(2, 0.5), (3, 0.5)],
+            35.0,
+            45.0,
+            10,
+            37.8,
+            1.2,
+            40.5,
+            2,
+        )
+        .unwrap();
+        assert!(!tp_long.is_buy);
+        assert!(tp_long.reduce_only);
+        assert!((tp_long.size - 1.0).abs() < 1e-9);
+        assert!(tp_long.price_usd >= 40.5 * 1.003);
+        assert!(tp_long.price_usd >= 37.8 * 1.0015);
+
+        // 2 sells filled -> single reduce_only buy capped by abs(pos_szi) and below entry_px * 0.997
+        let tp_short = plan_skip_fill_consolidated_tp(
+            false,
+            &[(7, 0.4), (8, 0.4)],
+            35.0,
+            45.0,
+            10,
+            41.2,
+            -0.6,
+            39.0,
+            2,
+        )
+        .unwrap();
+        assert!(tp_short.is_buy);
+        assert!(tp_short.reduce_only);
+        assert!((tp_short.size - 0.6).abs() < 1e-9);
+        assert!(tp_short.price_usd <= 39.0 * 0.997);
+        assert!(tp_short.price_usd <= 41.2 * 0.9985);
+    }
+
+    #[test]
+    fn persists_grid_out_of_range_since_unix_roundtrip() {
+        let dir = std::env::temp_dir().join(format!("hl_dwell_test_{}", unix_now_secs()));
+        let _ = fs::create_dir_all(&dir);
+        let state_path = dir.join("hl_state.json");
+
+        let mut cfg = HlBotConfig::from_env().unwrap();
+        cfg.live_state_path = state_path.clone();
+
+        let mut mgr = HlLiveManager::initialize(Client::new(), &cfg).unwrap();
+        mgr.grid_out_of_range_since_unix = Some(1_765_000_000);
+        mgr.save_to_disk(&state_path).unwrap();
+
+        let mut restored = HlLiveManager::initialize(Client::new(), &cfg).unwrap();
+        assert!(restored.load_from_disk(&state_path).unwrap());
+        assert_eq!(restored.grid_out_of_range_since_unix, Some(1_765_000_000));
+
+        // Legacy state file without `grid_out_of_range_since_unix` defaults cleanly to None
+        let raw = fs::read_to_string(&state_path).unwrap();
+        let mut val: serde_json::Value = serde_json::from_str(&raw).unwrap();
+        val.as_object_mut().unwrap().remove("grid_out_of_range_since_unix");
+        fs::write(&state_path, serde_json::to_string_pretty(&val).unwrap()).unwrap();
+
+        let mut legacy = HlLiveManager::initialize(Client::new(), &cfg).unwrap();
+        assert!(legacy.load_from_disk(&state_path).unwrap());
+        assert_eq!(legacy.grid_out_of_range_since_unix, None);
 
         let _ = fs::remove_dir_all(&dir);
     }

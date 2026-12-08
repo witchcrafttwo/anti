@@ -145,6 +145,9 @@ impl HlLiveManager {
         let Some(mkt) = markets.get(&self.symbol).cloned() else {
             return Ok(());
         };
+        if !mkt.mark_px.is_finite() || mkt.mark_px <= 0.0 {
+            return Ok(());
+        }
         let signer = self
             .signer
             .clone()
@@ -199,24 +202,13 @@ impl HlLiveManager {
                         .min(mkt.max_leverage.max(1));
                     let notional = (self.budget_usd.min(self.last_account.account_value_usd * 0.90))
                         * (safe_lev as f64);
-                    if notional >= 10.5 && self.daily_orders_placed < self.effective_max_daily_orders(config) {
-                        let sz = notional / mkt.mark_px;
-                        let sz_str = format_hl_size(sz, mkt.sz_decimals);
-                        if sz_str != "0" {
-                            let exec_px = if is_long {
-                                mkt.mark_px * 1.006
-                            } else {
-                                mkt.mark_px * 0.994
-                            };
-                            let wire = HlOrderWire {
-                                asset: mkt.asset_index,
-                                is_buy: is_long,
-                                price: format_hl_price(exec_px, mkt.sz_decimals),
-                                size: sz_str,
-                                reduce_only: false,
-                                tif: "Ioc",
-                            };
-                            self.client.place_order(&signer, &wire).await?;
+                    if notional >= 10.5
+                        && self.daily_orders_placed < self.effective_max_daily_orders(config)
+                    {
+                        if self
+                            .place_macro_ioc_order(&signer, &mkt, is_long, notional)
+                            .await?
+                        {
                             self.daily_orders_placed += 1;
                             self.live_fills_count += 1;
                             self.trend_peak_px = mkt.mark_px;
@@ -232,6 +224,17 @@ impl HlLiveManager {
                             ));
                             let _synced = self.sync_account_checked(config, markets, "directional").await;
                             self.persist_live_state_checked(config, markets, "directional").await;
+                        } else {
+                            warn!(
+                                coin = %mkt.coin,
+                                is_long,
+                                "Trend IOC entry did not fill; keeping cash state"
+                            );
+                            self.last_status_message = Some(format!(
+                                "[トレンド未約定] {} {} IOC未約定のため待機継続",
+                                mkt.coin,
+                                if is_long { "ロング" } else { "ショート" }
+                            ));
                         }
                     }
                 } else {
@@ -266,25 +269,11 @@ impl HlLiveManager {
                 );
 
                 if should_exit {
-                    let close_sz = format_hl_size(pos.szi.abs(), mkt.sz_decimals);
-                    if close_sz != "0" {
-                        let close_px = if is_long {
-                            mkt.mark_px * 0.985
-                        } else {
-                            mkt.mark_px * 1.015
-                        };
-                        let wire = HlOrderWire {
-                            asset: mkt.asset_index,
-                            is_buy: !is_long,
-                            price: format_hl_price(close_px, mkt.sz_decimals),
-                            size: close_sz,
-                            reduce_only: true,
-                            tif: "Ioc",
-                        };
-                        self.client.place_order(&signer, &wire).await?;
+                    if self.close_single_position_ioc(&signer, &mkt, &pos).await? {
+                        let net_upnl = pos.unrealized_pnl_usd - pos.cum_funding_since_open;
                         self.daily_orders_placed += 1;
                         self.live_fills_count += 1;
-                        self.live_realized_pnl_usd += pos.unrealized_pnl_usd;
+                        self.live_realized_pnl_usd += net_upnl;
                         self.trend_peak_px = 0.0;
                         self.trend_last_exit_unix = unix_now_secs();
                         self.last_status_message = Some(format!(
@@ -292,10 +281,23 @@ impl HlLiveManager {
                             mkt.coin,
                             if is_long { "LONG" } else { "SHORT" },
                             mkt.mark_px,
-                            pos.unrealized_pnl_usd
+                            net_upnl
                         ));
                         let _synced = self.sync_account_checked(config, markets, "directional").await;
                         self.persist_live_state_checked(config, markets, "directional").await;
+                    } else {
+                        warn!(
+                            coin = %mkt.coin,
+                            reason,
+                            "Trend IOC close did not confirm fill; retaining position for retry"
+                        );
+                        self.last_status_message = Some(format!(
+                            "[トレンド決済待ち] {} {reason} IOC未約定・再試行中",
+                            mkt.coin
+                        ));
+                        let _synced = self
+                            .sync_account_checked(config, markets, "trend_close_retry")
+                            .await;
                     }
                 } else {
                     self.last_status_message = Some(format!(
@@ -383,24 +385,37 @@ impl HlLiveManager {
                     if should_exit {
                         let closed = self.close_single_position_ioc(&signer, &mkt, &pos).await?;
                         if closed {
+                            let net_upnl = pos.unrealized_pnl_usd - pos.cum_funding_since_open;
                             self.daily_orders_placed += 1;
                             self.live_fills_count += 1;
-                            self.live_realized_pnl_usd +=
-                                pos.unrealized_pnl_usd - pos.cum_funding_since_open;
+                            self.live_realized_pnl_usd += net_upnl;
+                            self.trend_peak_px = 0.0;
+                            self.auto_predict_sub_mode = "cash".to_string();
+                            self.auto_predict_active_coin.clear();
+                            self.auto_predict_last_switch_unix = now_unix;
+                            self.last_status_message = Some(format!(
+                                "[予測・トレンド決済: {reason}] {} {} @ ${:.4} (確定目安 {:+.2}$) → 現金待機へ",
+                                mkt.coin,
+                                if is_long { "LONG" } else { "SHORT" },
+                                mkt.mark_px,
+                                net_upnl
+                            ));
+                            let _synced = self.sync_account_checked(config, markets, "directional").await;
+                            self.persist_live_state_checked(config, markets, "directional").await;
+                        } else {
+                            warn!(
+                                coin = %mkt.coin,
+                                reason,
+                                "AutoPredict trend IOC close failed; keeping position managed for retry"
+                            );
+                            self.last_status_message = Some(format!(
+                                "[予測・トレンド決済待ち] {} {reason} IOC未約定・建玉維持して再試行中",
+                                mkt.coin
+                            ));
+                            let _synced = self
+                                .sync_account_checked(config, markets, "auto_predict_trend_close_retry")
+                                .await;
                         }
-                        self.trend_peak_px = 0.0;
-                        self.auto_predict_sub_mode = "cash".to_string();
-                        self.auto_predict_active_coin.clear();
-                        self.auto_predict_last_switch_unix = now_unix;
-                        self.last_status_message = Some(format!(
-                            "[予測・トレンド決済: {reason}] {} {} @ ${:.4} (確定目安 {:+.2}$) → 現金待機へ",
-                            mkt.coin,
-                            if is_long { "LONG" } else { "SHORT" },
-                            mkt.mark_px,
-                            pos.unrealized_pnl_usd
-                        ));
-                        let _synced = self.sync_account_checked(config, markets, "directional").await;
-                        self.persist_live_state_checked(config, markets, "directional").await;
                     } else {
                         self.last_status_message = Some(format!(
                             "[予測・トレンド{}保有中] {} {:.4} | 現在 ${:.4} (含み {:+.2}$) | 利確 ${:.4} / 損切 ${:.4}",
@@ -430,6 +445,9 @@ impl HlLiveManager {
 
         if let (Some(cand), true) = (eval.best_trend.as_ref(), can_switch) {
             if let Some(mkt) = markets.get(&cand.coin).cloned() {
+                if !mkt.mark_px.is_finite() || mkt.mark_px <= 0.0 {
+                    return Ok(());
+                }
                 let safe_lev = self
                     .leverage
                     .clamp(1, MAX_HL_MACRO_TREND_LEVERAGE)
@@ -445,12 +463,27 @@ impl HlLiveManager {
                 {
                     if self.auto_predict_sub_mode == "grid" {
                         let (_cancelled, _closed) = self.close_all_orders_and_positions(markets).await?;
-                        let _synced = self
+                        let synced = self
                             .sync_account_checked(config, markets, "auto_predict_grid_to_trend")
                             .await;
+                        if !synced || self.last_account.positions.iter().any(|p| p.szi.abs() > 1e-8) {
+                            warn!(
+                                synced,
+                                "AutoPredict grid->trend close incomplete; deferring trend entry"
+                            );
+                            self.last_status_message = Some(
+                                "[予測・切替保留] 静穏グリッド決済完了待ちのためトレンド突入を保留中"
+                                    .to_string(),
+                            );
+                            return Ok(());
+                        }
+                        self.grid_lower_usd = None;
+                        self.grid_upper_usd = None;
+                        self.grid_out_of_range_since_unix = None;
+                        self.tracked_orders.clear();
                     }
                     let sz_str = format_hl_size(target_notional / mkt.mark_px, mkt.sz_decimals);
-                    if sz_str != "0" {
+                    if is_valid_hl_order_size(&sz_str) {
                         self.client
                             .update_leverage(&signer, mkt.asset_index, true, safe_lev)
                             .await
@@ -475,6 +508,7 @@ impl HlLiveManager {
                             self.auto_predict_trail_pct = cand.trail_pct;
                             self.grid_lower_usd = None;
                             self.grid_upper_usd = None;
+                            self.grid_out_of_range_since_unix = None;
                             self.tracked_orders.clear();
                             self.auto_predict_last_switch_unix = now_unix;
                             self.auto_predict_switches = self.auto_predict_switches.saturating_add(1);
@@ -492,6 +526,12 @@ impl HlLiveManager {
                             self.persist_live_state_checked(config, markets, "directional").await;
                         } else {
                             self.auto_predict_sub_mode = "cash".to_string();
+                            self.auto_predict_active_coin.clear();
+                            self.grid_lower_usd = None;
+                            self.grid_upper_usd = None;
+                            self.grid_out_of_range_since_unix = None;
+                            self.tracked_orders.clear();
+                            self.auto_predict_last_switch_unix = now_unix;
                             self.last_status_message = Some(format!(
                                 "[予測・Maker見送り] {} {} は20秒以内にPost-Only約定しなかったため見送り（Taker追従回避）",
                                 mkt.coin,
@@ -538,6 +578,7 @@ impl HlLiveManager {
                             let upper = mkt.mid_px * (1.0 + half_pct / 100.0);
                             self.grid_lower_usd = Some(lower);
                             self.grid_upper_usd = Some(upper);
+                            self.grid_out_of_range_since_unix = None;
                             self.grid_count = rungs;
                             self.order_size = order_sz;
                             let (buys, sells) = self
@@ -595,14 +636,23 @@ impl HlLiveManager {
                         || drift_pct > 4.5
                     {
                         let (_cancelled, _closed) = self.close_all_orders_and_positions(markets).await?;
-                        let _synced = self
+                        let synced = self
                             .sync_account_checked(config, markets, "auto_predict_grid_exit")
                             .await;
+                        if !synced || self.last_account.positions.iter().any(|p| p.szi.abs() > 1e-8) {
+                            warn!(synced, "AutoPredict grid exit left residual position; retrying next tick");
+                            self.last_status_message = Some(
+                                "[予測・静穏グリッド撤退中] 全建玉の決済確認待ち・再試行します"
+                                    .to_string(),
+                            );
+                            return Ok(());
+                        }
                         let exited_coin = self.symbol.clone();
                         self.auto_predict_sub_mode = "cash".to_string();
                         self.auto_predict_active_coin.clear();
                         self.grid_lower_usd = None;
                         self.grid_upper_usd = None;
+                        self.grid_out_of_range_since_unix = None;
                         self.tracked_orders.clear();
                         self.auto_predict_last_switch_unix = now_unix;
                         self.last_status_message = Some(format!(
@@ -617,13 +667,22 @@ impl HlLiveManager {
             }
         } else if self.auto_predict_sub_mode == "grid" {
             let (_cancelled, _closed) = self.close_all_orders_and_positions(markets).await?;
-            let _synced = self
+            let synced = self
                 .sync_account_checked(config, markets, "auto_predict_grid_leave")
                 .await;
+            if !synced || self.last_account.positions.iter().any(|p| p.szi.abs() > 1e-8) {
+                warn!(synced, "AutoPredict grid leave left residual position; keeping grid state");
+                self.last_status_message = Some(
+                    "[予測・静穏グリッド終了待ち] 残留建玉の決済確認待ちのため再試行します"
+                        .to_string(),
+                );
+                return Ok(());
+            }
             self.auto_predict_sub_mode = "cash".to_string();
             self.auto_predict_active_coin.clear();
             self.grid_lower_usd = None;
             self.grid_upper_usd = None;
+            self.grid_out_of_range_since_unix = None;
             self.tracked_orders.clear();
             self.auto_predict_last_switch_unix = now_unix;
             self.persist_live_state_checked(config, markets, "directional").await;
@@ -793,34 +852,54 @@ impl HlLiveManager {
                                 .await;
                             return Ok(());
                         }
-                        let _synced = self
+                        let synced = self
                             .sync_account_checked(config, markets, "macro_trend_flip_sync")
                             .await;
+                        if !synced {
+                            warn!(
+                                coin = %mkt.coin,
+                                "MacroTrend account sync failed after close IOC; deferring reverse leg"
+                            );
+                            self.trend_peak_px = 0.0;
+                            self.last_status_message = Some(format!(
+                                "[長期マクロ順張り 同期失敗] {} 決済後の口座確認に失敗したため反転発注を保留",
+                                mkt.coin
+                            ));
+                            self.persist_live_state_checked(config, markets, "directional").await;
+                            return Ok(());
+                        }
                         let new_is_long = target_dir > 0;
                         let notional =
                             self.budget_usd.min(self.last_account.account_value_usd * 0.90)
                                 * (safe_lev as f64);
-                        if notional >= 10.5
+                        let entered_reverse = notional >= 10.5
                             && self.daily_orders_placed < self.effective_max_daily_orders(config)
                             && self
                                 .place_macro_ioc_order(&signer, &mkt, new_is_long, notional)
-                                .await?
-                        {
+                                .await?;
+                        if entered_reverse {
                             self.daily_orders_placed += 1;
                             self.live_fills_count += 1;
                             self.trend_peak_px = mkt.mark_px;
+                            self.last_status_message = Some(format!(
+                                "[長期マクロ順張り 反転→{}] {} {}x @ ${:.4} | 7d {:+.1}% / 14d {:+.1}%",
+                                if new_is_long { "ロング" } else { "ショート" },
+                                mkt.coin,
+                                safe_lev,
+                                mkt.mark_px,
+                                sig.ret_7d_pct,
+                                sig.ret_14d_pct
+                            ));
                         } else {
                             self.trend_peak_px = 0.0;
+                            self.last_status_message = Some(format!(
+                                "[長期マクロ順張り 決済完了（反転見送り）] {} → {} 反転IOC未約定/スキップ | 7d {:+.1}% / 14d {:+.1}%",
+                                mkt.coin,
+                                if new_is_long { "LONG" } else { "SHORT" },
+                                sig.ret_7d_pct,
+                                sig.ret_14d_pct
+                            ));
                         }
-                        self.last_status_message = Some(format!(
-                            "[長期マクロ順張り 反転→{}] {} {}x @ ${:.4} | 7d {:+.1}% / 14d {:+.1}%",
-                            if new_is_long { "ロング" } else { "ショート" },
-                            mkt.coin,
-                            safe_lev,
-                            mkt.mark_px,
-                            sig.ret_7d_pct,
-                            sig.ret_14d_pct
-                        ));
                         let _synced = self.sync_account_checked(config, markets, "directional").await;
                         self.persist_live_state_checked(config, markets, "directional").await;
                         return Ok(());
@@ -849,6 +928,9 @@ impl HlLiveManager {
         let Some(mkt) = markets.get(&self.symbol).cloned() else {
             return Ok(());
         };
+        if !mkt.mark_px.is_finite() || mkt.mark_px <= 0.0 {
+            return Ok(());
+        }
         let signer = self
             .signer
             .clone()
@@ -916,6 +998,28 @@ impl HlLiveManager {
                 }
             }
             Some(pos) => {
+                if pos.szi < 0.0 {
+                    warn!(
+                        coin = %mkt.coin,
+                        szi = pos.szi,
+                        "WickCatcher detected unexpected short position; closing"
+                    );
+                    if self.close_single_position_ioc(&signer, &mkt, &pos).await? {
+                        let net_upnl = pos.unrealized_pnl_usd - pos.cum_funding_since_open;
+                        self.daily_orders_placed += 1;
+                        self.live_fills_count += 1;
+                        self.live_realized_pnl_usd += net_upnl;
+                        self.strategy_entry_unix = 0;
+                        self.trend_last_exit_unix = now_unix;
+                        self.last_status_message = Some(format!(
+                            "[ヒゲ刈り想定外ショート解消] {} @ ${:.4} (確定 {:+.2}$)",
+                            mkt.coin, mkt.mark_px, net_upnl
+                        ));
+                        let _synced = self.sync_account_checked(config, markets, "directional").await;
+                        self.persist_live_state_checked(config, markets, "directional").await;
+                    }
+                    return Ok(());
+                }
                 if self.strategy_entry_unix == 0 {
                     self.strategy_entry_unix = now_unix;
                 }
@@ -1271,6 +1375,21 @@ impl HlLiveManager {
                     let alt_ok = self
                         .place_macro_ioc_order(&signer, &alt_mkt, is_long_alt, leg_ntl)
                         .await?;
+                    if !alt_ok {
+                        tracing::info!(
+                            alt = %alt_coin,
+                            z = sig.z_score,
+                            "PairTrade ALT IOC unfilled; skipping BTC leg"
+                        );
+                        self.last_status_message = Some(format!(
+                            "[ペアトレード見送り] {alt_coin} 側未約定のため BTC 発注を中止 | z={:+.2}",
+                            sig.z_score
+                        ));
+                        let _synced = self
+                            .sync_account_checked(config, markets, "pair_entry_alt_unfilled")
+                            .await;
+                        return Ok(());
+                    }
                     let btc_res = self
                         .place_macro_ioc_order(&signer, &btc_mkt, !is_long_alt, leg_ntl)
                         .await;
@@ -1428,25 +1547,44 @@ impl HlLiveManager {
             let pair_upnl = alt_pos.as_ref().map(|p| p.unrealized_pnl_usd).unwrap_or(0.0)
                 + btc_pos.as_ref().map(|p| p.unrealized_pnl_usd).unwrap_or(0.0);
             if should_exit {
+                let mut alt_closed = alt_pos.is_none();
+                let mut btc_closed = btc_pos.is_none();
+                let mut closed_upnl = 0.0;
                 if let Some(p) = &alt_pos {
                     if self.close_single_position_ioc(&signer, &alt_mkt, p).await? {
                         self.daily_orders_placed += 1;
                         self.live_fills_count += 1;
+                        closed_upnl += p.unrealized_pnl_usd - p.cum_funding_since_open;
+                        alt_closed = true;
                     }
                 }
                 if let Some(p) = &btc_pos {
                     if self.close_single_position_ioc(&signer, &btc_mkt, p).await? {
                         self.daily_orders_placed += 1;
                         self.live_fills_count += 1;
+                        closed_upnl += p.unrealized_pnl_usd - p.cum_funding_since_open;
+                        btc_closed = true;
                     }
                 }
-                self.live_realized_pnl_usd += pair_upnl;
-                self.strategy_entry_unix = 0;
-                self.trend_last_exit_unix = now_unix;
-                self.last_status_message = Some(format!(
-                    "[ペアトレード決済: {reason}] {alt_coin}/BTC z={:+.2} (確定 {:+.2}$ / 2h冷却)",
-                    sig.z_score, pair_upnl
-                ));
+                self.live_realized_pnl_usd += closed_upnl;
+                if should_finalize_pair_exit(alt_closed, btc_closed) {
+                    self.strategy_entry_unix = 0;
+                    self.trend_last_exit_unix = now_unix;
+                    self.last_status_message = Some(format!(
+                        "[ペアトレード決済: {reason}] {alt_coin}/BTC z={:+.2} (確定 {:+.2}$ / 2h冷却)",
+                        sig.z_score, closed_upnl
+                    ));
+                } else {
+                    error!(
+                        alt = %alt_coin,
+                        alt_closed,
+                        btc_closed,
+                        "PairTrade partial close failure; retaining strategy state for retry"
+                    );
+                    self.last_status_message = Some(format!(
+                        "[ペアトレード決済未完了・再試行中] {alt_coin}済:{alt_closed} BTC済:{btc_closed}"
+                    ));
+                }
                 let _synced = self.sync_account_checked(config, markets, "directional").await;
                 self.persist_live_state_checked(config, markets, "directional").await;
             } else {
@@ -1460,5 +1598,36 @@ impl HlLiveManager {
             }
         }
         Ok(())
+    }
+}
+
+pub(super) fn is_valid_hl_order_size(sz_str: &str) -> bool {
+    sz_str != "0" && sz_str.parse::<f64>().unwrap_or(0.0) > 0.0
+}
+
+pub(super) fn should_finalize_pair_exit(alt_closed: bool, btc_closed: bool) -> bool {
+    alt_closed && btc_closed
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn validates_hl_order_size_strings_against_zero_decimals() {
+        assert!(!is_valid_hl_order_size("0"));
+        assert!(!is_valid_hl_order_size("0.0"));
+        assert!(!is_valid_hl_order_size("0.00"));
+        assert!(!is_valid_hl_order_size("invalid"));
+        assert!(is_valid_hl_order_size("0.01"));
+        assert!(is_valid_hl_order_size("10"));
+    }
+
+    #[test]
+    fn finalizes_pair_exit_only_when_both_legs_confirm_closed() {
+        assert!(should_finalize_pair_exit(true, true));
+        assert!(!should_finalize_pair_exit(true, false));
+        assert!(!should_finalize_pair_exit(false, true));
+        assert!(!should_finalize_pair_exit(false, false));
     }
 }

@@ -2778,6 +2778,35 @@ fn bar_ret_pct(completed: &[HlCandle], end_idx: usize, lookback: usize) -> Optio
     }
 }
 
+/// Computes 14-bar 1h ATR as a percentage of previous close over completed candles
+/// (excluding the currently forming final candle).
+pub fn compute_atr_14_pct(candles: &[HlCandle]) -> Option<f64> {
+    if candles.len() < 16 {
+        return None;
+    }
+    let completed = &candles[..candles.len() - 1];
+    let mut atr_sum = 0.0;
+    let mut atr_cnt = 0usize;
+    for k in (completed.len() - 14)..completed.len() {
+        let prev_c = completed[k - 1].close;
+        if prev_c.is_finite() && prev_c > 0.0 {
+            let c = &completed[k];
+            let tr = (c.high - c.low)
+                .max((c.high - prev_c).abs())
+                .max((c.low - prev_c).abs());
+            if tr.is_finite() {
+                atr_sum += tr / prev_c * 100.0;
+                atr_cnt += 1;
+            }
+        }
+    }
+    if atr_cnt > 0 {
+        Some(atr_sum / atr_cnt as f64)
+    } else {
+        None
+    }
+}
+
 /// Evaluates all 7 monitored coins to detect early trend breakouts aligned with 7d EMA168
 /// or sustained calm market conditions suitable for conservative range grids.
 pub fn evaluate_auto_predict(
@@ -2844,24 +2873,7 @@ pub fn evaluate_auto_predict(
         let pos_20h_pct = ((mark_px - lo_20h) / (hi_20h - lo_20h).max(1e-9) * 100.0)
             .clamp(-50.0, 150.0);
 
-        let mut atr_sum = 0.0;
-        let mut atr_cnt = 0usize;
-        for k in (completed.len() - 14)..completed.len() {
-            let prev_c = completed[k - 1].close;
-            if prev_c > 0.0 {
-                let c = &completed[k];
-                let tr = (c.high - c.low)
-                    .max((c.high - prev_c).abs())
-                    .max((c.low - prev_c).abs());
-                atr_sum += tr / prev_c * 100.0;
-                atr_cnt += 1;
-            }
-        }
-        let atr_14_pct = if atr_cnt > 0 {
-            atr_sum / atr_cnt as f64
-        } else {
-            0.0
-        };
+        let atr_14_pct = compute_atr_14_pct(bars).unwrap_or(0.0);
 
         let er_12 = bar_er_and_path(completed, last_idx, 12)
             .map(|(er, _)| er)
