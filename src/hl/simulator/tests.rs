@@ -1,0 +1,621 @@
+use std::{collections::HashMap, fs};
+
+use super::*;
+use super::account::{SimMnPosition, SimSingleAssetAccount};
+use super::lanes_core::{SimCashCarryLane, SimGridLane, SimMnLane};
+use super::lanes_directional::SimAutoPredictLane;
+use crate::{
+    client::{HlAssetMarket, HlCandle},
+    config::MONITORED_HL_COINS,
+    strategies::GridDirectionBias,
+};
+
+
+fn mk_market(coin: &str, px: f64) -> HlAssetMarket {
+    HlAssetMarket {
+        coin: coin.to_string(),
+        asset_index: 0,
+        sz_decimals: 2,
+        max_leverage: 20,
+        mark_px: px,
+        mid_px: px,
+        funding_1h: 0.0000125,
+        funding_apr_pct: 10.95,
+        day_ntl_vlm: 100_000_000.0,
+    }
+}
+
+#[test]
+fn paper_sim_executes_roundtrip_profit_on_oscillating_price() {
+    let mut sim = HlPaperSimulator::new(
+        HlSimConfig {
+            capital_usd: 100.0,
+            symbol: "SOL".to_string(),
+            mm_leverage: 5,
+            mn_leverage: 2,
+        },
+        1_000_000,
+    );
+    let empty_candles = HashMap::new();
+    let empty_hist = HashMap::new();
+    let shield_cfg = CrashShieldConfig::default();
+    let mut vm = HashMap::new();
+    vm.insert("SOL".to_string(), (0.002, 0.0));
+    let prices = [100.0, 99.5, 100.0, 100.5, 100.0, 99.5, 100.0];
+    for (i, &px) in prices.iter().enumerate() {
+        let mut m = HashMap::new();
+        m.insert("SOL".to_string(), mk_market("SOL", px));
+        sim.on_tick(
+            1_000_000 + (i as u64) * 60,
+            &m,
+            &vm,
+            &empty_hist,
+            &shield_cfg,
+            &empty_candles,
+            &HlStrategyParams::default(),
+        );
+    }
+    let mut m = HashMap::new();
+    m.insert("SOL".to_string(), mk_market("SOL", 100.0));
+    let snap = sim.build_snapshot(1_000_600, &m);
+    assert_eq!(snap.lanes.len(), 4);
+    let mm_std = &snap.lanes[1];
+    assert!(mm_std.fills_count >= 2);
+    assert!(mm_std.realized_pnl_usd > 0.0);
+    assert!(mm_std.fees_usd > 0.0);
+}
+
+#[test]
+fn paper_sim_reset_updates_capital_cleanly() {
+    let mut sim = HlPaperSimulator::new(HlSimConfig::default(), 1_000);
+    sim.reset_with(
+        HlSimConfig {
+            capital_usd: 250.0,
+            symbol: "ETH".to_string(),
+            mm_leverage: 3,
+            mn_leverage: 2,
+        },
+        2_000,
+    );
+    let snap = sim.build_snapshot(2_010, &HashMap::new());
+    assert!((snap.capital_usd - 250.0).abs() < 1e-9);
+    assert_eq!(snap.symbol, "ETH");
+    assert_eq!(snap.mm_leverage, 3);
+    assert!((snap.lanes[0].equity_usd - 250.0).abs() < 1e-9);
+}
+
+#[test]
+fn custom_lanes_support_add_update_reset_delete_and_trend_execution() {
+    let mut sim = HlPaperSimulator::new(HlSimConfig::default(), 10_000);
+    assert_eq!(sim.build_snapshot(10_000, &HashMap::new()).lanes.len(), 4);
+
+    // Add custom BTC Trend Breakout lane + ETH Wide Grid lane
+    let trend_id = sim
+        .add_lane("trend", "BTC", 200.0, 2, false, Some("BTC順張り".to_string()), 10_010)
+        .unwrap();
+    let grid_id = sim
+        .add_lane("grid_wide", "ETH", 300.0, 2, true, None, 10_020)
+        .unwrap();
+    let snap = sim.build_snapshot(10_020, &HashMap::new());
+    assert_eq!(snap.lanes.len(), 6);
+    assert_eq!(snap.lanes[4].name, "BTC順張り");
+    assert_eq!(snap.lanes[5].strategy, "grid_wide");
+
+    // Feed 1h candles + completed breakout bar (ER12 >= 0.40) so custom Trend lane enters LONG!
+    let mut candles_map = HashMap::new();
+    let mut btc_bars = Vec::new();
+    for _ in 0..24 {
+        btc_bars.push(HlCandle {
+            open_time_ms: 0,
+            high: 53_000.0,
+            low: 51_000.0,
+            close: 52_000.0,
+        });
+    }
+    btc_bars.push(HlCandle {
+        open_time_ms: 0,
+        high: 53_600.0,
+        low: 52_000.0,
+        close: 53_400.0,
+    });
+    btc_bars.push(HlCandle {
+        open_time_ms: 0,
+        high: 53_600.0,
+        low: 53_200.0,
+        close: 53_500.0,
+    });
+    candles_map.insert("BTC".to_string(), btc_bars);
+    let mut mkts = HashMap::new();
+    mkts.insert("BTC".to_string(), mk_market("BTC", 53_500.0));
+    mkts.insert("ETH".to_string(), mk_market("ETH", 1_600.0));
+    sim.on_tick(
+        10_030,
+        &mkts,
+        &HashMap::new(),
+        &HashMap::new(),
+        &CrashShieldConfig::default(),
+        &candles_map,
+        &HlStrategyParams::default(),
+    );
+    let snap2 = sim.build_snapshot(10_030, &mkts);
+    let t_lane = snap2.lanes.iter().find(|l| l.id == trend_id).unwrap();
+    assert_eq!(t_lane.fills_count, 1);
+    assert!(t_lane.position_summary.contains("BTC L"));
+
+    // Reset ONLY trend lane -> other lanes stay untouched
+    sim.reset_lane(&trend_id, 10_100).unwrap();
+    let snap3 = sim.build_snapshot(10_100, &mkts);
+    let t_reset = snap3.lanes.iter().find(|l| l.id == trend_id).unwrap();
+    assert_eq!(t_reset.fills_count, 0);
+    assert!((t_reset.equity_usd - 200.0).abs() < 1e-6);
+
+    // Update ETH grid lane to SOL mm_defensive $150 3x
+    sim.update_lane(
+        &grid_id,
+        Some("mm_defensive".to_string()),
+        Some("SOL".to_string()),
+        Some(150.0),
+        Some(3),
+        Some(true),
+        Some("SOL防御テスト".to_string()),
+        10_200,
+    )
+    .unwrap();
+    let snap4 = sim.build_snapshot(10_200, &mkts);
+    let edited = snap4.lanes.iter().find(|l| l.id == grid_id).unwrap();
+    assert_eq!(edited.name, "SOL防御テスト");
+    assert_eq!(edited.symbol, "SOL");
+    assert_eq!(edited.leverage, 3);
+    assert!((edited.capital_usd - 150.0).abs() < 1e-6);
+
+    // Remove lane cleanly
+    sim.remove_lane(&grid_id).unwrap();
+    assert_eq!(sim.build_snapshot(10_200, &mkts).lanes.len(), 5);
+}
+
+#[test]
+fn simulator_disk_roundtrip_preserves_grid_rungs_and_custom_lanes_across_restart() {
+    let mut sim = HlPaperSimulator::new(
+        HlSimConfig {
+            capital_usd: 100.0,
+            symbol: "SOL".to_string(),
+            mm_leverage: 3,
+            mn_leverage: 2,
+        },
+        1_700_000_000,
+    );
+    let trend_id = sim
+        .add_lane(
+            "trend",
+            "BTC",
+            250.0,
+            2,
+            false,
+            Some("カスタムBTC順張り".to_string()),
+            1_700_000_010,
+        )
+        .unwrap();
+    let fr_id = sim
+        .add_lane(
+            "funding",
+            "ETH",
+            150.0,
+            2,
+            false,
+            Some("ETH金利枠".to_string()),
+            1_700_000_020,
+        )
+        .unwrap();
+
+    // Tick prices so SimGridLane populates its BTreeMap<usize, SimGridOrder> rungs & fills!
+    let mut mkts = HashMap::new();
+    mkts.insert("SOL".to_string(), mk_market("SOL", 100.0));
+    mkts.insert("BTC".to_string(), mk_market("BTC", 50_000.0));
+    mkts.insert("ETH".to_string(), mk_market("ETH", 1_500.0));
+    let mut vm = HashMap::new();
+    vm.insert("SOL".to_string(), (0.002, 0.0));
+    sim.on_tick(
+        1_700_000_100,
+        &mkts,
+        &vm,
+        &HashMap::new(),
+        &CrashShieldConfig::default(),
+        &HashMap::new(),
+        &HlStrategyParams::default(),
+    );
+    mkts.insert("SOL".to_string(), mk_market("SOL", 98.0));
+    sim.on_tick(
+        1_700_000_200,
+        &mkts,
+        &vm,
+        &HashMap::new(),
+        &CrashShieldConfig::default(),
+        &HashMap::new(),
+        &HlStrategyParams::default(),
+    );
+
+    let before = sim.build_snapshot(1_700_000_200, &mkts);
+    assert_eq!(before.lanes.len(), 6);
+    assert!(before.lanes[0].fills_count >= 1);
+
+    // Save to disk and reload as if Docker restarted
+    let tmp_path = std::env::temp_dir().join(format!(
+        "hl_sim_roundtrip_{}.json",
+        std::process::id()
+    ));
+    sim.save_to_disk(&tmp_path).unwrap();
+    let reloaded = HlPaperSimulator::load_or_default(
+        &tmp_path,
+        HlSimConfig::default(),
+        1_700_099_999, // Different restart timestamp — must NOT overwrite started_at_unix!
+    );
+    let _ = fs::remove_file(&tmp_path);
+
+    let after = reloaded.build_snapshot(1_700_000_200, &mkts);
+    assert_eq!(after.started_at_unix, 1_700_000_000);
+    assert_eq!(after.lanes.len(), 6);
+    assert_eq!(after.lanes[0].fills_count, before.lanes[0].fills_count);
+    assert!((after.lanes[0].equity_usd - before.lanes[0].equity_usd).abs() < 1e-9);
+    assert_eq!(
+        after.lanes.iter().find(|l| l.id == trend_id).unwrap().name,
+        "カスタムBTC順張り"
+    );
+    assert_eq!(
+        after.lanes.iter().find(|l| l.id == fr_id).unwrap().name,
+        "ETH金利枠"
+    );
+}
+
+#[test]
+fn macro_trend_sim_lane_enters_short_profits_on_downtrend_and_roundtrips() {
+    let mut sim = HlPaperSimulator::new(HlSimConfig::default(), 1_700_000_000);
+    let mt_id = sim
+        .add_lane(
+            "macro_trend",
+            "BTC",
+            200.0,
+            5, // should clamp to MAX_HL_MACRO_TREND_LEVERAGE (3)
+            false,
+            Some("長期BTCテスト".to_string()),
+            1_700_000_000,
+        )
+        .unwrap();
+    assert_eq!(sim.required_candle_min_bars("BTC"), 338);
+
+    // 350h downtrend bars (-0.06%/h => ~-10% 7d / -19% 14d)
+    let mut bars = Vec::with_capacity(350);
+    let mut px = 60_000.0;
+    for _ in 0..350 {
+        px *= 0.9994;
+        bars.push(HlCandle { open_time_ms: 0, high: px * 1.004, low: px * 0.996, close: px });
+    }
+    let mut candles = HashMap::new();
+    candles.insert("BTC".to_string(), bars);
+    let mut mkts = HashMap::new();
+    mkts.insert("BTC".to_string(), mk_market("BTC", px));
+
+    sim.on_tick(
+        1_700_000_100,
+        &mkts,
+        &HashMap::new(),
+        &HashMap::new(),
+        &CrashShieldConfig::default(),
+        &candles,
+        &HlStrategyParams::default(),
+    );
+    // Price drops another 5% -> SHORT should profit cleanly!
+    mkts.insert("BTC".to_string(), mk_market("BTC", px * 0.95));
+    sim.on_tick(
+        1_700_000_200,
+        &mkts,
+        &HashMap::new(),
+        &HashMap::new(),
+        &CrashShieldConfig::default(),
+        &candles,
+        &HlStrategyParams::default(),
+    );
+
+    let snap = sim.build_snapshot(1_700_000_200, &mkts);
+    let lane = snap.lanes.iter().find(|l| l.id == mt_id).unwrap();
+    assert_eq!(lane.leverage, 3);
+    assert!(lane.position_summary.contains("BTC S"));
+    assert!(lane.pnl_usd > 10.0);
+
+    let json = serde_json::to_string(&sim).unwrap();
+    let reloaded: HlPaperSimulator = serde_json::from_str(&json).unwrap();
+    let snap2 = reloaded.build_snapshot(1_700_000_200, &mkts);
+    let lane2 = snap2.lanes.iter().find(|l| l.id == mt_id).unwrap();
+    assert!((lane2.equity_usd - lane.equity_usd).abs() < 1e-9);
+
+    // Sudden +7.5% short squeeze off trough (0.95 -> 1.02125) triggers trailing brake + 6h cooldown
+    mkts.insert("BTC".to_string(), mk_market("BTC", px * 0.95 * 1.075));
+    sim.on_tick(
+        1_700_000_300,
+        &mkts,
+        &HashMap::new(),
+        &HashMap::new(),
+        &CrashShieldConfig::default(),
+        &candles,
+        &HlStrategyParams::default(),
+    );
+    let snap3 = sim.build_snapshot(1_700_000_300, &mkts);
+    let lane3 = snap3.lanes.iter().find(|l| l.id == mt_id).unwrap();
+    assert_eq!(lane3.position_summary, "建玉なし");
+    assert!(lane3.status_note.contains("ブレーキ"));
+
+    // Still in 6h cooldown 100s later -> must stay flat even though 7d/14d bars are still down
+    sim.on_tick(
+        1_700_000_400,
+        &mkts,
+        &HashMap::new(),
+        &HashMap::new(),
+        &CrashShieldConfig::default(),
+        &candles,
+        &HlStrategyParams::default(),
+    );
+    let snap4 = sim.build_snapshot(1_700_000_400, &mkts);
+    let lane4 = snap4.lanes.iter().find(|l| l.id == mt_id).unwrap();
+    assert_eq!(lane4.position_summary, "建玉なし");
+    assert!(lane4.status_note.contains("冷却中"));
+}
+
+#[test]
+fn wick_dip_bb_and_pair_sim_lanes_execute_and_roundtrip_cleanly() {
+    let mut sim = HlPaperSimulator::new(HlSimConfig::default(), 1_700_000_000);
+    let wick_id = sim
+        .add_lane("wick_catcher", "SOL", 200.0, 2, false, None, 1_700_000_000)
+        .unwrap();
+    let dip_id = sim
+        .add_lane("dip_buyer", "ETH", 200.0, 2, false, None, 1_700_000_000)
+        .unwrap();
+    let bb_id = sim
+        .add_lane("bb_reversion", "DOGE", 200.0, 2, false, None, 1_700_000_000)
+        .unwrap();
+    let pair_id = sim
+        .add_lane("pair_trade", "ETH", 200.0, 2, false, None, 1_700_000_000)
+        .unwrap();
+    assert!(sim.required_candle_min_bars("ETH") >= 74);
+    assert!(sim.required_candle_min_bars("BTC") >= 74);
+
+    let mut candles = HashMap::new();
+    // SOL flash plunge (-5%) for WickCatcher
+    candles.insert(
+        "SOL".to_string(),
+        vec![
+            HlCandle { open_time_ms: 0, high: 101.0, low: 99.0, close: 100.0 },
+            HlCandle { open_time_ms: 0, high: 101.0, low: 99.0, close: 100.0 },
+            HlCandle { open_time_ms: 0, high: 100.0, low: 94.0, close: 95.0 },
+        ],
+    );
+    // ETH & BTC tight pair history (80h), then ETH dips 6% vs BTC for PairTrade
+    let mut eth_c = Vec::new();
+    let mut btc_c = Vec::new();
+    for i in 0..80 {
+        let b = 50_000.0;
+        let e = if i % 2 == 0 { 1506.0 } else { 1494.0 };
+        btc_c.push(HlCandle { open_time_ms: 0, high: b + 50.0, low: b - 50.0, close: b });
+        eth_c.push(HlCandle { open_time_ms: 0, high: e + 3.0, low: e - 3.0, close: e });
+    }
+    candles.insert("ETH".to_string(), eth_c);
+    candles.insert("BTC".to_string(), btc_c);
+    // DOGE oversold BB bars inside choppy range (15 alternating 0.1005/0.0995 + 10 down -> ER24 < 0.35, RSI <= 32, px < lower_bb)
+    let mut doge_c = Vec::new();
+    for i in 0..15 {
+        let p = if i % 2 == 0 { 0.1005 } else { 0.0995 };
+        doge_c.push(HlCandle { open_time_ms: 0, high: p + 0.0003, low: p - 0.0003, close: p });
+    }
+    for k in 1..=10 {
+        let p = 0.1000 - (k as f64) * 0.00025;
+        doge_c.push(HlCandle { open_time_ms: 0, high: p + 0.0002, low: p - 0.0002, close: p });
+    }
+    doge_c.push(HlCandle { open_time_ms: 0, high: 0.0975, low: 0.0968, close: 0.0970 });
+    candles.insert("DOGE".to_string(), doge_c);
+
+    let mut mkts = HashMap::new();
+    mkts.insert("SOL".to_string(), mk_market("SOL", 95.0)); // -5% -> triggers WickCatcher
+    mkts.insert("ETH".to_string(), mk_market("ETH", 1420.0)); // z < -2 -> triggers PairTrade LONG ETH / SHORT BTC
+    mkts.insert("BTC".to_string(), mk_market("BTC", 50_000.0));
+    mkts.insert("DOGE".to_string(), mk_market("DOGE", 0.0960)); // < lower BB -> triggers BbReversion LONG
+
+    sim.on_tick(
+        1_700_000_100,
+        &mkts,
+        &HashMap::new(),
+        &HashMap::new(),
+        &CrashShieldConfig::default(),
+        &candles,
+        &HlStrategyParams::default(),
+    );
+
+    let snap = sim.build_snapshot(1_700_000_100, &mkts);
+    let w = snap.lanes.iter().find(|l| l.id == wick_id).unwrap();
+    let d = snap.lanes.iter().find(|l| l.id == dip_id).unwrap();
+    let b = snap.lanes.iter().find(|l| l.id == bb_id).unwrap();
+    let p = snap.lanes.iter().find(|l| l.id == pair_id).unwrap();
+    assert!(w.position_summary.contains("SOL L"));
+    assert_eq!(d.position_summary, "建玉なし"); // ETH < EMA60 -> DipBuyer safely blocked falling knife!
+    assert!(b.position_summary.contains("DOGE L"));
+    assert!(p.position_summary.contains("ETH L") && p.position_summary.contains("BTC S"));
+
+    // JSON persistence roundtrip
+    let json = serde_json::to_string(&sim).unwrap();
+    let reloaded: HlPaperSimulator = serde_json::from_str(&json).unwrap();
+    let snap2 = reloaded.build_snapshot(1_700_000_100, &mkts);
+    assert_eq!(snap2.lanes.len(), snap.lanes.len());
+    assert_eq!(
+        snap2.lanes.iter().find(|l| l.id == pair_id).unwrap().position_summary,
+        p.position_summary
+    );
+
+    // Bulk populate_all_plans adds all remaining plan x coin combinations up to 97 and is idempotent
+    let added1 = sim.populate_all_plans(200.0, 2, 1_700_000_500).unwrap();
+    assert!(added1 > 80);
+    assert_eq!(sim.lanes.len(), 97);
+    let added2 = sim.populate_all_plans(200.0, 2, 1_700_000_600).unwrap();
+    assert_eq!(added2, 0);
+    assert_eq!(sim.lanes.len(), 97);
+}
+
+#[test]
+fn auto_predict_sim_lane_enters_trend_breakout_and_exits_on_trailing_stop() {
+    let mut candles = HashMap::new();
+    let mut mkts = HashMap::new();
+    for &coin in MONITORED_HL_COINS {
+        let mut bars = Vec::with_capacity(185);
+        for i in 0..185 {
+            let close = if coin == "SOL" {
+                if i < 170 {
+                    100.0 + (i as f64) * 0.03
+                } else {
+                    105.1 + ((i - 170) as f64) * 0.45
+                }
+            } else {
+                100.0 + if i % 2 == 0 { 0.7 } else { -0.7 }
+            };
+            bars.push(HlCandle {
+                open_time_ms: 0,
+                high: close + 0.25,
+                low: close - 0.25,
+                close,
+            });
+        }
+        let last_c = bars.last().unwrap().close;
+        let px = if coin == "SOL" { last_c + 0.2 } else { last_c };
+        candles.insert(coin.to_string(), bars);
+        mkts.insert(coin.to_string(), mk_market(coin, px));
+    }
+
+    let params = HlStrategyParams::default();
+    let mut lane = SimAutoPredictLane::new(200.0);
+    let entered = lane.on_tick(1_700_100_000, 2, &mkts, &candles, &params);
+    assert!(entered);
+    assert_eq!(lane.active_sub_mode, "trend");
+    assert_eq!(lane.active_coin.as_deref(), Some("SOL"));
+    assert!(lane.qty > 0.0);
+
+    let entry_px = lane.avg_entry;
+    mkts.insert("SOL".to_string(), mk_market("SOL", entry_px * 1.12));
+    lane.on_tick(1_700_100_060, 2, &mkts, &candles, &params);
+    assert_eq!(lane.active_sub_mode, "trend");
+
+    mkts.insert("SOL".to_string(), mk_market("SOL", entry_px * 1.04));
+    let exited = lane.on_tick(1_700_100_120, 2, &mkts, &candles, &params);
+    assert!(exited);
+    assert_eq!(lane.active_sub_mode, "cash");
+    assert!(lane.realized_pnl_usd > 0.0);
+}
+
+#[test]
+fn auto_predict_grid_keeps_fixed_step_and_guards_non_positive_close() {
+    let mut lane = SimAutoPredictLane::new(200.0);
+    lane.active_sub_mode = "grid".to_string();
+    lane.active_coin = Some("SOL".to_string());
+    lane.init_calm_grid(100.0, 200.0);
+    assert_eq!(lane.grid_rungs, 8);
+    assert_eq!(lane.grid_levels.len(), 8);
+
+    // Removing half the levels must keep grid_rungs fixed at 8
+    lane.grid_levels.truncate(3);
+    assert_eq!(lane.grid_rungs, 8);
+
+    // Non-positive close price must refuse to clear an open position
+    lane.apply_fill(true, 1.0, 100.0, false);
+    assert!(!lane.close_active(0.0));
+    assert!((lane.qty - 1.0).abs() < 1e-12);
+    assert!(lane.close_active(100.0));
+    assert!(lane.qty.abs() < 1e-12);
+    assert_eq!(lane.grid_rungs, 0);
+}
+
+#[test]
+fn single_asset_account_applies_taker_slippage_and_forced_liquidation() {
+    let mut acc = SimSingleAssetAccount::new(100.0);
+    acc.fill(true, 2.0, 100.0, true);
+    // 5 bps worse entry for taker buy
+    assert!((acc.avg_entry - 100.05).abs() < 1e-9);
+    assert!(acc.fees_usd > 0.0);
+
+    // Severe crash drives equity <= 0 -> triggers forced liquidation & clamps cash >= 0
+    assert!(acc.mark_and_check_sl(10.0));
+    assert!(acc.qty.abs() < 1e-12);
+    assert_eq!(acc.stop_loss_count, 1);
+    assert!(acc.cash_usd >= 0.0);
+}
+
+#[test]
+fn mn_funding_settles_on_utc_hour_boundaries_without_multi_hour_extrapolation() {
+    let mut mn = SimMnLane::new(200.0);
+    mn.positions.insert(
+        "ETH".to_string(),
+        SimMnPosition {
+            qty: 1.0,
+            entry_px: 2000.0,
+        },
+    );
+    // 00:55 UTC
+    let t0 = 1_700_002_500;
+    let mut mkts = HashMap::new();
+    let mut eth = mk_market("ETH", 2000.0);
+    eth.funding_1h = 0.001; // +0.1%/h
+    mkts.insert("ETH".to_string(), eth);
+
+    // Initialize hour boundary on first call -> 0 funding
+    mn.apply_hourly_funding(t0, &mkts);
+    assert_eq!(mn.funding_pnl_usd, 0.0);
+
+    // 01:02 UTC (only 7 minutes later, crossed UTC :00 boundary!) -> settles 1h funding (-$2.0)
+    mn.apply_hourly_funding(t0 + 420, &mkts);
+    assert!((mn.funding_pnl_usd - (-2.0)).abs() < 1e-6);
+
+    // 01:45 UTC (same hour) -> no duplicate settlement
+    mn.apply_hourly_funding(t0 + 3000, &mkts);
+    assert!((mn.funding_pnl_usd - (-2.0)).abs() < 1e-6);
+}
+
+#[test]
+fn cash_carry_sim_preserves_equity_on_price_surge_and_collects_funding() {
+    let mut cc = SimCashCarryLane::new(200.0);
+    let params = HlStrategyParams::default();
+    let mut mkt = mk_market("HYPE", 50.0);
+    mkt.funding_1h = 0.0005; // +0.05%/h
+    mkt.funding_apr_pct = 43.8; // > 12% entry threshold
+    let t0 = 1_700_000_000;
+    assert!(cc.on_tick(t0, &mkt, 2, &params));
+    assert!(cc.spot_qty > 0.0);
+    assert!((cc.spot_qty + cc.perp_qty).abs() < 1e-12);
+
+    // Price surges +20% to $60 and crosses 1h boundary -> Spot gain offsets Perp loss + FR profit accrued
+    mkt.mark_px = 60.0;
+    mkt.mid_px = 60.0;
+    assert!(cc.on_tick(t0 + 3600, &mkt, 2, &params));
+    assert!(cc.spot_qty > 0.0, "Spot+Perp carry must remain open through hedged rally");
+    let eq = cc.equity_at(60.0);
+    assert!(eq > 199.5 && eq < 205.0, "expected delta-neutral equity near 200, got {eq}");
+    assert!(cc.funding_pnl_usd > 0.0);
+}
+
+#[test]
+fn directional_grid_sim_never_opens_short_when_above_ema168() {
+    let mut g = SimGridLane::new_directional(200.0, 7.0, 10);
+    let params = HlStrategyParams::default();
+    let candles: Vec<HlCandle> = (0..180)
+        .map(|_| HlCandle {
+            open_time_ms: 0,
+            high: 90.5,
+            low: 89.5,
+            close: 90.0,
+        })
+        .collect();
+    // Mid at 100.0 >> EMA168 (90.0) -> LongOnly
+    assert!(g.on_price(100.0, 200.0, 2, false, false, Some(&candles), &params));
+    assert_eq!(g.active_bias, Some(GridDirectionBias::LongOnly));
+    assert!(g.orders.values().all(|o| o.is_buy));
+    // Rally up while flat must not open a short
+    g.on_price(106.0, 200.0, 2, false, false, Some(&candles), &params);
+    assert!(g.acc.qty >= 0.0);
+    // Dip fills buy -> adds TP sell -> rally takes profit and never goes short
+    g.on_price(97.0, 200.0, 2, false, false, Some(&candles), &params);
+    assert!(g.acc.qty > 0.0);
+    g.on_price(105.0, 200.0, 2, false, false, Some(&candles), &params);
+    assert!(g.acc.qty >= -1e-12);
+}
