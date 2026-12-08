@@ -445,6 +445,7 @@ impl HlLiveManager {
             self.ai_committee_budget_scale = d.ai_committee_budget_scale.clamp(0.0, 1.0);
         }
         self.ai_committee_last_run_unix = d.ai_committee_last_run_unix;
+        self.ai_committee_retry_after_unix = d.ai_committee_retry_after_unix;
         self.ai_committee_last_switch_unix = d.ai_committee_last_switch_unix;
         self.ai_committee_total_runs = d.ai_committee_total_runs;
         if d.ai_committee_total_cost_usd.is_finite() && d.ai_committee_total_cost_usd >= 0.0 {
@@ -544,6 +545,7 @@ impl HlLiveManager {
             ai_committee_sub_plan: self.ai_committee_sub_plan.clone(),
             ai_committee_budget_scale: self.ai_committee_budget_scale,
             ai_committee_last_run_unix: self.ai_committee_last_run_unix,
+            ai_committee_retry_after_unix: self.ai_committee_retry_after_unix,
             ai_committee_last_switch_unix: self.ai_committee_last_switch_unix,
             ai_committee_daily_switches: self.ai_committee_daily_switches,
             ai_committee_total_runs: self.ai_committee_total_runs,
@@ -1909,6 +1911,7 @@ mod tests {
         mgr.ai_committee_sub_plan = "grid_wide".to_string();
         mgr.ai_committee_budget_scale = 0.5;
         mgr.ai_committee_total_runs = 4;
+        mgr.ai_committee_retry_after_unix = 1_765_000_999;
         mgr.ai_committee_total_cost_usd = 0.0025;
         mgr.save_to_disk(&state_path).unwrap();
 
@@ -1925,6 +1928,7 @@ mod tests {
         assert_eq!(restored.ai_committee_sub_plan, "grid_wide");
         assert!((restored.ai_committee_budget_scale - 0.5).abs() < 1e-9);
         assert_eq!(restored.ai_committee_total_runs, 4);
+        assert_eq!(restored.ai_committee_retry_after_unix, 1_765_000_999);
 
         // Legacy state file without newly added top-level or nested fields loads cleanly with defaults
         let raw = fs::read_to_string(&state_path).unwrap();
@@ -1945,6 +1949,7 @@ mod tests {
             "ai_committee_sub_plan",
             "ai_committee_budget_scale",
             "ai_committee_last_run_unix",
+            "ai_committee_retry_after_unix",
             "ai_committee_last_switch_unix",
             "ai_committee_daily_switches",
             "ai_committee_total_runs",
@@ -2006,5 +2011,12 @@ mod tests {
             Some(4)
         );
         assert!(select_feasible_hl_grid_rungs("SOL", 15.0, 2, 10, 12.0, 100.0, 2).is_none());
+    }
+
+    #[test]
+    fn next_ai_debate_due_unix_prioritizes_transient_retry_then_resumes_interval() {
+        assert_eq!(next_ai_debate_due_unix(0, 0, 14_400), None);
+        assert_eq!(next_ai_debate_due_unix(1_000, 0, 14_400), Some(15_400));
+        assert_eq!(next_ai_debate_due_unix(1_000, 1_900, 14_400), Some(1_900));
     }
 }

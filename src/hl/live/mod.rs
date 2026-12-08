@@ -268,6 +268,8 @@ struct HlLiveDiskState {
     #[serde(default)]
     ai_committee_last_run_unix: u64,
     #[serde(default)]
+    ai_committee_retry_after_unix: u64,
+    #[serde(default)]
     ai_committee_last_switch_unix: u64,
     #[serde(default)]
     ai_committee_daily_switches: u32,
@@ -675,6 +677,7 @@ pub struct HlLiveManager {
     ai_committee_sub_plan: String,
     ai_committee_budget_scale: f64,
     ai_committee_last_run_unix: u64,
+    ai_committee_retry_after_unix: u64,
     ai_committee_last_switch_unix: u64,
     ai_committee_daily_switches: u32,
     ai_committee_total_runs: u64,
@@ -879,6 +882,7 @@ impl HlLiveManager {
             ai_committee_sub_plan: "cash_wait".to_string(),
             ai_committee_budget_scale: 1.0,
             ai_committee_last_run_unix: 0,
+            ai_committee_retry_after_unix: 0,
             ai_committee_last_switch_unix: 0,
             ai_committee_daily_switches: 0,
             ai_committee_total_runs: 0,
@@ -1295,13 +1299,13 @@ impl HlLiveManager {
             Some(0)
         } else if config.gemini_api_key.is_some()
             && self.strategy_mode == HlStrategyMode::AiCommittee
-            && self.ai_committee_last_run_unix > 0
         {
-            Some(
-                config
-                    .ai_debate_interval_secs
-                    .saturating_sub(now_unix.saturating_sub(self.ai_committee_last_run_unix)),
+            next_ai_debate_due_unix(
+                self.ai_committee_last_run_unix,
+                self.ai_committee_retry_after_unix,
+                config.ai_debate_interval_secs,
             )
+            .map(|due| due.saturating_sub(now_unix))
         } else {
             None
         };
@@ -1330,6 +1334,7 @@ impl HlLiveManager {
                 bull: config.ai_model_bull.clone(),
                 bear: config.ai_model_bear.clone(),
                 judge: config.ai_model_judge.clone(),
+                fallback: config.ai_model_fallback.clone(),
             },
             pg_configured: pg_stats.configured,
             pg_connected: pg_stats.connected,
@@ -2230,9 +2235,12 @@ impl HlLiveManager {
         if self.strategy_mode == HlStrategyMode::AiCommittee
             && config.gemini_api_key.is_some()
             && !self.ai_debate_in_progress
-            && (self.ai_committee_last_run_unix == 0
-                || now_unix.saturating_sub(self.ai_committee_last_run_unix)
-                    >= config.ai_debate_interval_secs)
+            && next_ai_debate_due_unix(
+                self.ai_committee_last_run_unix,
+                self.ai_committee_retry_after_unix,
+                config.ai_debate_interval_secs,
+            )
+            .is_none_or(|due| now_unix >= due)
         {
             if let Err(err) = self.trigger_ai_committee_debate(config, markets, false).await {
                 warn!(error = %err, "Scheduled AI committee debate launch skipped");
@@ -2391,4 +2399,18 @@ impl HlLiveManager {
         }
     }
 
+}
+
+pub(super) fn next_ai_debate_due_unix(
+    last_run_unix: u64,
+    retry_after_unix: u64,
+    interval_secs: u64,
+) -> Option<u64> {
+    if retry_after_unix > 0 {
+        Some(retry_after_unix)
+    } else if last_run_unix > 0 {
+        Some(last_run_unix.saturating_add(interval_secs))
+    } else {
+        None
+    }
 }

@@ -1,7 +1,8 @@
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use serde_json::{json, Value};
+use tracing::warn;
 
 use crate::config::MONITORED_HL_COINS;
 
@@ -22,6 +23,9 @@ pub const AI_DD_OFFENSIVE_BLOCK_RATIO: f64 = 0.60;
 pub const AI_CALIBRATION_MIN_SAMPLES: u64 = 20;
 pub const AI_MIN_CALIBRATED_CONFIDENCE: f64 = 65.0;
 pub const GEMINI_CALL_TIMEOUT_SECS: u64 = 30;
+pub const GEMINI_5XX_RETRY_DELAYS_MS: &[u64] = &[2_000, 5_000, 10_000];
+pub const GEMINI_FALLBACK_5XX_RETRY_DELAYS_MS: &[u64] = &[2_000];
+pub const AI_TRANSIENT_RETRY_INTERVAL_SECS: u64 = 15 * 60;
 pub const MAX_RECENT_LOCAL_OUTCOMES: usize = 200;
 pub const MAX_RECENT_RUN_BRIEFS: usize = 8;
 
@@ -32,6 +36,8 @@ pub struct AiCommitteeModels {
     pub bull: String,
     pub bear: String,
     pub judge: String,
+    #[serde(default)]
+    pub fallback: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -301,6 +307,7 @@ pub struct AiCommitteeTelemetry {
 pub struct AiCommitteeSuccessOutcome {
     pub run_unix: u64,
     pub models: AiCommitteeModels,
+    pub fallback_notes: Vec<String>,
     pub input_summary_json: Value,
     pub analyst: AnalystOutput,
     pub bull: BullOutput,
@@ -313,12 +320,24 @@ pub struct AiCommitteeSuccessOutcome {
 }
 
 #[derive(Debug, Clone)]
+pub struct FourStageDebateResult {
+    pub analyst: AnalystOutput,
+    pub bull: BullOutput,
+    pub bear: BearOutput,
+    pub judge: JudgeOutput,
+    pub used_models: AiCommitteeModels,
+    pub fallback_notes: Vec<String>,
+    pub usage: GeminiUsage,
+}
+
+#[derive(Debug, Clone)]
 pub enum AiCommitteeRunOutcome {
     Success(Box<AiCommitteeSuccessOutcome>),
     Failed {
         at_unix: u64,
         message: String,
         is_rate_limited: bool,
+        is_transient_server_error: bool,
     },
 }
 
@@ -748,8 +767,68 @@ pub async fn fetch_news_and_fng(
     (Vec::new(), fng)
 }
 
+#[derive(Clone, Copy)]
+pub struct GeminiEndpoint<'a> {
+    pub client: &'a reqwest::Client,
+    pub base_url: &'a str,
+    pub api_key: &'a str,
+}
+
+#[derive(Clone, Copy)]
+pub struct GeminiStageRetry<'a> {
+    pub stage: &'a str,
+    pub primary_model: &'a str,
+    pub fallback_model: Option<&'a str>,
+    pub primary_delays_ms: &'a [u64],
+    pub fallback_delays_ms: &'a [u64],
+}
+
+fn collapse_and_cap(s: &str, max_chars: usize) -> String {
+    let collapsed = s.split_whitespace().collect::<Vec<_>>().join(" ");
+    let mut iter = collapsed.chars();
+    let prefix: String = iter.by_ref().take(max_chars).collect();
+    if iter.next().is_some() {
+        format!("{prefix}...")
+    } else {
+        prefix
+    }
+}
+
+/// Formats Gemini HTTP errors cleanly (`[{stage} / {model}] HTTP {status} {err_status}: {message}`),
+/// extracting structured JSON error fields when present and redacting `api_key`.
+pub fn format_gemini_http_error(
+    stage: &str,
+    model: &str,
+    status_code: u16,
+    raw_body: &str,
+    api_key: &str,
+) -> String {
+    let clean = sanitize_error_str(raw_body, api_key);
+    if let Ok(val) = serde_json::from_str::<Value>(&clean) {
+        if let Some(msg) = val.pointer("/error/message").and_then(|v| v.as_str()) {
+            let msg_cap = collapse_and_cap(msg, 240);
+            let err_status = val
+                .pointer("/error/status")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            return match err_status {
+                Some(st) => format!("[{stage} / {model}] HTTP {status_code} {st}: {msg_cap}"),
+                None => format!("[{stage} / {model}] HTTP {status_code}: {msg_cap}"),
+            };
+        }
+    }
+    let body_cap = collapse_and_cap(&clean, 240);
+    if body_cap.is_empty() {
+        format!("[{stage} / {model}] HTTP {status_code}")
+    } else {
+        format!("[{stage} / {model}] HTTP {status_code}: {body_cap}")
+    }
+}
+
 /// Calls Gemini REST `generateContent` with `responseMimeType: "application/json"`, 30s timeout,
-/// zero secret leakage in errors, immediate fail-closed on 429, and at most 1 retry on 5xx.
+/// zero secret leakage in errors, immediate fail-closed on 429, and exponential backoff on 5xx.
+#[cfg(test)]
 pub async fn call_gemini_json<T: DeserializeOwned>(
     client: &reqwest::Client,
     base_url: &str,
@@ -758,10 +837,34 @@ pub async fn call_gemini_json<T: DeserializeOwned>(
     system_prompt: &str,
     user_payload: &Value,
 ) -> std::result::Result<(T, GeminiUsage), GeminiCallError> {
+    call_gemini_json_with_retry_delays(
+        GeminiEndpoint {
+            client,
+            base_url,
+            api_key,
+        },
+        model,
+        "Gemini",
+        system_prompt,
+        user_payload,
+        GEMINI_5XX_RETRY_DELAYS_MS,
+    )
+    .await
+}
+
+pub async fn call_gemini_json_with_retry_delays<T: DeserializeOwned>(
+    endpoint: GeminiEndpoint<'_>,
+    model: &str,
+    stage: &str,
+    system_prompt: &str,
+    user_payload: &Value,
+    retry_delays_ms: &[u64],
+) -> std::result::Result<(T, GeminiUsage), GeminiCallError> {
+    let model_trimmed = model.trim();
     let url = format!(
         "{}/models/{}:generateContent",
-        base_url.trim_end_matches('/'),
-        model.trim()
+        endpoint.base_url.trim_end_matches('/'),
+        model_trimmed
     );
     let body = json!({
         "systemInstruction": {
@@ -777,80 +880,155 @@ pub async fn call_gemini_json<T: DeserializeOwned>(
         }
     });
 
-    for attempt in 0..=1 {
-        let resp = client
+    for attempt in 0..=retry_delays_ms.len() {
+        let resp = endpoint
+            .client
             .post(&url)
             .timeout(Duration::from_secs(GEMINI_CALL_TIMEOUT_SECS))
-            .header("x-goog-api-key", api_key)
+            .header("x-goog-api-key", endpoint.api_key)
             .json(&body)
             .send()
             .await
-            .map_err(|e| GeminiCallError::Transport(sanitize_error_str(&e.to_string(), api_key)))?;
+            .map_err(|e| {
+                GeminiCallError::Transport(format!(
+                    "[{stage} / {model_trimmed}] {}",
+                    sanitize_error_str(&e.to_string(), endpoint.api_key)
+                ))
+            })?;
 
         let status = resp.status();
         if status.as_u16() == 429 {
-            let snippet = resp
-                .text()
-                .await
-                .unwrap_or_default()
-                .chars()
-                .take(180)
-                .collect::<String>();
-            return Err(GeminiCallError::RateLimited(sanitize_error_str(
-                &snippet, api_key,
+            let raw_body = resp.text().await.unwrap_or_default();
+            return Err(GeminiCallError::RateLimited(format_gemini_http_error(
+                stage,
+                model_trimmed,
+                429,
+                &raw_body,
+                endpoint.api_key,
             )));
         }
         if status.is_server_error() {
-            let snippet = resp
-                .text()
-                .await
-                .unwrap_or_default()
-                .chars()
-                .take(180)
-                .collect::<String>();
-            if attempt == 0 {
-                tokio::time::sleep(Duration::from_millis(1500)).await;
+            let raw_body = resp.text().await.unwrap_or_default();
+            if attempt < retry_delays_ms.len() {
+                let base_ms = retry_delays_ms[attempt];
+                let jitter_ms = if base_ms >= 1_000 {
+                    u64::from(
+                        SystemTime::now()
+                            .duration_since(UNIX_EPOCH)
+                            .map(|d| d.subsec_millis() % 350)
+                            .unwrap_or(0),
+                    )
+                } else {
+                    0
+                };
+                tokio::time::sleep(Duration::from_millis(base_ms.saturating_add(jitter_ms))).await;
                 continue;
             }
-            return Err(GeminiCallError::ServerError(format!(
-                "HTTP {} {}",
+            return Err(GeminiCallError::ServerError(format_gemini_http_error(
+                stage,
+                model_trimmed,
                 status.as_u16(),
-                sanitize_error_str(&snippet, api_key)
+                &raw_body,
+                endpoint.api_key,
             )));
         }
         if !status.is_success() {
-            let snippet = resp
-                .text()
-                .await
-                .unwrap_or_default()
-                .chars()
-                .take(180)
-                .collect::<String>();
-            return Err(GeminiCallError::Transport(format!(
-                "HTTP {} {}",
+            let raw_body = resp.text().await.unwrap_or_default();
+            return Err(GeminiCallError::Transport(format_gemini_http_error(
+                stage,
+                model_trimmed,
                 status.as_u16(),
-                sanitize_error_str(&snippet, api_key)
+                &raw_body,
+                endpoint.api_key,
             )));
         }
 
-        let raw: Value = resp
-            .json()
-            .await
-            .map_err(|e| GeminiCallError::ParseError(sanitize_error_str(&e.to_string(), api_key)))?;
-        let text = extract_gemini_text(&raw)
-            .ok_or_else(|| GeminiCallError::ParseError("candidates[0].content.parts text missing".to_string()))?;
+        let raw: Value = resp.json().await.map_err(|e| {
+            GeminiCallError::ParseError(format!(
+                "[{stage} / {model_trimmed}] {}",
+                sanitize_error_str(&e.to_string(), endpoint.api_key)
+            ))
+        })?;
+        let text = extract_gemini_text(&raw).ok_or_else(|| {
+            GeminiCallError::ParseError(format!(
+                "[{stage} / {model_trimmed}] candidates[0].content.parts text missing"
+            ))
+        })?;
         let cleaned = strip_markdown_json_fence(&text);
         let parsed: T = serde_json::from_str(cleaned).map_err(|e| {
             GeminiCallError::ParseError(format!(
-                "{model}: {e} (raw='{}')",
-                cleaned.chars().take(160).collect::<String>()
+                "[{stage} / {model_trimmed}] {e} (raw='{}')",
+                collapse_and_cap(cleaned, 160)
             ))
         })?;
-        let usage = extract_gemini_usage(&raw, model);
+        let usage = extract_gemini_usage(&raw, model_trimmed);
         return Ok((parsed, usage));
     }
 
-    Err(GeminiCallError::ServerError("max retries exhausted".to_string()))
+    Err(GeminiCallError::ServerError(format!(
+        "[{stage} / {model_trimmed}] max retries exhausted"
+    )))
+}
+
+async fn call_gemini_stage_with_fallback<T: DeserializeOwned>(
+    endpoint: GeminiEndpoint<'_>,
+    spec: GeminiStageRetry<'_>,
+    system_prompt: &str,
+    user_payload: &Value,
+) -> std::result::Result<(T, GeminiUsage, String, Option<String>), GeminiCallError> {
+    let primary = spec.primary_model.trim();
+    match call_gemini_json_with_retry_delays::<T>(
+        endpoint,
+        primary,
+        spec.stage,
+        system_prompt,
+        user_payload,
+        spec.primary_delays_ms,
+    )
+    .await
+    {
+        Ok((parsed, usage)) => Ok((parsed, usage, primary.to_string(), None)),
+        Err(GeminiCallError::ServerError(primary_err)) => {
+            let Some(fb_raw) = spec.fallback_model else {
+                return Err(GeminiCallError::ServerError(primary_err));
+            };
+            let fb = fb_raw.trim();
+            if fb.is_empty() || fb.eq_ignore_ascii_case(primary) {
+                return Err(GeminiCallError::ServerError(primary_err));
+            }
+            warn!(
+                stage = spec.stage,
+                primary = primary,
+                fallback = fb,
+                error = %primary_err,
+                "Gemini 5xx exhausted; retrying stage with fallback model"
+            );
+            match call_gemini_json_with_retry_delays::<T>(
+                endpoint,
+                fb,
+                spec.stage,
+                system_prompt,
+                user_payload,
+                spec.fallback_delays_ms,
+            )
+            .await
+            {
+                Ok((parsed, usage)) => Ok((
+                    parsed,
+                    usage,
+                    fb.to_string(),
+                    Some(format!("{}: {primary} -> {fb} (503 fallback)", spec.stage)),
+                )),
+                Err(GeminiCallError::RateLimited(fb_err)) => {
+                    Err(GeminiCallError::RateLimited(fb_err))
+                }
+                Err(fb_err) => Err(GeminiCallError::ServerError(format!(
+                    "{primary_err} | fallback失敗: {fb_err}"
+                ))),
+            }
+        }
+        Err(other) => Err(other),
+    }
 }
 
 fn sanitize_error_str(msg: &str, api_key: &str) -> String {
@@ -921,24 +1099,54 @@ pub async fn run_four_stage_debate(
     api_key: &str,
     models: &AiCommitteeModels,
     context: &AiMarketContextPack,
-) -> std::result::Result<(AnalystOutput, BullOutput, BearOutput, JudgeOutput, GeminiUsage), GeminiCallError> {
+) -> std::result::Result<FourStageDebateResult, GeminiCallError> {
+    run_four_stage_debate_with_delays(
+        GeminiEndpoint {
+            client,
+            base_url,
+            api_key,
+        },
+        models,
+        context,
+        GEMINI_5XX_RETRY_DELAYS_MS,
+        GEMINI_FALLBACK_5XX_RETRY_DELAYS_MS,
+    )
+    .await
+}
+
+pub async fn run_four_stage_debate_with_delays(
+    endpoint: GeminiEndpoint<'_>,
+    models: &AiCommitteeModels,
+    context: &AiMarketContextPack,
+    primary_delays_ms: &[u64],
+    fallback_delays_ms: &[u64],
+) -> std::result::Result<FourStageDebateResult, GeminiCallError> {
     let mut total_usage = GeminiUsage::default();
+    let mut fallback_notes = Vec::new();
+    let fallback_ref = models.fallback.as_deref();
     let ctx_val = serde_json::to_value(context).unwrap_or_else(|_| json!({}));
 
     // Stage 1: Analyst
     let analyst_prompt = "You are a quantitative crypto market Analyst for Hyperliquid perpetuals. \
 Summarize objective technical indicators (1h/4h/24h/7d returns, ATR14, ER12/ER24, funding APR), news catalysts, and account drawdown concisely in Japanese/English JSON. \
 Return ONLY JSON with keys: {\"market_summary\": string, \"dominant_regime\": string, \"key_catalysts\": [string], \"favored_coins\": [string]}.";
-    let (analyst, u1) = call_gemini_json::<AnalystOutput>(
-        client,
-        base_url,
-        api_key,
-        &models.analyst,
+    let (analyst, u1, used_analyst, note1) = call_gemini_stage_with_fallback::<AnalystOutput>(
+        endpoint,
+        GeminiStageRetry {
+            stage: "Analyst",
+            primary_model: &models.analyst,
+            fallback_model: fallback_ref,
+            primary_delays_ms,
+            fallback_delays_ms,
+        },
         analyst_prompt,
         &json!({ "market_context": ctx_val }),
     )
     .await?;
     total_usage.add(&u1);
+    if let Some(note) = note1 {
+        fallback_notes.push(note);
+    }
 
     // Stage 2 & 3: Bull and Bear in parallel via tokio::join!
     let stage_payload = json!({
@@ -955,27 +1163,41 @@ Scrutinize flash-crash risk, extreme funding squeeze, macro/news traps, whipsaw 
 Return ONLY JSON: {\"severity\": \"LOW|MEDIUM|HIGH|CRITICAL\", \"major_risks\": [string], \"funding_and_news_concerns\": string, \"recommended_caution\": string}.";
 
     let (bull_res, bear_res) = tokio::join!(
-        call_gemini_json::<BullOutput>(
-            client,
-            base_url,
-            api_key,
-            &models.bull,
+        call_gemini_stage_with_fallback::<BullOutput>(
+            endpoint,
+            GeminiStageRetry {
+                stage: "Bull",
+                primary_model: &models.bull,
+                fallback_model: fallback_ref,
+                primary_delays_ms,
+                fallback_delays_ms,
+            },
             bull_prompt,
             &stage_payload,
         ),
-        call_gemini_json::<BearOutput>(
-            client,
-            base_url,
-            api_key,
-            &models.bear,
+        call_gemini_stage_with_fallback::<BearOutput>(
+            endpoint,
+            GeminiStageRetry {
+                stage: "Bear",
+                primary_model: &models.bear,
+                fallback_model: fallback_ref,
+                primary_delays_ms,
+                fallback_delays_ms,
+            },
             bear_prompt,
             &stage_payload,
         ),
     );
-    let (bull, u2) = bull_res?;
-    let (bear, u3) = bear_res?;
+    let (bull, u2, used_bull, note2) = bull_res?;
+    let (bear, u3, used_bear, note3) = bear_res?;
     total_usage.add(&u2);
     total_usage.add(&u3);
+    if let Some(note) = note2 {
+        fallback_notes.push(note);
+    }
+    if let Some(note) = note3 {
+        fallback_notes.push(note);
+    }
 
     // Stage 4: Judge
     let judge_payload = json!({
@@ -992,18 +1214,39 @@ Capital preservation beats FOMO: if Bull's thesis has unmitigated Bear risks or 
 `verdict` MUST be `GO`, `GO_SMALLER`, or `NO_GO`. `confidence` MUST be integer 0..=100. All text fields MUST be substantive and non-empty. \
 Return ONLY JSON: {\"verdict\": string, \"target_plan\": string, \"target_symbol\": string, \"confidence\": integer, \"thesis\": string, \"invalidation\": string, \"counterparty_risk\": string, \"unpaid_risks\": [string]}.";
 
-    let (judge, u4) = call_gemini_json::<JudgeOutput>(
-        client,
-        base_url,
-        api_key,
-        &models.judge,
+    let (judge, u4, used_judge, note4) = call_gemini_stage_with_fallback::<JudgeOutput>(
+        endpoint,
+        GeminiStageRetry {
+            stage: "Judge",
+            primary_model: &models.judge,
+            fallback_model: fallback_ref,
+            primary_delays_ms,
+            fallback_delays_ms,
+        },
         judge_prompt,
         &judge_payload,
     )
     .await?;
     total_usage.add(&u4);
+    if let Some(note) = note4 {
+        fallback_notes.push(note);
+    }
 
-    Ok((analyst, bull, bear, judge, total_usage))
+    Ok(FourStageDebateResult {
+        analyst,
+        bull,
+        bear,
+        judge,
+        used_models: AiCommitteeModels {
+            analyst: used_analyst,
+            bull: used_bull,
+            bear: used_bear,
+            judge: used_judge,
+            fallback: models.fallback.clone(),
+        },
+        fallback_notes,
+        usage: total_usage,
+    })
 }
 
 #[cfg(test)]
@@ -1266,26 +1509,271 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn call_gemini_json_retries_once_on_5xx_then_fails_closed() {
-        let (base_url, handle) = spawn_mock_http_server(vec![
-            (503, "unavailable".to_string()),
-            (503, "still unavailable".to_string()),
+    async fn call_gemini_json_retries_5xx_exponentially_and_formats_error_cleanly() {
+        let overload_body = r#"{
+  "error": {
+    "code": 503,
+    "message": "This model is currently experiencing high demand. Spikes in demand are usually temporary. Please try again later.",
+    "status": "UNAVAILABLE"
+  }
+}"#;
+        let ok_body = serde_json::json!({
+            "candidates": [{
+                "content": {
+                    "parts": [{
+                        "text": "{\"verdict\":\"NO_GO\",\"target_plan\":\"cash_wait\",\"target_symbol\":\"SOL\",\"confidence\":55,\"thesis\":\"High volatility\",\"invalidation\":\"ATR drops\",\"counterparty_risk\":\"Perp risk\",\"unpaid_risks\":[]}"
+                    }]
+                }
+            }],
+            "usageMetadata": {
+                "promptTokenCount": 100,
+                "candidatesTokenCount": 50,
+                "totalTokenCount": 150
+            }
+        })
+        .to_string();
+
+        // 4 consecutive 503s -> exhausts 3 retries (4 total attempts) cleanly with formatted error
+        let (base_url_fail, handle_fail) = spawn_mock_http_server(vec![
+            (503, overload_body.to_string()),
+            (503, overload_body.to_string()),
+            (503, overload_body.to_string()),
+            (503, overload_body.to_string()),
         ])
         .await;
         let client = reqwest::Client::new();
-        let err = call_gemini_json::<JudgeOutput>(
-            &client,
-            &base_url,
-            "secret-k",
+        let err = call_gemini_json_with_retry_delays::<JudgeOutput>(
+            GeminiEndpoint {
+                client: &client,
+                base_url: &base_url_fail,
+                api_key: "secret-k",
+            },
             "gemini-4-hydrogen",
+            "Judge",
+            "sys",
+            &json!({}),
+            &[5, 5, 5],
+        )
+        .await
+        .unwrap_err();
+        let msg = err.to_string();
+        assert!(matches!(err, GeminiCallError::ServerError(_)));
+        assert!(msg.contains("[Judge / gemini-4-hydrogen] HTTP 503 UNAVAILABLE:"));
+        assert!(msg.contains("Please try again later."));
+        assert!(!msg.contains("secret-k"));
+        handle_fail.abort();
+
+        // 3 consecutive 503s followed by 200 -> succeeds on 4th attempt
+        let (base_url_ok, handle_ok) = spawn_mock_http_server(vec![
+            (503, overload_body.to_string()),
+            (503, overload_body.to_string()),
+            (503, overload_body.to_string()),
+            (200, ok_body),
+        ])
+        .await;
+        let (parsed, usage) = call_gemini_json_with_retry_delays::<JudgeOutput>(
+            GeminiEndpoint {
+                client: &client,
+                base_url: &base_url_ok,
+                api_key: "secret-k",
+            },
+            "gemini-4-hydrogen",
+            "Judge",
+            "sys",
+            &json!({}),
+            &[5, 5, 5],
+        )
+        .await
+        .unwrap();
+        assert_eq!(parsed.verdict, "NO_GO");
+        assert_eq!(usage.total_tokens, 150);
+        handle_ok.abort();
+    }
+
+    async fn spawn_routed_debate_mock_server(
+        judge_primary_attempts: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+        judge_fallback_attempts: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    ) -> (String, tokio::task::JoinHandle<()>) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let handle = tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                let jp = judge_primary_attempts.clone();
+                let jf = judge_fallback_attempts.clone();
+                tokio::spawn(async move {
+                    let mut req_bytes = Vec::new();
+                    let mut chunk = [0u8; 4096];
+                    loop {
+                        let Ok(n) = sock.read(&mut chunk).await else {
+                            return;
+                        };
+                        if n == 0 {
+                            break;
+                        }
+                        req_bytes.extend_from_slice(&chunk[..n]);
+                        let txt = String::from_utf8_lossy(&req_bytes);
+                        if let Some(hdr_end) = txt.find("\r\n\r\n") {
+                            let headers = &txt[..hdr_end];
+                            let content_len = headers
+                                .lines()
+                                .find_map(|l| {
+                                    let (k, v) = l.split_once(':')?;
+                                    if k.trim().eq_ignore_ascii_case("content-length") {
+                                        v.trim().parse::<usize>().ok()
+                                    } else {
+                                        None
+                                    }
+                                })
+                                .unwrap_or(0);
+                            if req_bytes.len() >= hdr_end + 4 + content_len {
+                                break;
+                            }
+                        }
+                    }
+                    let req = String::from_utf8_lossy(&req_bytes).into_owned();
+                    let wrap = |inner: Value| {
+                        serde_json::json!({
+                            "candidates": [{ "content": { "parts": [{ "text": inner.to_string() }] } }],
+                            "usageMetadata": { "promptTokenCount": 50, "candidatesTokenCount": 30, "totalTokenCount": 80 }
+                        })
+                        .to_string()
+                    };
+                    let (code, body) = if req.contains("quantitative crypto market Analyst") {
+                        (
+                            200,
+                            wrap(json!({
+                                "market_summary": "レンジ推移",
+                                "dominant_regime": "RANGE",
+                                "key_catalysts": ["ETF"],
+                                "favored_coins": ["SOL"]
+                            })),
+                        )
+                    } else if req.contains("Bull Strategist") {
+                        (
+                            200,
+                            wrap(json!({
+                                "recommended_plan": "grid_std",
+                                "target_symbol": "SOL",
+                                "thesis": "Stable range",
+                                "expected_edge": "Maker spread",
+                                "catalysts": ["ATR"]
+                            })),
+                        )
+                    } else if req.contains("Bear Risk Officer") {
+                        (
+                            200,
+                            wrap(json!({
+                                "severity": "LOW",
+                                "major_risks": [],
+                                "funding_and_news_concerns": "Calm",
+                                "recommended_caution": "Keep 2x"
+                            })),
+                        )
+                    } else if req.contains("models/gemini-4-hydrogen:generateContent") {
+                        jp.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                        (
+                            503,
+                            r#"{"error":{"code":503,"message":"Model overloaded","status":"UNAVAILABLE"}}"#.to_string(),
+                        )
+                    } else if req.contains("models/gemini-3.8-flash:generateContent")
+                        && req.contains("Final Portfolio Judge")
+                    {
+                        jf.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                        (
+                            200,
+                            wrap(json!({
+                                "verdict": "GO",
+                                "target_plan": "grid_std",
+                                "target_symbol": "SOL",
+                                "confidence": 82,
+                                "thesis": "Fallback Judge approves range grid",
+                                "invalidation": "BTC -3%",
+                                "counterparty_risk": "Perp spread",
+                                "unpaid_risks": []
+                            })),
+                        )
+                    } else {
+                        (500, "unexpected route".to_string())
+                    };
+                    let reason = if code == 200 { "OK" } else { "Service Unavailable" };
+                    let reply = format!(
+                        "HTTP/1.1 {code} {reason}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = sock.write_all(reply.as_bytes()).await;
+                });
+            }
+        });
+        (format!("http://{addr}"), handle)
+    }
+
+    #[tokio::test]
+    async fn four_stage_debate_falls_back_on_judge_503_and_never_retries_429() {
+        let jp = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let jf = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let (base_url, handle) = spawn_routed_debate_mock_server(jp.clone(), jf.clone()).await;
+
+        let client = reqwest::Client::new();
+        let models = AiCommitteeModels {
+            analyst: "gemini-3.8-flash".to_string(),
+            bull: "gemini-3.8-flash".to_string(),
+            bear: "gemini-3.8-flash".to_string(),
+            judge: "gemini-4-hydrogen".to_string(),
+            fallback: Some("gemini-3.8-flash".to_string()),
+        };
+        let res = run_four_stage_debate_with_delays(
+            GeminiEndpoint {
+                client: &client,
+                base_url: &base_url,
+                api_key: "secret-k",
+            },
+            &models,
+            &AiMarketContextPack::default(),
+            &[5],
+            &[5],
+        )
+        .await
+        .unwrap();
+        assert_eq!(jp.load(std::sync::atomic::Ordering::SeqCst), 2);
+        assert_eq!(jf.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert_eq!(res.used_models.judge, "gemini-3.8-flash");
+        assert_eq!(
+            res.fallback_notes,
+            vec!["Judge: gemini-4-hydrogen -> gemini-3.8-flash (503 fallback)".to_string()]
+        );
+        assert_eq!(res.judge.verdict, "GO");
+        handle.abort();
+
+        // HTTP 429 must fail closed immediately without retry or fallback
+        let (rl_url, rl_handle) = spawn_mock_http_server(vec![
+            (429, r#"{"error":{"code":429,"message":"Rate limit exceeded","status":"RESOURCE_EXHAUSTED"}}"#.to_string()),
+            (200, "should-never-be-called".to_string()),
+        ])
+        .await;
+        let err = call_gemini_stage_with_fallback::<JudgeOutput>(
+            GeminiEndpoint {
+                client: &client,
+                base_url: &rl_url,
+                api_key: "secret-k",
+            },
+            GeminiStageRetry {
+                stage: "Judge",
+                primary_model: "gemini-4-hydrogen",
+                fallback_model: Some("gemini-3.8-flash"),
+                primary_delays_ms: &[5, 5],
+                fallback_delays_ms: &[5],
+            },
             "sys",
             &json!({}),
         )
         .await
         .unwrap_err();
-        assert!(matches!(err, GeminiCallError::ServerError(_)));
-        assert!(!err.to_string().contains("secret-k"));
-        handle.abort();
+        assert!(matches!(err, GeminiCallError::RateLimited(_)));
+        assert!(err.to_string().contains("[Judge / gemini-4-hydrogen] HTTP 429 RESOURCE_EXHAUSTED:"));
+        rl_handle.abort();
     }
 
     #[test]

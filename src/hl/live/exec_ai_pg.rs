@@ -371,6 +371,7 @@ impl HlLiveManager {
             bull: config.ai_model_bull.clone(),
             bear: config.ai_model_bear.clone(),
             judge: config.ai_model_judge.clone(),
+            fallback: config.ai_model_fallback.clone(),
         };
         let mark_px_map: HashMap<String, f64> = markets
             .iter()
@@ -383,6 +384,7 @@ impl HlLiveManager {
         let tx = self.ai_result_tx.clone();
         self.ai_debate_in_progress = true;
         self.ai_committee_last_run_unix = now_unix;
+        self.ai_committee_retry_after_unix = 0;
         self.last_status_message = Some(format!(
             "🧠 AI 議論を実行中 ({} / Bull∥Bear={} / Judge={})...",
             if is_manual { "手動テスト" } else { "定期" },
@@ -403,8 +405,8 @@ impl HlLiveManager {
                 run_four_stage_debate(&http, GEMINI_API_BASE_URL, &api_key, &models, &context)
                     .await;
             let outcome = match res {
-                Ok((analyst, bull, bear, judge, usage)) => {
-                    let sym_key = judge.target_symbol.trim().to_ascii_uppercase();
+                Ok(debate) => {
+                    let sym_key = debate.judge.target_symbol.trim().to_ascii_uppercase();
                     let entry_symbol_px = mark_px_map
                         .get(&sym_key)
                         .or_else(|| mark_px_map.get("SOL"))
@@ -412,13 +414,14 @@ impl HlLiveManager {
                         .unwrap_or(0.0);
                     AiCommitteeRunOutcome::Success(Box::new(AiCommitteeSuccessOutcome {
                         run_unix: now_unix,
-                        models,
+                        models: debate.used_models,
+                        fallback_notes: debate.fallback_notes,
                         input_summary_json,
-                        analyst,
-                        bull,
-                        bear,
-                        judge,
-                        usage,
+                        analyst: debate.analyst,
+                        bull: debate.bull,
+                        bear: debate.bear,
+                        judge: debate.judge,
+                        usage: debate.usage,
                         entry_equity_usd: eq_now,
                         entry_symbol_px,
                         fear_greed_value: fng_val_i32,
@@ -426,10 +429,13 @@ impl HlLiveManager {
                 }
                 Err(err) => {
                     let is_rl = matches!(err, crate::ai_committee::GeminiCallError::RateLimited(_));
+                    let is_transient_5xx =
+                        matches!(err, crate::ai_committee::GeminiCallError::ServerError(_));
                     AiCommitteeRunOutcome::Failed {
                         at_unix: unix_now_secs(),
                         message: err.to_string(),
                         is_rate_limited: is_rl,
+                        is_transient_server_error: is_transient_5xx,
                     }
                 }
             };
@@ -451,16 +457,38 @@ impl HlLiveManager {
                 at_unix,
                 message,
                 is_rate_limited,
+                is_transient_server_error,
             } => {
                 self.ai_committee_last_error = Some(message.clone());
                 self.ai_committee_last_error_unix = at_unix;
+                if is_transient_server_error && !is_rate_limited {
+                    let short_wait = crate::ai_committee::AI_TRANSIENT_RETRY_INTERVAL_SECS
+                        .min(config.ai_debate_interval_secs);
+                    self.ai_committee_retry_after_unix = at_unix.saturating_add(short_wait);
+                } else {
+                    self.ai_committee_retry_after_unix = 0;
+                }
+                let retry_note = if self.strategy_mode == HlStrategyMode::AiCommittee
+                    && self.ai_committee_retry_after_unix > at_unix
+                {
+                    let mins = self
+                        .ai_committee_retry_after_unix
+                        .saturating_sub(at_unix)
+                        .div_ceil(60)
+                        .max(1);
+                    format!(" ({mins}分後に自動再試行)")
+                } else {
+                    String::new()
+                };
                 warn!(
                     rate_limited = is_rate_limited,
+                    transient_5xx = is_transient_server_error,
+                    retry_after_unix = self.ai_committee_retry_after_unix,
                     error = %message,
                     "AI committee debate failed; failing closed and keeping current position/plan"
                 );
                 self.last_status_message = Some(format!(
-                    "⚠️ [AI 議論 Fail-Closed] 現状維持・既存ポジション保護 ({message})"
+                    "⚠️ [AI 議論 Fail-Closed] 現状維持・既存ポジション保護{retry_note} ({message})"
                 ));
                 self.persist_live_state_checked(config, markets, "ai_debate_failed")
                     .await;
@@ -469,6 +497,7 @@ impl HlLiveManager {
                 let AiCommitteeSuccessOutcome {
                     run_unix,
                     models,
+                    fallback_notes,
                     input_summary_json,
                     analyst,
                     bull,
@@ -483,6 +512,7 @@ impl HlLiveManager {
                     self.last_fear_greed_value = Some(fg);
                 }
                 self.ai_committee_last_error = None;
+                self.ai_committee_retry_after_unix = 0;
                 let now_unix = unix_now_secs();
                 let eq_now = self.last_account.account_value_usd;
                 let dd_pct = if self.peak_equity_usd > 0.0 && eq_now > 0.0 {
@@ -518,7 +548,7 @@ impl HlLiveManager {
                             && !guard.adopted_symbol.eq_ignore_ascii_case(&self.symbol))
                         || (guard.budget_scale - self.ai_committee_budget_scale).abs() > 0.05);
 
-                let execution_note = if wants_switch {
+                let mut execution_note = if wants_switch {
                     format!(
                         "ソフト撤退→{} ({}) へ自動切替開始 (予算{:.1}x / 最大{}x)",
                         guard.adopted_plan,
@@ -538,6 +568,9 @@ impl HlLiveManager {
                 } else {
                     format!("現在稼働中の {} を継続", self.ai_committee_sub_plan)
                 };
+                if !fallback_notes.is_empty() {
+                    execution_note.push_str(&format!(" [代替モデル: {}]", fallback_notes.join("; ")));
+                }
 
                 let summary = AiCommitteeRunSummary {
                     run_unix,

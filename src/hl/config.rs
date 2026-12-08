@@ -186,6 +186,7 @@ pub struct HlBotConfig {
     pub ai_model_bull: String,
     pub ai_model_bear: String,
     pub ai_model_judge: String,
+    pub ai_model_fallback: Option<String>,
     pub ai_debate_interval_secs: u64,
     pub ai_committee_auto_execute: bool,
     pub database_url: Option<String>,
@@ -231,6 +232,10 @@ impl HlBotConfig {
         let ai_model_bull = env_or_default("AI_MODEL_BULL", "gemini-3.8-flash");
         let ai_model_bear = env_or_default("AI_MODEL_BEAR", "gemini-3.8-flash");
         let ai_model_judge = env_or_default("AI_MODEL_JUDGE", "gemini-4-hydrogen");
+        let ai_model_fallback = parse_optional_model_fallback_value(
+            env::var("AI_MODEL_FALLBACK").ok().as_deref(),
+            "gemini-3.8-flash",
+        );
         let ai_debate_interval_secs =
             parse_env("AI_DEBATE_INTERVAL_SECS", 14_400u64)?.clamp(300, 604_800);
         let ai_committee_auto_execute = parse_env_bool("AI_COMMITTEE_AUTO_EXECUTE", false)?;
@@ -262,6 +267,7 @@ impl HlBotConfig {
             ai_model_bull,
             ai_model_bear,
             ai_model_judge,
+            ai_model_fallback,
             ai_debate_interval_secs,
             ai_committee_auto_execute,
             database_url,
@@ -278,6 +284,29 @@ fn parse_optional_env_string(key: &str) -> Option<String> {
         None
     } else {
         Some(raw)
+    }
+}
+
+fn parse_optional_model_fallback_value(
+    raw: Option<&str>,
+    default_fallback: &str,
+) -> Option<String> {
+    let Some(val) = raw else {
+        return Some(default_fallback.to_string());
+    };
+    let trimmed = val.trim();
+    if trimmed.is_empty() {
+        return Some(default_fallback.to_string());
+    }
+    if trimmed.contains("YOUR_")
+        || matches!(
+            trimmed.to_ascii_lowercase().as_str(),
+            "none" | "off" | "false" | "disabled"
+        )
+    {
+        None
+    } else {
+        Some(trimmed.to_string())
     }
 }
 
@@ -355,6 +384,28 @@ mod tests {
         assert_eq!(cfg.ai_model_bull, "gemini-3.8-flash");
         assert_eq!(cfg.ai_model_bear, "gemini-3.8-flash");
         assert_eq!(cfg.ai_model_judge, "gemini-4-hydrogen");
+        assert_eq!(cfg.ai_model_fallback.as_deref(), Some("gemini-3.8-flash"));
+        assert_eq!(
+            parse_optional_model_fallback_value(None, "gemini-3.8-flash").as_deref(),
+            Some("gemini-3.8-flash")
+        );
+        assert_eq!(
+            parse_optional_model_fallback_value(Some(""), "gemini-3.8-flash").as_deref(),
+            Some("gemini-3.8-flash")
+        );
+        assert_eq!(
+            parse_optional_model_fallback_value(Some("none"), "gemini-3.8-flash"),
+            None
+        );
+        assert_eq!(
+            parse_optional_model_fallback_value(Some("OFF"), "gemini-3.8-flash"),
+            None
+        );
+        assert_eq!(
+            parse_optional_model_fallback_value(Some("gemini-2.5-flash"), "gemini-3.8-flash")
+                .as_deref(),
+            Some("gemini-2.5-flash")
+        );
         assert_eq!(cfg.ai_debate_interval_secs, 14_400);
         assert!(!cfg.ai_committee_auto_execute);
         assert_eq!(cfg.pg_equity_snapshot_secs, 300);

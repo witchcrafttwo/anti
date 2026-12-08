@@ -4338,6 +4338,9 @@ docker compose --profile hl up -d --build</div>
       if (gBadge) {
         gBadge.textContent = geminiOk ? `Gemini 設定済 (${ai.models?.judge || "gemini-4-hydrogen"})` : "Gemini API 未設定";
         gBadge.className = "pill " + (geminiOk ? "pill-profit" : "pill-unknown");
+        gBadge.title = geminiOk
+          ? `Analyst=${ai.models?.analyst || "-"} / Bull=${ai.models?.bull || "-"} / Bear=${ai.models?.bear || "-"} / Judge=${ai.models?.judge || "-"} / Fallback=${ai.models?.fallback || "none"}`
+          : "";
       }
       const pgBadge = document.getElementById("hlAiPgBadge");
       if (pgBadge) {
@@ -4412,7 +4415,8 @@ docker compose --profile hl up -d --build</div>
           bearBox.innerHTML = `<div>深刻度: <strong>${escapeHtml(br.severity || "-")}</strong></div><div>${escapeHtml(risks || br.funding_and_news_concerns || "-")}</div>`;
         }
         if (judgeBox) {
-          judgeBox.innerHTML = `<div>裁定: <strong>${escapeHtml(j.verdict || "-")}</strong> → ${escapeHtml(j.target_plan || "-")} (${escapeHtml(j.target_symbol || "-")}) / 確信度 ${Number(j.confidence || 0)}%</div><div>${escapeHtml(j.thesis || "-")}</div>`;
+          const jModel = latest.models?.judge ? ` [${escapeHtml(latest.models.judge)}]` : "";
+          judgeBox.innerHTML = `<div>裁定: <strong>${escapeHtml(j.verdict || "-")}</strong> → ${escapeHtml(j.target_plan || "-")} (${escapeHtml(j.target_symbol || "-")}) / 確信度 ${Number(j.confidence || 0)}%${jModel}</div><div>${escapeHtml(j.thesis || "-")}</div>`;
         }
         if (guardBox) {
           const gReasons = Array.isArray(g.reasons) ? g.reasons.join(" / ") : "";
@@ -4428,7 +4432,10 @@ docker compose --profile hl up -d --build</div>
         if (runs.length === 0) {
           histEl.textContent = ai.last_error ? `直近エラー: ${ai.last_error}` : "直近議論履歴: まだ議論が実行されていません";
         } else {
-          histEl.innerHTML = "直近議論履歴: " + runs.slice(0, 4).map((r) => {
+          const errPrefix = ai.last_error
+            ? `<div style="color:#b91c1c;margin-bottom:4px;">⚠️ 最新エラー (Fail-Closed): ${escapeHtml(String(ai.last_error))}</div>`
+            : "";
+          histEl.innerHTML = errPrefix + "直近議論履歴: " + runs.slice(0, 4).map((r) => {
             const ts = r.run_unix ? new Date(Number(r.run_unix) * 1000).toLocaleTimeString("ja-JP", { hour: "2-digit", minute: "2-digit" }) : "--:--";
             const execTag = r.executed ? "✅実行" : "📝提案";
             return `[${escapeHtml(ts)} ${escapeHtml(r.final_verdict || "-")}→${escapeHtml(r.adopted_plan || "-")}(${escapeHtml(r.adopted_symbol || "-")}) ${Number(r.calibrated_confidence || 0).toFixed(0)}% ${execTag} $${Number(r.estimated_cost_usd || 0).toFixed(4)}]`;
