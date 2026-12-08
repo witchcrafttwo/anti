@@ -144,7 +144,9 @@ impl HlLiveManager {
         let next_preset = normalize_hl_preset_id(&cand.preset_id, next_mode);
         let next_symbol = if matches!(
             next_mode,
-            HlStrategyMode::MarketNeutral | HlStrategyMode::AutoPredict
+            HlStrategyMode::MarketNeutral
+                | HlStrategyMode::ShortTermReversal
+                | HlStrategyMode::AutoPredict
         ) {
             self.symbol.clone()
         } else {
@@ -167,7 +169,10 @@ impl HlLiveManager {
             let synced = self
                 .sync_account_checked(config, markets, "apply_auto_best_candidate")
                 .await;
-            if !synced || self.last_account.positions.iter().any(|p| p.szi.abs() > 1e-8) {
+            if !synced
+                || self.last_account.positions.iter().any(|p| p.szi.abs() > 1e-8)
+                || self.cash_carry_spot_qty > 1e-8
+            {
                 return Err(
                     "決済後の口座同期失敗または建玉が残留しているため戦略切替を中断しました"
                         .to_string(),
@@ -195,6 +200,15 @@ impl HlLiveManager {
         self.auto_predict_sub_mode = "cash".to_string();
         self.auto_predict_active_coin.clear();
         self.auto_predict_last_switch_unix = 0;
+        self.directional_grid_bias = None;
+        self.directional_grid_ema168 = None;
+        self.cash_carry_coin = None;
+        self.cash_carry_spot_base_token = None;
+        self.cash_carry_spot_qty = 0.0;
+        self.cash_carry_spot_entry_px = 0.0;
+        self.cash_carry_perp_entry_px = 0.0;
+        self.cash_carry_entry_unix = 0;
+        self.cash_carry_low_fr_since_unix = None;
 
         let tag = if is_manual {
             "手動1クリック・ベスト切替"
@@ -619,7 +633,8 @@ impl HlLiveManager {
             .account_address
             .ok_or_else(|| anyhow!("HL_PRIVATE_KEY / HL_ACCOUNT_ADDRESS が未設定です"))?;
         let (acc_res, ord_res) = tokio::join!(
-            self.client.fetch_clearinghouse_state(user),
+            self.client
+                .fetch_clearinghouse_state(user, &self.spot_px_by_base, &self.perp_px_cache),
             self.client.fetch_open_orders(user),
         );
         let acc = acc_res?;

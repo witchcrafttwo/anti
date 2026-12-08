@@ -1,4 +1,5 @@
 use std::{
+    collections::HashMap,
     sync::{
         atomic::{AtomicI64, AtomicU64, AtomicU8, Ordering},
         Arc,
@@ -32,6 +33,30 @@ pub struct HlAssetMarket {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct HlSpotMarket {
+    pub perp_coin: String,
+    pub base_token: String,
+    pub base_token_index: u64,
+    pub pair_name: String,
+    pub spot_index: u32,
+    pub asset_id: u32,
+    pub sz_decimals: u32,
+    pub mark_px: f64,
+    pub mid_px: f64,
+    pub day_ntl_vlm: f64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct HlSpotBalance {
+    pub coin: String,
+    pub token: u64,
+    pub total: f64,
+    pub hold: f64,
+    pub entry_ntl: f64,
+    pub value_usd: f64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct HlPosition {
     pub coin: String,
     pub szi: f64, // positive = long, negative = short
@@ -49,6 +74,12 @@ pub struct HlAccountState {
     pub withdrawable_usd: f64,
     pub total_margin_used_usd: f64,
     pub positions: Vec<HlPosition>,
+    #[serde(default)]
+    pub spot_balances: Vec<HlSpotBalance>,
+    #[serde(default)]
+    pub spot_non_usdc_value_usd: f64,
+    #[serde(default)]
+    pub is_unified_account: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -232,6 +263,26 @@ impl HyperliquidClient {
         Ok(out)
     }
 
+    /// Fetches Hyperliquid Spot market metadata and contexts (`spotMetaAndAssetCtxs`).
+    /// Returns `(spot_markets_by_perp_coin, spot_mark_px_by_base_token)`.
+    pub async fn fetch_spot_meta_and_ctxs(
+        &self,
+    ) -> Result<(HashMap<String, HlSpotMarket>, HashMap<String, f64>)> {
+        let val: Value = self
+            .http
+            .post(HL_INFO_URL)
+            .json(&json!({ "type": "spotMetaAndAssetCtxs" }))
+            .send()
+            .await
+            .context("Hyperliquid spotMetaAndAssetCtxs request failed")?
+            .error_for_status()
+            .context("Hyperliquid spotMetaAndAssetCtxs HTTP error")?
+            .json()
+            .await
+            .context("Hyperliquid spotMetaAndAssetCtxs JSON parse failed")?;
+        parse_spot_meta_and_ctxs_value(&val)
+    }
+
     async fn detect_is_unified(&self, user_str: &str) -> Result<bool> {
         match self.unified_mode_cache.load(Ordering::Relaxed) {
             1 => return Ok(false),
@@ -259,7 +310,12 @@ impl HyperliquidClient {
         Ok(is_unified)
     }
 
-    pub async fn fetch_clearinghouse_state(&self, user: Address) -> Result<HlAccountState> {
+    pub async fn fetch_clearinghouse_state(
+        &self,
+        user: Address,
+        spot_px_by_base: &HashMap<String, f64>,
+        perp_px_by_coin: &HashMap<String, f64>,
+    ) -> Result<HlAccountState> {
         let user_str = format!("{user:#x}");
         let is_unified = self.detect_is_unified(&user_str).await?;
 
@@ -313,24 +369,35 @@ impl HyperliquidClient {
             .unwrap_or(0.0);
         let perp_withdrawable_usd = parse_f64(val.get("withdrawable"));
 
-        let (account_value_usd, withdrawable_usd, total_margin_used_usd) = if is_unified {
+        let (
+            account_value_usd,
+            withdrawable_usd,
+            total_margin_used_usd,
+            spot_balances,
+            spot_non_usdc_value_usd,
+        ) = if is_unified {
             let spot_val = spot_val_opt
                 .as_ref()
                 .ok_or_else(|| anyhow!("Missing spotClearinghouseState for unifiedAccount"))?;
-            let (spot_total, spot_hold, spot_avail) = parse_spot_usdc_collateral(spot_val);
-            compute_unified_account_equity(
+            let (spot_total, spot_hold, spot_avail, balances, non_usdc_val) =
+                parse_spot_balances_and_usdc(spot_val, spot_px_by_base, perp_px_by_coin);
+            let (eq, wd, mu) = compute_unified_account_equity_with_spot(
                 spot_total,
                 spot_hold,
                 spot_avail,
+                non_usdc_val,
                 perp_account_value_usd,
                 perp_withdrawable_usd,
                 perp_margin_used_usd,
-            )
+            );
+            (eq, wd, mu, balances, non_usdc_val)
         } else {
             (
                 perp_account_value_usd,
                 perp_withdrawable_usd,
                 perp_margin_used_usd,
+                Vec::new(),
+                0.0,
             )
         };
 
@@ -382,6 +449,9 @@ impl HyperliquidClient {
             withdrawable_usd,
             total_margin_used_usd,
             positions,
+            spot_balances,
+            spot_non_usdc_value_usd,
+            is_unified_account: is_unified,
         })
     }
 
@@ -837,19 +907,174 @@ pub fn sign_l1_action(
     })
 }
 
-/// Formats a Hyperliquid perp price obeying official rules:
-/// max 5 significant figures, max `6 - sz_decimals` decimal places, trailing zeros stripped.
-pub fn format_hl_price(px: f64, sz_decimals: u32) -> String {
+fn format_hl_price_with_max_decimals(
+    px: f64,
+    sz_decimals: u32,
+    max_base_decimals: u32,
+) -> String {
     if !px.is_finite() || px <= 0.0 {
         return "0".to_string();
     }
-    let max_dec = 6u32.saturating_sub(sz_decimals) as i32;
+    let max_dec = max_base_decimals.saturating_sub(sz_decimals) as i32;
     let mag = px.log10().floor() as i32;
     let sig_dec = (4 - mag).max(0);
     let dec = sig_dec.min(max_dec).max(0) as usize;
     let scale = 10_f64.powi(dec as i32);
     let rounded = (px * scale).round() / scale;
     strip_trailing_zeros(format!("{rounded:.dec$}"))
+}
+
+/// Formats a Hyperliquid perp price obeying official rules:
+/// max 5 significant figures, max `6 - sz_decimals` decimal places, trailing zeros stripped.
+pub fn format_hl_price(px: f64, sz_decimals: u32) -> String {
+    format_hl_price_with_max_decimals(px, sz_decimals, 6)
+}
+
+/// Formats a Hyperliquid spot price obeying official Spot rules:
+/// max 5 significant figures, max `8 - sz_decimals` decimal places, trailing zeros stripped.
+pub fn format_hl_spot_price(px: f64, sz_decimals: u32) -> String {
+    format_hl_price_with_max_decimals(px, sz_decimals, 8)
+}
+
+/// Maps a Hyperliquid canonical Spot base token to its corresponding Perp symbol.
+pub fn perp_coin_for_spot_base(base_token: &str) -> Option<&'static str> {
+    match base_token.trim().to_ascii_uppercase().as_str() {
+        "HYPE" => Some("HYPE"),
+        "UBTC" => Some("BTC"),
+        "UETH" => Some("ETH"),
+        "USOL" => Some("SOL"),
+        "UXRP" => Some("XRP"),
+        "UDOGE" => Some("DOGE"),
+        "USUI" => Some("SUI"),
+        _ => None,
+    }
+}
+
+/// Parses Hyperliquid `spotMetaAndAssetCtxs` payload strictly by `u["index"]` and `ctx["coin"] == u["name"]`
+/// (NEVER zipping arrays because universe indices and ctxs lengths can diverge on mainnet).
+pub fn parse_spot_meta_and_ctxs_value(
+    val: &Value,
+) -> Result<(HashMap<String, HlSpotMarket>, HashMap<String, f64>)> {
+    let arr = val
+        .as_array()
+        .ok_or_else(|| anyhow!("spotMetaAndAssetCtxs expected 2-element array"))?;
+    if arr.len() < 2 {
+        return Err(anyhow!("spotMetaAndAssetCtxs array too short"));
+    }
+    let tokens_arr = arr[0]
+        .get("tokens")
+        .and_then(|v| v.as_array())
+        .ok_or_else(|| anyhow!("spotMetaAndAssetCtxs missing tokens"))?;
+    let universe = arr[0]
+        .get("universe")
+        .and_then(|v| v.as_array())
+        .ok_or_else(|| anyhow!("spotMetaAndAssetCtxs missing universe"))?;
+    let ctxs = arr[1]
+        .as_array()
+        .ok_or_else(|| anyhow!("spotMetaAndAssetCtxs missing assetCtxs"))?;
+
+    let mut token_by_index: HashMap<u64, (&str, u32)> = HashMap::with_capacity(tokens_arr.len());
+    for t in tokens_arr {
+        let Some(idx) = t.get("index").and_then(|v| v.as_u64()) else {
+            continue;
+        };
+        let Some(name) = t.get("name").and_then(|v| v.as_str()) else {
+            continue;
+        };
+        let sz_dec = t.get("szDecimals").and_then(|v| v.as_u64()).unwrap_or(2) as u32;
+        token_by_index.insert(idx, (name, sz_dec));
+    }
+
+    let mut ctx_by_coin: HashMap<&str, &Value> = HashMap::with_capacity(ctxs.len());
+    for c in ctxs {
+        if let Some(coin) = c.get("coin").and_then(|v| v.as_str()) {
+            ctx_by_coin.insert(coin, c);
+        }
+    }
+
+    let mut spot_markets: HashMap<String, HlSpotMarket> = HashMap::new();
+    let mut spot_px_by_base: HashMap<String, (f64, f64)> = HashMap::new();
+
+    for u in universe {
+        let Some(spot_idx_u64) = u.get("index").and_then(|v| v.as_u64()) else {
+            continue;
+        };
+        let Some(pair_name) = u.get("name").and_then(|v| v.as_str()) else {
+            continue;
+        };
+        let Some(tok_pair) = u.get("tokens").and_then(|v| v.as_array()) else {
+            continue;
+        };
+        if tok_pair.len() < 2 {
+            continue;
+        }
+        let Some(base_idx) = tok_pair[0].as_u64() else {
+            continue;
+        };
+        let Some(quote_idx) = tok_pair[1].as_u64() else {
+            continue;
+        };
+        if quote_idx != 0 {
+            continue;
+        }
+        let Some(&(base_name, sz_decimals)) = token_by_index.get(&base_idx) else {
+            continue;
+        };
+        let Some(&ctx) = ctx_by_coin.get(pair_name) else {
+            continue;
+        };
+        let mark_px = parse_f64(ctx.get("markPx"));
+        if !mark_px.is_finite() || mark_px <= 0.0 {
+            continue;
+        }
+        let mid_px = {
+            let m = parse_f64(ctx.get("midPx"));
+            if m > 0.0 {
+                m
+            } else {
+                mark_px
+            }
+        };
+        let day_ntl_vlm = parse_f64(ctx.get("dayNtlVlm"));
+        let base_upper = base_name.trim().to_ascii_uppercase();
+        let replace_px = spot_px_by_base
+            .get(&base_upper)
+            .map(|&(_, old_vlm)| day_ntl_vlm > old_vlm)
+            .unwrap_or(true);
+        if replace_px {
+            spot_px_by_base.insert(base_upper, (mark_px, day_ntl_vlm));
+        }
+
+        if let Some(perp_coin) = perp_coin_for_spot_base(base_name) {
+            let replace_mkt = spot_markets
+                .get(perp_coin)
+                .map(|old| day_ntl_vlm > old.day_ntl_vlm)
+                .unwrap_or(true);
+            if replace_mkt {
+                spot_markets.insert(
+                    perp_coin.to_string(),
+                    HlSpotMarket {
+                        perp_coin: perp_coin.to_string(),
+                        base_token: base_name.to_string(),
+                        base_token_index: base_idx,
+                        pair_name: pair_name.to_string(),
+                        spot_index: spot_idx_u64 as u32,
+                        asset_id: 10_000 + spot_idx_u64 as u32,
+                        sz_decimals,
+                        mark_px,
+                        mid_px,
+                        day_ntl_vlm,
+                    },
+                );
+            }
+        }
+    }
+
+    let px_map = spot_px_by_base
+        .into_iter()
+        .map(|(k, (px, _))| (k, px))
+        .collect();
+    Ok((spot_markets, px_map))
 }
 
 /// Formats a Hyperliquid order size floored to `sz_decimals` with trailing zeros stripped.
@@ -888,6 +1113,7 @@ fn strip_trailing_zeros(mut s: String) -> String {
 /// Hyperliquid's `portfolio` accountValue). Subtracting `spot_hold` and adding back
 /// `perp_account_value` underreports equity whenever `spot_hold` (initial margin used)
 /// exceeds `perp_account_value`.
+#[allow(dead_code)]
 pub fn compute_unified_account_equity(
     spot_total: f64,
     spot_hold: f64,
@@ -896,19 +1122,106 @@ pub fn compute_unified_account_equity(
     perp_withdrawable: f64,
     perp_margin_used: f64,
 ) -> (f64, f64, f64) {
-    let total_equity = if spot_total > 0.0 {
-        spot_total.max(0.0)
+    compute_unified_account_equity_with_spot(
+        spot_total,
+        spot_hold,
+        spot_avail,
+        0.0,
+        perp_account_value,
+        perp_withdrawable,
+        perp_margin_used,
+    )
+}
+
+/// Computes total equity in Unified Account mode including valued non-USDC Spot collateral
+/// so purchasing Spot tokens for Cash & Carry never appears as an artificial equity drawdown.
+pub fn compute_unified_account_equity_with_spot(
+    spot_usdc_total: f64,
+    spot_usdc_hold: f64,
+    spot_usdc_avail: f64,
+    spot_non_usdc_value_usd: f64,
+    perp_account_value: f64,
+    perp_withdrawable: f64,
+    perp_margin_used: f64,
+) -> (f64, f64, f64) {
+    let total_equity = if spot_non_usdc_value_usd > 0.0 {
+        (spot_usdc_total + spot_non_usdc_value_usd).max(0.0)
+    } else if spot_usdc_total > 0.0 {
+        spot_usdc_total.max(0.0)
     } else {
         perp_account_value.max(0.0)
     };
-    let free_spot = (spot_total - spot_hold).max(0.0);
-    let withdrawable = if spot_total > 0.0 {
-        free_spot.min(spot_avail.max(0.0))
+    let free_spot = (spot_usdc_total - spot_usdc_hold).max(0.0);
+    let withdrawable = if spot_usdc_total > 0.0 || spot_non_usdc_value_usd > 0.0 {
+        free_spot.min(spot_usdc_avail.max(0.0))
     } else {
         perp_withdrawable.max(0.0)
     };
-    let margin_used = perp_margin_used.max(spot_hold).max(0.0);
+    let margin_used = perp_margin_used.max(spot_usdc_hold).max(0.0);
     (total_equity, withdrawable, margin_used)
+}
+
+fn parse_spot_balances_and_usdc(
+    val: &Value,
+    spot_px_by_base: &HashMap<String, f64>,
+    perp_px_by_coin: &HashMap<String, f64>,
+) -> (f64, f64, f64, Vec<HlSpotBalance>, f64) {
+    let (usdc_total, usdc_hold, avail) = parse_spot_usdc_collateral(val);
+    let mut balances = Vec::new();
+    let mut non_usdc_value_usd = 0.0;
+    if let Some(arr) = val.get("balances").and_then(|v| v.as_array()) {
+        for b in arr {
+            let coin = b
+                .get("coin")
+                .and_then(|v| v.as_str())
+                .unwrap_or_default()
+                .to_string();
+            let token = b.get("token").and_then(|v| v.as_u64()).unwrap_or(0);
+            if coin.eq_ignore_ascii_case("USDC") || token == 0 {
+                continue;
+            }
+            let total = parse_f64(b.get("total"));
+            if !total.is_finite() || total <= 1e-12 {
+                continue;
+            }
+            let hold = parse_f64(b.get("hold"));
+            let entry_ntl = parse_f64(b.get("entryNtl"));
+            let coin_up = coin.trim().to_ascii_uppercase();
+            let unit_px = spot_px_by_base
+                .get(&coin_up)
+                .copied()
+                .filter(|px| px.is_finite() && *px > 0.0)
+                .or_else(|| {
+                    perp_coin_for_spot_base(&coin_up)
+                        .and_then(|p| perp_px_by_coin.get(p).copied())
+                        .filter(|px| px.is_finite() && *px > 0.0)
+                })
+                .unwrap_or_else(|| {
+                    if entry_ntl > 0.0 {
+                        entry_ntl / total
+                    } else {
+                        0.0
+                    }
+                });
+            let value_usd = (total * unit_px).max(0.0);
+            non_usdc_value_usd += value_usd;
+            balances.push(HlSpotBalance {
+                coin,
+                token,
+                total,
+                hold,
+                entry_ntl,
+                value_usd,
+            });
+        }
+    }
+    (
+        usdc_total,
+        usdc_hold,
+        avail,
+        balances,
+        non_usdc_value_usd,
+    )
 }
 
 fn parse_spot_usdc_collateral(val: &Value) -> (f64, f64, f64) {
@@ -1125,5 +1438,82 @@ mod tests {
         assert!((fills[0].sz - 0.50).abs() < 1e-9);
         assert!((fills[0].closed_pnl - 1.25).abs() < 1e-9);
         assert!((fills[0].fee - 0.01).abs() < 1e-9);
+    }
+
+    #[test]
+    fn formats_spot_prices_with_eight_minus_sz_decimals() {
+        // Spot HYPE: szDecimals=2 -> max_dec=6, 5 sig figs
+        assert_eq!(format_hl_spot_price(0.00123456, 2), "0.001235");
+        assert_eq!(format_hl_spot_price(58.1264, 2), "58.126");
+        // Compare against Perp (6 - 2 = 4 decimals): 0.00123456 rounds to 4 decimals -> 0.0012
+        assert_eq!(format_hl_price(0.00123456, 2), "0.0012");
+    }
+
+    #[test]
+    fn parses_spot_meta_without_zip_assumption_and_valuates_spot_collateral() {
+        let payload = serde_json::json!([
+            {
+                "tokens": [
+                    { "name": "USDC", "index": 0, "szDecimals": 8 },
+                    { "name": "PURR", "index": 1, "szDecimals": 0 },
+                    { "name": "HYPE", "index": 150, "szDecimals": 2 },
+                    { "name": "UBTC", "index": 197, "szDecimals": 5 }
+                ],
+                "universe": [
+                    { "name": "@72", "index": 72, "tokens": [1, 0], "isCanonical": false },
+                    { "name": "@107", "index": 107, "tokens": [150, 0], "isCanonical": false },
+                    { "name": "@142", "index": 142, "tokens": [197, 0], "isCanonical": false }
+                ]
+            },
+            [
+                { "coin": "@142", "markPx": "46850.0", "midPx": "46851.0", "dayNtlVlm": "50000000" },
+                { "coin": "@72", "markPx": "0.05", "midPx": "0.05", "dayNtlVlm": "1000" },
+                { "coin": "@107", "markPx": "58.10", "midPx": "58.09", "dayNtlVlm": "95000000" },
+                { "coin": "@999", "markPx": "1.0", "midPx": "1.0", "dayNtlVlm": "10" }
+            ]
+        ]);
+        let (spot_mkts, spot_px) = parse_spot_meta_and_ctxs_value(&payload).unwrap();
+        let hype = spot_mkts.get("HYPE").expect("HYPE spot market");
+        assert_eq!(hype.spot_index, 107);
+        assert_eq!(hype.asset_id, 10_107);
+        assert_eq!(hype.pair_name, "@107");
+        assert_eq!(hype.sz_decimals, 2);
+        assert!((hype.mark_px - 58.10).abs() < 1e-6);
+
+        let btc = spot_mkts.get("BTC").expect("UBTC mapped to BTC");
+        assert_eq!(btc.asset_id, 10_142);
+        assert_eq!(btc.sz_decimals, 5);
+        assert!((spot_px["UBTC"] - 46850.0).abs() < 1e-6);
+
+        let spot_state = serde_json::json!({
+            "balances": [
+                { "coin": "USDC", "token": 0, "total": "90.0", "hold": "45.0" },
+                { "coin": "HYPE", "token": 150, "total": "1.50", "hold": "0.0", "entryNtl": "87.0" }
+            ],
+            "tokenToAvailableAfterMaintenance": [[0, "45.0"]]
+        });
+        let perp_px = HashMap::new();
+        let (usdc_tot, usdc_hold, usdc_avail, bals, non_usdc) =
+            parse_spot_balances_and_usdc(&spot_state, &spot_px, &perp_px);
+        assert_eq!(bals.len(), 1);
+        assert!((non_usdc - 1.50 * 58.10).abs() < 1e-6);
+        let (eq, wd, mu) = compute_unified_account_equity_with_spot(
+            usdc_tot, usdc_hold, usdc_avail, non_usdc, 45.0, 0.0, 45.0,
+        );
+        assert!((eq - (90.0 + 1.50 * 58.10)).abs() < 1e-6);
+        assert!((wd - 45.0).abs() < 1e-6);
+        assert!((mu - 45.0).abs() < 1e-6);
+
+        // Spot order asset ID 10107 encodes cleanly in MessagePack
+        let spot_wire = HlOrderWire {
+            asset: hype.asset_id,
+            is_buy: true,
+            price: format_hl_spot_price(58.20, hype.sz_decimals),
+            size: format_hl_size(1.50, hype.sz_decimals),
+            reduce_only: false,
+            tif: "Ioc",
+        };
+        let mp = encode_msgpack_order(&spot_wire);
+        assert!(mp.windows(3).any(|w| w == [0xcd, 0x27, 0x7b])); // u16 10107 = 0x277b
     }
 }

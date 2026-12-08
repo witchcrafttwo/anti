@@ -10,6 +10,8 @@ pub const MN_UNIVERSE_COINS: &[&str] = &[
 pub const MAX_HL_LEVERAGE: u32 = 40;
 pub const MAX_HL_MN_LEVERAGE: u32 = 3;
 pub const MAX_HL_MACRO_TREND_LEVERAGE: u32 = 3;
+pub const MAX_HL_CASH_CARRY_LEVERAGE: u32 = 2;
+pub const CASH_CARRY_ELIGIBLE_COINS: &[&str] = &["HYPE", "BTC", "ETH", "SOL"];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LogFormat {
@@ -53,8 +55,10 @@ impl HlExecutionMode {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum HlStrategyMode {
     Grid,
+    DirectionalGrid,
     DynamicMm,
     MarketNeutral,
+    ShortTermReversal,
     AutoPredict,
     MacroTrend,
     WickCatcher,
@@ -62,14 +66,19 @@ pub enum HlStrategyMode {
     BbReversion,
     PairTrade,
     Funding,
+    CashCarry,
     Trend,
 }
 
 impl HlStrategyMode {
     pub fn from_str_loose(value: &str) -> Self {
         match value.trim().to_ascii_lowercase().as_str() {
+            "directional_grid" | "directional-grid" | "biased_grid" | "biased-grid"
+            | "dir_grid" => Self::DirectionalGrid,
             "mm" | "dynamic_mm" | "dynamic-mm" | "market_making" => Self::DynamicMm,
             "market_neutral" | "market-neutral" | "mn" | "neutral" => Self::MarketNeutral,
+            "short_term_reversal" | "short-term-reversal" | "reversal" | "mn_rev"
+            | "rev_24h" | "rev_48h" => Self::ShortTermReversal,
             "auto_predict" | "auto-predict" | "predict" | "ai_predict" | "autopilot" => {
                 Self::AutoPredict
             }
@@ -79,6 +88,7 @@ impl HlStrategyMode {
             "bb_reversion" | "bb-reversion" | "bb" | "bollinger" => Self::BbReversion,
             "pair_trade" | "pair-trade" | "pair" | "stat_arb" => Self::PairTrade,
             "funding" | "fr" => Self::Funding,
+            "cash_carry" | "cash-carry" | "carry" | "dn_fr" | "spot_perp" => Self::CashCarry,
             "trend" | "breakout" => Self::Trend,
             _ => Self::Grid,
         }
@@ -87,8 +97,10 @@ impl HlStrategyMode {
     pub fn id(self) -> &'static str {
         match self {
             Self::Grid => "grid",
+            Self::DirectionalGrid => "directional_grid",
             Self::DynamicMm => "mm",
             Self::MarketNeutral => "market_neutral",
+            Self::ShortTermReversal => "short_term_reversal",
             Self::AutoPredict => "auto_predict",
             Self::MacroTrend => "macro_trend",
             Self::WickCatcher => "wick_catcher",
@@ -96,6 +108,7 @@ impl HlStrategyMode {
             Self::BbReversion => "bb_reversion",
             Self::PairTrade => "pair_trade",
             Self::Funding => "funding",
+            Self::CashCarry => "cash_carry",
             Self::Trend => "trend",
         }
     }
@@ -103,8 +116,10 @@ impl HlStrategyMode {
     pub fn label(self) -> &'static str {
         match self {
             Self::Grid => "低レバ Perp グリッド",
+            Self::DirectionalGrid => "トレンド方向限定グリッド (EMA168)",
             Self::DynamicMm => "在庫スキュー動的 MM",
             Self::MarketNeutral => "マーケットニュートラル (12銘柄)",
+            Self::ShortTermReversal => "短期平均回帰バスケット (12銘柄 24-48h)",
             Self::AutoPredict => "相場予測・自動切替 (7銘柄 初動トレンド↔静穏グリッド)",
             Self::MacroTrend => "長期マクロ順張り (7日+14日 TSMOM)",
             Self::WickCatcher => "暴落ヒゲ刈りスナイパー (-4%待ち伏せ)",
@@ -112,6 +127,7 @@ impl HlStrategyMode {
             Self::BbReversion => "ボリンジャー逆張りスキャル (BB 2.2σ)",
             Self::PairTrade => "ペアトレード / サヤ取り (対BTC両建て)",
             Self::Funding => "FR 金利獲得ショート",
+            Self::CashCarry => "現物+Perp デルタ中立 FR刈り (Cash & Carry)",
             Self::Trend => "トレンド順張り (20hブレイク)",
         }
     }
@@ -128,6 +144,11 @@ pub fn normalize_hl_preset_id(raw: &str, strategy: HlStrategyMode) -> String {
             "mn_48h" | "48h" => "mn_48h".to_string(),
             _ => "mn_24h".to_string(),
         },
+        HlStrategyMode::ShortTermReversal => match lc.as_str() {
+            "rev_48h" | "48h" => "rev_48h".to_string(),
+            _ => "rev_24h".to_string(),
+        },
+        HlStrategyMode::CashCarry => "cc_std".to_string(),
         _ => match lc.as_str() {
             "grid_tight" => "grid_tight".to_string(),
             "grid_wide" | "wide" => "grid_wide".to_string(),

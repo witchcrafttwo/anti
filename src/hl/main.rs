@@ -350,12 +350,24 @@ async fn run_session(
 }
 
 async fn poll_markets_once(
-    live_mgr: &HlLiveManager,
+    live_mgr: &mut HlLiveManager,
     markets: &mut HashMap<String, HlAssetMarket>,
 ) -> Result<()> {
-    let list = live_mgr.client().fetch_meta_and_ctxs().await?;
+    let client = live_mgr.client().clone();
+    let (perp_res, spot_res) =
+        tokio::join!(client.fetch_meta_and_ctxs(), client.fetch_spot_meta_and_ctxs());
+    let list = perp_res?;
     for m in list {
         markets.insert(m.coin.clone(), m);
+    }
+    live_mgr.update_perp_px_cache(markets);
+    match spot_res {
+        Ok((spot_mkts, spot_px)) => {
+            live_mgr.update_spot_markets(spot_mkts, spot_px);
+        }
+        Err(err) => {
+            warn!(error = %err, "Hyperliquid spotMetaAndAssetCtxs poll failed; retaining cached Spot markets");
+        }
     }
     Ok(())
 }
@@ -380,11 +392,22 @@ fn publish_dashboard(
         .iter()
         .filter_map(|c| markets.get(*c).cloned())
         .collect();
-    let detail = if live.strategy_mode == "market_neutral" {
+    let detail = if matches!(
+        live.strategy_mode.as_str(),
+        "market_neutral" | "short_term_reversal"
+    ) {
         format!(
             "Hyperliquid {} (最大{}x / 予算 ${:.0})",
             live.strategy_label,
             live.leverage.min(config::MAX_HL_MN_LEVERAGE),
+            live.budget_usd
+        )
+    } else if live.strategy_mode == "cash_carry" {
+        format!(
+            "Hyperliquid {} ({} Spot+Perp 最大{}x / 予算 ${:.0})",
+            live.strategy_label,
+            live.selected_symbol,
+            live.leverage.min(config::MAX_HL_CASH_CARRY_LEVERAGE),
             live.budget_usd
         )
     } else {

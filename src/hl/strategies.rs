@@ -5,7 +5,10 @@ use serde::{Deserialize, Serialize};
 
 use crate::{
     client::{HlAssetMarket, HlCandle},
-    config::{HlStrategyMode, MAX_HL_LEVERAGE, MAX_HL_MN_LEVERAGE, MN_UNIVERSE_COINS, MONITORED_HL_COINS},
+    config::{
+        HlStrategyMode, MAX_HL_CASH_CARRY_LEVERAGE, MAX_HL_LEVERAGE, MAX_HL_MN_LEVERAGE,
+        MN_UNIVERSE_COINS, MONITORED_HL_COINS,
+    },
 };
 
 #[derive(Debug, Clone, Copy)]
@@ -45,6 +48,8 @@ pub fn mm_preset_spec(id: &str) -> MmPresetSpec {
 pub fn mn_preset_spec(id: &str) -> (u64, usize, &'static str) {
     match id.trim().to_ascii_lowercase().as_str() {
         "mn_48h" | "48h" => (48 * 3600, 2, "48h リバランス (超低回転)"),
+        "rev_48h" => (48 * 3600, 1, "48h 回帰リバランス (低回転)"),
+        "rev_24h" => (24 * 3600, 1, "24h 回帰リバランス (推奨)"),
         _ => (24 * 3600, 2, "24h リバランス (推奨・バランス)"),
     }
 }
@@ -519,6 +524,14 @@ pub struct HlStrategyParams {
     pub auto_predict_trail_atr_mult: f64,
     pub auto_predict_grid_stop_pct: f64,
     pub auto_predict_cooldown_hours: u32,
+    // 10. Directional / Biased Grid (EMA168)
+    pub dir_grid_ema_band_pct: f64,
+    // 11. Short-Term Reversal Basket (24-48h)
+    pub rev_max_drop_24h_pct: f64,
+    // 12. Cash & Carry (Spot Long + Perp Short Delta-Neutral FR)
+    pub cc_entry_apr_pct: f64,
+    pub cc_exit_apr_pct: f64,
+    pub cc_max_basis_cost_pct: f64,
 }
 
 impl Default for HlStrategyParams {
@@ -563,6 +576,11 @@ impl Default for HlStrategyParams {
             auto_predict_trail_atr_mult: 3.2,
             auto_predict_grid_stop_pct: 2.0,
             auto_predict_cooldown_hours: 4,
+            dir_grid_ema_band_pct: 0.75,
+            rev_max_drop_24h_pct: 15.0,
+            cc_entry_apr_pct: 12.0,
+            cc_exit_apr_pct: 2.0,
+            cc_max_basis_cost_pct: 0.35,
         }
     }
 }
@@ -656,6 +674,18 @@ impl HlStrategyParams {
             d.auto_predict_grid_stop_pct,
         );
         self.auto_predict_cooldown_hours = self.auto_predict_cooldown_hours.clamp(1, 12);
+
+        self.dir_grid_ema_band_pct =
+            clamp_finite(self.dir_grid_ema_band_pct, 0.0, 3.0, d.dir_grid_ema_band_pct);
+        self.rev_max_drop_24h_pct =
+            clamp_finite(self.rev_max_drop_24h_pct, 5.0, 35.0, d.rev_max_drop_24h_pct);
+        self.cc_entry_apr_pct = clamp_finite(self.cc_entry_apr_pct, 3.0, 100.0, d.cc_entry_apr_pct);
+        self.cc_exit_apr_pct = clamp_finite(self.cc_exit_apr_pct, -20.0, 50.0, d.cc_exit_apr_pct);
+        if self.cc_exit_apr_pct >= self.cc_entry_apr_pct {
+            self.cc_exit_apr_pct = (self.cc_entry_apr_pct - 3.0).max(-20.0);
+        }
+        self.cc_max_basis_cost_pct =
+            clamp_finite(self.cc_max_basis_cost_pct, 0.05, 2.0, d.cc_max_basis_cost_pct);
     }
 }
 
@@ -700,24 +730,40 @@ pub struct BrakedMnPlan {
     pub summary_with_brake: String,
 }
 
-/// Evaluates `compute_mn_plan` and applies the asymmetric 7-day basket Vol-Brake in a single shared
-/// path used by both Live MN (`live.rs`) and Paper Simulator MN (`simulator.rs`).
-pub fn compute_mn_plan_with_vol_brake(
+fn compute_vol_48h_from_comp(comp: &[HlCandle]) -> Option<f64> {
+    let n = comp.len();
+    if n < 49 {
+        return None;
+    }
+    let mut s2_sum = 0.0;
+    let mut cnt = 0usize;
+    for idx in (n - 48)..n {
+        let prev = comp[idx - 1].close;
+        let cur = comp[idx].close;
+        if prev > 0.0 && cur > 0.0 {
+            let r = (cur - prev) / prev;
+            s2_sum += r * r;
+            cnt += 1;
+        }
+    }
+    if cnt < 24 {
+        None
+    } else {
+        Some((s2_sum / cnt as f64).sqrt().max(0.002))
+    }
+}
+
+fn apply_vol_brake_with_builder<F>(
     candles_by_coin: &HashMap<String, Vec<HlCandle>>,
-    funding_apr_by_coin: &HashMap<String, f64>,
-    current_positions_signed: &HashMap<String, f64>,
     base_target_gross_usd: f64,
-    buffer_k: usize,
     brake: MnVolBrakeOpts,
-) -> Result<BrakedMnPlan> {
+    build_plan: F,
+) -> Result<BrakedMnPlan>
+where
+    F: Fn(f64) -> Result<MnPlan>,
+{
     let base_lev = brake.base_leverage.max(1.0);
-    let base_plan = compute_mn_plan(
-        candles_by_coin,
-        funding_apr_by_coin,
-        current_positions_signed,
-        base_target_gross_usd,
-        buffer_k,
-    )?;
+    let base_plan = build_plan(base_target_gross_usd)?;
     let vol_brake = compute_mn_vol_brake(
         candles_by_coin,
         &base_plan,
@@ -733,14 +779,7 @@ pub fn compute_mn_plan_with_vol_brake(
     };
     let plan = if brake_active {
         let braked_gross = (base_target_gross_usd * vol_brake.scale).max(48.0);
-        compute_mn_plan(
-            candles_by_coin,
-            funding_apr_by_coin,
-            current_positions_signed,
-            braked_gross,
-            buffer_k,
-        )
-        .unwrap_or(base_plan)
+        build_plan(braked_gross).unwrap_or(base_plan)
     } else {
         base_plan
     };
@@ -759,6 +798,236 @@ pub fn compute_mn_plan_with_vol_brake(
         brake_active,
         effective_leverage,
         summary_with_brake,
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_ls_basket_from_ranked(
+    mut ranked: Vec<MnCoinScore>,
+    allow_long: &dyn Fn(&str) -> bool,
+    allow_short: &dyn Fn(&str) -> bool,
+    current_positions_signed: &HashMap<String, f64>,
+    target_gross_usd: f64,
+    top_k: usize,
+    buffer_k: usize,
+    summary_prefix: &str,
+) -> MnPlan {
+    ranked.sort_by(|a, b| {
+        b.score
+            .partial_cmp(&a.score)
+            .unwrap_or(std::cmp::Ordering::Equal)
+            .then_with(|| a.coin.cmp(&b.coin))
+    });
+
+    let n_ranked = ranked.len();
+    let rank_index: HashMap<String, usize> = ranked
+        .iter()
+        .enumerate()
+        .map(|(idx, s)| (s.coin.clone(), idx))
+        .collect();
+
+    let mut chosen_longs: Vec<String> = Vec::new();
+    let mut chosen_shorts: Vec<String> = Vec::new();
+    let mut used: HashSet<String> = HashSet::new();
+
+    // 1. Keep existing positions that still pass hysteresis buffer + FR + eligibility filters
+    let mut existing_long_candidates: Vec<(usize, String)> = Vec::new();
+    let mut existing_short_candidates: Vec<(usize, String)> = Vec::new();
+    for (coin, &szi) in current_positions_signed {
+        let Some(&idx) = rank_index.get(coin) else {
+            continue;
+        };
+        let fr = ranked[idx].funding_apr_pct;
+        if szi > 1e-12 && idx < top_k + buffer_k && fr <= 80.0 && allow_long(coin) {
+            existing_long_candidates.push((idx, coin.clone()));
+        } else if szi < -1e-12
+            && idx >= n_ranked.saturating_sub(top_k + buffer_k)
+            && fr >= -80.0
+            && allow_short(coin)
+        {
+            existing_short_candidates.push((idx, coin.clone()));
+        }
+    }
+    existing_long_candidates.sort_by_key(|(idx, _)| *idx);
+    existing_short_candidates.sort_by_key(|a| std::cmp::Reverse(a.0));
+
+    for (_, c) in existing_long_candidates {
+        if chosen_longs.len() < top_k && used.insert(c.clone()) {
+            chosen_longs.push(c);
+        }
+    }
+    for (_, c) in existing_short_candidates {
+        if chosen_shorts.len() < top_k && used.insert(c.clone()) {
+            chosen_shorts.push(c);
+        }
+    }
+
+    // 2. Fill remaining long slots (FR + side eligibility, then relaxed fallback)
+    for pass in 0..3 {
+        if chosen_longs.len() >= top_k {
+            break;
+        }
+        for item in &ranked {
+            if chosen_longs.len() >= top_k {
+                break;
+            }
+            if used.contains(&item.coin) {
+                continue;
+            }
+            let ok = match pass {
+                0 => item.funding_apr_pct <= 80.0 && allow_long(&item.coin),
+                1 => allow_long(&item.coin),
+                _ => true,
+            };
+            if ok && used.insert(item.coin.clone()) {
+                chosen_longs.push(item.coin.clone());
+            }
+        }
+    }
+
+    // 3. Fill remaining short slots (FR + side eligibility, then relaxed fallback)
+    for pass in 0..3 {
+        if chosen_shorts.len() >= top_k {
+            break;
+        }
+        for item in ranked.iter().rev() {
+            if chosen_shorts.len() >= top_k {
+                break;
+            }
+            if used.contains(&item.coin) {
+                continue;
+            }
+            let ok = match pass {
+                0 => item.funding_apr_pct >= -80.0 && allow_short(&item.coin),
+                1 => allow_short(&item.coin),
+                _ => true,
+            };
+            if ok && used.insert(item.coin.clone()) {
+                chosen_shorts.push(item.coin.clone());
+            }
+        }
+    }
+
+    // 4. Volatility-neutral L/S Risk Parity (40%..60% clamped) + within-side inverse-vol weighting
+    //    with strict $10.50 floor per leg.
+    let floor_usd = 10.50;
+    let side_weighted_vol = |coins: &[String]| -> f64 {
+        let inv_vols: Vec<(f64, f64)> = coins
+            .iter()
+            .map(|c| {
+                let v = ranked[rank_index[c]].vol_48h.max(0.002);
+                (1.0 / v, v)
+            })
+            .collect();
+        let inv_sum: f64 = inv_vols.iter().map(|(iv, _)| *iv).sum::<f64>().max(1e-9);
+        inv_vols.iter().map(|(iv, v)| (*iv / inv_sum) * *v).sum::<f64>()
+    };
+    let vol_long = side_weighted_vol(&chosen_longs);
+    let vol_short = side_weighted_vol(&chosen_shorts);
+    let min_side_frac = (floor_usd * (top_k as f64) / target_gross_usd).clamp(0.40, 0.50);
+    let max_side_frac = 1.0 - min_side_frac;
+    let raw_long_frac = if vol_long + vol_short > 1e-12 {
+        vol_short / (vol_long + vol_short)
+    } else {
+        0.5
+    };
+    let long_frac = raw_long_frac.clamp(min_side_frac, max_side_frac);
+    let long_side_usd = target_gross_usd * long_frac;
+    let short_side_usd = target_gross_usd * (1.0 - long_frac);
+
+    let allocate_side =
+        |coins: &[String], is_long: bool, side_usd: f64| -> Vec<MnTargetAllocation> {
+            let k = coins.len();
+            let excess = (side_usd - floor_usd * k as f64).max(0.0);
+            let inv_vols: Vec<f64> = coins
+                .iter()
+                .map(|c| {
+                    let idx = rank_index[c];
+                    1.0 / ranked[idx].vol_48h.max(0.002)
+                })
+                .collect();
+            let inv_sum: f64 = inv_vols.iter().sum::<f64>().max(1e-9);
+            coins
+                .iter()
+                .enumerate()
+                .map(|(i, c)| {
+                    let idx = rank_index[c];
+                    let ntl = floor_usd + excess * (inv_vols[i] / inv_sum);
+                    MnTargetAllocation {
+                        coin: c.clone(),
+                        is_long,
+                        target_notional_usd: ntl,
+                        score: ranked[idx].score,
+                    }
+                })
+                .collect()
+        };
+
+    let longs = allocate_side(&chosen_longs, true, long_side_usd);
+    let shorts = allocate_side(&chosen_shorts, false, short_side_usd);
+
+    let l_pct = (long_frac * 100.0).round() as u32;
+    let s_pct = 100u32.saturating_sub(l_pct);
+    let l_str = longs
+        .iter()
+        .map(|a| format!("{}({:+.2})", a.coin, a.score))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let s_str = shorts
+        .iter()
+        .map(|a| format!("{}({:+.2})", a.coin, a.score))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let summary_line = format!("{summary_prefix}LONG({l_pct}%): {l_str} | SHORT({s_pct}%): {s_str}");
+
+    MnPlan {
+        top_k,
+        longs,
+        shorts,
+        summary_line,
+    }
+}
+
+/// Evaluates `compute_mn_plan` and applies the asymmetric 7-day basket Vol-Brake in a single shared
+/// path used by both Live MN (`live.rs`) and Paper Simulator MN (`simulator.rs`).
+pub fn compute_mn_plan_with_vol_brake(
+    candles_by_coin: &HashMap<String, Vec<HlCandle>>,
+    funding_apr_by_coin: &HashMap<String, f64>,
+    current_positions_signed: &HashMap<String, f64>,
+    base_target_gross_usd: f64,
+    buffer_k: usize,
+    brake: MnVolBrakeOpts,
+) -> Result<BrakedMnPlan> {
+    apply_vol_brake_with_builder(candles_by_coin, base_target_gross_usd, brake, |gross| {
+        compute_mn_plan(
+            candles_by_coin,
+            funding_apr_by_coin,
+            current_positions_signed,
+            gross,
+            buffer_k,
+        )
+    })
+}
+
+/// Evaluates `compute_reversal_plan` and applies the asymmetric 7-day basket Vol-Brake.
+pub fn compute_reversal_plan_with_vol_brake(
+    candles_by_coin: &HashMap<String, Vec<HlCandle>>,
+    funding_apr_by_coin: &HashMap<String, f64>,
+    current_positions_signed: &HashMap<String, f64>,
+    base_target_gross_usd: f64,
+    buffer_k: usize,
+    max_drop_24h_pct: f64,
+    brake: MnVolBrakeOpts,
+) -> Result<BrakedMnPlan> {
+    apply_vol_brake_with_builder(candles_by_coin, base_target_gross_usd, brake, |gross| {
+        compute_reversal_plan(
+            candles_by_coin,
+            funding_apr_by_coin,
+            current_positions_signed,
+            gross,
+            buffer_k,
+            max_drop_24h_pct,
+        )
     })
 }
 
@@ -809,23 +1078,9 @@ pub fn compute_mn_plan(
         }
         let comp = &candles[..candles.len() - 1];
         let n = comp.len();
-
-        // 48h hourly return volatility
-        let mut s2_sum = 0.0;
-        let mut cnt = 0usize;
-        for idx in (n - 48)..n {
-            let prev = comp[idx - 1].close;
-            let cur = comp[idx].close;
-            if prev > 0.0 && cur > 0.0 {
-                let r = (cur - prev) / prev;
-                s2_sum += r * r;
-                cnt += 1;
-            }
-        }
-        if cnt < 24 {
+        let Some(vol_48h) = compute_vol_48h_from_comp(comp) else {
             continue;
-        }
-        let vol_48h = (s2_sum / cnt as f64).sqrt().max(0.002);
+        };
 
         let p_m4 = comp[n - 5].close;
         let p_m12 = comp[n - 13].close;
@@ -907,7 +1162,7 @@ pub fn compute_mn_plan(
     }
     let z_final = z_normalize(&combined_raw);
 
-    let mut ranked: Vec<MnCoinScore> = valid_coins
+    let ranked: Vec<MnCoinScore> = valid_coins
         .iter()
         .map(|c| MnCoinScore {
             coin: c.clone(),
@@ -916,174 +1171,127 @@ pub fn compute_mn_plan(
             funding_apr_pct: funding_apr_by_coin.get(c).copied().unwrap_or(0.0),
         })
         .collect();
-    ranked.sort_by(|a, b| {
-        b.score
-            .partial_cmp(&a.score)
-            .unwrap_or(std::cmp::Ordering::Equal)
-            .then_with(|| a.coin.cmp(&b.coin))
-    });
 
-    let n_ranked = ranked.len();
-    let rank_index: HashMap<String, usize> = ranked
-        .iter()
-        .enumerate()
-        .map(|(idx, s)| (s.coin.clone(), idx))
-        .collect();
+    Ok(build_ls_basket_from_ranked(
+        ranked,
+        &|_| true,
+        &|_| true,
+        current_positions_signed,
+        target_gross_usd,
+        top_k,
+        buffer_k,
+        "",
+    ))
+}
 
-    let mut chosen_longs: Vec<String> = Vec::new();
-    let mut chosen_shorts: Vec<String> = Vec::new();
-    let mut used: HashSet<String> = HashSet::new();
+/// Computes a 24-48h Short-Term Reversal L/S basket across `MN_UNIVERSE_COINS` (short recent winners,
+/// long recent oversold losers), stripped of BTC-beta and guarded against extreme falling knives.
+pub fn compute_reversal_plan(
+    candles_by_coin: &HashMap<String, Vec<HlCandle>>,
+    funding_apr_by_coin: &HashMap<String, f64>,
+    current_positions_signed: &HashMap<String, f64>,
+    target_gross_usd: f64,
+    buffer_k: usize,
+    max_drop_24h_pct: f64,
+) -> Result<MnPlan> {
+    if !target_gross_usd.is_finite() || target_gross_usd < 46.0 {
+        return Err(anyhow!(
+            "短期平均回帰バスケット (2L/2S) は合計建玉 $46 以上が必要です（現在 ${target_gross_usd:.1}）。証拠金 $30 × 2x (= $60) 以上に設定してください。"
+        ));
+    }
+    let top_k = if target_gross_usd >= 96.0 { 3 } else { 2 };
+    let btc_rets = candles_by_coin
+        .get("BTC")
+        .map(|bars| completed_hourly_returns(bars))
+        .unwrap_or_default();
 
-    // 1. Keep existing positions that still pass hysteresis buffer + FR filter
-    let mut existing_long_candidates: Vec<(usize, String)> = Vec::new();
-    let mut existing_short_candidates: Vec<(usize, String)> = Vec::new();
-    for (coin, &szi) in current_positions_signed {
-        let Some(&idx) = rank_index.get(coin) else {
+    let mut raw_ext: HashMap<String, f64> = HashMap::new();
+    let mut raw_resid: HashMap<String, f64> = HashMap::new();
+    let mut vols: HashMap<String, f64> = HashMap::new();
+    let mut ret_24h_pct: HashMap<String, f64> = HashMap::new();
+    let mut valid_coins: Vec<String> = Vec::new();
+    let mut has_nonzero_resid = false;
+
+    for &coin in MN_UNIVERSE_COINS {
+        let Some(candles) = candles_by_coin.get(coin) else {
             continue;
         };
-        let fr = ranked[idx].funding_apr_pct;
-        if szi > 1e-12 && idx < top_k + buffer_k && fr <= 80.0 {
-            existing_long_candidates.push((idx, coin.clone()));
-        } else if szi < -1e-12 && idx >= n_ranked.saturating_sub(top_k + buffer_k) && fr >= -80.0 {
-            existing_short_candidates.push((idx, coin.clone()));
+        if candles.len() < 53 {
+            continue;
         }
-    }
-    existing_long_candidates.sort_by_key(|(idx, _)| *idx);
-    existing_short_candidates.sort_by_key(|a| std::cmp::Reverse(a.0));
-
-    for (_, c) in existing_long_candidates {
-        if chosen_longs.len() < top_k && used.insert(c.clone()) {
-            chosen_longs.push(c);
-        }
-    }
-    for (_, c) in existing_short_candidates {
-        if chosen_shorts.len() < top_k && used.insert(c.clone()) {
-            chosen_shorts.push(c);
-        }
-    }
-
-    // 2. Fill remaining long slots from top of ranked list (avoiding extreme positive FR > +80%)
-    for item in &ranked {
-        if chosen_longs.len() >= top_k {
-            break;
-        }
-        if item.funding_apr_pct <= 80.0 && !used.contains(&item.coin) {
-            used.insert(item.coin.clone());
-            chosen_longs.push(item.coin.clone());
-        }
-    }
-    // Fallback if FR filter excluded too many
-    for item in &ranked {
-        if chosen_longs.len() >= top_k {
-            break;
-        }
-        if !used.contains(&item.coin) {
-            used.insert(item.coin.clone());
-            chosen_longs.push(item.coin.clone());
-        }
-    }
-
-    // 3. Fill remaining short slots from bottom of ranked list (avoiding extreme negative FR < -80%)
-    for item in ranked.iter().rev() {
-        if chosen_shorts.len() >= top_k {
-            break;
-        }
-        if item.funding_apr_pct >= -80.0 && !used.contains(&item.coin) {
-            used.insert(item.coin.clone());
-            chosen_shorts.push(item.coin.clone());
-        }
-    }
-    for item in ranked.iter().rev() {
-        if chosen_shorts.len() >= top_k {
-            break;
-        }
-        if !used.contains(&item.coin) {
-            used.insert(item.coin.clone());
-            chosen_shorts.push(item.coin.clone());
-        }
-    }
-
-    // 4. Volatility-neutral L/S Risk Parity (40%..60% clamped) + within-side inverse-vol weighting
-    //    with strict $10.50 floor per leg. Solves high-vol alt Long vs low-vol major Short beta drag.
-    let floor_usd = 10.50;
-    let side_weighted_vol = |coins: &[String]| -> f64 {
-        let inv_vols: Vec<(f64, f64)> = coins
-            .iter()
-            .map(|c| {
-                let v = ranked[rank_index[c]].vol_48h.max(0.002);
-                (1.0 / v, v)
-            })
-            .collect();
-        let inv_sum: f64 = inv_vols.iter().map(|(iv, _)| *iv).sum::<f64>().max(1e-9);
-        inv_vols
-            .iter()
-            .map(|(iv, v)| (*iv / inv_sum) * *v)
-            .sum::<f64>()
-    };
-    let vol_long = side_weighted_vol(&chosen_longs);
-    let vol_short = side_weighted_vol(&chosen_shorts);
-    let min_side_frac = (floor_usd * (top_k as f64) / target_gross_usd).clamp(0.40, 0.50);
-    let max_side_frac = 1.0 - min_side_frac;
-    let raw_long_frac = if vol_long + vol_short > 1e-12 {
-        vol_short / (vol_long + vol_short)
-    } else {
-        0.5
-    };
-    let long_frac = raw_long_frac.clamp(min_side_frac, max_side_frac);
-    let long_side_usd = target_gross_usd * long_frac;
-    let short_side_usd = target_gross_usd * (1.0 - long_frac);
-
-    let allocate_side =
-        |coins: &[String], is_long: bool, side_usd: f64| -> Vec<MnTargetAllocation> {
-            let k = coins.len();
-            let excess = (side_usd - floor_usd * k as f64).max(0.0);
-            let inv_vols: Vec<f64> = coins
-                .iter()
-                .map(|c| {
-                    let idx = rank_index[c];
-                    1.0 / ranked[idx].vol_48h.max(0.002)
-                })
-                .collect();
-            let inv_sum: f64 = inv_vols.iter().sum::<f64>().max(1e-9);
-            coins
-                .iter()
-                .enumerate()
-                .map(|(i, c)| {
-                    let idx = rank_index[c];
-                    let ntl = floor_usd + excess * (inv_vols[i] / inv_sum);
-                    MnTargetAllocation {
-                        coin: c.clone(),
-                        is_long,
-                        target_notional_usd: ntl,
-                        score: ranked[idx].score,
-                    }
-                })
-                .collect()
+        let comp = &candles[..candles.len() - 1];
+        let n = comp.len();
+        let Some(vol_48h) = compute_vol_48h_from_comp(comp) else {
+            continue;
         };
+        let p_now = comp[n - 1].close;
+        let p_24 = comp[n - 25].close;
+        let p_48 = comp[n - 49].close;
+        if p_now <= 0.0 || p_24 <= 0.0 || p_48 <= 0.0 {
+            continue;
+        }
+        let r24 = p_now / p_24 - 1.0;
+        let r48 = p_now / p_48 - 1.0;
+        let ext = (0.60 * r24 + 0.40 * r48) / vol_48h;
+        let resid = if !btc_rets.is_empty() {
+            let coin_rets = completed_hourly_returns(candles);
+            compute_beta_residual_score(&coin_rets, &btc_rets, 48, 0).unwrap_or(0.0)
+        } else {
+            0.0
+        };
+        if resid.abs() > 1e-9 {
+            has_nonzero_resid = true;
+        }
+        raw_ext.insert(coin.to_string(), ext);
+        raw_resid.insert(coin.to_string(), resid);
+        vols.insert(coin.to_string(), vol_48h);
+        ret_24h_pct.insert(coin.to_string(), r24 * 100.0);
+        valid_coins.push(coin.to_string());
+    }
 
-    let longs = allocate_side(&chosen_longs, true, long_side_usd);
-    let shorts = allocate_side(&chosen_shorts, false, short_side_usd);
+    if valid_coins.len() < top_k * 2 + 2 {
+        return Err(anyhow!(
+            "短期平均回帰バスケット用の 1 時間足データが不足しています（有効 {}/{} 銘柄）",
+            valid_coins.len(),
+            MN_UNIVERSE_COINS.len()
+        ));
+    }
 
-    let l_pct = (long_frac * 100.0).round() as u32;
-    let s_pct = 100u32.saturating_sub(l_pct);
-    let l_str = longs
+    let z_ext = z_normalize(&raw_ext);
+    let z_res = z_normalize(&raw_resid);
+    let mut rev_raw: HashMap<String, f64> = HashMap::new();
+    for c in &valid_coins {
+        let overext = if has_nonzero_resid {
+            0.50 * z_ext.get(c).copied().unwrap_or(0.0)
+                + 0.50 * z_res.get(c).copied().unwrap_or(0.0)
+        } else {
+            z_ext.get(c).copied().unwrap_or(0.0)
+        };
+        // Negate: oversold losers get positive score (LONG), overbought winners get negative score (SHORT).
+        rev_raw.insert(c.clone(), -overext);
+    }
+    let z_final = z_normalize(&rev_raw);
+    let ranked: Vec<MnCoinScore> = valid_coins
         .iter()
-        .map(|a| format!("{}({:+.2})", a.coin, a.score))
-        .collect::<Vec<_>>()
-        .join(", ");
-    let s_str = shorts
-        .iter()
-        .map(|a| format!("{}({:+.2})", a.coin, a.score))
-        .collect::<Vec<_>>()
-        .join(", ");
-    let summary_line = format!("LONG({l_pct}%): {l_str} | SHORT({s_pct}%): {s_str}");
+        .map(|c| MnCoinScore {
+            coin: c.clone(),
+            score: z_final.get(c).copied().unwrap_or(0.0),
+            vol_48h: vols.get(c).copied().unwrap_or(0.01),
+            funding_apr_pct: funding_apr_by_coin.get(c).copied().unwrap_or(0.0),
+        })
+        .collect();
 
-    Ok(MnPlan {
+    let max_drop = max_drop_24h_pct.clamp(5.0, 35.0);
+    Ok(build_ls_basket_from_ranked(
+        ranked,
+        &|coin| ret_24h_pct.get(coin).copied().unwrap_or(0.0) > -max_drop,
+        &|coin| ret_24h_pct.get(coin).copied().unwrap_or(0.0) < 25.0,
+        current_positions_signed,
+        target_gross_usd,
         top_k,
-        longs,
-        shorts,
-        summary_line,
-    })
+        buffer_k,
+        "短期回帰 ",
+    ))
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -1738,6 +1946,193 @@ pub fn check_funding_short_exit_with_params(
     } else {
         (false, "", sl_px)
     }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum GridDirectionBias {
+    Neutral,
+    LongOnly,
+    ShortOnly,
+}
+
+impl GridDirectionBias {
+    pub fn id(self) -> &'static str {
+        match self {
+            Self::Neutral => "neutral",
+            Self::LongOnly => "long_only",
+            Self::ShortOnly => "short_only",
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Neutral => "両建て",
+            Self::LongOnly => "ロング限定 (上昇トレンド)",
+            Self::ShortOnly => "ショート限定 (下落トレンド)",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct GridBiasEval {
+    pub bias: GridDirectionBias,
+    pub ema_168: f64,
+    pub dist_pct: f64,
+}
+
+/// Evaluates EMA(168) direction filter with hysteresis band (`±band_pct`) for Directional Grid.
+pub fn evaluate_grid_ema168_bias(
+    candles_1h: &[HlCandle],
+    current_px: f64,
+    prev_bias: Option<GridDirectionBias>,
+    band_pct: f64,
+) -> Option<GridBiasEval> {
+    if candles_1h.len() < 170 || !current_px.is_finite() || current_px <= 0.0 {
+        return None;
+    }
+    let closes: Vec<f64> = candles_1h[..candles_1h.len() - 1]
+        .iter()
+        .map(|c| c.close)
+        .filter(|px| px.is_finite() && *px > 0.0)
+        .collect();
+    let ema_168 = compute_ema_series(&closes, 168)?;
+    if !ema_168.is_finite() || ema_168 <= 0.0 {
+        return None;
+    }
+    let dist_pct = ((current_px - ema_168) / ema_168) * 100.0;
+    let band = band_pct.clamp(0.0, 3.0);
+    let bias = if dist_pct >= band {
+        GridDirectionBias::LongOnly
+    } else if dist_pct <= -band {
+        GridDirectionBias::ShortOnly
+    } else {
+        match prev_bias {
+            Some(b @ (GridDirectionBias::LongOnly | GridDirectionBias::ShortOnly)) => b,
+            _ => {
+                if dist_pct >= 0.0 {
+                    GridDirectionBias::LongOnly
+                } else {
+                    GridDirectionBias::ShortOnly
+                }
+            }
+        }
+    };
+    Some(GridBiasEval {
+        bias,
+        ema_168,
+        dist_pct,
+    })
+}
+
+pub const CASH_CARRY_LOW_FR_DWELL_SECS: u64 = 6 * 3600;
+pub const CASH_CARRY_HARD_NEG_FR_APR: f64 = -5.0;
+pub const CASH_CARRY_MIN_SPOT_DAY_VLM_USD: f64 = 500_000.0;
+pub const CASH_CARRY_COOLDOWN_SECS: u64 = 4 * 3600;
+
+/// Reserves Spot 1x notional + Perp short initial margin with a 25% safety buffer (`budget / (1 + 1.25 / lev)`).
+pub fn compute_cash_carry_leg_notional(effective_budget_usd: f64, leverage: u32) -> f64 {
+    if !effective_budget_usd.is_finite() || effective_budget_usd <= 0.0 {
+        return 0.0;
+    }
+    let safe_lev = leverage.clamp(1, MAX_HL_CASH_CARRY_LEVERAGE) as f64;
+    effective_budget_usd / (1.0 + 1.25 / safe_lev)
+}
+
+#[derive(Debug, Clone)]
+pub struct CashCarryEntryEval {
+    pub allow: bool,
+    pub basis_cost_pct: f64,
+    pub reason: String,
+}
+
+/// Checks whether a delta-neutral Spot-Long + Perp-Short Cash & Carry entry clears FR, basis, and liquidity gates.
+pub fn evaluate_cash_carry_entry(
+    funding_apr_pct: f64,
+    spot_ask_or_mid: f64,
+    perp_bid_or_mid: f64,
+    spot_day_vlm: f64,
+    params: &HlStrategyParams,
+) -> CashCarryEntryEval {
+    if !spot_ask_or_mid.is_finite()
+        || spot_ask_or_mid <= 0.0
+        || !perp_bid_or_mid.is_finite()
+        || perp_bid_or_mid <= 0.0
+    {
+        return CashCarryEntryEval {
+            allow: false,
+            basis_cost_pct: 0.0,
+            reason: "Spot/Perp価格未取得".to_string(),
+        };
+    }
+    if !spot_day_vlm.is_finite() || spot_day_vlm < CASH_CARRY_MIN_SPOT_DAY_VLM_USD {
+        return CashCarryEntryEval {
+            allow: false,
+            basis_cost_pct: 0.0,
+            reason: format!(
+                "現物24h出来高不足 (${:.0}k < ${:.0}k)",
+                spot_day_vlm / 1000.0,
+                CASH_CARRY_MIN_SPOT_DAY_VLM_USD / 1000.0
+            ),
+        };
+    }
+    let basis_cost_pct = ((spot_ask_or_mid - perp_bid_or_mid) / perp_bid_or_mid) * 100.0;
+    if funding_apr_pct < params.cc_entry_apr_pct {
+        return CashCarryEntryEval {
+            allow: false,
+            basis_cost_pct,
+            reason: format!(
+                "FR年率 {:+.1}% < 参入基準 +{:.1}%",
+                funding_apr_pct, params.cc_entry_apr_pct
+            ),
+        };
+    }
+    if basis_cost_pct > params.cc_max_basis_cost_pct {
+        return CashCarryEntryEval {
+            allow: false,
+            basis_cost_pct,
+            reason: format!(
+                "現先スプレッド不利 ({:+.3}% > 許容 +{:.2}%)",
+                basis_cost_pct, params.cc_max_basis_cost_pct
+            ),
+        };
+    }
+    CashCarryEntryEval {
+        allow: true,
+        basis_cost_pct,
+        reason: format!(
+            "参入条件達成 (FR {:+.1}% ≥ +{:.1}% / ベーシス {:+.3}%)",
+            funding_apr_pct, params.cc_entry_apr_pct, basis_cost_pct
+        ),
+    }
+}
+
+/// Evaluates Cash & Carry exit: liquidation proximity, immediate deeply-negative FR, or 6h continuous low-FR dwell.
+pub fn check_cash_carry_exit_with_params(
+    funding_apr_pct: f64,
+    mark_px: f64,
+    perp_liq_px: Option<f64>,
+    low_fr_since_unix: Option<u64>,
+    now_unix: u64,
+    params: &HlStrategyParams,
+) -> (bool, &'static str, Option<u64>) {
+    if mark_px.is_finite()
+        && mark_px > 0.0
+        && perp_liq_px.is_some_and(|liq| liq.is_finite() && liq > 0.0 && mark_px >= liq * 0.78)
+    {
+        return (true, "Perp清算接近防御決済", low_fr_since_unix);
+    }
+    if funding_apr_pct < CASH_CARRY_HARD_NEG_FR_APR {
+        return (true, "FRマイナス転換緊急撤退", low_fr_since_unix);
+    }
+    if funding_apr_pct < params.cc_exit_apr_pct {
+        let since = low_fr_since_unix.unwrap_or(now_unix);
+        if now_unix.saturating_sub(since) >= CASH_CARRY_LOW_FR_DWELL_SECS {
+            return (true, "FR低下6h継続決済", Some(since));
+        }
+        return (false, "", Some(since));
+    }
+    (false, "", None)
 }
 
 // =========================================================================
@@ -2583,6 +2978,7 @@ pub fn map_sim_strategy_to_live(
         .trim()
         .to_ascii_uppercase();
     let norm_sym = if sim_strategy == "market_neutral"
+        || sim_strategy == "short_term_reversal"
         || sim_strategy == "auto_predict"
         || base_sym.is_empty()
         || base_sym == "12銘柄"
@@ -2594,10 +2990,12 @@ pub fn map_sim_strategy_to_live(
     };
     match sim_strategy {
         "market_neutral" => ("market_neutral", "mn_24h", "BTC".to_string()),
+        "short_term_reversal" => ("short_term_reversal", "rev_24h", "BTC".to_string()),
         "auto_predict" => ("auto_predict", "grid_std", "BTC".to_string()),
         "grid_tight" => ("grid", "grid_tight", norm_sym),
         "grid_std" => ("grid", "grid_std", norm_sym),
         "grid_wide" => ("grid", "grid_wide", norm_sym),
+        "directional_grid" => ("directional_grid", "grid_std", norm_sym),
         "mm_std" => ("mm", "mm_std", norm_sym),
         "mm_defensive" => ("mm", "mm_defensive", norm_sym),
         "macro_trend" => ("macro_trend", "grid_std", norm_sym),
@@ -2607,6 +3005,7 @@ pub fn map_sim_strategy_to_live(
         "bb_reversion" => ("bb_reversion", "grid_std", norm_sym),
         "pair_trade" => ("pair_trade", "grid_std", norm_sym),
         "funding" => ("funding", "grid_std", norm_sym),
+        "cash_carry" => ("cash_carry", "cc_std", norm_sym),
         _ => ("grid", "grid_std", norm_sym),
     }
 }
@@ -2623,8 +3022,10 @@ fn live_matches_candidate(
         return false;
     }
     match cur_mode {
-        HlStrategyMode::MarketNeutral | HlStrategyMode::AutoPredict => true,
-        HlStrategyMode::Grid | HlStrategyMode::DynamicMm => {
+        HlStrategyMode::MarketNeutral
+        | HlStrategyMode::ShortTermReversal
+        | HlStrategyMode::AutoPredict => true,
+        HlStrategyMode::Grid | HlStrategyMode::DirectionalGrid | HlStrategyMode::DynamicMm => {
             cur_preset == cand_preset && cur_symbol.eq_ignore_ascii_case(cand_symbol)
         }
         HlStrategyMode::PairTrade => {
@@ -4377,5 +4778,107 @@ mod tests {
         let eval = evaluate_auto_predict(&markets, &candles, &params);
         assert_eq!(eval.phase, "CASH_WAIT");
         assert!(eval.best_trend.is_none());
+    }
+
+    #[test]
+    fn directional_grid_ema168_bias_enforces_hysteresis_band() {
+        let mut candles: Vec<HlCandle> = (0..180)
+            .map(|_| HlCandle {
+                open_time_ms: 0,
+                high: 100.5,
+                low: 99.5,
+                close: 100.0,
+            })
+            .collect();
+        // Forming bar at end doesn't distort completed EMA(168)=100.0
+        candles.push(HlCandle {
+            open_time_ms: 0,
+            high: 110.0,
+            low: 95.0,
+            close: 105.0,
+        });
+        let up = evaluate_grid_ema168_bias(&candles, 101.2, None, 0.75).unwrap();
+        assert_eq!(up.bias, GridDirectionBias::LongOnly);
+        // Inside ±0.75% deadband holds previous LongOnly bias
+        let hold = evaluate_grid_ema168_bias(&candles, 99.5, Some(GridDirectionBias::LongOnly), 0.75).unwrap();
+        assert_eq!(hold.bias, GridDirectionBias::LongOnly);
+        // Below -0.75% flips to ShortOnly
+        let down = evaluate_grid_ema168_bias(&candles, 99.0, Some(GridDirectionBias::LongOnly), 0.75).unwrap();
+        assert_eq!(down.bias, GridDirectionBias::ShortOnly);
+    }
+
+    #[test]
+    fn reversal_basket_longs_losers_shorts_winners_and_guards_falling_knives() {
+        let mut candles = HashMap::new();
+        let mut fr_map = HashMap::new();
+        for (idx, &coin) in MN_UNIVERSE_COINS.iter().enumerate() {
+            fr_map.insert(coin.to_string(), 5.0);
+            let mut bars = Vec::with_capacity(60);
+            for h in 0..60 {
+                // First 35 bars gently oscillating around 100 so 48h vol >= 0.002;
+                // final 24h diverges per coin.
+                let osc = if h % 2 == 0 { 0.4 } else { -0.4 };
+                let drift = if h < 36 {
+                    0.0
+                } else {
+                    let frac = (h - 35) as f64 / 23.0;
+                    if coin == "DOGE" {
+                        -22.0 * frac // Falling knife (-22% 24h) -> must be excluded from LONGS!
+                    } else if idx < 3 {
+                        -6.0 * frac // Oversold moderate losers -> should be LONGS
+                    } else if idx >= MN_UNIVERSE_COINS.len() - 3 {
+                        8.0 * frac // Overbought winners -> should be SHORTS
+                    } else {
+                        0.0
+                    }
+                };
+                let c = 100.0 + osc + drift;
+                bars.push(HlCandle {
+                    open_time_ms: h as u64 * 3_600_000,
+                    high: c + 0.5,
+                    low: c - 0.5,
+                    close: c,
+                });
+            }
+            candles.insert(coin.to_string(), bars);
+        }
+        let plan = compute_reversal_plan(&candles, &fr_map, &HashMap::new(), 120.0, 1, 15.0).unwrap();
+        assert_eq!(plan.top_k, 3);
+        assert!(!plan.longs.iter().any(|a| a.coin == "DOGE"));
+        assert!(plan.longs.iter().all(|a| a.target_notional_usd >= 10.50));
+        assert!(plan.shorts.iter().any(|a| ["BNB", "UNI", "NEAR"].contains(&a.coin.as_str())));
+    }
+
+    #[test]
+    fn cash_carry_entry_and_6h_low_fr_exit_work_safely() {
+        let params = HlStrategyParams::default();
+        let ok = evaluate_cash_carry_entry(18.0, 58.10, 58.00, 10_000_000.0, &params);
+        assert!(ok.allow);
+        let bad_basis = evaluate_cash_carry_entry(18.0, 58.50, 58.00, 10_000_000.0, &params);
+        assert!(!bad_basis.allow);
+        let bad_vlm = evaluate_cash_carry_entry(18.0, 58.00, 58.00, 100_000.0, &params);
+        assert!(!bad_vlm.allow);
+
+        let leg_ntl = compute_cash_carry_leg_notional(162.0, 2);
+        assert!((leg_ntl - 162.0 / 1.625).abs() < 1e-6);
+
+        let (ex1, _, since1) = check_cash_carry_exit_with_params(1.0, 58.0, Some(100.0), None, 1_000, &params);
+        assert!(!ex1);
+        assert_eq!(since1, Some(1_000));
+        // Still holding below 6h
+        let (ex2, _, _) = check_cash_carry_exit_with_params(1.0, 58.0, Some(100.0), since1, 1_000 + 5 * 3600, &params);
+        assert!(!ex2);
+        // Exit after 6h continuous low FR
+        let (ex3, r3, _) = check_cash_carry_exit_with_params(1.0, 58.0, Some(100.0), since1, 1_000 + 6 * 3600, &params);
+        assert!(ex3);
+        assert!(r3.contains("6h"));
+        // Recovery resets timer
+        let (ex4, _, since4) = check_cash_carry_exit_with_params(10.0, 58.0, Some(100.0), since1, 2_000, &params);
+        assert!(!ex4);
+        assert!(since4.is_none());
+        // Hard negative FR exits immediately
+        let (ex5, r5, _) = check_cash_carry_exit_with_params(-6.0, 58.0, Some(100.0), None, 2_000, &params);
+        assert!(ex5);
+        assert!(r5.contains("マイナス"));
     }
 }

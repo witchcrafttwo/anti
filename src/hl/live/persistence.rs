@@ -80,6 +80,7 @@ impl HlLiveManager {
             if coin.eq_ignore_ascii_case(&self.symbol) {
                 match self.strategy_mode {
                     HlStrategyMode::MacroTrend => min_b = min_b.max(338),
+                    HlStrategyMode::DirectionalGrid => min_b = min_b.max(175),
                     HlStrategyMode::DipBuyer | HlStrategyMode::PairTrade => min_b = min_b.max(74),
                     _ => {}
                 }
@@ -224,7 +225,7 @@ impl HlLiveManager {
                     ));
                 }
             }
-            HlStrategyMode::MarketNeutral => {
+            HlStrategyMode::MarketNeutral | HlStrategyMode::ShortTermReversal => {
                 if self.mn_candles.len() < 8 {
                     return;
                 }
@@ -243,6 +244,56 @@ impl HlLiveManager {
                         braked.plan.longs.iter().map(|a| a.coin.clone()).collect();
                     self.mn_target_shorts =
                         braked.plan.shorts.iter().map(|a| a.coin.clone()).collect();
+                }
+            }
+            HlStrategyMode::DirectionalGrid => {
+                let Some(mkt) = markets.get(&self.symbol) else {
+                    return;
+                };
+                if let Some(candles) = self.mn_candles.get(&self.symbol) {
+                    if let Some(ev) = evaluate_grid_ema168_bias(
+                        candles,
+                        mkt.mid_px,
+                        self.directional_grid_bias,
+                        self.strategy_params.dir_grid_ema_band_pct,
+                    ) {
+                        self.directional_grid_bias = Some(ev.bias);
+                        self.directional_grid_ema168 = Some(ev.ema_168);
+                    }
+                }
+            }
+            HlStrategyMode::CashCarry => {
+                let Some(mkt) = markets.get(&self.symbol) else {
+                    return;
+                };
+                let spot_opt = self.spot_markets.get(&mkt.coin);
+                if self.mode != HlExecutionMode::Live {
+                    if let Some(spot) = spot_opt {
+                        let safe_lev = self.leverage.clamp(1, MAX_HL_CASH_CARRY_LEVERAGE);
+                        let eq = if self.last_account.account_value_usd > 0.0 {
+                            self.budget_usd.min(self.last_account.account_value_usd * 0.90)
+                        } else {
+                            self.budget_usd
+                        };
+                        let leg = compute_cash_carry_leg_notional(eq, safe_lev);
+                        let ev = evaluate_cash_carry_entry(
+                            mkt.funding_apr_pct,
+                            spot.mid_px,
+                            mkt.mid_px,
+                            spot.day_ntl_vlm,
+                            &self.strategy_params,
+                        );
+                        self.last_status_message = Some(format!(
+                            "[Cash & Carry 試算] {} ({}) FR {:+.1}% | 片足目安 ${:.1} ({}x) | {}",
+                            mkt.coin, spot.base_token, mkt.funding_apr_pct, leg, safe_lev, ev.reason
+                        ));
+                    } else {
+                        self.last_status_message = Some(format!(
+                            "[Cash & Carry 待機] {} は Spot 未対応です ({} で利用可)",
+                            mkt.coin,
+                            CASH_CARRY_ELIGIBLE_COINS.join("/")
+                        ));
+                    }
                 }
             }
             _ => {}
@@ -335,6 +386,18 @@ impl HlLiveManager {
         self.auto_predict_grid_start_equity_usd = d.auto_predict_grid_start_equity_usd;
         self.auto_predict_last_switch_unix = d.auto_predict_last_switch_unix;
         self.auto_predict_switches = d.auto_predict_switches;
+        self.directional_grid_bias = d.directional_grid_bias;
+        self.cash_carry_coin = d.cash_carry_coin;
+        self.cash_carry_spot_base_token = d.cash_carry_spot_base_token;
+        self.cash_carry_spot_qty = if d.cash_carry_spot_qty.is_finite() {
+            d.cash_carry_spot_qty.max(0.0)
+        } else {
+            0.0
+        };
+        self.cash_carry_spot_entry_px = d.cash_carry_spot_entry_px;
+        self.cash_carry_perp_entry_px = d.cash_carry_perp_entry_px;
+        self.cash_carry_entry_unix = d.cash_carry_entry_unix;
+        self.cash_carry_low_fr_since_unix = d.cash_carry_low_fr_since_unix;
         self.mn_vol_brake_enabled = d.mn_vol_brake_enabled;
         self.mn_maker_fills_count = d.mn_maker_fills_count;
         self.mn_ioc_fills_count = d.mn_ioc_fills_count;
@@ -412,6 +475,14 @@ impl HlLiveManager {
             auto_predict_grid_start_equity_usd: self.auto_predict_grid_start_equity_usd,
             auto_predict_last_switch_unix: self.auto_predict_last_switch_unix,
             auto_predict_switches: self.auto_predict_switches,
+            directional_grid_bias: self.directional_grid_bias,
+            cash_carry_coin: self.cash_carry_coin.clone(),
+            cash_carry_spot_base_token: self.cash_carry_spot_base_token.clone(),
+            cash_carry_spot_qty: self.cash_carry_spot_qty,
+            cash_carry_spot_entry_px: self.cash_carry_spot_entry_px,
+            cash_carry_perp_entry_px: self.cash_carry_perp_entry_px,
+            cash_carry_entry_unix: self.cash_carry_entry_unix,
+            cash_carry_low_fr_since_unix: self.cash_carry_low_fr_since_unix,
             mn_vol_brake_enabled: self.mn_vol_brake_enabled,
             mn_maker_fills_count: self.mn_maker_fills_count,
             mn_ioc_fills_count: self.mn_ioc_fills_count,

@@ -112,6 +112,13 @@ impl HlLiveManager {
         if blocked || self.order_size <= 0.0 {
             return (0, false);
         }
+        if self.strategy_mode == HlStrategyMode::DirectionalGrid {
+            match self.directional_grid_bias {
+                Some(GridDirectionBias::LongOnly) if !restore_buys => return (0, true),
+                Some(GridDirectionBias::ShortOnly) if restore_buys => return (0, true),
+                _ => {}
+            }
+        }
         let levels = build_hl_grid_levels(lo, hi, self.grid_count, mkt.mid_px);
         if format_hl_size(self.order_size, mkt.sz_decimals) == "0" {
             return (0, false);
@@ -230,6 +237,109 @@ impl HlLiveManager {
         let Some((lo, hi)) = self.grid_lower_usd.zip(self.grid_upper_usd) else {
             return Ok(());
         };
+        let is_directional_grid = self.strategy_mode == HlStrategyMode::DirectionalGrid;
+        let mut bias = GridDirectionBias::Neutral;
+        if is_directional_grid {
+            let Some(candles) = self.mn_candles.get(&mkt.coin) else {
+                self.last_status_message = Some(format!(
+                    "[方向限定グリッド準備中] {} の 1時間足 (EMA168) データを収集中...",
+                    mkt.coin
+                ));
+                return Ok(());
+            };
+            let Some(ev) = evaluate_grid_ema168_bias(
+                candles,
+                mkt.mid_px,
+                self.directional_grid_bias,
+                self.strategy_params.dir_grid_ema_band_pct,
+            ) else {
+                self.last_status_message = Some(format!(
+                    "[方向限定グリッド準備中] {} の EMA168 1h足が不足しています ({}/170本)",
+                    mkt.coin,
+                    candles.len()
+                ));
+                return Ok(());
+            };
+            let prev_bias = self.directional_grid_bias;
+            bias = ev.bias;
+            self.directional_grid_bias = Some(bias);
+            self.directional_grid_ema168 = Some(ev.ema_168);
+
+            if let Some(prev) = prev_bias {
+                if prev != bias {
+                    // Trend flipped across EMA168 band: cancel forbidden entries and redeploy new direction cleanly
+                    let max_daily = self.effective_max_daily_orders(config);
+                    if self.daily_orders_placed.saturating_add(self.grid_count as u32) <= max_daily {
+                        let atr_14_pct = self
+                            .mn_candles
+                            .get(&mkt.coin)
+                            .and_then(|c| compute_atr_14_pct(c));
+                        let effective_budget =
+                            self.budget_usd.min(self.last_account.account_value_usd * 0.90);
+                        let safe_lev_flip = self
+                            .leverage
+                            .clamp(1, MAX_HL_LEVERAGE)
+                            .min(mkt.max_leverage.max(1));
+                        if let Ok(plan) = compute_dynamic_grid_plan(
+                            &self.preset_id,
+                            &mkt.coin,
+                            effective_budget,
+                            safe_lev_flip,
+                            mkt.mid_px,
+                            mkt.sz_decimals,
+                            atr_14_pct,
+                            mkt.funding_apr_pct,
+                        ) {
+                            if self.cancel_all_open_orders(markets).await.is_ok() {
+                                if let Ok((buys, sells)) = self
+                                    .populate_grid_orders_with_opts(
+                                        config,
+                                        &mkt,
+                                        plan.lower_usd,
+                                        plan.upper_usd,
+                                        plan.grid_count,
+                                        plan.order_size,
+                                        false,
+                                        bias,
+                                    )
+                                    .await
+                                {
+                                    self.order_size = plan.order_size;
+                                    self.grid_lower_usd = Some(plan.lower_usd);
+                                    self.grid_upper_usd = Some(plan.upper_usd);
+                                    self.grid_out_of_range_since_unix = None;
+                                    self.grid_count = plan.grid_count;
+                                    self.last_status_message = Some(format!(
+                                        "[EMA168 トレンド反転再配置] {} {} → {} (EMA168 ${:.4} / {:+.2}%) | 買{buys}・売{sells}本",
+                                        mkt.coin,
+                                        prev.label(),
+                                        bias.label(),
+                                        ev.ema_168,
+                                        ev.dist_pct
+                                    ));
+                                    self.persist_live_state_checked(config, markets, "mm_mn").await;
+                                    return Ok(());
+                                }
+                            }
+                        }
+                    }
+                    // Fallback if daily order cap or recenter skipped: cancel newly forbidden side at least
+                    let cancel_buys = bias == GridDirectionBias::ShortOnly;
+                    let cancelled_cnt = self
+                        .cancel_tracked_grid_side(&signer, &mkt, &open_oids, cancel_buys)
+                        .await;
+                    if cancelled_cnt > 0 {
+                        changed = true;
+                        self.last_status_message = Some(format!(
+                            "[EMA168 方向切替] {} → {} | 逆方向指値 {}本を停止",
+                            mkt.coin,
+                            bias.label(),
+                            cancelled_cnt
+                        ));
+                    }
+                }
+            }
+        }
         let (pos_szi, pos_entry_px, pos_upnl) = self
             .last_account
             .positions
@@ -402,6 +512,12 @@ impl HlLiveManager {
                     if !old_ord.is_buy && lvl_idx > 0 {
                         let prev_px = hl_grid_level_price(lo, hi, self.grid_count, lvl_idx - 1);
                         self.live_realized_pnl_usd += (old_ord.price_usd - prev_px).max(0.0) * old_ord.size;
+                    } else if bias == GridDirectionBias::ShortOnly
+                        && old_ord.is_buy
+                        && lvl_idx < self.grid_count
+                    {
+                        let next_px = hl_grid_level_price(lo, hi, self.grid_count, lvl_idx + 1);
+                        self.live_realized_pnl_usd += (next_px - old_ord.price_usd).max(0.0) * old_ord.size;
                     }
                     if old_ord.is_buy {
                         filled_buys.push((lvl_idx, old_ord));
@@ -419,11 +535,22 @@ impl HlLiveManager {
                         is_buy = old_ord.is_buy,
                         "Tracked grid order vanished without fill in userFills; treating as external cancel"
                     );
-                    let blocked_same_side = if old_ord.is_buy {
-                        pause_buys || at_max_long
-                    } else {
-                        pause_sells || at_max_short
+                    let side_allowed_by_bias = match bias {
+                        GridDirectionBias::Neutral => true,
+                        GridDirectionBias::LongOnly => old_ord.is_buy || pos_szi > 1e-8,
+                        GridDirectionBias::ShortOnly => !old_ord.is_buy || pos_szi < -1e-8,
                     };
+                    let external_reduce_only = match bias {
+                        GridDirectionBias::LongOnly => !old_ord.is_buy && pos_szi > 1e-8,
+                        GridDirectionBias::ShortOnly => old_ord.is_buy && pos_szi < -1e-8,
+                        GridDirectionBias::Neutral => false,
+                    };
+                    let blocked_same_side = !side_allowed_by_bias
+                        || if old_ord.is_buy {
+                            pause_buys || (!external_reduce_only && at_max_long)
+                        } else {
+                            pause_sells || (!external_reduce_only && at_max_short)
+                        };
                     let raw_same_px = hl_grid_level_price(lo, hi, self.grid_count, lvl_idx);
                     let base_sz = if self.order_size > 0.0 {
                         self.order_size
@@ -450,12 +577,16 @@ impl HlLiveManager {
                     } else {
                         raw_same_px > mkt.mid_px * 1.001
                     };
-                    let sz_use = skew.adjusted_size;
+                    let mut sz_use = skew.adjusted_size;
+                    if external_reduce_only {
+                        let scale = 10_f64.powi(mkt.sz_decimals as i32);
+                        sz_use = (sz_use.min(pos_szi.abs()) * scale).floor() / scale;
+                    }
                     let sz_str = format_hl_size(sz_use, mkt.sz_decimals);
                     if !blocked_same_side
                         && passive_ok
                         && sz_str != "0"
-                        && sz_use * same_px >= 10.05
+                        && (external_reduce_only || sz_use * same_px >= 10.05)
                         && self.daily_orders_placed < self.effective_max_daily_orders(config)
                     {
                         let wire = HlOrderWire {
@@ -463,7 +594,7 @@ impl HlLiveManager {
                             is_buy: old_ord.is_buy,
                             price: format_hl_price(same_px, mkt.sz_decimals),
                             size: sz_str,
-                            reduce_only: false,
+                            reduce_only: external_reduce_only,
                             tif: "Alo",
                         };
                         if let Ok(HlOrderResult::Resting { oid }) =
@@ -513,11 +644,16 @@ impl HlLiveManager {
                 continue;
             }
             let counter_is_buy = !filled_were_buys;
-            if counter_is_buy && (pause_buys || at_max_long) {
+            let counter_reduce_only = (bias == GridDirectionBias::LongOnly && !counter_is_buy)
+                || (bias == GridDirectionBias::ShortOnly && counter_is_buy);
+            if counter_reduce_only && pos_szi.abs() <= 1e-8 {
+                continue;
+            }
+            if counter_is_buy && (pause_buys || (!counter_reduce_only && at_max_long)) {
                 self.crash_shield_cancelled_buys = true;
                 continue;
             }
-            if !counter_is_buy && (pause_sells || at_max_short) {
+            if !counter_is_buy && (pause_sells || (!counter_reduce_only && at_max_short)) {
                 self.squeeze_shield_cancelled_sells = true;
                 continue;
             }
@@ -620,11 +756,18 @@ impl HlLiveManager {
                     base_sz,
                     mkt.sz_decimals,
                 );
-                let counter_sz = if skew.is_reducing && old_ord.size > 0.0 && old_ord.size * raw_px >= 10.10 {
+                let mut counter_sz = if skew.is_reducing && old_ord.size > 0.0 && old_ord.size * raw_px >= 10.10 {
                     old_ord.size
                 } else {
                     skew.adjusted_size
                 };
+                if counter_reduce_only {
+                    let scale = 10_f64.powi(mkt.sz_decimals as i32);
+                    counter_sz = (counter_sz.min(pos_szi.abs()) * scale).floor() / scale;
+                    if counter_sz <= 0.0 {
+                        continue;
+                    }
+                }
                 let initial_px = if counter_is_buy {
                     (raw_px * skew.price_mult).min(mkt.mid_px * 0.9992)
                 } else {
@@ -638,7 +781,7 @@ impl HlLiveManager {
                         counter_is_buy,
                         initial_px,
                         counter_sz,
-                        false,
+                        counter_reduce_only,
                     )
                     .await
                 {
@@ -681,9 +824,11 @@ impl HlLiveManager {
                 );
             }
         }
+        let flat_follow_up = bias == GridDirectionBias::LongOnly && pos_szi.abs() <= 1e-8;
+        let flat_follow_down = bias == GridDirectionBias::ShortOnly && pos_szi.abs() <= 1e-8;
         if dwell_ready
-            && ((broke_down && !pause_buys && !at_max_long)
-                || (broke_up && !pause_sells && !at_max_short))
+            && ((broke_down && ((!pause_buys && !at_max_long) || flat_follow_down))
+                || (broke_up && ((!pause_sells && !at_max_short) || flat_follow_up)))
         {
             let atr_14_pct = self
                 .mn_candles
@@ -733,6 +878,7 @@ impl HlLiveManager {
                                         plan.grid_count,
                                         plan.order_size,
                                         underwater_recenter,
+                                        bias,
                                     )
                                     .await
                                 {
@@ -788,6 +934,7 @@ impl HlLiveManager {
                                                     self.grid_count,
                                                     plan.order_size,
                                                     underwater_recenter,
+                                                    bias,
                                                 )
                                                 .await
                                             {
@@ -1274,18 +1421,31 @@ impl HlLiveManager {
         buffer_k: usize,
     ) -> Result<BrakedMnPlan> {
         let (fr_map, cur_signed) = self.build_mn_inputs(markets);
-        let braked = compute_mn_plan_with_vol_brake(
-            &self.mn_candles,
-            &fr_map,
-            &cur_signed,
-            base_target_gross,
-            buffer_k,
-            MnVolBrakeOpts {
-                enabled: self.mn_vol_brake_enabled,
-                base_leverage: safe_lev as f64,
-                threshold_ann_vol_pct: self.strategy_params.mn_vol_brake_threshold_pct,
-            },
-        )?;
+        let brake_opts = MnVolBrakeOpts {
+            enabled: self.mn_vol_brake_enabled,
+            base_leverage: safe_lev as f64,
+            threshold_ann_vol_pct: self.strategy_params.mn_vol_brake_threshold_pct,
+        };
+        let braked = if self.strategy_mode == HlStrategyMode::ShortTermReversal {
+            compute_reversal_plan_with_vol_brake(
+                &self.mn_candles,
+                &fr_map,
+                &cur_signed,
+                base_target_gross,
+                buffer_k,
+                self.strategy_params.rev_max_drop_24h_pct,
+                brake_opts,
+            )?
+        } else {
+            compute_mn_plan_with_vol_brake(
+                &self.mn_candles,
+                &fr_map,
+                &cur_signed,
+                base_target_gross,
+                buffer_k,
+                brake_opts,
+            )?
+        };
         self.mn_basket_ann_vol_pct = braked.vol_brake.realized_ann_vol_pct;
         self.mn_vol_brake_active = braked.brake_active;
         self.mn_effective_leverage = braked.effective_leverage;
@@ -1303,6 +1463,8 @@ impl HlLiveManager {
             .clone()
             .ok_or_else(|| anyhow!("No signer configured"))?;
         let now_unix = unix_now_secs();
+        let is_rev = self.strategy_mode == HlStrategyMode::ShortTermReversal;
+        let strat_tag = if is_rev { "短期平均回帰" } else { "MN" };
         let (rebal_secs, buffer_k, preset_label) = mn_preset_spec(&self.preset_id);
         let due = self.mn_last_rebal_unix == 0
             || now_unix.saturating_sub(self.mn_last_rebal_unix) >= rebal_secs;
@@ -1324,7 +1486,7 @@ impl HlLiveManager {
             // If profit-lock or basket SL already triggered in this cycle, stay 100% cash until next scheduled rebalance
             if self.mn_locked_until_rebal_unix > now_unix && self.last_account.positions.is_empty() {
                 self.last_status_message = Some(format!(
-                    "[LIVE MN 勝ち逃げ/防御 現金待機中] {} | 建玉 0件 (現金100%待機) | 次回リバランス {}h{:02}m後",
+                    "[LIVE {strat_tag} 勝ち逃げ/防御 現金待機中] {} | 建玉 0件 (現金100%待機) | 次回リバランス {}h{:02}m後",
                     preset_label,
                     rem / 3600,
                     (rem % 3600) / 60
@@ -1441,7 +1603,7 @@ impl HlLiveManager {
                 String::new()
             };
             self.last_status_message = Some(format!(
-                "[LIVE マーケットニュートラル] {} | L:[{}] / S:[{}] | 建玉 {}件 (含み {:+.2}$){}{} | 次回リバランス {}h{}m後",
+                "[LIVE {strat_tag}] {} | L:[{}] / S:[{}] | 建玉 {}件 (含み {:+.2}$){}{} | 次回リバランス {}h{}m後",
                 preset_label,
                 self.mn_target_longs.join(","),
                 self.mn_target_shorts.join(","),
@@ -1628,7 +1790,7 @@ impl HlLiveManager {
         self.mn_basket_peak_pnl_pct = 0.0;
         self.mn_locked_until_rebal_unix = 0;
         self.last_status_message = Some(format!(
-            "[LIVE マーケットニュートラル リバランス完了] {} ({}L/{}S, 実効{:.2}x, 執行{}件: Maker {}/IOC {}) | {}",
+            "[LIVE {strat_tag} リバランス完了] {} ({}L/{}S, 実効{:.2}x, 執行{}件: Maker {}/IOC {}) | {}",
             preset_label,
             plan.top_k,
             plan.top_k,

@@ -76,7 +76,10 @@ impl HlLiveManager {
             return Ok(());
         }
 
-        if self.strategy_mode == HlStrategyMode::MarketNeutral {
+        if matches!(
+            self.strategy_mode,
+            HlStrategyMode::MarketNeutral | HlStrategyMode::ShortTermReversal
+        ) {
             self.refresh_mn_candles_if_needed(true).await;
             let safe_lev = self.leverage.clamp(1, MAX_HL_MN_LEVERAGE);
             let effective_budget = self.budget_usd.min(equity * 0.90);
@@ -84,7 +87,18 @@ impl HlLiveManager {
             let (_, buffer_k, _) = mn_preset_spec(&self.preset_id);
             let (fr_map, cur_pos) = self.build_mn_inputs(markets);
             // Validate feasibility BEFORE switching to LIVE
-            let _validated_plan = compute_mn_plan(&self.mn_candles, &fr_map, &cur_pos, target_gross, buffer_k)?;
+            let _validated_plan = if self.strategy_mode == HlStrategyMode::ShortTermReversal {
+                compute_reversal_plan(
+                    &self.mn_candles,
+                    &fr_map,
+                    &cur_pos,
+                    target_gross,
+                    buffer_k,
+                    self.strategy_params.rev_max_drop_24h_pct,
+                )?
+            } else {
+                compute_mn_plan(&self.mn_candles, &fr_map, &cur_pos, target_gross, buffer_k)?
+            };
 
             self.cancel_all_open_orders(markets).await?;
             self.grid_lower_usd = None;
@@ -95,10 +109,14 @@ impl HlLiveManager {
             self.mn_basket_peak_pnl_pct = 0.0;
             self.mn_locked_until_rebal_unix = 0;
             self.mode = HlExecutionMode::Live;
-            self.last_status_message = Some(
-                "[LIVE マーケットニュートラル開始] Post-Only Maker 追従リバランスを実行中..."
-                    .to_string(),
-            );
+            let start_tag = if self.strategy_mode == HlStrategyMode::ShortTermReversal {
+                "LIVE 短期平均回帰バスケット開始"
+            } else {
+                "LIVE マーケットニュートラル開始"
+            };
+            self.last_status_message = Some(format!(
+                "[{start_tag}] Post-Only Maker 追従リバランスを実行中..."
+            ));
             self.persist_live_state_checked(config, markets, "start_live_strategy").await;
             return Ok(());
         }
@@ -109,6 +127,7 @@ impl HlLiveManager {
             .clone();
         let max_strategy_lev = match self.strategy_mode {
             HlStrategyMode::Funding => 2,
+            HlStrategyMode::CashCarry => MAX_HL_CASH_CARRY_LEVERAGE,
             HlStrategyMode::MacroTrend
             | HlStrategyMode::WickCatcher
             | HlStrategyMode::DipBuyer
@@ -126,8 +145,36 @@ impl HlLiveManager {
             .context("Failed setting Hyperliquid leverage")?;
 
         match self.strategy_mode {
-            HlStrategyMode::Grid => {
-                let _ = self.ensure_coin_candles(&mkt.coin, 16, 48).await;
+            HlStrategyMode::Grid | HlStrategyMode::DirectionalGrid => {
+                let is_dir = self.strategy_mode == HlStrategyMode::DirectionalGrid;
+                if is_dir {
+                    self.ensure_coin_candles(&mkt.coin, 175, 220).await?;
+                } else {
+                    let _ = self.ensure_coin_candles(&mkt.coin, 16, 48).await;
+                }
+                let (bias, bias_note) = if is_dir {
+                    let bars = self
+                        .mn_candles
+                        .get(&mkt.coin)
+                        .ok_or_else(|| anyhow!("{} の EMA168 計算用1h足が未取得です", mkt.coin))?;
+                    let ev = evaluate_grid_ema168_bias(
+                        bars,
+                        mkt.mark_px,
+                        self.directional_grid_bias,
+                        self.strategy_params.dir_grid_ema_band_pct,
+                    )
+                    .ok_or_else(|| anyhow!("{} の EMA168 計算用1h足が不足しています", mkt.coin))?;
+                    self.directional_grid_bias = Some(ev.bias);
+                    self.directional_grid_ema168 = Some(ev.ema_168);
+                    (
+                        ev.bias,
+                        format!(" | EMA168 ${:.4} ({:+.2}%) {}", ev.ema_168, ev.dist_pct, ev.bias.label()),
+                    )
+                } else {
+                    self.directional_grid_bias = None;
+                    self.directional_grid_ema168 = None;
+                    (GridDirectionBias::Neutral, String::new())
+                };
                 let atr_14_pct = self
                     .mn_candles
                     .get(&mkt.coin)
@@ -151,13 +198,15 @@ impl HlLiveManager {
                 self.grid_count = plan.grid_count;
                 self.order_size = plan.order_size;
                 let (buys, sells) = self
-                    .populate_grid_orders(
+                    .populate_grid_orders_with_opts(
                         config,
                         &mkt,
                         plan.lower_usd,
                         plan.upper_usd,
                         plan.grid_count,
                         plan.order_size,
+                        false,
+                        bias,
                     )
                     .await?;
                 let _synced = self.sync_account_checked(config, markets, "start_live_strategy").await;
@@ -172,7 +221,7 @@ impl HlLiveManager {
                     .map(|a| format!(" / ATR {:.2}%", a))
                     .unwrap_or_default();
                 self.last_status_message = Some(format!(
-                    "[LIVE {}] {} {}x {} (±{:.1}% {}本{}{}) | ${:.4}〜${:.4} | 買{}・売{}本 (Post-Only)",
+                    "[LIVE {}] {} {}x {} (±{:.1}% {}本{}{}{}) | ${:.4}〜${:.4} | 買{}・売{}本 (Post-Only)",
                     self.strategy_mode.label(),
                     mkt.coin,
                     safe_lev,
@@ -181,6 +230,7 @@ impl HlLiveManager {
                     plan.grid_count,
                     atr_note,
                     fr_note,
+                    bias_note,
                     plan.lower_usd,
                     plan.upper_usd,
                     buys,
@@ -206,7 +256,9 @@ impl HlLiveManager {
                 self.mode = HlExecutionMode::Live;
                 self.tick_live_dynamic_mm(config, markets).await?;
             }
-            HlStrategyMode::MarketNeutral | HlStrategyMode::AutoPredict => {}
+            HlStrategyMode::MarketNeutral
+            | HlStrategyMode::ShortTermReversal
+            | HlStrategyMode::AutoPredict => {}
             HlStrategyMode::MacroTrend => {
                 let effective_budget = self.budget_usd.min(equity * 0.90);
                 if effective_budget * (safe_lev as f64) < 10.5 {
@@ -321,6 +373,50 @@ impl HlLiveManager {
                 self.mode = HlExecutionMode::Live;
                 self.tick_live_funding(config, markets).await?;
             }
+            HlStrategyMode::CashCarry => {
+                if !self.last_account.is_unified_account {
+                    return Err(anyhow!(
+                        "Cash & Carry (現物+Perp) には Hyperliquid の Unified Account (統合口座) が必要です"
+                    ));
+                }
+                let spot_mkt = self
+                    .spot_markets
+                    .get(&mkt.coin)
+                    .filter(|s| s.day_ntl_vlm >= CASH_CARRY_MIN_SPOT_DAY_VLM_USD)
+                    .cloned()
+                    .ok_or_else(|| {
+                        anyhow!(
+                            "{} に対応する流動性のある Spot/USDC 市場が見つかりません (対応: {})",
+                            mkt.coin,
+                            CASH_CARRY_ELIGIBLE_COINS.join(" / ")
+                        )
+                    })?;
+                let effective_budget = self.budget_usd.min(equity * 0.90);
+                let leg_notional = compute_cash_carry_leg_notional(effective_budget, safe_lev);
+                if leg_notional < 11.0 {
+                    return Err(anyhow!(
+                        "Cash & Carry は片足 $11 以上が必要です（現在 ${leg_notional:.1}）。運用予算 $20 以上（推奨 $40 以上）に設定してください。"
+                    ));
+                }
+                let common_sz_dec = spot_mkt.sz_decimals.min(mkt.sz_decimals);
+                let sz_str = format_hl_size(leg_notional / spot_mkt.mark_px, common_sz_dec);
+                let req_sz = sz_str.parse::<f64>().unwrap_or(0.0);
+                if sz_str == "0"
+                    || req_sz * spot_mkt.mark_px < 10.5
+                    || req_sz * mkt.mark_px < 10.5
+                {
+                    return Err(anyhow!(
+                        "{} の Spot/Perp 共通ロット ({sz_str}) が最小 $10.5 未満のため開始できません",
+                        mkt.coin
+                    ));
+                }
+                self.cancel_all_open_orders(markets).await?;
+                self.grid_lower_usd = None;
+                self.grid_upper_usd = None;
+                self.grid_out_of_range_since_unix = None;
+                self.mode = HlExecutionMode::Live;
+                self.tick_live_cash_carry(config, markets).await?;
+            }
             HlStrategyMode::Trend => {
                 self.cancel_all_open_orders(markets).await?;
                 self.grid_lower_usd = None;
@@ -352,6 +448,7 @@ impl HlLiveManager {
             grid_count,
             order_sz,
             false,
+            GridDirectionBias::Neutral,
         )
         .await
     }
@@ -366,6 +463,7 @@ impl HlLiveManager {
         grid_count: usize,
         order_sz: f64,
         underwater_recenter: bool,
+        bias: GridDirectionBias,
     ) -> Result<(usize, usize)> {
         let signer = self
             .signer
@@ -435,6 +533,14 @@ impl HlLiveManager {
             if !is_buy && !is_sell {
                 continue;
             }
+            let bias_allows = match bias {
+                GridDirectionBias::Neutral => true,
+                GridDirectionBias::LongOnly => is_buy || (cur_pos_szi > 1e-8 && remaining_reduce_sz > 1e-8),
+                GridDirectionBias::ShortOnly => !is_buy || (cur_pos_szi < -1e-8 && remaining_reduce_sz > 1e-8),
+            };
+            if !bias_allows {
+                continue;
+            }
             // Enforce strict max exposure cap (1.2x equity / 85% lev budget) & Crash/Squeeze Shield
             if (is_buy && (at_max_long || pause_buys)) || (is_sell && (at_max_short || pause_sells)) {
                 if is_buy {
@@ -467,8 +573,13 @@ impl HlLiveManager {
                 (raw_px * skew.price_mult).max(mkt.mid_px * 1.0010)
             };
             let mut rung_sz = skew.adjusted_size;
-            let mut reduce_only = false;
-            if underwater_recenter && skew.is_reducing && remaining_reduce_sz >= order_sz * 0.99 {
+            let bias_reduce = (bias == GridDirectionBias::LongOnly && !is_buy)
+                || (bias == GridDirectionBias::ShortOnly && is_buy);
+            let mut reduce_only = bias_reduce;
+            if bias_reduce {
+                let scale = 10_f64.powi(mkt.sz_decimals as i32);
+                rung_sz = (rung_sz.min(remaining_reduce_sz) * scale).floor() / scale;
+            } else if underwater_recenter && skew.is_reducing && remaining_reduce_sz >= order_sz * 0.99 {
                 let scale = 10_f64.powi(mkt.sz_decimals as i32);
                 let boosted = ((order_sz * 1.20).min(remaining_reduce_sz) * scale).floor() / scale;
                 if boosted >= order_sz && boosted <= remaining_reduce_sz + 1e-9 {
@@ -666,6 +777,110 @@ impl HlLiveManager {
         }
     }
 
+    pub(super) async fn execute_spot_order_ioc(
+        &self,
+        signer: &PrivateKeySigner,
+        spot_mkt: &HlSpotMarket,
+        is_buy: bool,
+        size: f64,
+        slippage_pct: f64,
+    ) -> Result<(bool, f64, f64)> {
+        if !spot_mkt.mark_px.is_finite() || spot_mkt.mark_px <= 0.0 || !size.is_finite() || size <= 0.0 {
+            return Ok((false, 0.0, 0.0));
+        }
+        let sz_str = format_hl_size(size, spot_mkt.sz_decimals);
+        let req_sz = sz_str.parse::<f64>().unwrap_or(0.0);
+        if sz_str == "0" || req_sz <= 0.0 {
+            return Ok((false, 0.0, 0.0));
+        }
+        let ref_px = match self.client.fetch_l2_best_bid_ask(&spot_mkt.pair_name).await {
+            Ok((bid, ask)) => if is_buy { ask } else { bid },
+            Err(_) => spot_mkt.mark_px,
+        };
+        let exec_px = if is_buy {
+            ref_px * (1.0 + slippage_pct)
+        } else {
+            ref_px * (1.0 - slippage_pct)
+        };
+        let wire = HlOrderWire {
+            asset: spot_mkt.asset_id,
+            is_buy,
+            price: format_hl_spot_price(exec_px, spot_mkt.sz_decimals),
+            size: sz_str,
+            reduce_only: false, // Spot MUST NEVER set reduce_only=true
+            tif: "Ioc",
+        };
+        match self.client.place_order(signer, &wire).await? {
+            HlOrderResult::Filled { total_sz, avg_px } => {
+                let complete = total_sz > 0.0 && is_ioc_fill_complete(total_sz, req_sz, 0.95);
+                let fill_px = if avg_px > 0.0 { avg_px } else { ref_px };
+                Ok((complete, total_sz, fill_px))
+            }
+            HlOrderResult::Resting { oid } => {
+                warn!(
+                    coin = %spot_mkt.perp_coin,
+                    pair = %spot_mkt.pair_name,
+                    oid,
+                    "Expected Spot IOC order to fill immediately, got Resting; cancelling"
+                );
+                if let Err(err) = self.client.cancel_order(signer, spot_mkt.asset_id, oid).await {
+                    warn!(pair = %spot_mkt.pair_name, oid, error = %err, "Failed cancelling unexpected Resting Spot IOC");
+                }
+                Ok((false, 0.0, 0.0))
+            }
+        }
+    }
+
+    pub(super) async fn close_cash_carry_spot_leg_ioc(
+        &mut self,
+        signer: &PrivateKeySigner,
+        slippage_pct: f64,
+    ) -> Result<(bool, f64, f64)> {
+        let Some(coin) = self.cash_carry_coin.clone() else {
+            return Ok((true, 0.0, 0.0));
+        };
+        if self.cash_carry_spot_qty <= 1e-8 {
+            return Ok((true, 0.0, 0.0));
+        }
+        let Some(spot_mkt) = self.spot_markets.get(&coin).cloned() else {
+            return Err(anyhow!("{coin} の Spot 市場情報が無く現物売却できません"));
+        };
+        let avail_bal = self
+            .last_account
+            .spot_balances
+            .iter()
+            .find(|b| {
+                b.coin.eq_ignore_ascii_case(&spot_mkt.base_token)
+                    || b.token == spot_mkt.base_token_index
+            })
+            .map(|b| (b.total - b.hold).max(0.0))
+            .unwrap_or(0.0);
+        // Never sell unrelated Spot holdings; clamp strictly to tracked Cash & Carry leg
+        let sell_qty = self.cash_carry_spot_qty.min(avail_bal);
+        let min_step = 1.0 / 10_f64.powi(spot_mkt.sz_decimals as i32);
+        if sell_qty < min_step {
+            if avail_bal < min_step {
+                self.cash_carry_spot_qty = 0.0;
+                return Ok((true, 0.0, spot_mkt.mark_px));
+            }
+            return Ok((false, 0.0, 0.0));
+        }
+        let mut res = self
+            .execute_spot_order_ioc(signer, &spot_mkt, false, sell_qty, slippage_pct)
+            .await;
+        if res.is_err() {
+            tokio::time::sleep(Duration::from_millis(250)).await;
+            res = self
+                .execute_spot_order_ioc(signer, &spot_mkt, false, sell_qty, slippage_pct)
+                .await;
+        }
+        let (complete, filled_sz, avg_px) = res?;
+        if filled_sz > 0.0 {
+            self.cash_carry_spot_qty = (self.cash_carry_spot_qty - filled_sz).max(0.0);
+        }
+        Ok((complete || self.cash_carry_spot_qty < min_step, filled_sz, avg_px))
+    }
+
     pub(super) async fn cancel_all_open_orders(&mut self, markets: &HashMap<String, HlAssetMarket>) -> Result<usize> {
         let Some(signer) = self.signer.clone() else {
             self.tracked_orders.clear();
@@ -679,16 +894,20 @@ impl HlLiveManager {
         let mut failed_oids: HashSet<u64> = HashSet::new();
         let mut cancel_errors: Vec<String> = Vec::new();
         for ord in orders {
-            let Some(mkt) = markets.get(&ord.coin) else {
+            let Some(asset_idx) = markets
+                .get(&ord.coin)
+                .map(|m| m.asset_index)
+                .or_else(|| self.spot_asset_id_for_order_coin(&ord.coin))
+            else {
                 warn!(coin = %ord.coin, oid = ord.oid, "Market metadata missing during cancel_all_open_orders");
                 failed_oids.insert(ord.oid);
                 cancel_errors.push(format!("{} oid={}: missing market metadata", ord.coin, ord.oid));
                 continue;
             };
-            let mut res = self.client.cancel_order(&signer, mkt.asset_index, ord.oid).await;
+            let mut res = self.client.cancel_order(&signer, asset_idx, ord.oid).await;
             if res.is_err() {
                 tokio::time::sleep(Duration::from_millis(250)).await;
-                res = self.client.cancel_order(&signer, mkt.asset_index, ord.oid).await;
+                res = self.client.cancel_order(&signer, asset_idx, ord.oid).await;
             }
             match res {
                 Ok(()) => count += 1,
@@ -822,6 +1041,29 @@ impl HlLiveManager {
                 Err(err) => {
                     error!(coin = %pos.coin, error = %err, "Failed emergency IOC close after retry");
                     errors.push(format!("{}: {err:#}", pos.coin));
+                }
+            }
+        }
+        // Also close tracked Cash & Carry Spot leg (never touching unrelated Spot holdings)
+        if self.cash_carry_spot_qty > 1e-8 && self.cash_carry_coin.is_some() {
+            match self.close_cash_carry_spot_leg_ioc(&signer, 0.03).await {
+                Ok((true, filled_sz, _)) => {
+                    if filled_sz > 0.0 {
+                        closed += 1;
+                    }
+                    self.cash_carry_coin = None;
+                    self.cash_carry_spot_base_token = None;
+                    self.cash_carry_spot_qty = 0.0;
+                    self.cash_carry_spot_entry_px = 0.0;
+                    self.cash_carry_perp_entry_px = 0.0;
+                    self.cash_carry_entry_unix = 0;
+                    self.cash_carry_low_fr_since_unix = None;
+                }
+                Ok((false, _, _)) => {
+                    errors.push("Cash & Carry Spot leg IOC close incomplete".to_string());
+                }
+                Err(err) => {
+                    errors.push(format!("Cash & Carry Spot close: {err:#}"));
                 }
             }
         }

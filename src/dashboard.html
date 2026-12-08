@@ -1341,6 +1341,7 @@ docker compose --profile hl up -d --build</div>
               <span id="hlLiveModeBadge" class="pill pill-unknown">DRY_RUN</span>
               <select id="hlStrategySelect" class="form-select" onchange="setHlConfig()">
                 <option value="market_neutral">🏆 マーケットニュートラル (12銘柄 2L/2S〜3L/3S)</option>
+                <option value="short_term_reversal">🔄 短期平均回帰バスケット (12銘柄 24-48h・最大3x)</option>
                 <option value="auto_predict">🤖 相場予測・自動切替 (7銘柄 初動トレンド↔静穏グリッド・最大3x)</option>
                 <option value="macro_trend">📈 長期マクロ順張り (7日+14日 TSMOM・最大3x)</option>
                 <option value="wick_catcher">🎯 暴落ヒゲ刈りスナイパー (-4%待ち伏せ・最大3x)</option>
@@ -1348,9 +1349,11 @@ docker compose --profile hl up -d --build</div>
                 <option value="bb_reversion">🧲 ボリンジャー逆張りスキャル (BB 2.2σ・最大3x)</option>
                 <option value="pair_trade">⚖️ ペアトレード / サヤ取り (対BTC両建て・最大3x)</option>
                 <option value="mm">🛡 在庫スキュー動的 MM (Maker・暴落耐性)</option>
+                <option value="directional_grid">🧭 トレンド方向限定グリッド (EMA168・Maker)</option>
                 <option value="grid">📐 低レバ Perp グリッド (Maker)</option>
                 <option value="trend">⚡ 短期トレンド順張り (20h ブレイク・実験用)</option>
                 <option value="funding">💰 FR 金利獲得ショート (Funding・最大2x)</option>
+                <option value="cash_carry">🛡️ 現物+Perp デルタ中立 FR刈り (Cash &amp; Carry・最大2x)</option>
               </select>
               <select id="hlSymbolSelect" class="form-select" onchange="setHlConfig()">
                 <option value="SOL">SOL-PERP</option>
@@ -1448,6 +1451,7 @@ docker compose --profile hl up -d --build</div>
           <div id="hlPlanGuideWrap">
             <div class="plan-tabs" id="hlPlanGuideTabs">
               <button class="plan-tab active" data-plan="market_neutral" onclick="selectHlPlanGuide('market_neutral')">🏆 MN v2.5 (12銘柄)</button>
+              <button class="plan-tab" data-plan="short_term_reversal" onclick="selectHlPlanGuide('short_term_reversal')">🔄 短期平均回帰 (12銘柄)</button>
               <button class="plan-tab" data-plan="auto_predict" onclick="selectHlPlanGuide('auto_predict')">🤖 相場予測 (7銘柄)</button>
               <button class="plan-tab" data-plan="macro_trend" onclick="selectHlPlanGuide('macro_trend')">📈 長期マクロ順張り</button>
               <button class="plan-tab" data-plan="wick_catcher" onclick="selectHlPlanGuide('wick_catcher')">🎯 暴落ヒゲ刈り</button>
@@ -1455,10 +1459,12 @@ docker compose --profile hl up -d --build</div>
               <button class="plan-tab" data-plan="bb_reversion" onclick="selectHlPlanGuide('bb_reversion')">🧲 BB 2.2σ 逆張り</button>
               <button class="plan-tab" data-plan="pair_trade" onclick="selectHlPlanGuide('pair_trade')">⚖️ ペアトレード</button>
               <button class="plan-tab" data-plan="mm" onclick="selectHlPlanGuide('mm')">🛡 動的 MM</button>
+              <button class="plan-tab" data-plan="directional_grid" onclick="selectHlPlanGuide('directional_grid')">🧭 方向限定グリッド</button>
               <button class="plan-tab" data-plan="grid" onclick="selectHlPlanGuide('grid')">📐 Perp グリッド</button>
               <button class="plan-tab" data-plan="trend" onclick="selectHlPlanGuide('trend')">⚡ 短期順張り 20h</button>
               <button class="plan-tab" data-plan="funding" onclick="selectHlPlanGuide('funding')">💰 FR 金利ショート</button>
-              <button class="plan-tab" data-plan="compare" onclick="selectHlPlanGuide('compare')">📊 全10プラン比較早見表</button>
+              <button class="plan-tab" data-plan="cash_carry" onclick="selectHlPlanGuide('cash_carry')">🛡️ Cash &amp; Carry</button>
+              <button class="plan-tab" data-plan="compare" onclick="selectHlPlanGuide('compare')">📊 全14プラン比較早見表</button>
             </div>
             <div id="hlPlanGuideBody"></div>
           </div>
@@ -1503,7 +1509,7 @@ docker compose --profile hl up -d --build</div>
             <div class="modal-group" id="hlPlanSettingsGroup">
               <div class="section-header" style="margin-bottom: 8px;">
                 <div>
-                  <div class="modal-group-title" style="margin-bottom:2px;">0. 各プラン別パラメータ設定（全 10 プラン個別カスタマイズ）</div>
+                  <div class="modal-group-title" style="margin-bottom:2px;">0. 各プラン別パラメータ設定（全 14 プラン個別カスタマイズ）</div>
                   <div class="card-sub" style="margin:0;">タブでプランを選んで利確・損切・トレール・冷却時間などを自由に調整できます（LIVE 中でも無停止反映）</div>
                 </div>
                 <div class="exec-toolbar" style="gap:6px;">
@@ -1513,6 +1519,7 @@ docker compose --profile hl up -d --build</div>
               </div>
               <div class="plan-tabs" id="hlPlanSettingsTabs">
                 <button class="plan-tab active" data-plan="market_neutral" onclick="selectHlPlanSettingsTab('market_neutral')">🏆 MN v2.5</button>
+                <button class="plan-tab" data-plan="short_term_reversal" onclick="selectHlPlanSettingsTab('short_term_reversal')">🔄 短期回帰</button>
                 <button class="plan-tab" data-plan="auto_predict" onclick="selectHlPlanSettingsTab('auto_predict')">🤖 相場予測</button>
                 <button class="plan-tab" data-plan="macro_trend" onclick="selectHlPlanSettingsTab('macro_trend')">📈 長期マクロ</button>
                 <button class="plan-tab" data-plan="wick_catcher" onclick="selectHlPlanSettingsTab('wick_catcher')">🎯 ヒゲ刈り</button>
@@ -1520,9 +1527,11 @@ docker compose --profile hl up -d --build</div>
                 <button class="plan-tab" data-plan="bb_reversion" onclick="selectHlPlanSettingsTab('bb_reversion')">🧲 BB逆張り</button>
                 <button class="plan-tab" data-plan="pair_trade" onclick="selectHlPlanSettingsTab('pair_trade')">⚖️ ペア</button>
                 <button class="plan-tab" data-plan="mm" onclick="selectHlPlanSettingsTab('mm')">🛡 動的MM</button>
+                <button class="plan-tab" data-plan="directional_grid" onclick="selectHlPlanSettingsTab('directional_grid')">🧭 方向グリッド</button>
                 <button class="plan-tab" data-plan="grid" onclick="selectHlPlanSettingsTab('grid')">📐 グリッド</button>
                 <button class="plan-tab" data-plan="trend" onclick="selectHlPlanSettingsTab('trend')">⚡ 短期順張り</button>
                 <button class="plan-tab" data-plan="funding" onclick="selectHlPlanSettingsTab('funding')">💰 FR金利</button>
+                <button class="plan-tab" data-plan="cash_carry" onclick="selectHlPlanSettingsTab('cash_carry')">🛡️ Cash&amp;Carry</button>
               </div>
               <div id="hlPlanSettingsBody"></div>
             </div>
@@ -1717,13 +1726,16 @@ docker compose --profile hl up -d --build</div>
                 <option value="bb_reversion">🧲 ボリンジャー逆張り (BB 2.2σ・最大3x)</option>
                 <option value="pair_trade">⚖️ ペアトレード / サヤ取り (対BTC両建て・最大3x)</option>
                 <option value="trend">⚡ 短期トレンド順張り (20hブレイク)</option>
+                <option value="directional_grid">🧭 方向限定グリッド (EMA168 ±7%)</option>
                 <option value="grid_std">📐 標準グリッド ±7% (10本)</option>
                 <option value="grid_tight">📐 固定グリッド ±4% (8本)</option>
                 <option value="grid_wide">📐 広幅グリッド ±12% (10本)</option>
                 <option value="mm_defensive">🛡 動的 MM 防御 (±0.35%)</option>
                 <option value="mm_std">🛡 動的 MM 標準 (±0.25%)</option>
                 <option value="market_neutral">🏆 マーケットニュートラル (12銘柄 24h)</option>
+                <option value="short_term_reversal">🔄 短期平均回帰 (12銘柄 24h・最大3x)</option>
                 <option value="funding">💰 FR 金利ショート (最大2x)</option>
+                <option value="cash_carry">🛡️ 現物+Perp FR刈り (Cash&amp;Carry・最大2x)</option>
               </select>
               <select id="hlSimAddSymbol" class="form-select">
                 <option value="BTC" selected>BTC</option>
@@ -2320,7 +2332,7 @@ docker compose --profile hl up -d --build</div>
                   <div class="exec-toolbar">${modePill}<span class="badge ${statusClass(b.status)}"><span class="dot"></span>${escapeHtml(b.status || "INIT")}</span>${powerBtn}</div>
                 </div>
                 <div class="chain-card-metrics">
-                  <div><span class="text-muted">戦略 / 対象:</span> <strong class="text-cyan">${escapeHtml(live.strategy_label || "低レバ Perp グリッド")}</strong> (${live.strategy_mode === "market_neutral" ? `12銘柄 最大${Math.min(Number(live.leverage || 2), 3)}x` : `${escapeHtml(live.selected_symbol || "SOL")} ${Number(live.leverage || 2)}x`})</div>
+                  <div><span class="text-muted">戦略 / 対象:</span> <strong class="text-cyan">${escapeHtml(live.strategy_label || "低レバ Perp グリッド")}</strong> (${(live.strategy_mode === "market_neutral" || live.strategy_mode === "short_term_reversal") ? `12銘柄 最大${Math.min(Number(live.leverage || 2), 3)}x` : `${escapeHtml(live.selected_symbol || "SOL")} ${Number(live.leverage || 2)}x`})</div>
                   <div><span class="text-muted">最高 FR 年利:</span> <strong class="text-green">${topFr ? `${escapeHtml(topFr.coin)} ${Number(topFr.funding_apr_pct || 0).toFixed(1)}%` : "-"}</strong></div>
                   <div><span class="text-muted">口座評価 / 証拠金上限:</span> <strong>${fmtUsd(live.account_value_usd || 0, 2)}</strong> / ${fmtUsd(live.budget_usd || 50, 0)}</div>
                   <div><span class="text-muted">建玉 / 指値:</span> <strong class="text-cyan">${posList.length}件 / ${Number(live.active_open_orders_count || 0)}本</strong> <span class="text-muted">(含み ${fmtUsd(unrealized, 2)})</span></div>
@@ -2919,7 +2931,13 @@ docker compose --profile hl up -d --build</div>
     function syncHlPresetOptions(strategyMode, currentPreset) {
       const preSel = document.getElementById("hlPresetSelect");
       if (!preSel) return;
-      const modeKey = strategyMode === "mm" ? "mm" : (strategyMode === "market_neutral" ? "market_neutral" : "grid");
+      const modeKey = strategyMode === "mm"
+        ? "mm"
+        : (strategyMode === "market_neutral"
+          ? "market_neutral"
+          : (strategyMode === "short_term_reversal"
+            ? "short_term_reversal"
+            : (strategyMode === "cash_carry" ? "cash_carry" : "grid")));
       if (hlPresetModeKey !== modeKey) {
         const opts = modeKey === "mm"
           ? [
@@ -2931,11 +2949,20 @@ docker compose --profile hl up -d --build</div>
               { value: "mn_24h", label: "24h リバランス (推奨・バランス)" },
               { value: "mn_48h", label: "48h リバランス (超低回転)" }
             ]
-            : [
-              { value: "grid_tight", label: "狭め (±4% / 8本)" },
-              { value: "grid_std", label: "標準 (±7% / 10本)" },
-              { value: "grid_wide", label: "広め (±12% / 10本)" }
-            ];
+            : modeKey === "short_term_reversal"
+              ? [
+                { value: "rev_24h", label: "24h 回帰リバランス (推奨)" },
+                { value: "rev_48h", label: "48h 回帰リバランス (低回転)" }
+              ]
+              : modeKey === "cash_carry"
+                ? [
+                  { value: "cc_std", label: "Spot買い+Perpショート (1x〜2x)" }
+                ]
+                : [
+                  { value: "grid_tight", label: "狭め (±4% / 8本)" },
+                  { value: "grid_std", label: "標準 (±7% / 10本)" },
+                  { value: "grid_wide", label: "広め (±12% / 10本)" }
+                ];
         preSel.innerHTML = opts.map(o => `<option value="${o.value}">${escapeHtml(o.label)}</option>`).join("");
         hlPresetModeKey = modeKey;
       }
@@ -3310,6 +3337,86 @@ docker compose --profile hl up -d --build</div>
         cautions: [
           "同じ両建てでも 12銘柄に分散＋順張り強弱で取る <strong>🏆 MN v2.5 の方が2.3年実績では圧倒的に優秀</strong>です（ペアトレードは「逆張り両建て」なので、弱いアルトが戻りきらないと相関崩壊で負けます）"
         ]
+      },
+      directional_grid: {
+        title: "🧭 トレンド方向限定グリッド (EMA168) — 大局に逆らわない片側 Maker グリッド",
+        badge: "実弾推奨 / EMA168 方向フィルタ付",
+        badgeCls: "pill-profit",
+        summary: "既存の等比・在庫スキュー・ATR動的幅・30分滞留リセンターをすべて維持しつつ、1h足 EMA168 (7日移動平均) の上なら「買い下がりロング＋reduce_only売り利確のみ」、下なら「売り上がりショート＋reduce_only買い利確のみ」に限定し、強い一方向トレンドでの逆行捕まりを大幅に減らします。",
+        mechanism: [
+          "<strong>① EMA168 判定 (ヒステリシス帯 ±0.75%付)</strong>: 価格が EMA168 より +0.75% 以上なら買い限定、-0.75% 以下なら売り限定に切替。EMA付近での頻繁な反転ダマシを防ぎます",
+          "<strong>② 逆方向在庫の安全消化</strong>: トレンド反転時は逆側の新規建て注文を停止し、残った建玉はすべて <code>reduce_only</code> 指値で無理なく消化します"
+        ],
+        regimes: [
+          "<strong>得意な相場</strong>: 押し目を挟みながら上昇・下落するトレンド相場や、緩やかなレンジ相場",
+          "<strong>苦手な相場</strong>: EMA168 を挟んで短時間に上下往復するレンジ端の急反転"
+        ],
+        recommended: [
+          "<strong>対象銘柄 / レバ</strong>: <strong>HYPE / SOL / ETH</strong> × <strong>2x 推奨</strong>（現在資金 $160〜 でもそのまま主力稼働可能）"
+        ],
+        howto: [
+          "1. 戦略で「🧭 トレンド方向限定グリッド」・幅「標準 (±7%)」・レバ 2x を選択し「本番運用開始」"
+        ],
+        timing: [
+          "<strong>切り替え目安</strong>: 通常の両建てグリッドで一方向トレンドに捕まりやすいと感じたときに最適"
+        ],
+        cautions: [
+          "買い限定中も急落時の含み損自体は発生するため、<strong>急変ガード ON・レバ 2x 以下・在庫上限ガード</strong>を必ず併用してください"
+        ]
+      },
+      short_term_reversal: {
+        title: "🔄 短期平均回帰バスケット (12銘柄 24-48h) — MN順張りの逆張り対照版",
+        badge: "シミュ検証推奨 / BTCベータ控除＋急落除外",
+        badgeCls: "pill-chain",
+        summary: "MN v2.5 (モメンタム順張り) とは逆に、直近 24h・48h の過剰上昇銘柄をショート、過剰下落銘柄をロングする 12銘柄デルタニュートラル戦略。24h -15% 超の落ちるナイフ銘柄はロングから除外し、BTCベータ控除後の相対過熱だけを抜き取ります。",
+        mechanism: [
+          "<strong>① 24h/48h 反転シグナル</strong>: 直近24h/48hリターンと 48h BTC残差スコアの合成ランキングを反転し、上位をロング・下位をショート",
+          "<strong>② 落ちるナイフ除外＆MN安全装置共有</strong>: 24h -15% 超の下落銘柄はロング禁止、FR±80%超も除外し、ボラ減速ブレーキ＆勝ち逃げトレールで守ります"
+        ],
+        regimes: [
+          "<strong>得意な相場</strong>: アルトコインが日替わりで急騰・反落を繰り返すローテーション / レンジ相場",
+          "<strong>苦手な相場</strong>: 勝ち馬が何日も止まらず一方向に伸び続ける強いモメンタム相場（MN v2.5 と逆相性）"
+        ],
+        recommended: [
+          "<strong>資金規模目安</strong>: 2L/2S〜3L/3S のため証拠金 <strong>$50〜$200+ / 2x</strong>（24h リバランス）"
+        ],
+        howto: [
+          "1. まず下のシミュレーターで MN v2.5 と並走させ、今の相場が順張り有利か逆張り有利かを比較するのが最適です"
+        ],
+        timing: [
+          "<strong>切り替え目安</strong>: 順張りの MN が高値掴み・安値売りで負けやすいローテ相場で機能しやすい枠です"
+        ],
+        cautions: [
+          "$200 以下だと 6銘柄リバランスの最低発注制約 ($10.5) と往復コストが相対的に重くなります"
+        ]
+      },
+      cash_carry: {
+        title: "🛡️ 現物+Perp デルタ中立 FR刈り (Cash & Carry) — 踏み上げ耐性の金利抜取",
+        badge: "Unified Account 専用 / 4銘柄対応",
+        badgeCls: "pill-profit",
+        summary: "Hyperliquid Spot (現物買い) と同サイズの Perp ショートを統合口座 (Unified Account) 上で同時構築し、価格変動リスクを抑えながらプラス Funding Rate (年率12%超) を狙う低リスク金利運用です。",
+        mechanism: [
+          "<strong>① 現物資産評価合算＆両足同時建て</strong>: 統合口座の Spot トークン時価を総資産に合算してドローダウン誤検知を防ぎつつ、Spot買い→失敗時ロールバック付きで Perpショートを同量約定します",
+          "<strong>② 6h低FR継続撤退＆急変防御</strong>: FR +2% 未満が6時間連続継続、-5% 以下のマイナス転換、または Perp 清算価格接近時に両足を同時解消します"
+        ],
+        regimes: [
+          "<strong>得意な相場</strong>: 強気相場や過熱期にプラス FR (年率 +12〜50%) が持続する環境",
+          "<strong>苦手な相場</strong>: FR ゼロ〜マイナスの冷え込み相場（待機中になります）"
+        ],
+        recommended: [
+          "<strong>対応銘柄</strong>: <strong>HYPE / BTC / ETH / SOL</strong>（Hyperliquid Spot 流動性条件あり）",
+          "<strong>レバレッジ</strong>: Perp側 <strong>1x〜2x</strong>（最大2x） / 現物+証拠金合計 <strong>$40 以上推奨</strong>"
+        ],
+        howto: [
+          "1. Hyperliquid 側で Unified Account（統合口座）を有効化",
+          "2. 銘柄 HYPE・レバ 2x・予算を選択して「本番運用開始」"
+        ],
+        timing: [
+          "<strong>始めるタイミング</strong>: HYPE 等の FR 年率が安定して +12% 以上ついている時期"
+        ],
+        cautions: [
+          "Spot 買・Perp 売の両建て開始・解消に往復テイカーコスト (約 0.2%) がかかるため、短期で FR が消えると手数料負けします（最低1〜2週間保有できる高FR局面推奨）"
+        ]
       }
     };
 
@@ -3321,13 +3428,16 @@ docker compose --profile hl up -d --build</div>
       bb_reversion: "🧲 ボリンジャー逆張り (BB 2.2σ): ±2.2σ＋RSI極値で両方向逆張り→中央線SMA20回帰利確（4h±6%暴走時は自動見送り・推奨 ETH/BTC 2x）。",
       pair_trade: "⚖️ ペアトレード (対BTC両建て): 選択銘柄/BTC の72h比率 zスコア ±2.0 で両建てサヤ取り（|z|≤0.35利確 / |z|≥4.2損切・推奨 ETH 2x・研究実験向き）。",
       trend: "⚡ 短期トレンド順張り (20h): 20h高値/安値ブレイクで突入、3%トレール利確/-2.5%損切。短期急変に強いが横ばいでは往復ビンタに注意（推奨 BTC 2x）。",
+      directional_grid: "🧭 方向限定グリッド (EMA168): EMA168より上は買い下がりロング専用・下は売り上がりショート専用に限定し、一方向トレンドでの逆行捕まりを抑えます（推奨 HYPE/SOL 2x）。",
       grid_std: "📐 標準グリッド ±7% (10本): 落ち着いた横ばい相場の定番（推奨 ETH/SOL 2x・急変ガードON）。±7%を超えた暴落には弱い。",
       grid_tight: "📐 固定グリッド ±4% (8本): 狭い横ばい特化の高回転網。±4%をすぐ抜けるため急変時は一番削られやすい（比較実験向き）。",
       grid_wide: "📐 広幅グリッド ±12% (10本): 大きな値動きを広く拾うゆったり網。回転数は減るが下抜け耐性は ±4%/±7% より高め（推奨 2x・ガードON）。",
       mm_defensive: "🛡 動的 MM 防御 (±0.35%): ボラ連動幅＋強在庫スキュー＋10分急変停止。レンジ〜小荒れで最も安定した単一銘柄戦略（推奨 SOL/ETH 2x・ガードON）。",
       mm_std: "🛡 動的 MM 標準 (±0.25%): 防御MMより狭い幅で回転数重視。落ち着いたレンジで稼ぐが急変耐性は防御MMより控えめ。",
       market_neutral: "🏆 マーケットニュートラル (12銘柄 24h): 本番主力と同じ MN v2.5（ボラ減速35%ON ＋ 勝ち逃げトレール +2.0%/-0.7%・損切 -2.5%→次回24hまで現金待機・最大3x・推奨 2x）。",
-      funding: "💰 FR 金利ショート (最大2x): FR年率 +25%超で自動ショート、+5%未満で決済。バブル過熱期の金利狙い専用（通常時は待機）。"
+      short_term_reversal: "🔄 短期平均回帰 (12銘柄 24h): MN逆張り対照枠。直近24-48hの過剰上昇ショート＋過剰下落ロング（-15%超急落は除外・ボラ減速/勝ち逃げ付・推奨 2x）。",
+      funding: "💰 FR 金利ショート (最大2x): FR年率 +25%超で自動ショート、+5%未満で決済。バブル過熱期の金利狙い専用（通常時は待機）。",
+      cash_carry: "🛡️ 現物+Perp FR刈り (Cash&Carry): Spot買い＋Perp同量ショートで価格変動を抑えつつプラスFR(+12%超)を抜く低リスク枠（対応: HYPE/BTC/ETH/SOL・最大2x）。"
     };
 
     let activeHlPlanGuide = "market_neutral";
@@ -3361,7 +3471,7 @@ docker compose --profile hl up -d --build</div>
         box.innerHTML = `
           <div class="plan-hero">
             <div class="plan-hero-head">
-              <div class="plan-hero-title">📊 全 11 プラン比較早見表 ＆ 他 Bot (Base LP / bitbank 現物) との使い分け</div>
+              <div class="plan-hero-title">📊 全 14 プラン比較早見表 ＆ 他 Bot (Base LP / bitbank 現物) との使い分け</div>
               <span class="pill pill-chain">一目で選ぶガイド</span>
             </div>
             <div class="plan-hero-sub">「今の相場がレンジか・暴落か・上昇か」と「放置したいか・自分で切り替えたいか」で選ぶのがコツです。迷った時は <strong>MN v2.5 (2x)</strong> を土台にし、気になる戦略はまず下の <strong>シミュレーター（リスク$0）</strong> で数日〜1週間並走させてから判断するのが最も安全です。</div>
@@ -3467,6 +3577,30 @@ docker compose --profile hl up -d --build</div>
                   <td>△ ほぼ待機</td>
                   <td>平常時は出番少なく過熱期限定</td>
                 </tr>
+                <tr class="${activeMode === "directional_grid" ? "row-live" : ""}">
+                  <td><strong>🧭 トレンド方向限定グリッド (EMA168)</strong></td>
+                  <td class="text-green">押し目・戻りを挟む緩やかな上昇/下落相場</td>
+                  <td>EMA168 付近の激しい往復ビンタ</td>
+                  <td class="mono"><strong>2x</strong></td>
+                  <td class="text-green">○ 高 (少額実弾向き)</td>
+                  <td>Maker徹底＋トレンド逆行抑止</td>
+                </tr>
+                <tr class="${activeMode === "short_term_reversal" ? "row-live" : ""}">
+                  <td><strong>🔄 短期平均回帰バスケット (12銘柄)</strong></td>
+                  <td class="text-cyan">アルト循環・急騰反落レンジ</td>
+                  <td>強い一方向モメンタム</td>
+                  <td class="mono"><strong>2x</strong> (最大3x)</td>
+                  <td class="text-green">○ 高 (分散自動)</td>
+                  <td>MN順張りの対照比較枠</td>
+                </tr>
+                <tr class="${activeMode === "cash_carry" ? "row-live" : ""}">
+                  <td><strong>🛡️ Cash &amp; Carry (現物+Perp)</strong></td>
+                  <td class="text-green">高FR持続相場 (年率+12%超)</td>
+                  <td>マイナスFR・短期FR消失</td>
+                  <td class="mono"><strong>1x〜2x</strong> (最大2x)</td>
+                  <td class="text-green"><strong>◎ 最高 (低リスク)</strong></td>
+                  <td>価格中立・HYPE/BTC/ETH/SOL専用</td>
+                </tr>
               </tbody>
             </table>
           </div>
@@ -3564,17 +3698,17 @@ docker compose --profile hl up -d --build</div>
       const shWrap = document.getElementById("hlSimAddShieldWrap");
       const shChk = document.getElementById("hlSimAddShieldCheck");
       const hintEl = document.getElementById("hlSimStrategyHint");
-      const isMultiCoin = strat === "market_neutral" || strat === "auto_predict";
-      const isCap3 = ["market_neutral", "auto_predict", "macro_trend", "wick_catcher", "dip_buyer", "bb_reversion", "pair_trade"].includes(strat);
-      const isFr = strat === "funding";
-      const supportsShield = ["grid_tight", "grid_std", "grid_wide", "mm_std", "mm_defensive"].includes(strat);
+      const isMultiCoin = ["market_neutral", "short_term_reversal", "auto_predict"].includes(strat);
+      const isCap3 = ["market_neutral", "short_term_reversal", "auto_predict", "macro_trend", "wick_catcher", "dip_buyer", "bb_reversion", "pair_trade"].includes(strat);
+      const isCap2 = strat === "funding" || strat === "cash_carry";
+      const supportsShield = ["grid_tight", "grid_std", "grid_wide", "directional_grid", "mm_std", "mm_defensive"].includes(strat);
       if (symSel) symSel.disabled = isMultiCoin;
       if (shChk) shChk.disabled = !supportsShield;
       if (shWrap) shWrap.style.opacity = supportsShield ? "1" : "0.45";
       if (levSel) {
         const curLev = Number(levSel.value || 2);
         if (isCap3 && curLev > 3) levSel.value = "2";
-        if (isFr && curLev > 2) levSel.value = "2";
+        if (isCap2 && curLev > 2) levSel.value = "2";
       }
       if (hintEl) {
         hintEl.textContent = HL_SIM_STRATEGY_HINTS[strat] || "";
@@ -3700,17 +3834,21 @@ docker compose --profile hl up -d --build</div>
         const symText = document.getElementById("hlSymbolSelect")?.value || "SOL";
         const levVal = Number(document.getElementById("hlLeverageSelect")?.value ?? 2);
         const budVal = Number(document.getElementById("hlBudgetSelect")?.value ?? 50);
-        const isCap3Strat = ["market_neutral", "auto_predict", "macro_trend", "wick_catcher", "dip_buyer", "bb_reversion", "pair_trade"].includes(stratVal);
+        const isCap3Strat = ["market_neutral", "short_term_reversal", "auto_predict", "macro_trend", "wick_catcher", "dip_buyer", "bb_reversion", "pair_trade"].includes(stratVal);
         const targetText = stratVal === "market_neutral"
           ? `12超メジャー銘柄自動選定 (2L/2S〜3L/3S) / 実効レバ最大 ${Math.min(levVal, 3)}x`
-          : stratVal === "auto_predict"
-            ? `主要7銘柄リアルタイム自動選定 (初動トレンド↔静穏グリッド) / 実効レバ最大 ${Math.min(levVal, 3)}x`
-          : stratVal === "pair_trade"
-            ? `${symText === "BTC" ? "ETH" : symText}/BTC ペア両建て / 実効レバ最大 ${Math.min(levVal, 3)}x`
-            : isCap3Strat
-              ? `${symText}-PERP / 実効レバ最大 ${Math.min(levVal, 3)}x`
-              : `${symText}-PERP / レバレッジ ${levVal}x`;
-        const highLevWarn = (levVal >= 6 && !isCap3Strat && stratVal !== "funding")
+          : stratVal === "short_term_reversal"
+            ? `12超メジャー銘柄 短期平均回帰 (24-48h) / 実効レバ最大 ${Math.min(levVal, 3)}x`
+            : stratVal === "auto_predict"
+              ? `主要7銘柄リアルタイム自動選定 (初動トレンド↔静穏グリッド) / 実効レバ最大 ${Math.min(levVal, 3)}x`
+              : stratVal === "cash_carry"
+                ? `${symText} (Spot買い + Perpショート両建て) / 最大 ${Math.min(levVal, 2)}x`
+                : stratVal === "pair_trade"
+                  ? `${symText === "BTC" ? "ETH" : symText}/BTC ペア両建て / 実効レバ最大 ${Math.min(levVal, 3)}x`
+                  : isCap3Strat
+                    ? `${symText}-PERP / 実効レバ最大 ${Math.min(levVal, 3)}x`
+                    : `${symText}-PERP / レバレッジ ${levVal}x`;
+        const highLevWarn = (levVal >= 6 && !isCap3Strat && stratVal !== "funding" && stratVal !== "cash_carry")
           ? `\n⚠ 警告: ${levVal}x の高レバレッジです（銘柄の取引所上限を超える場合は自動調整）。急変時に短時間で強制損切り・清算されるリスクが非常に高いです。`
           : "";
         const curHlLive = (latestOverview?.hl_bots || []).find(b => b.name === selectedHlTab)?.live || {};
@@ -3852,14 +3990,17 @@ docker compose --profile hl up -d --build</div>
 
       document.getElementById("hlLiveEquityValue").textContent =
         `${fmtUsd(live.account_value_usd || 0, 2)} / ${fmtUsd(live.withdrawable_usd || 0, 2)}`;
+      const spotValUsd = Number(live.spot_non_usdc_value_usd || 0);
+      const spotTag = spotValUsd > 0.01 ? ` | Spot現物 ${fmtUsd(spotValUsd, 2)}` : "";
       document.getElementById("hlLiveEquitySub").textContent =
-        `使用証拠金 ${fmtUsd(live.total_margin_used_usd || 0, 2)}${live.account_address ? ` | ${shortAddr(live.account_address)}` : " | ウォレット未設定"}`;
+        `使用証拠金 ${fmtUsd(live.total_margin_used_usd || 0, 2)}${spotTag}${live.account_address ? ` | ${shortAddr(live.account_address)}` : " | ウォレット未設定"}`;
 
       const posList = Array.isArray(live.open_positions) ? live.open_positions : [];
+      const hasCashCarrySpot = Boolean(live.cash_carry_coin) && Number(live.cash_carry_spot_qty || 0) > 1e-8;
       const totalUpnl = posList.reduce((sum, p) => sum + Number(p.unrealized_pnl_usd || 0), 0);
       const tpBtn = document.getElementById("hlBtnTakeProfit");
       if (tpBtn) {
-        if (posList.length === 0) {
+        if (posList.length === 0 && !hasCashCarrySpot) {
           tpBtn.disabled = true;
           tpBtn.textContent = "💰 利益確定 (建玉なし)";
           tpBtn.className = "btn-tp";
@@ -3887,7 +4028,7 @@ docker compose --profile hl up -d --build</div>
         const invPct = (Number(live.mm_inventory_ratio || 0) * 100).toFixed(0);
         document.getElementById("hlLivePosSub").textContent =
           `目標 Bid ${bStr} / Ask ${aStr} (幅±${Number(live.mm_half_spread_pct || 0).toFixed(2)}% / 在庫${Number(invPct) >= 0 ? "+" : ""}${invPct}% / ボラ${Number(live.mm_vol_pct || 0).toFixed(2)}%) | ${posSummary}`;
-      } else if (live.strategy_mode === "market_neutral") {
+      } else if (live.strategy_mode === "market_neutral" || live.strategy_mode === "short_term_reversal") {
         const lArr = Array.isArray(live.mn_target_longs) ? live.mn_target_longs : [];
         const sArr = Array.isArray(live.mn_target_shorts) ? live.mn_target_shorts : [];
         const nextStr = live.mn_next_rebal_secs !== null && live.mn_next_rebal_secs !== undefined
@@ -3909,6 +4050,26 @@ docker compose --profile hl up -d --build</div>
           : " | 勝ち逃げOFF";
         document.getElementById("hlLivePosSub").textContent =
           `${basketStr} | ${nextStr}${vbStr}${execStr}${lockStr} | ${posSummary}`;
+      } else if (live.strategy_mode === "directional_grid") {
+        const biasTxt = live.directional_grid_bias === "long_only"
+          ? "買い限定 (EMA168上)"
+          : live.directional_grid_bias === "short_only"
+            ? "売り限定 (EMA168下)"
+            : "方向判定待機";
+        const emaTxt = live.directional_grid_ema168 ? ` EMA168=${fmtHlPrice(live.directional_grid_ema168)}` : "";
+        const rngTxt = (live.grid_lower_usd && live.grid_upper_usd)
+          ? ` | レンジ ${fmtHlPrice(live.grid_lower_usd)}〜${fmtHlPrice(live.grid_upper_usd)}`
+          : "";
+        document.getElementById("hlLivePosSub").textContent =
+          `🧭 ${biasTxt}${emaTxt}${rngTxt} | ${posSummary}`;
+      } else if (live.strategy_mode === "cash_carry") {
+        const ccCoin = live.cash_carry_coin || live.selected_symbol || "-";
+        const ccSpot = Number(live.cash_carry_spot_qty || 0);
+        const ccLegStr = ccSpot > 1e-8
+          ? `保有中 ${ccCoin} Spot+${ccSpot.toFixed(4)} (@ ${fmtHlPrice(live.cash_carry_spot_entry_px || 0)}) / Perpショート (@ ${fmtHlPrice(live.cash_carry_perp_entry_px || 0)})`
+          : `待機中 (参入FR≥+${Number(sp.cc_entry_apr_pct).toFixed(0)}% / 決済<+${Number(sp.cc_exit_apr_pct).toFixed(0)}% 6h)`;
+        document.getElementById("hlLivePosSub").textContent =
+          `🛡️ ${ccLegStr} | ${posSummary}`;
       } else if (live.strategy_mode === "macro_trend") {
         document.getElementById("hlLivePosSub").textContent =
           `長期マクロ順張り (7日+14日 ±${Number(sp.macro_threshold_pct).toFixed(1)}%突入 / 損切±${Number(sp.macro_hard_stop_pct).toFixed(1)}%・トレール±${Number(sp.macro_trailing_stop_pct).toFixed(1)}%・${sp.macro_cooldown_hours}h冷却) | ${posSummary}`;
@@ -3965,13 +4126,13 @@ docker compose --profile hl up -d --build</div>
 
       document.getElementById("hlLiveSafetyValue").textContent =
         `損切 -${Number(live.stop_loss_pct || 12).toFixed(0)}% | 発注 ${Number(live.daily_orders_placed || 0)}/${Number(live.max_daily_orders || 120)}`;
-      const effLevDisp = live.strategy_mode === "market_neutral"
+      const effLevDisp = (live.strategy_mode === "market_neutral" || live.strategy_mode === "short_term_reversal")
         ? (live.mn_vol_brake_active
           ? `⚡ボラ減速中 ${Number(live.mn_effective_leverage || 1).toFixed(2)}x / 上限 ${Math.min(Number(live.leverage || 2), 3)}x`
           : `実効 ${Number(live.mn_effective_leverage || Math.min(Number(live.leverage || 2), 3)).toFixed(1)}x (最大 ${Math.min(Number(live.leverage || 2), 3)}x)`)
         : ["auto_predict", "macro_trend", "wick_catcher", "dip_buyer", "bb_reversion", "pair_trade"].includes(live.strategy_mode)
           ? `実効最大 ${Math.min(Number(live.leverage || 2), 3)}x`
-          : live.strategy_mode === "funding"
+          : (live.strategy_mode === "funding" || live.strategy_mode === "cash_carry")
             ? `実効最大 ${Math.min(Number(live.leverage || 2), 2)}x`
             : `レバ上限 ${Number(live.leverage || 2)}x`;
       document.getElementById("hlLiveSafetySub").textContent = live.circuit_breaker_tripped
@@ -3982,10 +4143,10 @@ docker compose --profile hl up -d --build</div>
         live.last_status_message || "DRY_RUN 待機中";
 
       if (stratSel) stratSel.disabled = isLive;
-      if (symSel) symSel.disabled = isLive || ["market_neutral", "auto_predict"].includes(live.strategy_mode);
+      if (symSel) symSel.disabled = isLive || ["market_neutral", "short_term_reversal", "auto_predict"].includes(live.strategy_mode);
       if (levSel) levSel.disabled = isLive;
       if (budSel) budSel.disabled = isLive;
-      if (preSel) preSel.disabled = isLive || !["grid", "mm", "market_neutral"].includes(live.strategy_mode || "grid");
+      if (preSel) preSel.disabled = isLive || !["grid", "directional_grid", "mm", "market_neutral", "short_term_reversal"].includes(live.strategy_mode || "grid");
 
       const btnDry = document.getElementById("hlBtnDryRun");
       const btnVer = document.getElementById("hlBtnVerify");
@@ -4276,6 +4437,11 @@ docker compose --profile hl up -d --build</div>
       auto_predict_trail_atr_mult: 3.2,
       auto_predict_grid_stop_pct: 2.0,
       auto_predict_cooldown_hours: 4,
+      dir_grid_ema_band_pct: 0.75,
+      rev_max_drop_24h_pct: 15.0,
+      cc_entry_apr_pct: 12.0,
+      cc_exit_apr_pct: 2.0,
+      cc_max_basis_cost_pct: 0.35,
     };
 
     let activeHlPlanSettingsTab = "market_neutral";
@@ -4424,11 +4590,48 @@ docker compose --profile hl up -d --build</div>
           ${numCard("hlP_apGridStop", "静穏グリッド 防御撤退", "-%", p.auto_predict_grid_stop_pct, 1.0, 5.0, 0.2, "グリッド中の含み損がこの%到達で即現金撤退（初期値: 2.0%）")}
           ${numCard("hlP_apCooldown", "切替後クールダウン", "時間", p.auto_predict_cooldown_hours, 1, 12, 1, "決済・撤退から次の切替までの最短待機時間（初期値: 4h）")}
         </div>`;
+      } else if (plan === "short_term_reversal") {
+        const curPre = curLive.strategy_mode === "short_term_reversal" ? (curLive.preset_id || "rev_24h") : "rev_24h";
+        box.innerHTML = `<div class="plan-param-grid">
+          <div class="plan-param-card">
+            <div class="plan-param-label"><span>回帰リバランス周期</span><span class="text-muted mono">Preset</span></div>
+            <select id="hlP_revPreset" class="form-select" style="width:100%;" onchange="hlPlanSettingsDirty=true">
+              <option value="rev_24h" ${curPre === "rev_24h" ? "selected" : ""}>24h 回帰リバランス（推奨）</option>
+              <option value="rev_48h" ${curPre === "rev_48h" ? "selected" : ""}>48h 回帰リバランス（低回転）</option>
+            </select>
+            <div class="plan-param-hint">短期平均回帰バスケット選択時の定期リバランス間隔。</div>
+          </div>
+          ${numCard("hlP_revMaxDrop", "落ちるナイフ除外 (24h下落上限)", "-%", p.rev_max_drop_24h_pct, 5, 35, 1, "直近24hでこの%以上急落した銘柄は新規ロング対象から除外（初期値: 15%）")}
+          ${chkCard("hlP_mnProfitLock", "🎯 勝ち逃げトレール＆防御損切 ON (MN共通)", p.mn_profit_lock_enabled !== false, "利益巻き戻しを防ぎ、発動後は次回リバランスまで現金待機します。")}
+          ${numCard("hlP_mnTrailAct", "勝ち逃げトレール開始利益", "+%", p.mn_trail_activate_pct, 0.5, 10, 0.1, "合計含み益がこの%に達するとトレール稼働（初期値: 2.0%）")}
+          ${numCard("hlP_mnTrailPull", "トレール戻り利確幅", "-%", p.mn_trail_pullback_pct, 0.2, 5, 0.1, "最高含み益からこの%戻したら決済（初期値: 0.7%）")}
+          ${numCard("hlP_mnBasketSl", "バスケット防御損切", "-%", p.mn_basket_sl_pct, 0.5, 10, 0.1, "1サイクル中の含み損がこの%到達で撤退（初期値: 2.5%）")}
+        </div>`;
+      } else if (plan === "directional_grid") {
+        const curPre = curLive.strategy_mode === "directional_grid" ? (curLive.preset_id || "grid_std") : "grid_std";
+        box.innerHTML = `<div class="plan-param-grid">
+          <div class="plan-param-card">
+            <div class="plan-param-label"><span>方向限定グリッド幅・本数プリセット</span><span class="text-muted mono">Preset</span></div>
+            <select id="hlP_dirGridPreset" class="form-select" style="width:100%;" onchange="hlPlanSettingsDirty=true">
+              <option value="grid_tight" ${curPre === "grid_tight" ? "selected" : ""}>狭め (±4% / 8本)</option>
+              <option value="grid_std" ${curPre === "grid_std" ? "selected" : ""}>標準 (±7% / 10本・推奨バランス)</option>
+              <option value="grid_wide" ${curPre === "grid_wide" ? "selected" : ""}>広め (±12% / 10本・荒れ耐性重視)</option>
+            </select>
+            <div class="plan-param-hint">EMA168 より上は買い限定、下は売り限定で網を張ります。</div>
+          </div>
+          ${numCard("hlP_dirGridBand", "EMA168 方向切替不感帯 (ヒステリシス)", "±%", p.dir_grid_ema_band_pct, 0.0, 3.0, 0.05, "EMA168 ±この%以内は前回方向を維持して往復切替を抑止（初期値: 0.75%）")}
+        </div>`;
       } else if (plan === "funding") {
         box.innerHTML = `<div class="plan-param-grid">
           ${numCard("hlP_frEntry", "ショート参入 FR年率", "+%", p.funding_entry_apr_pct, 10, 100, 1, "FR年率がこの%以上に高騰したときだけショート構築（初期値: +25%）")}
           ${numCard("hlP_frExit", "自動決済 FR年率", "+%", p.funding_exit_apr_pct, 0, 30, 1, "FR年率がこの%未満に低下したら自動でショート決済（初期値: +5%）")}
           ${numCard("hlP_frSl", "ハード損切ライン (急騰防御)", "+%", p.funding_sl_pct, 2, 15, 0.5, "ショート建値からこの%逆行したら即損切（初期値: 5.5%）")}
+        </div>`;
+      } else if (plan === "cash_carry") {
+        box.innerHTML = `<div class="plan-param-grid">
+          ${numCard("hlP_ccEntryApr", "参入最低 FR年率", "+%", p.cc_entry_apr_pct, 3, 100, 0.5, "Perp FR年率がこの%以上のとき Spot買い+Perpショート構築（初期値: +12%）")}
+          ${numCard("hlP_ccExitApr", "6h低下決済 FR年率", "%", p.cc_exit_apr_pct, -20, 50, 0.5, "FR年率がこの%未満を6時間連続下回ったら両足決済（初期値: +2%・マイナス5%未満は即撤退）")}
+          ${numCard("hlP_ccMaxBasis", "許容現先エントリーコスト上限", "%", p.cc_max_basis_cost_pct, 0.05, 2.0, 0.05, "(Spot買値 - Perp売値) / Perp売値 がこの%を超える不利時は待機（初期値: 0.35%）")}
         </div>`;
       }
     }
@@ -4493,6 +4696,11 @@ docker compose --profile hl up -d --build</div>
       out.auto_predict_trail_atr_mult = getNum("hlP_apTrailMult", out.auto_predict_trail_atr_mult);
       out.auto_predict_grid_stop_pct = getNum("hlP_apGridStop", out.auto_predict_grid_stop_pct);
       out.auto_predict_cooldown_hours = getInt("hlP_apCooldown", out.auto_predict_cooldown_hours);
+      out.dir_grid_ema_band_pct = getNum("hlP_dirGridBand", out.dir_grid_ema_band_pct);
+      out.rev_max_drop_24h_pct = getNum("hlP_revMaxDrop", out.rev_max_drop_24h_pct);
+      out.cc_entry_apr_pct = getNum("hlP_ccEntryApr", out.cc_entry_apr_pct);
+      out.cc_exit_apr_pct = getNum("hlP_ccExitApr", out.cc_exit_apr_pct);
+      out.cc_max_basis_cost_pct = getNum("hlP_ccMaxBasis", out.cc_max_basis_cost_pct);
       return out;
     }
 
@@ -4509,6 +4717,12 @@ docker compose --profile hl up -d --build</div>
           if (vbEl) payload.mn_vol_brake_enabled = Boolean(vbEl.checked);
           const preEl = document.getElementById("hlP_mnPreset");
           if (preEl && curLive.strategy_mode === "market_neutral") payload.preset_id = preEl.value;
+        } else if (plan === "short_term_reversal") {
+          const preEl = document.getElementById("hlP_revPreset");
+          if (preEl && curLive.strategy_mode === "short_term_reversal") payload.preset_id = preEl.value;
+        } else if (plan === "directional_grid") {
+          const preEl = document.getElementById("hlP_dirGridPreset");
+          if (preEl && curLive.strategy_mode === "directional_grid") payload.preset_id = preEl.value;
         } else if (plan === "mm") {
           const preEl = document.getElementById("hlP_mmPreset");
           if (preEl && curLive.strategy_mode === "mm") payload.preset_id = preEl.value;
@@ -4531,6 +4745,8 @@ docker compose --profile hl up -d --build</div>
       const merged = Object.assign({}, latestHlStrategyParams);
       const keysByPlan = {
         market_neutral: ["mn_vol_brake_threshold_pct", "mn_profit_lock_enabled", "mn_trail_activate_pct", "mn_trail_pullback_pct", "mn_basket_sl_pct"],
+        short_term_reversal: ["rev_max_drop_24h_pct", "mn_profit_lock_enabled", "mn_trail_activate_pct", "mn_trail_pullback_pct", "mn_basket_sl_pct"],
+        directional_grid: ["dir_grid_ema_band_pct"],
         macro_trend: ["macro_threshold_pct", "macro_hard_stop_pct", "macro_trailing_stop_pct", "macro_cooldown_hours"],
         wick_catcher: ["wick_drop_pct", "wick_tp_pct", "wick_sl_pct", "wick_timeout_hours"],
         dip_buyer: ["dip_entry_rsi", "dip_exit_rsi", "dip_trail_pct", "dip_sl_pct"],
@@ -4538,6 +4754,7 @@ docker compose --profile hl up -d --build</div>
         pair_trade: ["pair_entry_z", "pair_exit_z", "pair_sl_z", "pair_timeout_hours"],
         trend: ["trend_trail_pct", "trend_sl_pct", "trend_cooldown_hours"],
         funding: ["funding_entry_apr_pct", "funding_exit_apr_pct", "funding_sl_pct"],
+        cash_carry: ["cc_entry_apr_pct", "cc_exit_apr_pct", "cc_max_basis_cost_pct"],
       };
       for (const k of (keysByPlan[plan] || [])) {
         merged[k] = d[k];
@@ -4677,9 +4894,12 @@ docker compose --profile hl up -d --build</div>
     const HL_SIM_PLAN_META = [
       { key: "auto_predict", label: "🤖 相場予測・自動切替 (7銘柄 初動トレンド↔静穏グリッド)" },
       { key: "market_neutral", label: "🏆 マーケットニュートラル v2.5 (12銘柄)" },
+      { key: "short_term_reversal", label: "🔄 短期平均回帰バスケット (12銘柄 24h)" },
+      { key: "directional_grid", label: "🧭 トレンド方向限定グリッド (EMA168 ±7%)" },
       { key: "grid_std", label: "📐 標準グリッド ±7% (10本)" },
       { key: "grid_tight", label: "📐 固定グリッド ±4% (8本)" },
       { key: "grid_wide", label: "📐 広幅グリッド ±12% (10本)" },
+      { key: "cash_carry", label: "🛡️ 現物+Perp FR刈り (Cash & Carry)" },
       { key: "mm_defensive", label: "🛡 動的 MM 防御 (±0.35%)" },
       { key: "mm_std", label: "🛡 動的 MM 標準 (±0.25%)" },
       { key: "macro_trend", label: "📈 長期マクロ順張り (7日+14日 TSMOM)" },
@@ -4727,7 +4947,7 @@ docker compose --profile hl up -d --build</div>
       const lev = Number(document.getElementById("hlSimAddLev")?.value || 2);
       const safeCap = Number.isFinite(cap) && cap >= 10 ? cap : 200;
       const safeLev = Number.isFinite(lev) && lev >= 1 ? lev : 2;
-      if (!confirm(`全 14 プラン（予測自動 + 12〜13基本戦略）の未追加レーンを一括追加しますか？\n設定: 元本 $${safeCap} / ${safeLev}x（既存レーンの成績は消えずそのまま保持されます）`)) {
+      if (!confirm(`全 17 プラン（予測自動・新3戦略含む全基本戦略）の未追加レーンを一括追加しますか？\n設定: 元本 $${safeCap} / ${safeLev}x（既存レーンの成績は消えずそのまま保持されます）`)) {
         return;
       }
       const btn = document.getElementById("hlBtnSimPopulateAll");
@@ -4820,8 +5040,8 @@ docker compose --profile hl up -d --build</div>
         const topCls = topPnl > 0.0001 ? "text-green" : (topPnl < -0.0001 ? "text-red" : "text-muted");
         const avgCls = avgPct > 0.0001 ? "text-green" : (avgPct < -0.0001 ? "text-red" : "text-muted");
         const safeStrat = escapeHtml(stratKey);
-        const countLabel = stratKey === "market_neutral" ? `${groupLanes.length}件` : `${groupLanes.length}銘柄`;
-        const unitLabel = stratKey === "market_neutral" ? "回リバランス" : "回約定";
+        const countLabel = (stratKey === "market_neutral" || stratKey === "short_term_reversal") ? `${groupLanes.length}件` : `${groupLanes.length}銘柄`;
+        const unitLabel = (stratKey === "market_neutral" || stratKey === "short_term_reversal") ? "回リバランス" : "回約定";
 
         const rowsHtml = isOpen ? `
           <div class="sim-plan-body">
@@ -4846,7 +5066,7 @@ docker compose --profile hl up -d --build</div>
                     const pnlClass = pnl > 0.0001 ? "text-green" : (pnl < -0.0001 ? "text-red" : "text-muted");
                     const isGlobalBest = lane.id === bestId && pnl > 0;
                     const isPlanBest = idx === 0 && pnl > 0 && groupLanes.length > 1;
-                    const guardTag = ["grid_tight", "grid_std", "grid_wide", "mm_std", "mm_defensive"].includes(lane.strategy)
+                    const guardTag = ["grid_tight", "grid_std", "grid_wide", "directional_grid", "mm_std", "mm_defensive"].includes(lane.strategy)
                       ? (lane.shields_enabled ? " / ガードON" : " / ガードOFF")
                       : "";
                     const safeId = escapeHtml(lane.id);

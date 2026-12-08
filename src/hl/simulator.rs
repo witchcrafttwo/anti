@@ -10,16 +10,21 @@ use tracing::warn;
 
 use crate::{
     client::{HlAssetMarket, HlCandle},
-    config::{MAX_HL_MACRO_TREND_LEVERAGE, MAX_HL_MN_LEVERAGE, MONITORED_HL_COINS},
+    config::{
+        CASH_CARRY_ELIGIBLE_COINS, MAX_HL_CASH_CARRY_LEVERAGE, MAX_HL_MACRO_TREND_LEVERAGE,
+        MAX_HL_MN_LEVERAGE, MONITORED_HL_COINS,
+    },
     live::{check_trend_exit, check_trend_exit_with_pcts, evaluate_trend_breakout},
     strategies::{
-        check_bb_reversion_exit, check_dip_buyer_exit, check_funding_short_exit_with_params,
-        check_macro_trend_exit, check_mn_basket_exit, check_pair_exit, check_wick_exit,
-        compute_mm_quote, compute_mn_plan_with_vol_brake, evaluate_bb_reversion,
-        evaluate_crash_shield, evaluate_dip_buyer, evaluate_macro_tsmom, evaluate_pair_spread,
-        evaluate_wick_catcher, funding_short_entry_allowed, auto_predict_effective_leverage,
-        evaluate_auto_predict, mm_preset_spec, needs_requote, resolve_pair_alt_coin,
-        CrashShieldConfig, HlStrategyParams, MnVolBrakeOpts, DEFAULT_MN_VOL_BRAKE_THRESHOLD_ANN_PCT,
+        auto_predict_effective_leverage, check_bb_reversion_exit, check_cash_carry_exit_with_params,
+        check_dip_buyer_exit, check_funding_short_exit_with_params, check_macro_trend_exit,
+        check_mn_basket_exit, check_pair_exit, check_wick_exit, compute_cash_carry_leg_notional,
+        compute_mm_quote, compute_mn_plan_with_vol_brake, compute_reversal_plan_with_vol_brake,
+        evaluate_auto_predict, evaluate_bb_reversion, evaluate_cash_carry_entry,
+        evaluate_crash_shield, evaluate_dip_buyer, evaluate_grid_ema168_bias, evaluate_macro_tsmom,
+        evaluate_pair_spread, evaluate_wick_catcher, funding_short_entry_allowed, mm_preset_spec,
+        needs_requote, resolve_pair_alt_coin, CrashShieldConfig, GridDirectionBias,
+        HlStrategyParams, MnVolBrakeOpts, CASH_CARRY_COOLDOWN_SECS, CASH_CARRY_MIN_SPOT_DAY_VLM_USD,
         FUNDING_SL_COOLDOWN_SECS, MACRO_TREND_COOLDOWN_SECS, MN_BASKET_TRAIL_ACTIVATE_PCT,
         MN_BASKET_TRAIL_PULLBACK_PCT,
     },
@@ -27,6 +32,7 @@ use crate::{
 
 const SIM_MAKER_FEE: f64 = 0.00015; // 0.015% Hyperliquid base maker
 const SIM_TAKER_FEE: f64 = 0.00045; // 0.045% Hyperliquid base taker
+const SIM_SPOT_TAKER_FEE: f64 = 0.00070; // 0.070% Hyperliquid base spot taker
 const SIM_TAKER_SLIPPAGE: f64 = 0.0005; // 5 bps market impact / slippage for simulated Taker orders
 const SIM_MN_MAKER_CHASE_COST: f64 = 0.00020; // 0.015% maker + 0.005% chase adverse selection
 const SIM_STOP_LOSS_DD_PCT: f64 = 12.0;
@@ -69,9 +75,11 @@ pub enum SimStrategyKind {
     GridTight,
     GridStd,
     GridWide,
+    DirectionalGrid,
     MmStd,
     MmDefensive,
     MarketNeutral,
+    ShortTermReversal,
     MacroTrend,
     WickCatcher,
     DipBuyer,
@@ -80,6 +88,7 @@ pub enum SimStrategyKind {
     AutoPredict,
     Trend,
     Funding,
+    CashCarry,
 }
 
 impl SimStrategyKind {
@@ -88,9 +97,14 @@ impl SimStrategyKind {
             "grid_tight" | "tight" => Self::GridTight,
             "grid_std" | "grid" | "std" => Self::GridStd,
             "grid_wide" | "wide" => Self::GridWide,
+            "directional_grid" | "directional-grid" | "biased_grid" | "dir_grid" => {
+                Self::DirectionalGrid
+            }
             "mm_std" | "mm" => Self::MmStd,
             "mm_defensive" | "mm_def" | "defensive" => Self::MmDefensive,
             "market_neutral" | "mn" | "mn_24h" => Self::MarketNeutral,
+            "short_term_reversal" | "short-term-reversal" | "reversal" | "mn_rev"
+            | "rev_24h" | "rev_48h" => Self::ShortTermReversal,
             "macro_trend" | "macro-trend" | "tsmom" | "long_trend" => Self::MacroTrend,
             "wick_catcher" | "wick-catcher" | "wick" | "cascade" => Self::WickCatcher,
             "dip_buyer" | "dip-buyer" | "dip" | "rsi_ema" => Self::DipBuyer,
@@ -101,6 +115,7 @@ impl SimStrategyKind {
             }
             "trend" | "breakout" => Self::Trend,
             "funding" | "fr" => Self::Funding,
+            "cash_carry" | "cash-carry" | "carry" | "dn_fr" | "spot_perp" => Self::CashCarry,
             _ => Self::GridStd,
         }
     }
@@ -110,9 +125,11 @@ impl SimStrategyKind {
             Self::GridTight => "grid_tight",
             Self::GridStd => "grid_std",
             Self::GridWide => "grid_wide",
+            Self::DirectionalGrid => "directional_grid",
             Self::MmStd => "mm_std",
             Self::MmDefensive => "mm_defensive",
             Self::MarketNeutral => "market_neutral",
+            Self::ShortTermReversal => "short_term_reversal",
             Self::MacroTrend => "macro_trend",
             Self::WickCatcher => "wick_catcher",
             Self::DipBuyer => "dip_buyer",
@@ -121,6 +138,7 @@ impl SimStrategyKind {
             Self::AutoPredict => "auto_predict",
             Self::Trend => "trend",
             Self::Funding => "funding",
+            Self::CashCarry => "cash_carry",
         }
     }
 
@@ -129,9 +147,11 @@ impl SimStrategyKind {
             Self::GridTight => "固定グリッド ±4%",
             Self::GridStd => "標準グリッド ±7%",
             Self::GridWide => "広幅グリッド ±12%",
+            Self::DirectionalGrid => "🧭 方向限定グリッド (EMA168)",
             Self::MmStd => "動的 MM 標準",
             Self::MmDefensive => "動的 MM 防御",
             Self::MarketNeutral => "マーケットニュートラル 12銘柄",
+            Self::ShortTermReversal => "🔄 短期平均回帰 (12銘柄 24h)",
             Self::MacroTrend => "長期マクロ順張り (7日+14日)",
             Self::WickCatcher => "暴落ヒゲ刈りスナイパー",
             Self::DipBuyer => "上昇押し目買い (RSI+EMA60)",
@@ -140,12 +160,13 @@ impl SimStrategyKind {
             Self::AutoPredict => "🤖 相場予測・自動切替 7銘柄",
             Self::Trend => "トレンド順張り (20h)",
             Self::Funding => "FR 金利ショート",
+            Self::CashCarry => "🛡️ 現物+Perp FR刈り (Cash&Carry)",
         }
     }
 
     pub fn max_leverage(self) -> u32 {
         match self {
-            Self::MarketNeutral => MAX_HL_MN_LEVERAGE,
+            Self::MarketNeutral | Self::ShortTermReversal => MAX_HL_MN_LEVERAGE,
             Self::MacroTrend
             | Self::WickCatcher
             | Self::DipBuyer
@@ -153,6 +174,7 @@ impl SimStrategyKind {
             | Self::PairTrade
             | Self::AutoPredict => MAX_HL_MACRO_TREND_LEVERAGE,
             Self::Funding => 2,
+            Self::CashCarry => MAX_HL_CASH_CARRY_LEVERAGE,
             _ => 20,
         }
     }
@@ -160,7 +182,12 @@ impl SimStrategyKind {
     pub fn supports_shields(self) -> bool {
         matches!(
             self,
-            Self::GridTight | Self::GridStd | Self::GridWide | Self::MmStd | Self::MmDefensive
+            Self::GridTight
+                | Self::GridStd
+                | Self::GridWide
+                | Self::DirectionalGrid
+                | Self::MmStd
+                | Self::MmDefensive
         )
     }
 }
@@ -399,6 +426,10 @@ struct SimGridLane {
     order_usd: f64,
     #[serde(default, with = "usize_key_map")]
     orders: BTreeMap<usize, SimGridOrder>,
+    #[serde(default)]
+    directional_ema168: bool,
+    #[serde(default)]
+    active_bias: Option<GridDirectionBias>,
     note: String,
 }
 
@@ -413,11 +444,20 @@ impl SimGridLane {
             step_usd: 0.0,
             order_usd: 0.0,
             orders: BTreeMap::new(),
+            directional_ema168: false,
+            active_bias: None,
             note: "価格受信待ち".to_string(),
         }
     }
 
-    fn init_grid(&mut self, mid_px: f64, capital_usd: f64, leverage: u32) {
+    fn new_directional(capital_usd: f64, half_pct: f64, rungs: usize) -> Self {
+        let mut s = Self::new(capital_usd, half_pct, rungs);
+        s.directional_ema168 = true;
+        s.note = "EMA168 1h足読込待ち".to_string();
+        s
+    }
+
+    fn init_grid(&mut self, mid_px: f64, capital_usd: f64, leverage: u32, bias: GridDirectionBias) {
         let rungs = self.rungs.max(4);
         let max_ntl = (capital_usd * 0.90) * (leverage as f64);
         let order_usd = (max_ntl / (rungs as f64)).max(10.50);
@@ -437,13 +477,15 @@ impl SimGridLane {
                 continue;
             }
             let px = lo + step * (lvl as f64);
-            orders.insert(
-                lvl,
-                SimGridOrder {
-                    is_buy: px < mid_px,
-                    px,
-                },
-            );
+            let is_buy = px < mid_px;
+            let allow = match bias {
+                GridDirectionBias::Neutral => true,
+                GridDirectionBias::LongOnly => is_buy || self.acc.qty > 1e-12,
+                GridDirectionBias::ShortOnly => !is_buy || self.acc.qty < -1e-12,
+            };
+            if allow {
+                orders.insert(lvl, SimGridOrder { is_buy, px });
+            }
         }
         self.lower_usd = Some(lo);
         self.upper_usd = Some(hi);
@@ -453,6 +495,7 @@ impl SimGridLane {
         self.note = format!("±{:.0}% / {}本 (1本 ${order_usd:.1})", self.half_pct, rungs);
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn on_price(
         &mut self,
         mid_px: f64,
@@ -460,12 +503,56 @@ impl SimGridLane {
         leverage: u32,
         crash_pause: bool,
         squeeze_pause: bool,
+        candles_1h: Option<&[HlCandle]>,
+        params: &HlStrategyParams,
     ) -> bool {
         if mid_px <= 0.0 {
             return false;
         }
+        let mut bias = GridDirectionBias::Neutral;
+        let mut bias_desc = String::new();
+        if self.directional_ema168 {
+            let Some(bars) = candles_1h else {
+                self.note = "EMA168 1h足データ収集中...".to_string();
+                return false;
+            };
+            let Some(ev) = evaluate_grid_ema168_bias(
+                bars,
+                mid_px,
+                self.active_bias,
+                params.dir_grid_ema_band_pct,
+            ) else {
+                self.note = format!("EMA168 データ不足 ({}/170本)", bars.len());
+                return false;
+            };
+            let prev = self.active_bias;
+            bias = ev.bias;
+            self.active_bias = Some(bias);
+            bias_desc = format!(
+                "EMA168 ${:.2} ({:+.1}%) {} | ",
+                ev.ema_168,
+                ev.dist_pct,
+                bias.label()
+            );
+            if prev.is_some() && prev != Some(bias) {
+                // Trim counter-trend entry orders on flip while keeping reduce-only unwinds
+                let pos_qty = self.acc.qty;
+                self.orders.retain(|_, o| match bias {
+                    GridDirectionBias::LongOnly => o.is_buy || pos_qty > 1e-12,
+                    GridDirectionBias::ShortOnly => !o.is_buy || pos_qty < -1e-12,
+                    GridDirectionBias::Neutral => true,
+                });
+                let eq_base = self.acc.equity_at(mid_px).max(10.0);
+                self.init_grid(mid_px, eq_base, leverage, bias);
+                self.note = format!("{bias_desc}反転再配置 ±{:.0}%", self.half_pct);
+                return true;
+            }
+        }
         if self.lower_usd.is_none() {
-            self.init_grid(mid_px, capital_usd, leverage);
+            self.init_grid(mid_px, capital_usd, leverage, bias);
+            if self.lower_usd.is_some() && !bias_desc.is_empty() {
+                self.note = format!("{bias_desc}{}", self.note);
+            }
             return self.lower_usd.is_some();
         }
         let max_ntl = self.acc.equity_at(mid_px).max(0.0) * 0.90 * (leverage as f64);
@@ -487,16 +574,32 @@ impl SimGridLane {
         for (lvl, ord) in filled {
             let cur_ntl = self.acc.qty * mid_px;
             let allowed = if ord.is_buy {
-                cur_ntl + self.order_usd <= max_ntl * 0.85 || cur_ntl < 0.0
+                match bias {
+                    GridDirectionBias::ShortOnly => self.acc.qty < -1e-12,
+                    _ => cur_ntl + self.order_usd <= max_ntl * 0.85 || cur_ntl < 0.0,
+                }
             } else {
-                -(cur_ntl - self.order_usd) <= max_ntl * 0.85 || cur_ntl > 0.0
+                match bias {
+                    GridDirectionBias::LongOnly => self.acc.qty > 1e-12,
+                    _ => -(cur_ntl - self.order_usd) <= max_ntl * 0.85 || cur_ntl > 0.0,
+                }
             };
             if !allowed {
                 continue;
             }
             self.orders.remove(&lvl);
-            self.acc.fill(ord.is_buy, self.order_usd / ord.px, ord.px, false);
-            changed = true;
+            let fill_qty = if (bias == GridDirectionBias::LongOnly && !ord.is_buy)
+                || (bias == GridDirectionBias::ShortOnly && ord.is_buy)
+            {
+                // Reduce-only TP: never flip past flat into counter-trend side
+                (self.order_usd / ord.px).min(self.acc.qty.abs())
+            } else {
+                self.order_usd / ord.px
+            };
+            if fill_qty > 1e-12 {
+                self.acc.fill(ord.is_buy, fill_qty, ord.px, false);
+                changed = true;
+            }
 
             let (next_lvl, next_buy) = if ord.is_buy {
                 (lvl + 1, false)
@@ -505,7 +608,12 @@ impl SimGridLane {
             } else {
                 continue;
             };
-            if next_lvl <= rungs && !self.orders.contains_key(&next_lvl) {
+            let place_counter = match bias {
+                GridDirectionBias::Neutral => true,
+                GridDirectionBias::LongOnly => next_buy || self.acc.qty > 1e-12,
+                GridDirectionBias::ShortOnly => !next_buy || self.acc.qty < -1e-12,
+            };
+            if place_counter && next_lvl <= rungs && !self.orders.contains_key(&next_lvl) {
                 if let Some(lo) = self.lower_usd {
                     let px = lo + self.step_usd * (next_lvl as f64);
                     self.orders.insert(
@@ -522,7 +630,7 @@ impl SimGridLane {
         if let (Some(lo), Some(hi)) = (self.lower_usd, self.upper_usd) {
             if mid_px < lo * 0.985 || mid_px > hi * 1.015 {
                 let eq_base = self.acc.equity_at(mid_px).max(10.0);
-                self.init_grid(mid_px, eq_base, leverage);
+                self.init_grid(mid_px, eq_base, leverage, bias);
                 changed = true;
             }
         }
@@ -537,7 +645,7 @@ impl SimGridLane {
             ""
         };
         self.note = format!(
-            "±{:.0}% / {}本 (1本 ${:.1}){guard_tag}",
+            "{bias_desc}±{:.0}% / {}本 (1本 ${:.1}){guard_tag}",
             self.half_pct, rungs, self.order_usd
         );
         changed
@@ -568,6 +676,7 @@ impl SimMmLane {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn on_price(
         &mut self,
         mid_px: f64,
@@ -899,6 +1008,211 @@ struct SimMnPosition {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+struct SimCashCarryLane {
+    cash_usd: f64,
+    initial_capital_usd: f64,
+    peak_equity_usd: f64,
+    max_drawdown_pct: f64,
+    spot_qty: f64,
+    spot_entry_px: f64,
+    perp_qty: f64,
+    perp_entry_px: f64,
+    realized_pnl_usd: f64,
+    fees_usd: f64,
+    funding_pnl_usd: f64,
+    fills_count: u64,
+    stop_loss_count: u32,
+    last_funding_unix: u64,
+    #[serde(default)]
+    low_fr_since_unix: Option<u64>,
+    #[serde(default)]
+    last_exit_unix: u64,
+    note: String,
+}
+
+impl SimCashCarryLane {
+    fn new(capital_usd: f64) -> Self {
+        Self {
+            cash_usd: capital_usd,
+            initial_capital_usd: capital_usd,
+            peak_equity_usd: capital_usd,
+            max_drawdown_pct: 0.0,
+            spot_qty: 0.0,
+            spot_entry_px: 0.0,
+            perp_qty: 0.0,
+            perp_entry_px: 0.0,
+            realized_pnl_usd: 0.0,
+            fees_usd: 0.0,
+            funding_pnl_usd: 0.0,
+            fills_count: 0,
+            stop_loss_count: 0,
+            last_funding_unix: 0,
+            low_fr_since_unix: None,
+            last_exit_unix: 0,
+            note: "Spot+Perp FR参入待機中".to_string(),
+        }
+    }
+
+    fn unrealized_pnl(&self, px: f64) -> f64 {
+        if self.spot_qty <= 1e-12 && self.perp_qty.abs() <= 1e-12 || !px.is_finite() || px <= 0.0 {
+            return 0.0;
+        }
+        let spot_upnl = self.spot_qty * (px - self.spot_entry_px);
+        let perp_upnl = self.perp_qty * (px - self.perp_entry_px);
+        spot_upnl + perp_upnl
+    }
+
+    fn equity_at(&self, px: f64) -> f64 {
+        if !px.is_finite() || px <= 0.0 {
+            return self.cash_usd + self.spot_qty * self.spot_entry_px;
+        }
+        let spot_val = self.spot_qty * px;
+        let perp_upnl = self.perp_qty * (px - self.perp_entry_px);
+        self.cash_usd + spot_val + perp_upnl
+    }
+
+    fn on_tick(
+        &mut self,
+        now_unix: u64,
+        mkt: &HlAssetMarket,
+        leverage: u32,
+        params: &HlStrategyParams,
+    ) -> bool {
+        let px = mkt.mark_px;
+        if !px.is_finite() || px <= 0.0 {
+            return false;
+        }
+        if !CASH_CARRY_ELIGIBLE_COINS
+            .iter()
+            .any(|c| c.eq_ignore_ascii_case(&mkt.coin))
+        {
+            self.note = format!("{} は Spot 未対応 (HYPE/BTC/ETH/SOL で利用可)", mkt.coin);
+            return false;
+        }
+        let safe_lev = leverage.clamp(1, MAX_HL_CASH_CARRY_LEVERAGE);
+        let mut changed = false;
+
+        if self.spot_qty > 1e-12 && self.perp_qty < -1e-12 {
+            let cur_hour_start = (now_unix / 3600) * 3600;
+            if self.last_funding_unix == 0 {
+                self.last_funding_unix = cur_hour_start;
+            } else {
+                let prev_hour = self.last_funding_unix / 3600;
+                let cur_hour = now_unix / 3600;
+                if cur_hour > prev_hour {
+                    let hours = (cur_hour - prev_hour) as f64;
+                    self.last_funding_unix = cur_hour_start;
+                    let fr_delta = -(self.perp_qty * px) * mkt.funding_1h * hours;
+                    self.cash_usd += fr_delta;
+                    self.funding_pnl_usd += fr_delta;
+                    changed = true;
+                }
+            }
+
+            let (should_exit, reason, next_low_since) = check_cash_carry_exit_with_params(
+                mkt.funding_apr_pct,
+                px,
+                None,
+                self.low_fr_since_unix,
+                now_unix,
+                params,
+            );
+            if next_low_since != self.low_fr_since_unix {
+                self.low_fr_since_unix = next_low_since;
+                changed = true;
+            }
+            if should_exit {
+                let spot_exit_px = px * (1.0 - SIM_TAKER_SLIPPAGE);
+                let perp_exit_px = px * (1.0 + SIM_TAKER_SLIPPAGE);
+                let spot_fee = self.spot_qty * spot_exit_px * SIM_SPOT_TAKER_FEE;
+                let perp_fee = self.perp_qty.abs() * perp_exit_px * SIM_TAKER_FEE;
+                let spot_pnl = self.spot_qty * (spot_exit_px - self.spot_entry_px);
+                let perp_pnl = self.perp_qty * (perp_exit_px - self.perp_entry_px);
+                self.cash_usd += self.spot_qty * spot_exit_px + perp_pnl - spot_fee - perp_fee;
+                self.realized_pnl_usd += spot_pnl + perp_pnl;
+                self.fees_usd += spot_fee + perp_fee;
+                self.fills_count += 2;
+                self.spot_qty = 0.0;
+                self.spot_entry_px = 0.0;
+                self.perp_qty = 0.0;
+                self.perp_entry_px = 0.0;
+                self.low_fr_since_unix = None;
+                self.last_exit_unix = now_unix;
+                self.note = format!("{reason} ({:+.1}%) @ ${px:.2}", mkt.funding_apr_pct);
+                changed = true;
+            } else {
+                self.note = format!(
+                    "両建てFR受取中 (FR {:+.1}% / 累計FR {:+.2}$)",
+                    mkt.funding_apr_pct, self.funding_pnl_usd
+                );
+            }
+        } else {
+            self.last_funding_unix = (now_unix / 3600) * 3600;
+            self.low_fr_since_unix = None;
+            let cd = if self.last_exit_unix > 0 {
+                CASH_CARRY_COOLDOWN_SECS.saturating_sub(now_unix.saturating_sub(self.last_exit_unix))
+            } else {
+                0
+            };
+            if cd > 0 {
+                self.note = format!("決済後冷却中 (残り{}分)", cd.div_ceil(60));
+            } else {
+                let eval = evaluate_cash_carry_entry(
+                    mkt.funding_apr_pct,
+                    px,
+                    px,
+                    CASH_CARRY_MIN_SPOT_DAY_VLM_USD,
+                    params,
+                );
+                if eval.allow {
+                    let eq = self.equity_at(px).max(0.0) * 0.90;
+                    let leg_ntl = compute_cash_carry_leg_notional(eq, safe_lev);
+                    if leg_ntl >= 10.5 {
+                        let spot_exec_px = px * (1.0 + SIM_TAKER_SLIPPAGE);
+                        let perp_exec_px = px * (1.0 - SIM_TAKER_SLIPPAGE);
+                        let qty = leg_ntl / px;
+                        let spot_fee = qty * spot_exec_px * SIM_SPOT_TAKER_FEE;
+                        let perp_fee = qty * perp_exec_px * SIM_TAKER_FEE;
+                        self.cash_usd -= qty * spot_exec_px + spot_fee + perp_fee;
+                        self.fees_usd += spot_fee + perp_fee;
+                        self.spot_qty = qty;
+                        self.spot_entry_px = spot_exec_px;
+                        self.perp_qty = -qty;
+                        self.perp_entry_px = perp_exec_px;
+                        self.fills_count += 2;
+                        self.note = format!(
+                            "Spot買い+Perpショート開始 (FR {:+.1}% / 片足 ${leg_ntl:.1})",
+                            mkt.funding_apr_pct
+                        );
+                        changed = true;
+                    } else {
+                        self.note = format!(
+                            "片足 ${leg_ntl:.1} < 最小 $10.5 (証拠金 $20以上推奨)"
+                        );
+                    }
+                } else {
+                    self.note = format!("待機: {}", eval.reason);
+                }
+            }
+        }
+
+        let eq = self.equity_at(px);
+        if eq > self.peak_equity_usd {
+            self.peak_equity_usd = eq;
+        }
+        let dd = if self.peak_equity_usd > 0.0 {
+            ((self.peak_equity_usd - eq) / self.peak_equity_usd * 100.0).max(0.0)
+        } else {
+            0.0
+        };
+        if dd > self.max_drawdown_pct {
+            self.max_drawdown_pct = dd;
+        }
+        changed
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 struct SimMnLane {
     cash_usd: f64,
     positions: BTreeMap<String, SimMnPosition>,
@@ -918,6 +1232,8 @@ struct SimMnLane {
     basket_peak_pnl_pct: f64,
     #[serde(default)]
     locked_until_rebal_unix: u64,
+    #[serde(default)]
+    is_reversal: bool,
     target_longs: Vec<String>,
     target_shorts: Vec<String>,
     note: String,
@@ -941,10 +1257,18 @@ impl SimMnLane {
             basket_base_eq_usd: capital_usd,
             basket_peak_pnl_pct: 0.0,
             locked_until_rebal_unix: 0,
+            is_reversal: false,
             target_longs: Vec::new(),
             target_shorts: Vec::new(),
             note: "12銘柄 1h足スキャン待機中".to_string(),
         }
+    }
+
+    fn new_reversal(capital_usd: f64) -> Self {
+        let mut s = Self::new(capital_usd);
+        s.is_reversal = true;
+        s.note = "短期回帰 12銘柄 1h足スキャン待機中".to_string();
+        s
     }
 
     fn unrealized_pnl(&self, markets: &HashMap<String, HlAssetMarket>) -> f64 {
@@ -992,6 +1316,7 @@ impl SimMnLane {
         mn_leverage: u32,
         markets: &HashMap<String, HlAssetMarket>,
         candles_by_coin: &HashMap<String, Vec<HlCandle>>,
+        params: &HlStrategyParams,
     ) -> bool {
         self.apply_hourly_funding(now_unix, markets);
 
@@ -1090,18 +1415,31 @@ impl SimMnLane {
             .map(|(k, p)| (k.clone(), p.qty))
             .collect();
 
-        let braked = match compute_mn_plan_with_vol_brake(
-            candles_by_coin,
-            &fr_map,
-            &cur_signed,
-            base_target_gross,
-            2,
-            MnVolBrakeOpts {
-                enabled: true,
-                base_leverage: safe_lev as f64,
-                threshold_ann_vol_pct: DEFAULT_MN_VOL_BRAKE_THRESHOLD_ANN_PCT,
-            },
-        ) {
+        let brake_opts = MnVolBrakeOpts {
+            enabled: true,
+            base_leverage: safe_lev as f64,
+            threshold_ann_vol_pct: params.mn_vol_brake_threshold_pct,
+        };
+        let braked = match if self.is_reversal {
+            compute_reversal_plan_with_vol_brake(
+                candles_by_coin,
+                &fr_map,
+                &cur_signed,
+                base_target_gross,
+                1,
+                params.rev_max_drop_24h_pct,
+                brake_opts,
+            )
+        } else {
+            compute_mn_plan_with_vol_brake(
+                candles_by_coin,
+                &fr_map,
+                &cur_signed,
+                base_target_gross,
+                2,
+                brake_opts,
+            )
+        } {
             Ok(b) => b,
             Err(err) => {
                 self.note = err.to_string();
@@ -2369,6 +2707,7 @@ enum SimLaneEngine {
     AutoPredict(SimAutoPredictLane),
     Trend(SimTrendLane),
     Funding(SimFundingLane),
+    CashCarry(SimCashCarryLane),
 }
 
 impl SimLaneEngine {
@@ -2377,9 +2716,15 @@ impl SimLaneEngine {
             SimStrategyKind::GridTight => Self::Grid(SimGridLane::new(capital_usd, 4.0, 8)),
             SimStrategyKind::GridStd => Self::Grid(SimGridLane::new(capital_usd, 7.0, 10)),
             SimStrategyKind::GridWide => Self::Grid(SimGridLane::new(capital_usd, 12.0, 10)),
+            SimStrategyKind::DirectionalGrid => {
+                Self::Grid(SimGridLane::new_directional(capital_usd, 7.0, 10))
+            }
             SimStrategyKind::MmStd => Self::Mm(SimMmLane::new("mm_std", capital_usd)),
             SimStrategyKind::MmDefensive => Self::Mm(SimMmLane::new("mm_defensive", capital_usd)),
             SimStrategyKind::MarketNeutral => Self::MarketNeutral(SimMnLane::new(capital_usd)),
+            SimStrategyKind::ShortTermReversal => {
+                Self::MarketNeutral(SimMnLane::new_reversal(capital_usd))
+            }
             SimStrategyKind::MacroTrend => Self::MacroTrend(SimMacroTrendLane::new(capital_usd)),
             SimStrategyKind::WickCatcher => Self::WickCatcher(SimWickCatcherLane::new(capital_usd)),
             SimStrategyKind::DipBuyer => Self::DipBuyer(SimDipBuyerLane::new(capital_usd)),
@@ -2390,6 +2735,7 @@ impl SimLaneEngine {
             }
             SimStrategyKind::Trend => Self::Trend(SimTrendLane::new(capital_usd)),
             SimStrategyKind::Funding => Self::Funding(SimFundingLane::new(capital_usd)),
+            SimStrategyKind::CashCarry => Self::CashCarry(SimCashCarryLane::new(capital_usd)),
         }
     }
 }
@@ -2670,6 +3016,45 @@ impl SimCustomLane {
                     status_note: mn.note.clone(),
                 }
             }
+            SimLaneEngine::CashCarry(cc) => {
+                let eq = cc.equity_at(sym_px);
+                let upnl = cc.unrealized_pnl(sym_px);
+                let pnl = eq - cap;
+                let fr = markets
+                    .get(sym)
+                    .map(|m| m.funding_apr_pct)
+                    .unwrap_or(0.0);
+                let pos_summary = if cc.spot_qty > 1e-8 || cc.perp_qty.abs() > 1e-8 {
+                    format!(
+                        "Spot +{:.3} / Perp {:.3}",
+                        cc.spot_qty, cc.perp_qty
+                    )
+                } else {
+                    "建玉なし".to_string()
+                };
+                HlSimLaneTelemetry {
+                    id: self.spec.id.clone(),
+                    name,
+                    strategy: self.spec.strategy.clone(),
+                    symbol: sym.clone(),
+                    capital_usd: self.spec.capital_usd,
+                    leverage: self.spec.leverage,
+                    shields_enabled: false,
+                    elapsed_secs,
+                    equity_usd: eq,
+                    pnl_usd: pnl,
+                    pnl_pct: (pnl / cap) * 100.0,
+                    realized_pnl_usd: cc.realized_pnl_usd,
+                    unrealized_pnl_usd: upnl,
+                    fees_usd: cc.fees_usd,
+                    fills_count: cc.fills_count,
+                    max_drawdown_pct: cc.max_drawdown_pct,
+                    stop_loss_count: cc.stop_loss_count,
+                    position_summary: pos_summary,
+                    quote_summary: format!("現在FR {:+.1}% (累計FR {:+.2}$)", fr, cc.funding_pnl_usd),
+                    status_note: cc.note.clone(),
+                }
+            }
         }
     }
 }
@@ -2928,8 +3313,21 @@ impl HlPaperSimulator {
         }
         let kind = SimStrategyKind::from_str_loose(strategy);
         let sym_up = symbol.trim().to_ascii_uppercase();
-        let norm_sym = if matches!(kind, SimStrategyKind::MarketNeutral | SimStrategyKind::AutoPredict) {
+        let norm_sym = if matches!(
+            kind,
+            SimStrategyKind::MarketNeutral
+                | SimStrategyKind::ShortTermReversal
+                | SimStrategyKind::AutoPredict
+        ) {
             "BTC".to_string()
+        } else if kind == SimStrategyKind::CashCarry {
+            if CASH_CARRY_ELIGIBLE_COINS.contains(&sym_up.as_str()) {
+                sym_up
+            } else {
+                return Err(anyhow!(
+                    "Cash & Carry は Hyperliquid Spot 対応銘柄のみ利用できます (HYPE / BTC / ETH / SOL)"
+                ));
+            }
         } else if MONITORED_HL_COINS.contains(&sym_up.as_str()) {
             sym_up
         } else {
@@ -2973,9 +3371,12 @@ impl HlPaperSimulator {
         const ALL_SIM_STRATEGIES: &[&str] = &[
             "auto_predict",
             "market_neutral",
+            "short_term_reversal",
+            "directional_grid",
             "grid_std",
             "grid_tight",
             "grid_wide",
+            "cash_carry",
             "mm_defensive",
             "mm_std",
             "macro_trend",
@@ -2991,7 +3392,12 @@ impl HlPaperSimulator {
         let mut added = 0usize;
         for &strat in ALL_SIM_STRATEGIES {
             let kind = SimStrategyKind::from_str_loose(strat);
-            if matches!(kind, SimStrategyKind::MarketNeutral | SimStrategyKind::AutoPredict) {
+            if matches!(
+                kind,
+                SimStrategyKind::MarketNeutral
+                    | SimStrategyKind::ShortTermReversal
+                    | SimStrategyKind::AutoPredict
+            ) {
                 let exists = self
                     .lanes
                     .iter()
@@ -3004,6 +3410,11 @@ impl HlPaperSimulator {
             }
             for &coin in ALL_COINS {
                 if kind == SimStrategyKind::PairTrade && coin == "BTC" {
+                    continue;
+                }
+                if kind == SimStrategyKind::CashCarry
+                    && !CASH_CARRY_ELIGIBLE_COINS.contains(&coin)
+                {
                     continue;
                 }
                 let exists = self.lanes.iter().any(|l| {
@@ -3048,8 +3459,21 @@ impl HlPaperSimulator {
             .unwrap_or_else(|| SimStrategyKind::from_str_loose(&lane.spec.strategy));
         let sym = if let Some(s) = symbol {
             let up = s.trim().to_ascii_uppercase();
-            if matches!(kind, SimStrategyKind::MarketNeutral | SimStrategyKind::AutoPredict) {
+            if matches!(
+                kind,
+                SimStrategyKind::MarketNeutral
+                    | SimStrategyKind::ShortTermReversal
+                    | SimStrategyKind::AutoPredict
+            ) {
                 "BTC".to_string()
+            } else if kind == SimStrategyKind::CashCarry {
+                if CASH_CARRY_ELIGIBLE_COINS.contains(&up.as_str()) {
+                    up
+                } else {
+                    return Err(anyhow!(
+                        "Cash & Carry は Hyperliquid Spot 対応銘柄のみ利用できます (HYPE / BTC / ETH / SOL)"
+                    ));
+                }
             } else if MONITORED_HL_COINS.contains(&up.as_str()) {
                 up
             } else {
@@ -3142,6 +3566,10 @@ impl HlPaperSimulator {
                 && MONITORED_HL_COINS.iter().any(|c| c.eq_ignore_ascii_case(coin))
             {
                 min_b = min_b.max(220);
+            } else if kind == SimStrategyKind::DirectionalGrid
+                && lane.spec.symbol.eq_ignore_ascii_case(coin)
+            {
+                min_b = min_b.max(175);
             } else if kind == SimStrategyKind::MacroTrend && lane.spec.symbol.eq_ignore_ascii_case(coin) {
                 min_b = min_b.max(338);
             } else if kind == SimStrategyKind::DipBuyer
@@ -3200,7 +3628,8 @@ impl HlPaperSimulator {
                         } else {
                             (false, false)
                         };
-                        if g.on_price(mkt.mid_px, cap, lev, crash_p, squeeze_p) {
+                        let c1h = mn_candles.get(&sym).map(|v| v.as_slice());
+                        if g.on_price(mkt.mid_px, cap, lev, crash_p, squeeze_p, c1h, strategy_params) {
                             changed = true;
                         }
                     }
@@ -3234,7 +3663,7 @@ impl HlPaperSimulator {
                     }
                 }
                 SimLaneEngine::MarketNeutral(mn) => {
-                    if mn.on_tick(now_unix, lev, markets, mn_candles) {
+                    if mn.on_tick(now_unix, lev, markets, mn_candles, strategy_params) {
                         changed = true;
                     }
                 }
@@ -3292,6 +3721,13 @@ impl HlPaperSimulator {
                     if let Some(mkt) = markets.get(&sym) {
                         let c1h = mn_candles.get(&sym).map(|v| v.as_slice());
                         if f.on_tick(now_unix, mkt, lev, c1h, strategy_params) {
+                            changed = true;
+                        }
+                    }
+                }
+                SimLaneEngine::CashCarry(cc) => {
+                    if let Some(mkt) = markets.get(&sym) {
+                        if cc.on_tick(now_unix, mkt, lev, strategy_params) {
                             changed = true;
                         }
                     }
@@ -3765,13 +4201,13 @@ mod tests {
             p.position_summary
         );
 
-        // Bulk populate_all_plans adds all remaining plan x coin combinations up to 85 and is idempotent
+        // Bulk populate_all_plans adds all remaining plan x coin combinations up to 97 and is idempotent
         let added1 = sim.populate_all_plans(200.0, 2, 1_700_000_500).unwrap();
-        assert!(added1 > 70);
-        assert_eq!(sim.lanes.len(), 85);
+        assert!(added1 > 80);
+        assert_eq!(sim.lanes.len(), 97);
         let added2 = sim.populate_all_plans(200.0, 2, 1_700_000_600).unwrap();
         assert_eq!(added2, 0);
-        assert_eq!(sim.lanes.len(), 85);
+        assert_eq!(sim.lanes.len(), 97);
     }
 
     #[test]
@@ -3888,5 +4324,53 @@ mod tests {
         // 01:45 UTC (same hour) -> no duplicate settlement
         mn.apply_hourly_funding(t0 + 3000, &mkts);
         assert!((mn.funding_pnl_usd - (-2.0)).abs() < 1e-6);
+    }
+
+    #[test]
+    fn cash_carry_sim_preserves_equity_on_price_surge_and_collects_funding() {
+        let mut cc = SimCashCarryLane::new(200.0);
+        let params = HlStrategyParams::default();
+        let mut mkt = mk_market("HYPE", 50.0);
+        mkt.funding_1h = 0.0005; // +0.05%/h
+        mkt.funding_apr_pct = 43.8; // > 12% entry threshold
+        let t0 = 1_700_000_000;
+        assert!(cc.on_tick(t0, &mkt, 2, &params));
+        assert!(cc.spot_qty > 0.0);
+        assert!((cc.spot_qty + cc.perp_qty).abs() < 1e-12);
+
+        // Price surges +20% to $60 and crosses 1h boundary -> Spot gain offsets Perp loss + FR profit accrued
+        mkt.mark_px = 60.0;
+        mkt.mid_px = 60.0;
+        assert!(cc.on_tick(t0 + 3600, &mkt, 2, &params));
+        assert!(cc.spot_qty > 0.0, "Spot+Perp carry must remain open through hedged rally");
+        let eq = cc.equity_at(60.0);
+        assert!(eq > 199.5 && eq < 205.0, "expected delta-neutral equity near 200, got {eq}");
+        assert!(cc.funding_pnl_usd > 0.0);
+    }
+
+    #[test]
+    fn directional_grid_sim_never_opens_short_when_above_ema168() {
+        let mut g = SimGridLane::new_directional(200.0, 7.0, 10);
+        let params = HlStrategyParams::default();
+        let candles: Vec<HlCandle> = (0..180)
+            .map(|_| HlCandle {
+                open_time_ms: 0,
+                high: 90.5,
+                low: 89.5,
+                close: 90.0,
+            })
+            .collect();
+        // Mid at 100.0 >> EMA168 (90.0) -> LongOnly
+        assert!(g.on_price(100.0, 200.0, 2, false, false, Some(&candles), &params));
+        assert_eq!(g.active_bias, Some(GridDirectionBias::LongOnly));
+        assert!(g.orders.values().all(|o| o.is_buy));
+        // Rally up while flat must not open a short
+        g.on_price(106.0, 200.0, 2, false, false, Some(&candles), &params);
+        assert!(g.acc.qty >= 0.0);
+        // Dip fills buy -> adds TP sell -> rally takes profit and never goes short
+        g.on_price(97.0, 200.0, 2, false, false, Some(&candles), &params);
+        assert!(g.acc.qty > 0.0);
+        g.on_price(105.0, 200.0, 2, false, false, Some(&candles), &params);
+        assert!(g.acc.qty >= -1e-12);
     }
 }

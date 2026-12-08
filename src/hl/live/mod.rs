@@ -15,30 +15,35 @@ use tracing::{error, warn};
 
 use crate::{
     client::{
-        format_hl_price, format_hl_size, HlAccountState, HlAssetMarket, HlCandle, HlOpenOrder,
-        HlOrderResult, HlOrderWire, HlPosition, HyperliquidClient,
+        format_hl_price, format_hl_size, format_hl_spot_price, HlAccountState, HlAssetMarket,
+        HlCandle, HlOpenOrder, HlOrderResult, HlOrderWire, HlPosition, HlSpotBalance,
+        HlSpotMarket, HyperliquidClient,
     },
     config::{
-        normalize_hl_preset_id, HlBotConfig, HlExecutionMode, HlStrategyMode, MAX_HL_LEVERAGE,
+        normalize_hl_preset_id, HlBotConfig, HlExecutionMode, HlStrategyMode,
+        CASH_CARRY_ELIGIBLE_COINS, MAX_HL_CASH_CARRY_LEVERAGE, MAX_HL_LEVERAGE,
         MAX_HL_MACRO_TREND_LEVERAGE, MAX_HL_MN_LEVERAGE, MN_UNIVERSE_COINS, MONITORED_HL_COINS,
     },
     simulator::{HlPaperSimulator, HlSimConfig, HlSimSnapshot},
     strategies::{
-        check_bb_reversion_exit_with_params, check_dip_buyer_exit_with_params,
+        auto_predict_effective_leverage, check_bb_reversion_exit_with_params,
+        check_cash_carry_exit_with_params, check_dip_buyer_exit_with_params,
         check_funding_short_exit_with_params, check_macro_trend_exit_with_params,
         check_mn_basket_exit_with_params, check_pair_exit_with_params, check_wick_exit_with_params,
-        compute_atr_14_pct, compute_mm_quote,
-        compute_mn_plan, compute_mn_plan_with_vol_brake, compute_short_vol_and_mom,
-        auto_predict_effective_leverage, decide_auto_regime_switch, evaluate_auto_best,
-        evaluate_auto_predict, evaluate_bb_reversion_with_params, evaluate_crash_shield,
-        evaluate_dip_buyer_with_params, evaluate_macro_tsmom_with_params, evaluate_market_regime,
-        evaluate_pair_spread_with_params, evaluate_portfolio_readiness,
+        compute_atr_14_pct, compute_cash_carry_leg_notional, compute_mm_quote, compute_mn_plan,
+        compute_mn_plan_with_vol_brake, compute_reversal_plan,
+        compute_reversal_plan_with_vol_brake, compute_short_vol_and_mom,
+        decide_auto_regime_switch, evaluate_auto_best, evaluate_auto_predict,
+        evaluate_bb_reversion_with_params, evaluate_cash_carry_entry, evaluate_crash_shield,
+        evaluate_dip_buyer_with_params, evaluate_grid_ema168_bias, evaluate_macro_tsmom_with_params,
+        evaluate_market_regime, evaluate_pair_spread_with_params, evaluate_portfolio_readiness,
         evaluate_wick_catcher_with_params, funding_short_entry_allowed, mm_preset_spec,
         mn_preset_spec, needs_requote, resolve_pair_alt_coin, validate_hl_mm_order_size,
         AutoBestCandidate, AutoBestConfig, AutoBestEval, AutoBestLaneInput, AutoPredictAssessment,
-        BrakedMnPlan, CrashShieldConfig, CrashShieldEval, HlStrategyParams, MarketRegime,
-        MnVolBrakeOpts, PortfolioConfig, PortfolioReadinessTelemetry, RangeReturnAction,
-        RegimeAssessment, RegimeSwitchDecision, VolatileAction, FUNDING_SL_COOLDOWN_SECS,
+        BrakedMnPlan, CrashShieldConfig, CrashShieldEval, GridDirectionBias, HlStrategyParams,
+        MarketRegime, MnVolBrakeOpts, PortfolioConfig, PortfolioReadinessTelemetry,
+        RangeReturnAction, RegimeAssessment, RegimeSwitchDecision, VolatileAction,
+        CASH_CARRY_COOLDOWN_SECS, CASH_CARRY_MIN_SPOT_DAY_VLM_USD, FUNDING_SL_COOLDOWN_SECS,
     },
     ws::HlWsTelemetry,
 };
@@ -189,6 +194,22 @@ struct HlLiveDiskState {
     auto_predict_last_switch_unix: u64,
     #[serde(default)]
     auto_predict_switches: u64,
+    #[serde(default)]
+    directional_grid_bias: Option<GridDirectionBias>,
+    #[serde(default)]
+    cash_carry_coin: Option<String>,
+    #[serde(default)]
+    cash_carry_spot_base_token: Option<String>,
+    #[serde(default)]
+    cash_carry_spot_qty: f64,
+    #[serde(default)]
+    cash_carry_spot_entry_px: f64,
+    #[serde(default)]
+    cash_carry_perp_entry_px: f64,
+    #[serde(default)]
+    cash_carry_entry_unix: u64,
+    #[serde(default)]
+    cash_carry_low_fr_since_unix: Option<u64>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -288,6 +309,16 @@ pub struct HlLiveTelemetry {
     pub auto_predict_sub_mode: String,
     pub auto_predict_active_coin: String,
     pub auto_predict_switches: u64,
+    // Unified Spot + Directional Grid + Cash & Carry Telemetry
+    pub spot_balances: Vec<HlSpotBalance>,
+    pub spot_non_usdc_value_usd: f64,
+    pub is_unified_account: bool,
+    pub directional_grid_bias: Option<String>,
+    pub directional_grid_ema168: Option<f64>,
+    pub cash_carry_coin: Option<String>,
+    pub cash_carry_spot_qty: f64,
+    pub cash_carry_spot_entry_px: f64,
+    pub cash_carry_perp_entry_px: f64,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -526,6 +557,19 @@ pub struct HlLiveManager {
     auto_resume_live: bool,
     was_live: bool,
     pending_auto_resume: bool,
+    // Spot & New Strategies Runtime/Persisted State
+    spot_markets: HashMap<String, HlSpotMarket>,
+    spot_px_by_base: HashMap<String, f64>,
+    perp_px_cache: HashMap<String, f64>,
+    directional_grid_bias: Option<GridDirectionBias>,
+    directional_grid_ema168: Option<f64>,
+    cash_carry_coin: Option<String>,
+    cash_carry_spot_base_token: Option<String>,
+    cash_carry_spot_qty: f64,
+    cash_carry_spot_entry_px: f64,
+    cash_carry_perp_entry_px: f64,
+    cash_carry_entry_unix: u64,
+    cash_carry_low_fr_since_unix: Option<u64>,
 }
 
 impl HlLiveManager {
@@ -684,6 +728,18 @@ impl HlLiveManager {
             auto_resume_live: false,
             was_live: false,
             pending_auto_resume: false,
+            spot_markets: HashMap::new(),
+            spot_px_by_base: HashMap::new(),
+            perp_px_cache: HashMap::new(),
+            directional_grid_bias: None,
+            directional_grid_ema168: None,
+            cash_carry_coin: None,
+            cash_carry_spot_base_token: None,
+            cash_carry_spot_qty: 0.0,
+            cash_carry_spot_entry_px: 0.0,
+            cash_carry_perp_entry_px: 0.0,
+            cash_carry_entry_unix: 0,
+            cash_carry_low_fr_since_unix: None,
         };
 
         if let Err(err) = mgr.load_from_disk(&config.live_state_path) {
@@ -729,6 +785,30 @@ impl HlLiveManager {
         &self.client
     }
 
+    pub fn update_spot_markets(
+        &mut self,
+        spot_markets: HashMap<String, HlSpotMarket>,
+        spot_px_by_base: HashMap<String, f64>,
+    ) {
+        self.spot_markets = spot_markets;
+        self.spot_px_by_base = spot_px_by_base;
+    }
+
+    pub fn update_perp_px_cache(&mut self, markets: &HashMap<String, HlAssetMarket>) {
+        self.perp_px_cache = markets
+            .iter()
+            .filter(|(_, m)| m.mark_px.is_finite() && m.mark_px > 0.0)
+            .map(|(k, m)| (k.clone(), m.mark_px))
+            .collect();
+    }
+
+    pub(super) fn spot_asset_id_for_order_coin(&self, coin: &str) -> Option<u32> {
+        self.spot_markets
+            .values()
+            .find(|s| s.pair_name.eq_ignore_ascii_case(coin))
+            .map(|s| s.asset_id)
+    }
+
     pub fn account_address(&self) -> Option<Address> {
         self.account_address
     }
@@ -747,7 +827,10 @@ impl HlLiveManager {
 
     pub fn needs_immediate_mn_rebalance(&self) -> bool {
         self.is_live()
-            && self.strategy_mode == HlStrategyMode::MarketNeutral
+            && matches!(
+                self.strategy_mode,
+                HlStrategyMode::MarketNeutral | HlStrategyMode::ShortTermReversal
+            )
             && self.mn_last_rebal_unix == 0
     }
 
@@ -782,7 +865,10 @@ impl HlLiveManager {
     pub fn build_telemetry(&self, config: &HlBotConfig) -> HlLiveTelemetry {
         let preset_name = match self.strategy_mode {
             HlStrategyMode::DynamicMm => mm_preset_spec(&self.preset_id).label,
-            HlStrategyMode::MarketNeutral => mn_preset_spec(&self.preset_id).2,
+            HlStrategyMode::MarketNeutral | HlStrategyMode::ShortTermReversal => {
+                mn_preset_spec(&self.preset_id).2
+            }
+            HlStrategyMode::CashCarry => "Spot買い + Perpショート (1x〜2x)",
             _ => hl_preset_spec(&self.preset_id).2,
         };
         let drawdown_pct = if self.peak_equity_usd > 0.0 && self.last_account.account_value_usd > 0.0 {
@@ -793,7 +879,7 @@ impl HlLiveManager {
             0.0
         };
         let (open_buy_orders, open_sell_orders) = match self.strategy_mode {
-            HlStrategyMode::Grid => (
+            HlStrategyMode::Grid | HlStrategyMode::DirectionalGrid => (
                 self.tracked_orders.values().filter(|o| o.is_buy).count(),
                 self.tracked_orders.values().filter(|o| !o.is_buy).count(),
             ),
@@ -811,8 +897,10 @@ impl HlLiveManager {
             ),
         };
         let effective_max_daily = self.effective_max_daily_orders(config);
-        let mn_next_rebal_secs = if self.strategy_mode == HlStrategyMode::MarketNeutral
-            && self.mn_last_rebal_unix > 0
+        let mn_next_rebal_secs = if matches!(
+            self.strategy_mode,
+            HlStrategyMode::MarketNeutral | HlStrategyMode::ShortTermReversal
+        ) && self.mn_last_rebal_unix > 0
         {
             let (rebal_secs, _, _) = mn_preset_spec(&self.preset_id);
             Some(rebal_secs.saturating_sub(unix_now_secs().saturating_sub(self.mn_last_rebal_unix)))
@@ -926,6 +1014,15 @@ impl HlLiveManager {
             auto_predict_sub_mode: self.auto_predict_sub_mode.clone(),
             auto_predict_active_coin: self.auto_predict_active_coin.clone(),
             auto_predict_switches: self.auto_predict_switches,
+            spot_balances: self.last_account.spot_balances.clone(),
+            spot_non_usdc_value_usd: self.last_account.spot_non_usdc_value_usd,
+            is_unified_account: self.last_account.is_unified_account,
+            directional_grid_bias: self.directional_grid_bias.map(|b| b.id().to_string()),
+            directional_grid_ema168: self.directional_grid_ema168,
+            cash_carry_coin: self.cash_carry_coin.clone(),
+            cash_carry_spot_qty: self.cash_carry_spot_qty,
+            cash_carry_spot_entry_px: self.cash_carry_spot_entry_px,
+            cash_carry_perp_entry_px: self.cash_carry_perp_entry_px,
         }
     }
 
@@ -984,13 +1081,18 @@ impl HlLiveManager {
                 }
                 self.refresh_dry_run_preview(markets);
                 let target_desc = match self.strategy_mode {
-                    HlStrategyMode::MarketNeutral => format!(
+                    HlStrategyMode::MarketNeutral | HlStrategyMode::ShortTermReversal => format!(
                         "12銘柄 (最大{}x)",
                         self.leverage.min(MAX_HL_MN_LEVERAGE)
                     ),
                     HlStrategyMode::AutoPredict => format!(
                         "7銘柄・自動予測 (最大{}x)",
                         self.leverage.clamp(1, MAX_HL_MACRO_TREND_LEVERAGE)
+                    ),
+                    HlStrategyMode::CashCarry => format!(
+                        "{} Spot+Perp (最大{}x)",
+                        self.symbol,
+                        self.leverage.min(MAX_HL_CASH_CARRY_LEVERAGE)
                     ),
                     HlStrategyMode::PairTrade => format!(
                         "{}/BTC サヤ取り (最大{}x)",
@@ -1426,7 +1528,10 @@ impl HlLiveManager {
             HlControlAction::TakeProfit => {
                 let _synced = self.sync_account_checked(config, markets, "control_or_tick").await;
                 let open_positions = self.last_account.positions.clone();
-                if open_positions.is_empty() && self.last_open_orders.is_empty() {
+                if open_positions.is_empty()
+                    && self.last_open_orders.is_empty()
+                    && self.cash_carry_spot_qty <= 1e-8
+                {
                     return Err("現在保有中の建玉がありません".to_string());
                 }
                 let upnl_before: f64 = open_positions.iter().map(|p| p.unrealized_pnl_usd).sum();
@@ -1434,7 +1539,10 @@ impl HlLiveManager {
                 let now_unix = unix_now_secs();
 
                 let (cancelled, closed) = if was_live
-                    && self.strategy_mode == HlStrategyMode::MarketNeutral
+                    && matches!(
+                        self.strategy_mode,
+                        HlStrategyMode::MarketNeutral | HlStrategyMode::ShortTermReversal
+                    )
                     && self.signer.is_some()
                 {
                     let signer = self.signer.clone().unwrap();
@@ -1502,7 +1610,7 @@ impl HlLiveManager {
                 let _synced = self.sync_account_checked(config, markets, "control_or_tick").await;
                 if was_live {
                     match self.strategy_mode {
-                        HlStrategyMode::MarketNeutral => {
+                        HlStrategyMode::MarketNeutral | HlStrategyMode::ShortTermReversal => {
                             let (rebal_secs, _, _) = mn_preset_spec(&self.preset_id);
                             self.mn_locked_until_rebal_unix = if self.mn_last_rebal_unix > 0 {
                                 self.mn_last_rebal_unix.saturating_add(rebal_secs)
@@ -1516,6 +1624,20 @@ impl HlLiveManager {
                                 upnl_before,
                                 rem / 3600,
                                 (rem % 3600) / 60
+                            ));
+                        }
+                        HlStrategyMode::CashCarry => {
+                            self.cash_carry_coin = None;
+                            self.cash_carry_spot_base_token = None;
+                            self.cash_carry_spot_qty = 0.0;
+                            self.cash_carry_spot_entry_px = 0.0;
+                            self.cash_carry_perp_entry_px = 0.0;
+                            self.cash_carry_entry_unix = 0;
+                            self.cash_carry_low_fr_since_unix = None;
+                            self.trend_last_exit_unix = now_unix;
+                            self.last_status_message = Some(format!(
+                                "[手動利益確定完了] {closed}件決済 (目安 {:+.2}$) → 冷却後に次回FR機会待機 (LIVE継続)",
+                                upnl_before
                             ));
                         }
                         HlStrategyMode::MacroTrend
@@ -1547,6 +1669,7 @@ impl HlLiveManager {
                             ));
                         }
                         HlStrategyMode::Grid
+                        | HlStrategyMode::DirectionalGrid
                         | HlStrategyMode::DynamicMm
                         | HlStrategyMode::Funding => {
                             self.grid_lower_usd = None;
@@ -1749,10 +1872,12 @@ impl HlLiveManager {
         // Complete seamless LIVE auto-resume after container/PC restart (preserving existing exchange orders!)
         if self.pending_auto_resume {
             self.pending_auto_resume = false;
-            let needs_grid_init = self.strategy_mode == HlStrategyMode::Grid
-                && (self.grid_lower_usd.is_none()
-                    || self.grid_upper_usd.is_none()
-                    || (self.tracked_orders.is_empty() && self.last_open_orders.is_empty()));
+            let needs_grid_init = matches!(
+                self.strategy_mode,
+                HlStrategyMode::Grid | HlStrategyMode::DirectionalGrid
+            ) && (self.grid_lower_usd.is_none()
+                || self.grid_upper_usd.is_none()
+                || (self.tracked_orders.is_empty() && self.last_open_orders.is_empty()));
             if needs_grid_init {
                 if let Err(err) = self.start_live_strategy(config, markets).await {
                     warn!(error = %err, "Auto-resume start_live_strategy failed; falling back to DRY_RUN");
@@ -1780,6 +1905,7 @@ impl HlLiveManager {
         // when no fills or open positions have occurred yet.
         if self.live_fills_count == 0
             && self.last_account.positions.is_empty()
+            && self.cash_carry_spot_qty <= 1e-8
             && equity > 0.0
             && self.peak_equity_usd > equity * 1.20
         {
@@ -1830,9 +1956,13 @@ impl HlLiveManager {
         }
 
         let res = match self.strategy_mode {
-            HlStrategyMode::Grid => self.tick_live_grid(config, markets).await,
+            HlStrategyMode::Grid | HlStrategyMode::DirectionalGrid => {
+                self.tick_live_grid(config, markets).await
+            }
             HlStrategyMode::DynamicMm => self.tick_live_dynamic_mm(config, markets).await,
-            HlStrategyMode::MarketNeutral => self.tick_live_market_neutral(config, markets).await,
+            HlStrategyMode::MarketNeutral | HlStrategyMode::ShortTermReversal => {
+                self.tick_live_market_neutral(config, markets).await
+            }
             HlStrategyMode::MacroTrend => self.tick_live_macro_trend(config, markets).await,
             HlStrategyMode::WickCatcher => self.tick_live_wick_catcher(config, markets).await,
             HlStrategyMode::DipBuyer => self.tick_live_dip_buyer(config, markets).await,
@@ -1840,6 +1970,7 @@ impl HlLiveManager {
             HlStrategyMode::PairTrade => self.tick_live_pair_trade(config, markets).await,
             HlStrategyMode::AutoPredict => self.tick_live_auto_predict(config, markets).await,
             HlStrategyMode::Funding => self.tick_live_funding(config, markets).await,
+            HlStrategyMode::CashCarry => self.tick_live_cash_carry(config, markets).await,
             HlStrategyMode::Trend => self.tick_live_trend(config, markets).await,
         };
         if let Err(err) = res {

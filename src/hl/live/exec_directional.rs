@@ -1639,6 +1639,396 @@ impl HlLiveManager {
         }
         Ok(())
     }
+
+    pub(super) async fn tick_live_cash_carry(
+        &mut self,
+        config: &HlBotConfig,
+        markets: &HashMap<String, HlAssetMarket>,
+    ) -> Result<()> {
+        let Some(perp_mkt) = markets.get(&self.symbol).cloned() else {
+            return Ok(());
+        };
+        if !perp_mkt.mark_px.is_finite() || perp_mkt.mark_px <= 0.0 {
+            return Ok(());
+        }
+        if !self.last_account.is_unified_account {
+            self.last_status_message = Some(
+                "[Cash & Carry 停止中] Unified Account が無効のため Spot+Perp 両建てを実行できません"
+                    .to_string(),
+            );
+            return Ok(());
+        }
+        let signer = self
+            .signer
+            .clone()
+            .ok_or_else(|| anyhow!("No signer configured"))?;
+        let now_unix = unix_now_secs();
+
+        let active_coin = self
+            .cash_carry_coin
+            .clone()
+            .unwrap_or_else(|| perp_mkt.coin.clone());
+        let active_perp_mkt = markets.get(&active_coin).cloned().unwrap_or(perp_mkt.clone());
+        let active_spot_mkt = self.spot_markets.get(&active_coin).cloned();
+        let perp_pos_opt = self
+            .last_account
+            .positions
+            .iter()
+            .find(|p| p.coin.eq_ignore_ascii_case(&active_coin) && p.szi < -1e-8)
+            .cloned();
+
+        let has_spot_leg = self.cash_carry_spot_qty > 1e-8;
+        if has_spot_leg || perp_pos_opt.is_some() {
+            // Holding or recovering an active Cash & Carry leg
+            if !has_spot_leg || perp_pos_opt.is_none() {
+                warn!(
+                    coin = %active_coin,
+                    spot_qty = self.cash_carry_spot_qty,
+                    has_perp = perp_pos_opt.is_some(),
+                    "Cash & Carry leg imbalance detected; closing surviving leg"
+                );
+                let perp_ok = if let Some(ppos) = perp_pos_opt {
+                    self.close_single_position_ioc(&signer, &active_perp_mkt, &ppos)
+                        .await
+                        .unwrap_or(false)
+                } else {
+                    true
+                };
+                let spot_ok = if self.cash_carry_spot_qty > 1e-8 {
+                    self.close_cash_carry_spot_leg_ioc(&signer, 0.025)
+                        .await
+                        .map(|(ok, _, _)| ok)
+                        .unwrap_or(false)
+                } else {
+                    true
+                };
+                let synced = self
+                    .sync_account_checked(config, markets, "cash_carry_imbalance_close")
+                    .await;
+                if synced && perp_ok && spot_ok {
+                    self.cash_carry_coin = None;
+                    self.cash_carry_spot_base_token = None;
+                    self.cash_carry_spot_qty = 0.0;
+                    self.cash_carry_spot_entry_px = 0.0;
+                    self.cash_carry_perp_entry_px = 0.0;
+                    self.cash_carry_entry_unix = 0;
+                    self.cash_carry_low_fr_since_unix = None;
+                    self.trend_last_exit_unix = now_unix;
+                    self.last_status_message = Some(format!(
+                        "[Cash & Carry 片足検知 → 安全解消完了] {active_coin} の不均衡を全決済しました"
+                    ));
+                } else {
+                    self.record_critical_exec_error(
+                        config,
+                        markets,
+                        "cash_carry_imbalance",
+                        &format!("{active_coin} 片足残留解消に失敗 (perp={perp_ok}, spot={spot_ok})"),
+                    )
+                    .await;
+                }
+                self.persist_live_state_checked(config, markets, "directional").await;
+                return Ok(());
+            }
+
+            let perp_pos = perp_pos_opt.unwrap();
+            let spot_px = active_spot_mkt
+                .as_ref()
+                .map(|s| s.mark_px)
+                .unwrap_or(active_perp_mkt.mark_px);
+            let spot_upnl = (spot_px - self.cash_carry_spot_entry_px) * self.cash_carry_spot_qty;
+            // On Hyperliquid cum_funding_since_open > 0 means paid by user; negate for net earned funding.
+            let combined_upnl = spot_upnl + perp_pos.unrealized_pnl_usd - perp_pos.cum_funding_since_open;
+
+            let (should_exit, reason, next_low_since) = check_cash_carry_exit_with_params(
+                active_perp_mkt.funding_apr_pct,
+                active_perp_mkt.mark_px,
+                perp_pos.liquidation_px,
+                self.cash_carry_low_fr_since_unix,
+                now_unix,
+                &self.strategy_params,
+            );
+            let dwell_changed = next_low_since != self.cash_carry_low_fr_since_unix;
+            self.cash_carry_low_fr_since_unix = next_low_since;
+
+            if should_exit {
+                let perp_closed = self
+                    .close_single_position_ioc(&signer, &active_perp_mkt, &perp_pos)
+                    .await
+                    .unwrap_or(false);
+                let (spot_closed, spot_filled, spot_exit_px) = self
+                    .close_cash_carry_spot_leg_ioc(&signer, 0.015)
+                    .await
+                    .unwrap_or((false, 0.0, 0.0));
+                if spot_filled > 0.0 {
+                    self.daily_orders_placed += 1;
+                    self.live_fills_count += 1;
+                }
+                if perp_closed {
+                    self.daily_orders_placed += 1;
+                    self.live_fills_count += 1;
+                }
+                let synced = self
+                    .sync_account_checked(config, markets, "cash_carry_exit")
+                    .await;
+                let perp_gone = synced
+                    && !self
+                        .last_account
+                        .positions
+                        .iter()
+                        .any(|p| p.coin.eq_ignore_ascii_case(&active_coin) && p.szi.abs() > 1e-8);
+                if perp_closed && spot_closed && perp_gone {
+                    let realized_spot = if spot_exit_px > 0.0 && self.cash_carry_spot_entry_px > 0.0 {
+                        (spot_exit_px - self.cash_carry_spot_entry_px) * spot_filled
+                    } else {
+                        spot_upnl
+                    };
+                    let total_closed_pnl =
+                        realized_spot + perp_pos.unrealized_pnl_usd - perp_pos.cum_funding_since_open;
+                    self.live_realized_pnl_usd += total_closed_pnl;
+                    self.cash_carry_coin = None;
+                    self.cash_carry_spot_base_token = None;
+                    self.cash_carry_spot_qty = 0.0;
+                    self.cash_carry_spot_entry_px = 0.0;
+                    self.cash_carry_perp_entry_px = 0.0;
+                    self.cash_carry_entry_unix = 0;
+                    self.cash_carry_low_fr_since_unix = None;
+                    self.trend_last_exit_unix = now_unix;
+                    self.last_status_message = Some(format!(
+                        "[Cash & Carry {reason}] {active_coin} 両足決済完了 (確定目安 {:+.2}$ / FR {:+.1}%)",
+                        total_closed_pnl, active_perp_mkt.funding_apr_pct
+                    ));
+                } else {
+                    self.record_critical_exec_error(
+                        config,
+                        markets,
+                        "cash_carry_exit",
+                        &format!("{active_coin} 両足決済未完了 (perp={perp_closed}, spot={spot_closed})"),
+                    )
+                    .await;
+                }
+                self.persist_live_state_checked(config, markets, "directional").await;
+                return Ok(());
+            }
+
+            let net_delta = self.cash_carry_spot_qty + perp_pos.szi;
+            self.last_status_message = Some(format!(
+                "[Cash & Carry 保有中] {active_coin} Spot+{:.4} / Perp{:.4} (Δ{:+.4}) | FR {:+.1}% | 実質含み {:+.2}$",
+                self.cash_carry_spot_qty,
+                perp_pos.szi,
+                net_delta,
+                active_perp_mkt.funding_apr_pct,
+                combined_upnl
+            ));
+            if dwell_changed {
+                self.persist_live_state_checked(config, markets, "directional").await;
+            }
+            return Ok(());
+        }
+
+        // Flat: evaluate new Cash & Carry entry
+        let cd_left = if self.trend_last_exit_unix > 0 {
+            CASH_CARRY_COOLDOWN_SECS.saturating_sub(now_unix.saturating_sub(self.trend_last_exit_unix))
+        } else {
+            0
+        };
+        if cd_left > 0 {
+            self.last_status_message = Some(format!(
+                "[Cash & Carry 冷却中 {}分] {} FR {:+.1}%",
+                cd_left.div_ceil(60),
+                perp_mkt.coin,
+                perp_mkt.funding_apr_pct
+            ));
+            return Ok(());
+        }
+        let Some(spot_mkt) = self.spot_markets.get(&perp_mkt.coin).cloned() else {
+            self.last_status_message = Some(format!(
+                "[Cash & Carry 待機] {} は Spot/USDC 市場がありません (HYPE/BTC/ETH/SOL で利用可)",
+                perp_mkt.coin
+            ));
+            return Ok(());
+        };
+        let spot_ask = self
+            .client
+            .fetch_l2_best_bid_ask(&spot_mkt.pair_name)
+            .await
+            .map(|(_, a)| a)
+            .unwrap_or(spot_mkt.mid_px);
+        let perp_bid = self
+            .client
+            .fetch_l2_best_bid_ask(&perp_mkt.coin)
+            .await
+            .map(|(b, _)| b)
+            .unwrap_or(perp_mkt.mid_px);
+        let eval = evaluate_cash_carry_entry(
+            perp_mkt.funding_apr_pct,
+            spot_ask,
+            perp_bid,
+            spot_mkt.day_ntl_vlm,
+            &self.strategy_params,
+        );
+        if !eval.allow {
+            self.last_status_message = Some(format!(
+                "[Cash & Carry 待機中] {} | {}",
+                perp_mkt.coin, eval.reason
+            ));
+            return Ok(());
+        }
+
+        if self.daily_orders_placed.saturating_add(2) > self.effective_max_daily_orders(config) {
+            return Ok(());
+        }
+        let safe_lev = self
+            .leverage
+            .clamp(1, MAX_HL_CASH_CARRY_LEVERAGE)
+            .min(perp_mkt.max_leverage.max(1));
+        let effective_budget = self
+            .budget_usd
+            .min(self.last_account.account_value_usd * 0.90);
+        let leg_notional = compute_cash_carry_leg_notional(effective_budget, safe_lev);
+        let common_sz_dec = spot_mkt.sz_decimals.min(perp_mkt.sz_decimals);
+        let sz_str = format_hl_size(leg_notional / spot_ask, common_sz_dec);
+        let req_sz = sz_str.parse::<f64>().unwrap_or(0.0);
+        if sz_str == "0" || req_sz * spot_ask < 10.5 || req_sz * perp_bid < 10.5 {
+            self.last_status_message = Some(format!(
+                "[Cash & Carry 見送り] {} 片足 ${leg_notional:.1} では最小 $10.5 未満です",
+                perp_mkt.coin
+            ));
+            return Ok(());
+        }
+
+        // Step A: Execute Spot BUY leg first (Unified Spot collateral immediately strengthens Perp margin)
+        let (spot_ok, filled_spot_sz, spot_fill_px) = self
+            .execute_spot_order_ioc(&signer, &spot_mkt, true, req_sz, 0.006)
+            .await?;
+        if filled_spot_sz > 0.0 {
+            self.daily_orders_placed += 1;
+        }
+        if !spot_ok || filled_spot_sz <= 0.0 {
+            if filled_spot_sz > 0.0 {
+                let _ = self
+                    .execute_spot_order_ioc(&signer, &spot_mkt, false, filled_spot_sz, 0.015)
+                    .await;
+            }
+            self.last_status_message = Some(format!(
+                "[Cash & Carry 現物未約定] {} 現物買い不成立のため参入見送り",
+                perp_mkt.coin
+            ));
+            return Ok(());
+        }
+
+        // Step B: Hedge immediately with matching Perp SHORT IOC of exact Spot size
+        let hedge_sz_str = format_hl_size(filled_spot_sz, common_sz_dec);
+        let hedge_req_sz = hedge_sz_str.parse::<f64>().unwrap_or(0.0);
+        let perp_wire = HlOrderWire {
+            asset: perp_mkt.asset_index,
+            is_buy: false,
+            price: format_hl_price(perp_bid * 0.994, perp_mkt.sz_decimals),
+            size: hedge_sz_str,
+            reduce_only: false,
+            tif: "Ioc",
+        };
+        let perp_res = self.client.place_order(&signer, &perp_wire).await;
+        let (perp_ok, perp_fill_px) = match perp_res {
+            Ok(HlOrderResult::Filled { total_sz, avg_px }) => {
+                self.daily_orders_placed += 1;
+                (
+                    is_ioc_fill_complete(total_sz, hedge_req_sz, 0.95),
+                    if avg_px > 0.0 { avg_px } else { perp_bid },
+                )
+            }
+            Ok(HlOrderResult::Resting { oid }) => {
+                let _ = self
+                    .client
+                    .cancel_order(&signer, perp_mkt.asset_index, oid)
+                    .await;
+                (false, 0.0)
+            }
+            Err(err) => {
+                warn!(coin = %perp_mkt.coin, error = %err, "Cash & Carry Perp short leg failed; rolling back Spot buy");
+                (false, 0.0)
+            }
+        };
+
+        if !perp_ok {
+            // Close any partial Perp fill first, then roll back Spot buy leg atomically
+            if self.sync_account_logged("cash_carry_partial_perp_check").await {
+                if let Some(ppos) = self
+                    .last_account
+                    .positions
+                    .iter()
+                    .find(|p| p.coin.eq_ignore_ascii_case(&perp_mkt.coin) && p.szi.abs() > 1e-8)
+                    .cloned()
+                {
+                    let _ = self
+                        .close_single_position_ioc(&signer, &perp_mkt, &ppos)
+                        .await;
+                }
+            }
+            let mut rolled_back = false;
+            for _attempt in 0..3 {
+                if let Ok((rb_ok, _, _)) = self
+                    .execute_spot_order_ioc(&signer, &spot_mkt, false, filled_spot_sz, 0.025)
+                    .await
+                {
+                    if rb_ok {
+                        rolled_back = true;
+                        break;
+                    }
+                }
+                tokio::time::sleep(Duration::from_millis(250)).await;
+            }
+            if !rolled_back {
+                // Record remaining Spot quantity so subsequent ticks NEVER orphan it!
+                self.cash_carry_coin = Some(perp_mkt.coin.clone());
+                self.cash_carry_spot_base_token = Some(spot_mkt.base_token.clone());
+                self.cash_carry_spot_qty = filled_spot_sz;
+                self.cash_carry_spot_entry_px = spot_fill_px;
+                self.cash_carry_perp_entry_px = 0.0;
+                self.cash_carry_entry_unix = now_unix;
+                self.record_critical_exec_error(
+                    config,
+                    markets,
+                    "cash_carry_rollback",
+                    &format!("{} Perpショート失敗後のSpot現物ロールバックに失敗", perp_mkt.coin),
+                )
+                .await;
+            } else {
+                self.last_status_message = Some(format!(
+                    "[Cash & Carry 片足ロールバック] {} Perp不成立のため現物買いを即座に売却戻ししました",
+                    perp_mkt.coin
+                ));
+            }
+            let _synced = self
+                .sync_account_checked(config, markets, "cash_carry_rollback")
+                .await;
+            self.persist_live_state_checked(config, markets, "directional").await;
+            return Ok(());
+        }
+
+        // Both Spot BUY + Perp SHORT verified filled
+        self.cash_carry_coin = Some(perp_mkt.coin.clone());
+        self.cash_carry_spot_base_token = Some(spot_mkt.base_token.clone());
+        self.cash_carry_spot_qty = filled_spot_sz;
+        self.cash_carry_spot_entry_px = spot_fill_px;
+        self.cash_carry_perp_entry_px = perp_fill_px;
+        self.cash_carry_entry_unix = now_unix;
+        self.cash_carry_low_fr_since_unix = None;
+        self.live_fills_count += 2;
+        self.last_status_message = Some(format!(
+            "[Cash & Carry 構築完了] {} Spot買い {:.4} (@ ${:.4}) + Perpショート (@ ${:.4}) | FR {:+.1}% / ベーシス {:+.3}%",
+            perp_mkt.coin,
+            filled_spot_sz,
+            spot_fill_px,
+            perp_fill_px,
+            perp_mkt.funding_apr_pct,
+            eval.basis_cost_pct
+        ));
+        let _synced = self
+            .sync_account_checked(config, markets, "cash_carry_enter")
+            .await;
+        self.persist_live_state_checked(config, markets, "directional").await;
+        Ok(())
+    }
 }
 
 pub(super) fn is_valid_hl_order_size(sz_str: &str) -> bool {
