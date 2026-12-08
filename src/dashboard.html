@@ -1143,18 +1143,18 @@ docker compose --profile lp up -d --build</div>
             <div class="exec-toolbar">
               <span id="lpLiveModeBadge" class="pill pill-unknown">DRY_RUN</span>
               <select id="lpLivePoolSelect" class="form-select" onchange="setLpConfig()">
+                <option value="weth-cbbtc-500">WETH/cbBTC (0.05% 推奨・低IL)</option>
                 <option value="weth-usdc-500">WETH/USDC (0.05% 標準)</option>
-                <option value="weth-usdc-3000">WETH/USDC (0.30% 高手数料)</option>
                 <option value="cbbtc-usdc-500">cbBTC/USDC (0.05%)</option>
-                <option value="weth-cbbtc-500">WETH/cbBTC (0.05%)</option>
-                <option value="aero-weth-3000">AERO/WETH (0.30% 攻め)</option>
-                <option value="virtual-weth-3000">VIRTUAL/WETH (0.30% 攻め)</option>
-                <option value="virtual-weth-10000">VIRTUAL/WETH (1.00% 超攻め)</option>
+                <option value="weth-usdc-3000">WETH/USDC (0.30% 高手数料)</option>
+                <option value="aero-weth-3000">AERO/WETH (0.30% 攻め・広め推奨)</option>
+                <option value="virtual-weth-3000">VIRTUAL/WETH (0.30% 攻め・広め推奨)</option>
+                <option value="virtual-weth-10000">VIRTUAL/WETH (1.00% 超攻め・広め推奨)</option>
               </select>
               <select id="lpLivePresetSelect" class="form-select" onchange="setLpConfig()">
-                <option value="0">狭め (±4% / ±2.5%)</option>
-                <option value="1" selected>標準 (±8% / ±5%)</option>
-                <option value="2">広め (±15% / ±10%)</option>
+                <option value="0">狭め (遅延30分)</option>
+                <option value="1" selected>標準 (推奨 / 遅延30〜60分)</option>
+                <option value="2">広め (遅延60分)</option>
               </select>
               <button id="lpBtnDryRun" class="btn-ghost" onclick="setLpMode('dry_run')">ドライラン (停止)</button>
               <button id="lpBtnVerify" class="btn-sim" onclick="lpAction('verify')">残高・契約確認 ($0)</button>
@@ -2152,7 +2152,7 @@ docker compose --profile hl up -d --build</div>
       document.getElementById("homeLpBestSub").textContent = lpPrimary
         ? (lpLive.active_token_id
           ? `NFT #${lpLive.active_token_id} (${fmtJpy(lpTotalUsd, lpRate, false)}) | 未回収 ${fmtUsd4(lpLive.uncollected_fees_usd || 0)}`
-          : `${lpLive.selected_pool_id || "weth-usdc-500"} | ${lpLive.selected_preset_name || "標準"} (${fmtJpy(lpTotalUsd, lpRate, false)})`)
+          : `${lpLive.selected_pool_id || "weth-cbbtc-500"} | ${lpLive.selected_preset_name || "標準"} (${fmtJpy(lpTotalUsd, lpRate, false)})`)
         : "Base Uniswap v3";
 
       const tradePrimary = tradeBots[0] || null;
@@ -2213,7 +2213,7 @@ docker compose --profile hl up -d --build</div>
                 <div class="chain-card-metrics">
                   <div><span class="text-muted">Block:</span> <span class="mono">${b.latest_block_number > 0 ? Number(b.latest_block_number).toLocaleString("en-US") : "-"}</span> <span class="text-muted">(${isPaused ? "通信停止中" : `${b.last_block_age_secs ?? 0}s前`})</span></div>
                   <div><span class="text-muted">ETH / cbBTC:</span> <span class="mono">${b.eth_price_usd > 0 ? fmtUsd(b.eth_price_usd, 0) : "-"} / ${b.btc_price_usd > 0 ? fmtUsd(b.btc_price_usd, 0) : "-"}</span></div>
-                  <div><span class="text-muted">選択プール / 幅:</span> <strong class="text-cyan">${escapeHtml(live.position_pool_label || live.selected_pool_id || "weth-usdc-500")}</strong> <span class="text-muted">(${escapeHtml(live.selected_preset_name || "標準")})</span></div>
+                  <div><span class="text-muted">選択プール / 幅:</span> <strong class="text-cyan">${escapeHtml(live.position_pool_label || live.selected_pool_id || "weth-cbbtc-500")}</strong> <span class="text-muted">(${escapeHtml(live.selected_preset_name || "標準")})</span></div>
                   <div><span class="text-muted">ウォレット残高:</span> <strong>${fmtUsd(walletUsd, 2)}</strong> <span class="text-muted">(${fmtJpy(walletUsd, jpyRate, false)})</span></div>
                   <div><span class="text-muted">稼働中 LP NFT:</span> <strong class="text-cyan">${live.active_token_id ? `#${live.active_token_id} (${fmtUsd(posUsd, 2)})` : "未作成"}</strong></div>
                   <div><span class="text-muted">未回収手数料 / 実績:</span> <strong class="text-green">${fmtUsd4(uncollectedUsd)}</strong> <span class="text-muted">(Mint ${Number(live.live_mints || 0)} / 再配分 ${Number(live.live_rebalances || 0)})</span></div>

@@ -1145,16 +1145,23 @@ mod tests {
         assert!(!st.apply_samples(&cfg, &s1, 1_015));
         assert!(st.pools["weth-usdc-500"].strategies[0].total_fees_usd > 0.0);
 
-        // Move price +10% (out of ±4% narrow range, ~954 ticks higher), wait < 900s -> no rebalance yet
+        // Move price +10% (out of ±4% narrow range, ~954 ticks higher); verify < 1800s dwell ignores transient wicks
         let out_tick = t0 + 1_200;
         let s2 = make_samples(out_tick, fg_step);
         assert!(!st.apply_samples(&cfg, &s2, 1_030));
         assert_eq!(st.pools["weth-usdc-500"].strategies[0].rebalance_count, 0);
 
-        // Wait 910s out of range (simulate stepped ticks within gap threshold so continuous)
         let mut ts = 1_045;
-        let mut rebalanced = false;
         while ts <= 2_000 {
+            let step = make_samples(out_tick, fg_step);
+            assert!(!st.apply_samples(&cfg, &step, ts));
+            ts += 15;
+        }
+        assert_eq!(st.pools["weth-usdc-500"].strategies[0].rebalance_count, 0);
+
+        // Continue waiting past the 30-minute (1800s) dwell threshold -> executes delayed rebalance
+        let mut rebalanced = false;
+        while ts <= 2_900 {
             let step = make_samples(out_tick, fg_step);
             if st.apply_samples(&cfg, &step, ts) {
                 rebalanced = true;

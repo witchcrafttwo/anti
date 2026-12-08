@@ -171,11 +171,11 @@ impl LpBotConfig {
             LpExecutionMode::from_env_str(&env_or_default("LP_EXECUTION_MODE", "dry_run"))?;
         let private_key = parse_optional_private_key("LP_PRIVATE_KEY")?
             .or(parse_optional_private_key("EXECUTOR_PRIVATE_KEY")?);
-        let live_pool_raw = env_or_default("LP_LIVE_POOL_ID", "weth-usdc-500");
+        let live_pool_raw = env_or_default("LP_LIVE_POOL_ID", "weth-cbbtc-500");
         let live_pool_id = if pools.iter().any(|p| p.id == live_pool_raw) {
             live_pool_raw
         } else {
-            "weth-usdc-500".to_string()
+            "weth-cbbtc-500".to_string()
         };
         let live_preset_index = parse_env("LP_LIVE_PRESET_INDEX", 1usize)?.min(2);
         let live_max_capital_usd = parse_env("LP_LIVE_MAX_CAPITAL_USD", 50.0f64)?.max(5.0);
@@ -246,7 +246,7 @@ pub fn default_base_univ3_pools() -> Vec<LpPoolSpec> {
             invert_display_price: false,
             display_price_unit: "USD",
             presets: [
-                StrategyPreset { name: "狭め (±4%)", half_width_pct: 4.0, rebalance_delay_secs: 900 },
+                StrategyPreset { name: "狭め (±4%)", half_width_pct: 4.0, rebalance_delay_secs: 1800 },
                 StrategyPreset { name: "標準 (±8%)", half_width_pct: 8.0, rebalance_delay_secs: 1800 },
                 StrategyPreset { name: "広め (±15%)", half_width_pct: 15.0, rebalance_delay_secs: 3600 },
             ],
@@ -264,7 +264,7 @@ pub fn default_base_univ3_pools() -> Vec<LpPoolSpec> {
             invert_display_price: true,
             display_price_unit: "USD",
             presets: [
-                StrategyPreset { name: "狭め (±4%)", half_width_pct: 4.0, rebalance_delay_secs: 900 },
+                StrategyPreset { name: "狭め (±4%)", half_width_pct: 4.0, rebalance_delay_secs: 1800 },
                 StrategyPreset { name: "標準 (±8%)", half_width_pct: 8.0, rebalance_delay_secs: 1800 },
                 StrategyPreset { name: "広め (±15%)", half_width_pct: 15.0, rebalance_delay_secs: 3600 },
             ],
@@ -282,7 +282,7 @@ pub fn default_base_univ3_pools() -> Vec<LpPoolSpec> {
             invert_display_price: false,
             display_price_unit: "cbBTC",
             presets: [
-                StrategyPreset { name: "狭め (±2.5%)", half_width_pct: 2.5, rebalance_delay_secs: 900 },
+                StrategyPreset { name: "狭め (±2.5%)", half_width_pct: 2.5, rebalance_delay_secs: 1800 },
                 StrategyPreset { name: "標準 (±5%)", half_width_pct: 5.0, rebalance_delay_secs: 1800 },
                 StrategyPreset { name: "広め (±10%)", half_width_pct: 10.0, rebalance_delay_secs: 3600 },
             ],
@@ -300,7 +300,7 @@ pub fn default_base_univ3_pools() -> Vec<LpPoolSpec> {
             invert_display_price: false,
             display_price_unit: "USD",
             presets: [
-                StrategyPreset { name: "狭め (±4%)", half_width_pct: 4.0, rebalance_delay_secs: 900 },
+                StrategyPreset { name: "狭め (±4%)", half_width_pct: 4.0, rebalance_delay_secs: 1800 },
                 StrategyPreset { name: "標準 (±8%)", half_width_pct: 8.0, rebalance_delay_secs: 1800 },
                 StrategyPreset { name: "広め (±15%)", half_width_pct: 15.0, rebalance_delay_secs: 3600 },
             ],
@@ -318,8 +318,8 @@ pub fn default_base_univ3_pools() -> Vec<LpPoolSpec> {
             invert_display_price: true,
             display_price_unit: "WETH",
             presets: [
-                StrategyPreset { name: "狭め (±6%)", half_width_pct: 6.0, rebalance_delay_secs: 900 },
-                StrategyPreset { name: "標準 (±12%)", half_width_pct: 12.0, rebalance_delay_secs: 1800 },
+                StrategyPreset { name: "狭め (±6%)", half_width_pct: 6.0, rebalance_delay_secs: 1800 },
+                StrategyPreset { name: "標準 (±12%)", half_width_pct: 12.0, rebalance_delay_secs: 3600 },
                 StrategyPreset { name: "広め (±20%)", half_width_pct: 20.0, rebalance_delay_secs: 3600 },
             ],
         },
@@ -336,8 +336,8 @@ pub fn default_base_univ3_pools() -> Vec<LpPoolSpec> {
             invert_display_price: false,
             display_price_unit: "WETH",
             presets: [
-                StrategyPreset { name: "狭め (±8%)", half_width_pct: 8.0, rebalance_delay_secs: 900 },
-                StrategyPreset { name: "標準 (±15%)", half_width_pct: 15.0, rebalance_delay_secs: 1800 },
+                StrategyPreset { name: "狭め (±8%)", half_width_pct: 8.0, rebalance_delay_secs: 1800 },
+                StrategyPreset { name: "標準 (±15%)", half_width_pct: 15.0, rebalance_delay_secs: 3600 },
                 StrategyPreset { name: "広め (±25%)", half_width_pct: 25.0, rebalance_delay_secs: 3600 },
             ],
         },
@@ -354,8 +354,8 @@ pub fn default_base_univ3_pools() -> Vec<LpPoolSpec> {
             invert_display_price: false,
             display_price_unit: "WETH",
             presets: [
-                StrategyPreset { name: "狭め (±10%)", half_width_pct: 10.0, rebalance_delay_secs: 900 },
-                StrategyPreset { name: "標準 (±18%)", half_width_pct: 18.0, rebalance_delay_secs: 1800 },
+                StrategyPreset { name: "狭め (±10%)", half_width_pct: 10.0, rebalance_delay_secs: 1800 },
+                StrategyPreset { name: "標準 (±18%)", half_width_pct: 18.0, rebalance_delay_secs: 3600 },
                 StrategyPreset { name: "広め (±30%)", half_width_pct: 30.0, rebalance_delay_secs: 3600 },
             ],
         },
@@ -399,5 +399,40 @@ pub fn redact_url(url: &str) -> String {
         }
     } else {
         "***".to_string()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn enforces_minimum_30m_dwell_and_defaults_to_weth_cbbtc_500() {
+        let pools = default_base_univ3_pools();
+        assert_eq!(pools.len(), 7);
+        for pool in &pools {
+            for preset in &pool.presets {
+                assert!(
+                    preset.rebalance_delay_secs >= 1800,
+                    "pool {} preset {} delay {} < 1800s",
+                    pool.id,
+                    preset.name,
+                    preset.rebalance_delay_secs
+                );
+            }
+            if matches!(
+                pool.id,
+                "aero-weth-3000" | "virtual-weth-3000" | "virtual-weth-10000"
+            ) {
+                assert!(pool.presets[1].rebalance_delay_secs >= 3600);
+                assert!(pool.presets[2].rebalance_delay_secs >= 3600);
+            }
+        }
+
+        if env::var("LP_LIVE_POOL_ID").is_err() {
+            let cfg = LpBotConfig::from_env().unwrap();
+            assert_eq!(cfg.live_pool_id, "weth-cbbtc-500");
+            assert_eq!(cfg.live_preset_index, 1);
+        }
     }
 }

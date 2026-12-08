@@ -127,6 +127,8 @@ struct TradeLiveDiskState {
     daily_orders_placed: u32,
     last_recenter_unix: u64,
     #[serde(default)]
+    grid_breakout_since_unix: Option<u64>,
+    #[serde(default)]
     circuit_breaker_tripped: bool,
     #[serde(default)]
     circuit_breaker_reason: Option<String>,
@@ -170,6 +172,7 @@ pub struct TradeLiveManager {
     utc_day: u64,
     daily_orders_placed: u32,
     last_recenter_unix: u64,
+    grid_breakout_since_unix: Option<u64>,
     consecutive_errors: u32,
     circuit_breaker_tripped: bool,
     circuit_breaker_reason: Option<String>,
@@ -215,6 +218,7 @@ impl TradeLiveManager {
             utc_day: current_utc_day(),
             daily_orders_placed: 0,
             last_recenter_unix: 0,
+            grid_breakout_since_unix: None,
             consecutive_errors: 0,
             circuit_breaker_tripped: false,
             circuit_breaker_reason: None,
@@ -355,6 +359,7 @@ impl TradeLiveManager {
                     }
                     self.budget_jpy = b;
                 }
+                self.grid_breakout_since_unix = None;
                 self.last_status_message = Some(format!(
                     "設定更新: {} / {} / 予算 {:.0}円",
                     pair_symbol_and_label(&self.selected_pair).1,
@@ -383,6 +388,7 @@ impl TradeLiveManager {
                     self.daily_orders_placed = 0;
                 }
                 self.mode = TradeExecutionMode::DryRun;
+                self.grid_breakout_since_unix = None;
                 self.last_status_message = Some(format!(
                     "サーキットブレーカーを解除し、基準資産を現在残高 ({:.0}円) に再設定しました（DRY_RUN 待機中）",
                     eq_now
@@ -414,6 +420,7 @@ impl TradeLiveManager {
             TradeControlAction::CancelAll => {
                 let cancelled = self.cancel_all_pair_orders(config).await.map_err(|e| format!("{e:#}"))?;
                 self.mode = TradeExecutionMode::DryRun;
+                self.grid_breakout_since_unix = None;
                 self.last_status_message = Some(format!(
                     "{} の未約定注文 {} 件をキャンセルし DRY_RUN へ停止しました",
                     pair_symbol_and_label(&self.selected_pair).1,
@@ -618,6 +625,22 @@ impl TradeLiveManager {
         self.grid_count = grid_count;
         self.order_qty_coin = qty_per_rung;
         self.last_recenter_unix = unix_now_secs();
+        self.grid_breakout_since_unix = None;
+
+        let raw_qty = (effective_budget / grid_count.max(2) as f64) / mid;
+        let waste_pct = grid_rounding_waste_pct(raw_qty, qty_per_rung);
+        let waste_note = if waste_pct >= 20.0 {
+            warn!(
+                pair = %self.selected_pair,
+                raw_qty,
+                floored_qty = qty_per_rung,
+                waste_pct,
+                "High rounding waste on bitbank grid rung quantity; smaller-unit pairs (XRP/DOGE/SOL) recommended for small budgets"
+            );
+            format!(" | ※丸め余剰 {:.0}% (少額は XRP/DOGE/SOL 推奨)", waste_pct)
+        } else {
+            String::new()
+        };
 
         let (placed_buys, placed_sells) = self
             .populate_grid_orders(config, lower, upper, grid_count, qty_per_rung, bid, ask)
@@ -625,13 +648,14 @@ impl TradeLiveManager {
 
         self.mode = TradeExecutionMode::Live;
         self.last_status_message = Some(format!(
-            "[本番グリッド稼働中] {} {} | レンジ {}〜{}円 | 買{}本・売{}本 (Maker -0.02%)",
+            "[本番グリッド稼働中] {} {} | レンジ {}〜{}円 | 買{}本・売{}本 (Maker -0.02%){}",
             pair_label,
             preset_name,
             format_pair_price(lower, &self.selected_pair),
             format_pair_price(upper, &self.selected_pair),
             placed_buys,
-            placed_sells
+            placed_sells,
+            waste_note
         ));
         Ok(())
     }
@@ -1080,71 +1104,107 @@ impl TradeLiveManager {
         }
 
         // Smart Auto-Recenter:
-        // - Upward breakout (> upper * 1.005 after >= 30m): sells already took profit -> rebalance & rebuild grid
+        // - Upward breakout (> upper * 1.005 sustained >= 30m): pre-validate before cancelling, then rebuild grid
         // - Downward breakout (< lower * 0.995): HOLD open sell rungs to avoid selling low / whipsaw loss!
         if config.live_auto_recenter && self.daily_orders_placed + 4 < config.live_max_daily_orders {
             if let Some((lo, hi)) = self.grid_lower_jpy.zip(self.grid_upper_jpy) {
                 let digits = pair_price_digits(&self.selected_pair);
                 let now_unix = unix_now_secs();
+                let broken_up = last_px > hi * 1.005;
+                let (new_since, dwell_ready, dwell_changed) = update_trade_breakout_dwell(
+                    self.grid_breakout_since_unix,
+                    broken_up,
+                    now_unix,
+                    TRADE_RECENTER_DWELL_SECS,
+                );
+                self.grid_breakout_since_unix = new_since;
+                if dwell_changed {
+                    changed = true;
+                }
                 let cooldown_ok = now_unix.saturating_sub(self.last_recenter_unix) >= 1800;
-                if last_px > hi * 1.005 && cooldown_ok {
-                    info!(last_px, lo, hi, "Upward breakout: auto-recentering & rebalancing live bitbank grid");
-                    self.stop_existing_tracked_orders().await?;
-                    self.sync_private_account().await?;
+                if broken_up && dwell_ready && cooldown_ok {
                     let (half_pct, grid_count, _) = preset_spec(&self.selected_preset_id);
                     let mid = (bid + ask) * 0.5;
                     let (coin_sym, pair_label) = pair_symbol_and_label(&self.selected_pair);
-                    let avail_jpy = self
+                    let est_jpy = self
                         .last_balances
                         .get("jpy")
-                        .map(|b| b.free_amount)
+                        .map(|b| b.free_amount + b.locked_amount)
                         .unwrap_or(0.0);
-                    let avail_coin = self
+                    let est_coin = self
                         .last_balances
                         .get(&coin_sym.to_ascii_lowercase())
-                        .map(|b| b.free_amount)
+                        .map(|b| b.free_amount + b.locked_amount)
                         .unwrap_or(0.0);
-                    let eff_budget = self.budget_jpy.min((avail_jpy + avail_coin * mid) * 0.98);
-                    if let Ok(new_qty) = validate_grid_feasibility(
-                        &self.selected_pair,
-                        eff_budget,
-                        grid_count,
-                        mid,
-                    ) {
-                        if let Err(err) = self
-                            .acquire_initial_coin_maker_first(eff_budget, coin_sym, bid, ask)
-                            .await
-                        {
+                    let est_eff_budget = self.budget_jpy.min((est_jpy + est_coin * mid) * 0.98);
+                    match validate_grid_feasibility(&self.selected_pair, est_eff_budget, grid_count, mid) {
+                        Err(err) => {
                             warn!(
                                 pair = %self.selected_pair,
+                                mid,
+                                est_eff_budget,
                                 error = %err,
-                                "Initial coin acquisition during recenter aborted or failed"
+                                "Skipping bitbank recenter: pre-validation failed; keeping existing orders"
                             );
-                            self.last_status_message = Some(format!(
-                                "[上抜け再配置: 初期調達見送り] {err:#}"
-                            ));
                         }
-                        let new_lo = round_to_digits(mid * (1.0 - half_pct / 100.0), digits);
-                        let new_hi = round_to_digits(mid * (1.0 + half_pct / 100.0), digits);
-                        self.grid_lower_jpy = Some(new_lo);
-                        self.grid_upper_jpy = Some(new_hi);
-                        self.grid_count = grid_count;
-                        self.order_qty_coin = new_qty;
-                        self.last_recenter_unix = now_unix;
-                        if let Ok((b_cnt, s_cnt)) = self
-                            .populate_grid_orders(config, new_lo, new_hi, grid_count, new_qty, bid, ask)
-                            .await
-                        {
-                            self.last_status_message = Some(format!(
-                                "[上抜け自動再配置] {} 利確完了→新レンジ {}〜{}円 (買{}本・売{}本)",
-                                pair_label,
-                                format_pair_price(new_lo, &self.selected_pair),
-                                format_pair_price(new_hi, &self.selected_pair),
-                                b_cnt,
-                                s_cnt
-                            ));
+                        Ok(_) => {
+                            info!(last_px, lo, hi, "Upward breakout confirmed (>=30m): auto-recentering & rebalancing live bitbank grid");
+                            self.stop_existing_tracked_orders().await?;
+                            self.sync_private_account().await?;
+                            let avail_jpy = self
+                                .last_balances
+                                .get("jpy")
+                                .map(|b| b.free_amount)
+                                .unwrap_or(0.0);
+                            let avail_coin = self
+                                .last_balances
+                                .get(&coin_sym.to_ascii_lowercase())
+                                .map(|b| b.free_amount)
+                                .unwrap_or(0.0);
+                            let eff_budget = self.budget_jpy.min((avail_jpy + avail_coin * mid) * 0.98);
+                            if let Ok(new_qty) = validate_grid_feasibility(
+                                &self.selected_pair,
+                                eff_budget,
+                                grid_count,
+                                mid,
+                            ) {
+                                if let Err(err) = self
+                                    .acquire_initial_coin_maker_first(eff_budget, coin_sym, bid, ask)
+                                    .await
+                                {
+                                    warn!(
+                                        pair = %self.selected_pair,
+                                        error = %err,
+                                        "Initial coin acquisition during recenter aborted or failed"
+                                    );
+                                    self.last_status_message = Some(format!(
+                                        "[上抜け再配置: 初期調達見送り] {err:#}"
+                                    ));
+                                }
+                                let new_lo = round_to_digits(mid * (1.0 - half_pct / 100.0), digits);
+                                let new_hi = round_to_digits(mid * (1.0 + half_pct / 100.0), digits);
+                                self.grid_lower_jpy = Some(new_lo);
+                                self.grid_upper_jpy = Some(new_hi);
+                                self.grid_count = grid_count;
+                                self.order_qty_coin = new_qty;
+                                self.last_recenter_unix = now_unix;
+                                self.grid_breakout_since_unix = None;
+                                if let Ok((b_cnt, s_cnt)) = self
+                                    .populate_grid_orders(config, new_lo, new_hi, grid_count, new_qty, bid, ask)
+                                    .await
+                                {
+                                    self.last_status_message = Some(format!(
+                                        "[上抜け自動再配置] {} 利確完了→新レンジ {}〜{}円 (買{}本・売{}本)",
+                                        pair_label,
+                                        format_pair_price(new_lo, &self.selected_pair),
+                                        format_pair_price(new_hi, &self.selected_pair),
+                                        b_cnt,
+                                        s_cnt
+                                    ));
+                                }
+                                changed = true;
+                            }
                         }
-                        changed = true;
                     }
                 } else if last_px < lo * 0.995 && cooldown_ok {
                     // Preserve open sell rungs above current price; do not realize bottom loss
@@ -1314,6 +1374,7 @@ impl TradeLiveManager {
             self.daily_orders_placed = d.daily_orders_placed;
         }
         self.last_recenter_unix = d.last_recenter_unix;
+        self.grid_breakout_since_unix = d.grid_breakout_since_unix;
         self.circuit_breaker_tripped = d.circuit_breaker_tripped;
         self.circuit_breaker_reason = d.circuit_breaker_reason;
         if self.circuit_breaker_tripped {
@@ -1344,6 +1405,7 @@ impl TradeLiveManager {
             utc_day: self.utc_day,
             daily_orders_placed: self.daily_orders_placed,
             last_recenter_unix: self.last_recenter_unix,
+            grid_breakout_since_unix: self.grid_breakout_since_unix,
             circuit_breaker_tripped: self.circuit_breaker_tripped,
             circuit_breaker_reason: self.circuit_breaker_reason.clone(),
         };
@@ -1457,7 +1519,7 @@ pub fn validate_grid_feasibility(
     if qty < 0.0001 {
         let min_budget = (0.0001 * mid_price_jpy * (grid_count as f64)).ceil();
         return Err(anyhow!(
-            "{} の予算 {:.0}円 は最小注文単位 0.0001 未満になるため発注できません（最低必要予算 約 {:.0}円／少額 1,000円〜なら SOL/JPY または ETH/JPY を選んでください）",
+            "{} の予算 {:.0}円 は最小注文単位 0.0001 未満になるため発注できません（最低必要予算 約 {:.0}円／少額 1,000円〜なら XRP/JPY・DOGE/JPY・SOL/JPY または ETH/JPY を選んでください）",
             pair_symbol_and_label(pair).1,
             budget_jpy,
             min_budget
@@ -1497,11 +1559,17 @@ pub fn level_price_jpy(
     digits: u8,
 ) -> f64 {
     let tick = 10_f64.powi(-(digits as i32));
-    let step = (upper - lower) / grid_count.max(1) as f64;
-    round_to_digits((lower + step * (lvl as f64)).max(tick), digits)
+    let count = grid_count.max(1) as f64;
+    let raw = if lower.is_finite() && upper.is_finite() && lower > 0.0 && upper > lower {
+        lower * (upper / lower).powf((lvl as f64) / count)
+    } else {
+        let step = (upper - lower) / count;
+        lower + step * (lvl as f64)
+    };
+    round_to_digits(raw.max(tick), digits)
 }
 
-/// Builds `(level_idx, price_jpy)` rungs skipping the single level closest to `mid_price`.
+/// Builds geometric `(level_idx, price_jpy)` rungs skipping the single level closest to `mid_price`.
 pub fn build_grid_levels(
     lower: f64,
     upper: f64,
@@ -1509,12 +1577,56 @@ pub fn build_grid_levels(
     mid_price: f64,
     digits: u8,
 ) -> Vec<(usize, f64)> {
-    let step = (upper - lower) / grid_count.max(1) as f64;
-    let anchor = ((mid_price - lower) / step).round().clamp(0.0, grid_count as f64) as usize;
-    (0..=grid_count)
+    let count = grid_count.max(1);
+    let anchor = if lower.is_finite()
+        && upper.is_finite()
+        && mid_price.is_finite()
+        && lower > 0.0
+        && upper > lower
+        && mid_price > 0.0
+    {
+        ((mid_price / lower).ln() / (upper / lower).ln() * (count as f64))
+            .round()
+            .clamp(0.0, count as f64) as usize
+    } else {
+        let step = (upper - lower) / count as f64;
+        if step.abs() > 1e-12 {
+            ((mid_price - lower) / step).round().clamp(0.0, count as f64) as usize
+        } else {
+            0
+        }
+    };
+    (0..=count)
         .filter(|&lvl| lvl != anchor)
-        .map(|lvl| (lvl, level_price_jpy(lower, upper, grid_count, lvl, digits)))
+        .map(|lvl| (lvl, level_price_jpy(lower, upper, count, lvl, digits)))
         .collect()
+}
+
+pub const TRADE_RECENTER_DWELL_SECS: u64 = 1800;
+
+/// Tracks continuous upward breakout dwell time before permitting an auto-recenter (wick filter).
+/// Returns `(next_since_unix, dwell_confirmed, state_changed)`.
+pub fn update_trade_breakout_dwell(
+    prev_since_unix: Option<u64>,
+    is_broken_up: bool,
+    now_unix: u64,
+    dwell_secs: u64,
+) -> (Option<u64>, bool, bool) {
+    if !is_broken_up {
+        (None, false, prev_since_unix.is_some())
+    } else if let Some(since) = prev_since_unix {
+        (Some(since), now_unix.saturating_sub(since) >= dwell_secs, false)
+    } else {
+        (Some(now_unix), dwell_secs == 0, true)
+    }
+}
+
+/// Returns the percentage of per-rung budget left unused due to bitbank's 0.0001 quantity floor.
+pub fn grid_rounding_waste_pct(raw_qty: f64, floored_qty: f64) -> f64 {
+    if !raw_qty.is_finite() || raw_qty <= 0.0 || !floored_qty.is_finite() || floored_qty < 0.0 {
+        return 0.0;
+    }
+    (((raw_qty - floored_qty) / raw_qty) * 100.0).clamp(0.0, 100.0)
 }
 
 fn current_utc_day() -> u64 {
@@ -1755,5 +1867,83 @@ mod tests {
         assert!(legacy.circuit_breaker_reason.is_none());
 
         let _ = fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn builds_uniform_percentage_geometric_bitbank_grid_levels() {
+        let lo: f64 = 220_000.0;
+        let hi: f64 = 280_000.0;
+        let count = 10usize;
+        let mut step_pcts = Vec::with_capacity(count);
+        for i in 0..count {
+            let p0 = level_price_jpy(lo, hi, count, i, 0);
+            let p1 = level_price_jpy(lo, hi, count, i + 1, 0);
+            step_pcts.push((p1 / p0 - 1.0) * 100.0);
+        }
+        let min_step = step_pcts.iter().copied().fold(f64::INFINITY, f64::min);
+        let max_step = step_pcts.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+        assert!((max_step - min_step) < 0.03);
+    }
+
+    #[test]
+    fn enforces_continuous_breakout_dwell_and_persists_state() {
+        let (s1, ready1, ch1) =
+            update_trade_breakout_dwell(None, true, 1_000, TRADE_RECENTER_DWELL_SECS);
+        assert_eq!(s1, Some(1_000));
+        assert!(!ready1);
+        assert!(ch1);
+
+        let (s2, ready2, ch2) =
+            update_trade_breakout_dwell(s1, true, 2_799, TRADE_RECENTER_DWELL_SECS);
+        assert_eq!(s2, Some(1_000));
+        assert!(!ready2);
+        assert!(!ch2);
+
+        let (s3, ready3, ch3) =
+            update_trade_breakout_dwell(s2, false, 2_800, TRADE_RECENTER_DWELL_SECS);
+        assert_eq!(s3, None);
+        assert!(!ready3);
+        assert!(ch3);
+
+        let (s4, _, _) = update_trade_breakout_dwell(s3, true, 3_000, TRADE_RECENTER_DWELL_SECS);
+        let (_, ready5, _) =
+            update_trade_breakout_dwell(s4, true, 4_800, TRADE_RECENTER_DWELL_SECS);
+        assert!(ready5);
+
+        let cfg = TradeBotConfig::from_env().unwrap();
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "trade_dwell_test_{}_{}",
+            std::process::id(),
+            unix_now_secs()
+        ));
+        let state_path = tmp_dir.join("trade_dwell.json");
+        let _ = fs::remove_dir_all(&tmp_dir);
+
+        let mut mgr = TradeLiveManager::initialize(Client::new(), &cfg);
+        mgr.grid_breakout_since_unix = Some(1_765_000_000);
+        mgr.save_to_disk(&state_path).unwrap();
+
+        let mut loaded = TradeLiveManager::initialize(Client::new(), &cfg);
+        assert!(loaded.load_from_disk(&state_path, &cfg).unwrap());
+        assert_eq!(loaded.grid_breakout_since_unix, Some(1_765_000_000));
+
+        let raw = fs::read_to_string(&state_path).unwrap();
+        let mut val: serde_json::Value = serde_json::from_str(&raw).unwrap();
+        val.as_object_mut().unwrap().remove("grid_breakout_since_unix");
+        fs::write(&state_path, serde_json::to_string_pretty(&val).unwrap()).unwrap();
+
+        let mut legacy = TradeLiveManager::initialize(Client::new(), &cfg);
+        assert!(legacy.load_from_disk(&state_path, &cfg).unwrap());
+        assert_eq!(legacy.grid_breakout_since_unix, None);
+
+        let _ = fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn computes_bitbank_rounding_waste_pct_accurately() {
+        let waste_btc = grid_rounding_waste_pct(0.00015, floor_4_decimals(0.00015));
+        assert!((waste_btc - 33.333333).abs() < 0.1);
+        let waste_sol = grid_rounding_waste_pct(0.0250, floor_4_decimals(0.0250));
+        assert!(waste_sol.abs() < 1e-9);
     }
 }
