@@ -69,7 +69,13 @@ impl HlLiveManager {
             self.trend_peak_px = 0.0;
             self.auto_predict_sub_mode = "cash".to_string();
             self.auto_predict_active_coin.clear();
+            self.auto_predict_grid_half_pct = 0.0;
             self.auto_predict_last_switch_unix = 0;
+            self.auto_predict_unwind_started_unix = 0;
+            self.auto_predict_unwind_order_oid = None;
+            self.auto_predict_unwind_order_px = 0.0;
+            self.directional_grid_bias = None;
+            self.directional_grid_ema168 = None;
             self.mode = HlExecutionMode::Live;
             self.tick_live_auto_predict(config, markets).await?;
             self.persist_live_state_checked(config, markets, "start_live_strategy").await;

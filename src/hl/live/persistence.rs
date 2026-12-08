@@ -305,6 +305,7 @@ impl HlLiveManager {
         if today != self.utc_day {
             self.utc_day = today;
             self.daily_orders_placed = 0;
+            self.daily_auto_regime_switches = 0;
         }
     }
 
@@ -336,6 +337,7 @@ impl HlLiveManager {
         self.peak_equity_usd = d.peak_equity_usd;
         if d.utc_day == self.utc_day {
             self.daily_orders_placed = d.daily_orders_placed;
+            self.daily_auto_regime_switches = d.daily_auto_regime_switches;
         }
         self.trend_peak_px = d.trend_peak_px;
         self.trend_last_exit_unix = d.trend_last_exit_unix;
@@ -353,6 +355,10 @@ impl HlLiveManager {
         self.ws_telemetry.enabled = d.ws_enabled;
         self.auto_regime_enabled = d.auto_regime_enabled;
         self.auto_regime_allow_mn = d.auto_regime_allow_mn;
+        self.auto_regime_auto_grid_width = d.auto_regime_auto_grid_width;
+        self.auto_regime_trend_directional_grid = d.auto_regime_trend_directional_grid;
+        self.auto_regime_max_daily_switches = d.auto_regime_max_daily_switches.clamp(1, 10);
+        self.last_grid_width_switch_unix = d.last_grid_width_switch_unix;
         self.volatile_action = d.volatile_action;
         self.range_return_action = d.range_return_action;
         self.auto_entered_mn = d.auto_entered_mn;
@@ -383,9 +389,21 @@ impl HlLiveManager {
             3.2
         };
         self.auto_predict_grid_center = d.auto_predict_grid_center;
+        self.auto_predict_grid_half_pct = if d.auto_predict_grid_half_pct.is_finite() {
+            d.auto_predict_grid_half_pct.max(0.0)
+        } else {
+            0.0
+        };
         self.auto_predict_grid_start_equity_usd = d.auto_predict_grid_start_equity_usd;
         self.auto_predict_last_switch_unix = d.auto_predict_last_switch_unix;
         self.auto_predict_switches = d.auto_predict_switches;
+        self.auto_predict_unwind_started_unix = d.auto_predict_unwind_started_unix;
+        self.auto_predict_unwind_order_oid = d.auto_predict_unwind_order_oid;
+        self.auto_predict_unwind_order_px = if d.auto_predict_unwind_order_px.is_finite() {
+            d.auto_predict_unwind_order_px.max(0.0)
+        } else {
+            0.0
+        };
         self.directional_grid_bias = d.directional_grid_bias;
         self.cash_carry_coin = d.cash_carry_coin;
         self.cash_carry_spot_base_token = d.cash_carry_spot_base_token;
@@ -457,6 +475,11 @@ impl HlLiveManager {
             ws_enabled: self.ws_enabled,
             auto_regime_enabled: self.auto_regime_enabled,
             auto_regime_allow_mn: self.auto_regime_allow_mn,
+            auto_regime_auto_grid_width: self.auto_regime_auto_grid_width,
+            auto_regime_trend_directional_grid: self.auto_regime_trend_directional_grid,
+            auto_regime_max_daily_switches: self.auto_regime_max_daily_switches,
+            daily_auto_regime_switches: self.daily_auto_regime_switches,
+            last_grid_width_switch_unix: self.last_grid_width_switch_unix,
             volatile_action: self.volatile_action,
             range_return_action: self.range_return_action,
             auto_entered_mn: self.auto_entered_mn,
@@ -472,9 +495,13 @@ impl HlLiveManager {
             auto_predict_sl_pct: self.auto_predict_sl_pct,
             auto_predict_trail_pct: self.auto_predict_trail_pct,
             auto_predict_grid_center: self.auto_predict_grid_center,
+            auto_predict_grid_half_pct: self.auto_predict_grid_half_pct,
             auto_predict_grid_start_equity_usd: self.auto_predict_grid_start_equity_usd,
             auto_predict_last_switch_unix: self.auto_predict_last_switch_unix,
             auto_predict_switches: self.auto_predict_switches,
+            auto_predict_unwind_started_unix: self.auto_predict_unwind_started_unix,
+            auto_predict_unwind_order_oid: self.auto_predict_unwind_order_oid,
+            auto_predict_unwind_order_px: self.auto_predict_unwind_order_px,
             directional_grid_bias: self.directional_grid_bias,
             cash_carry_coin: self.cash_carry_coin.clone(),
             cash_carry_spot_base_token: self.cash_carry_spot_base_token.clone(),
@@ -626,6 +653,36 @@ pub fn validate_hl_grid_feasibility(
     Ok(sz)
 }
 
+/// Selects the largest feasible grid rung count in `[10, 8, 6, 4]` capped by `target_rungs` that satisfies HL minimums.
+pub fn select_feasible_hl_grid_rungs(
+    coin: &str,
+    budget_usd: f64,
+    leverage: u32,
+    target_rungs: usize,
+    half_pct: f64,
+    mark_px: f64,
+    sz_decimals: u32,
+) -> Option<(usize, f64)> {
+    let cap = target_rungs.clamp(4, 10);
+    for rungs in [10usize, 8, 6, 4] {
+        if rungs > cap {
+            continue;
+        }
+        if let Ok(sz) = validate_hl_grid_feasibility(
+            coin,
+            budget_usd,
+            leverage,
+            rungs,
+            half_pct,
+            mark_px,
+            sz_decimals,
+        ) {
+            return Some((rungs, sz));
+        }
+    }
+    None
+}
+
 #[derive(Debug, Clone, Copy)]
 pub struct TrendSignal {
     pub high_20h: f64,
@@ -692,7 +749,47 @@ pub fn evaluate_trend_breakout(candles: &[HlCandle], current_px: f64) -> Option<
 
 pub const TREND_TRAIL_ACTIVATE_PROFIT_PCT: f64 = 1.5;
 pub const TREND_BREAKEVEN_FEE_BUFFER_PCT: f64 = 0.10;
+pub const AUTO_PREDICT_SOFT_UNWIND_TIMEOUT_SECS: u64 = 20 * 60;
 pub const GRID_MAX_INVENTORY_EQUITY_MULT: f64 = 1.20;
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct TrendExitStatus {
+    pub should_exit: bool,
+    pub reason: &'static str,
+    pub trail_activated: bool,
+    pub trail_stop_px: Option<f64>,
+    pub effective_sl_px: f64,
+    pub activation_px: f64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SoftUnwindAction {
+    CompleteNoPosition,
+    ForceIocStopLoss,
+    ForceIocTimeout,
+    KeepMakerUnwind,
+}
+
+/// Decides whether an unwinding AutoPredict grid position can settle cleanly via Maker reduce-only
+/// or requires immediate IOC closure due to SL breach or 20-minute timeout.
+pub fn evaluate_soft_unwind_action(
+    has_position: bool,
+    sl_breached: bool,
+    unwind_started_unix: u64,
+    now_unix: u64,
+    timeout_secs: u64,
+) -> SoftUnwindAction {
+    if !has_position {
+        return SoftUnwindAction::CompleteNoPosition;
+    }
+    if sl_breached {
+        return SoftUnwindAction::ForceIocStopLoss;
+    }
+    if unwind_started_unix > 0 && now_unix.saturating_sub(unwind_started_unix) >= timeout_secs {
+        return SoftUnwindAction::ForceIocTimeout;
+    }
+    SoftUnwindAction::KeepMakerUnwind
+}
 
 /// Checks whether a grid position has reached the conservative inventory ceiling
 /// (`min(85% of leveraged budget, 120% of account equity)`).
@@ -726,31 +823,46 @@ pub fn grid_inventory_caps_reached(
     )
 }
 
-/// Evaluates trailing take-profit (activated only after +1.5% gain with breakeven floor) and hard stop-loss.
-pub fn check_trend_exit_with_pcts(
+/// Evaluates trailing take-profit (armed only after +1.5% gain, lifting SL to breakeven ±0.10%) and hard stop-loss.
+pub fn evaluate_trend_exit_status(
     is_long: bool,
     entry_px: f64,
     peak_px: f64,
     current_px: f64,
     trail_pct: f64,
     sl_pct: f64,
-) -> (bool, &'static str, f64, f64) {
+) -> TrendExitStatus {
     let tr = trail_pct / 100.0;
     let sl = sl_pct / 100.0;
     let act = TREND_TRAIL_ACTIVATE_PROFIT_PCT / 100.0;
     let fee_buf = TREND_BREAKEVEN_FEE_BUFFER_PCT / 100.0;
     if is_long {
         let hard_stop = entry_px * (1.0 - sl);
+        let activation_px = entry_px * (1.0 + act);
         let peak_profit_pct = if entry_px > 0.0 && entry_px.is_finite() {
             ((peak_px - entry_px) / entry_px) * 100.0
         } else {
             0.0
         };
         if current_px <= hard_stop {
-            return (true, "損切", entry_px * (1.0 + act), hard_stop);
+            return TrendExitStatus {
+                should_exit: true,
+                reason: "損切",
+                trail_activated: false,
+                trail_stop_px: None,
+                effective_sl_px: hard_stop,
+                activation_px,
+            };
         }
         if peak_profit_pct < TREND_TRAIL_ACTIVATE_PROFIT_PCT {
-            return (false, "", entry_px * (1.0 + act), hard_stop);
+            return TrendExitStatus {
+                should_exit: false,
+                reason: "",
+                trail_activated: false,
+                trail_stop_px: None,
+                effective_sl_px: hard_stop,
+                activation_px,
+            };
         }
         let raw_trail = peak_px * (1.0 - tr);
         let breakeven_stop = entry_px * (1.0 + fee_buf);
@@ -760,23 +872,45 @@ pub fn check_trend_exit_with_pcts(
         } else {
             "建値撤退"
         };
-        if current_px <= effective_trail {
-            (true, reason, effective_trail, hard_stop)
-        } else {
-            (false, "", effective_trail, hard_stop)
+        TrendExitStatus {
+            should_exit: current_px <= effective_trail,
+            reason: if current_px <= effective_trail {
+                reason
+            } else {
+                ""
+            },
+            trail_activated: true,
+            trail_stop_px: Some(effective_trail),
+            effective_sl_px: breakeven_stop,
+            activation_px,
         }
     } else {
         let hard_stop = entry_px * (1.0 + sl);
+        let activation_px = entry_px * (1.0 - act);
         let peak_profit_pct = if entry_px > 0.0 && entry_px.is_finite() {
             ((entry_px - peak_px) / entry_px) * 100.0
         } else {
             0.0
         };
         if current_px >= hard_stop {
-            return (true, "損切", entry_px * (1.0 - act), hard_stop);
+            return TrendExitStatus {
+                should_exit: true,
+                reason: "損切",
+                trail_activated: false,
+                trail_stop_px: None,
+                effective_sl_px: hard_stop,
+                activation_px,
+            };
         }
         if peak_profit_pct < TREND_TRAIL_ACTIVATE_PROFIT_PCT {
-            return (false, "", entry_px * (1.0 - act), hard_stop);
+            return TrendExitStatus {
+                should_exit: false,
+                reason: "",
+                trail_activated: false,
+                trail_stop_px: None,
+                effective_sl_px: hard_stop,
+                activation_px,
+            };
         }
         let raw_trail = peak_px * (1.0 + tr);
         let breakeven_stop = entry_px * (1.0 - fee_buf);
@@ -786,15 +920,42 @@ pub fn check_trend_exit_with_pcts(
         } else {
             "建値撤退"
         };
-        if current_px >= effective_trail {
-            (true, reason, effective_trail, hard_stop)
-        } else {
-            (false, "", effective_trail, hard_stop)
+        TrendExitStatus {
+            should_exit: current_px >= effective_trail,
+            reason: if current_px >= effective_trail {
+                reason
+            } else {
+                ""
+            },
+            trail_activated: true,
+            trail_stop_px: Some(effective_trail),
+            effective_sl_px: breakeven_stop,
+            activation_px,
         }
     }
 }
 
+/// Evaluates trailing take-profit (activated only after +1.5% gain with breakeven floor) and hard stop-loss.
+#[allow(dead_code)]
+pub fn check_trend_exit_with_pcts(
+    is_long: bool,
+    entry_px: f64,
+    peak_px: f64,
+    current_px: f64,
+    trail_pct: f64,
+    sl_pct: f64,
+) -> (bool, &'static str, f64, f64) {
+    let st = evaluate_trend_exit_status(is_long, entry_px, peak_px, current_px, trail_pct, sl_pct);
+    (
+        st.should_exit,
+        st.reason,
+        st.trail_stop_px.unwrap_or(st.effective_sl_px),
+        st.effective_sl_px,
+    )
+}
+
 /// Evaluates trailing take-profit (3.0% from peak/trough) and hard stop-loss (2.5% from entry).
+#[allow(dead_code)]
 pub fn check_trend_exit(
     is_long: bool,
     entry_px: f64,
@@ -1334,11 +1495,23 @@ mod tests {
 
     #[test]
     fn activates_breakeven_and_trailing_only_after_profit_threshold() {
-        // Before +1.5% profit, only hard SL (-2.5%) triggers; trailing stay disarmed even if trail_pct=0.5%
-        let (exit_pre, _, _, _) = check_trend_exit_with_pcts(true, 100.0, 101.0, 100.0, 0.5, 2.5);
+        // Before +1.5% profit, trailing is disarmed (`trail_stop_px == None`) and only hard SL (-2.5%) applies
+        let st_pre = evaluate_trend_exit_status(true, 100.0, 101.0, 100.0, 0.5, 2.5);
+        assert!(!st_pre.should_exit);
+        assert!(!st_pre.trail_activated);
+        assert_eq!(st_pre.trail_stop_px, None);
+        assert!((st_pre.effective_sl_px - 97.5).abs() < 1e-6);
+        let (exit_pre, _, pre_trail_compat, pre_sl_compat) =
+            check_trend_exit_with_pcts(true, 100.0, 101.0, 100.0, 0.5, 2.5);
         assert!(!exit_pre);
+        assert!((pre_trail_compat - pre_sl_compat).abs() < 1e-6);
 
-        // Once peak hits +1.8% (>= +1.5%), pulling back to +0.05% triggers breakeven stop (+0.10%)
+        // Once peak hits +1.8% (>= +1.5%), SL lifts to breakeven (+0.10%) and trailing arms
+        let st_be = evaluate_trend_exit_status(true, 100.0, 101.8, 100.05, 3.2, 2.5);
+        assert!(st_be.trail_activated);
+        assert!((st_be.effective_sl_px - 100.1).abs() < 1e-6);
+        assert!(st_be.should_exit);
+        assert_eq!(st_be.reason, "建値撤退");
         let (exit_be, reason_be, stop_be, _) =
             check_trend_exit_with_pcts(true, 100.0, 101.8, 100.05, 3.2, 2.5);
         assert!(exit_be);
@@ -1346,18 +1519,45 @@ mod tests {
         assert!((stop_be - 100.1).abs() < 1e-6);
 
         // Once peak reaches +6.0%, trailing stop (106 * 0.968 = 102.608 > 100.1) is binding
-        let (exit_tr, reason_tr, stop_tr, _) =
+        let (exit_tr, reason_tr, stop_tr, be_sl) =
             check_trend_exit_with_pcts(true, 100.0, 106.0, 102.5, 3.2, 2.5);
         assert!(exit_tr);
         assert_eq!(reason_tr, "トレーリング利確");
         assert!((stop_tr - 102.608).abs() < 1e-6);
+        assert!((be_sl - 100.1).abs() < 1e-6);
 
-        // Short symmetry: peak down -2.0% arms breakeven floor at 99.9
-        let (exit_short_be, reason_short_be, stop_short_be, _) =
+        // Short symmetry: pre-arm hides trail & keeps hard SL; peak down -2.0% arms breakeven floor at 99.9
+        let st_short_pre = evaluate_trend_exit_status(false, 100.0, 99.0, 99.8, 3.2, 2.5);
+        assert!(!st_short_pre.trail_activated);
+        assert_eq!(st_short_pre.trail_stop_px, None);
+        assert!((st_short_pre.effective_sl_px - 102.5).abs() < 1e-6);
+
+        let (exit_short_be, reason_short_be, stop_short_be, short_be_sl) =
             check_trend_exit_with_pcts(false, 100.0, 98.0, 99.95, 3.2, 2.5);
         assert!(exit_short_be);
         assert_eq!(reason_short_be, "建値撤退");
         assert!((stop_short_be - 99.9).abs() < 1e-6);
+        assert!((short_be_sl - 99.9).abs() < 1e-6);
+    }
+
+    #[test]
+    fn soft_unwind_waits_20m_for_maker_then_forces_ioc_on_timeout_or_sl() {
+        assert_eq!(
+            evaluate_soft_unwind_action(false, false, 1_000, 1_500, AUTO_PREDICT_SOFT_UNWIND_TIMEOUT_SECS),
+            SoftUnwindAction::CompleteNoPosition
+        );
+        assert_eq!(
+            evaluate_soft_unwind_action(true, false, 1_000, 1_000 + 1_199, AUTO_PREDICT_SOFT_UNWIND_TIMEOUT_SECS),
+            SoftUnwindAction::KeepMakerUnwind
+        );
+        assert_eq!(
+            evaluate_soft_unwind_action(true, false, 1_000, 1_000 + 1_200, AUTO_PREDICT_SOFT_UNWIND_TIMEOUT_SECS),
+            SoftUnwindAction::ForceIocTimeout
+        );
+        assert_eq!(
+            evaluate_soft_unwind_action(true, true, 1_000, 1_015, AUTO_PREDICT_SOFT_UNWIND_TIMEOUT_SECS),
+            SoftUnwindAction::ForceIocStopLoss
+        );
     }
 
     #[test]
@@ -1662,22 +1862,86 @@ mod tests {
 
         let mut mgr = HlLiveManager::initialize(Client::new(), &cfg).unwrap();
         mgr.grid_out_of_range_since_unix = Some(1_765_000_000);
+        mgr.auto_regime_auto_grid_width = true;
+        mgr.auto_regime_trend_directional_grid = true;
+        mgr.auto_regime_max_daily_switches = 3;
+        mgr.daily_auto_regime_switches = 1;
+        mgr.auto_predict_unwind_started_unix = 1_765_000_123;
+        mgr.auto_predict_grid_half_pct = 12.0;
         mgr.save_to_disk(&state_path).unwrap();
 
         let mut restored = HlLiveManager::initialize(Client::new(), &cfg).unwrap();
         assert!(restored.load_from_disk(&state_path).unwrap());
         assert_eq!(restored.grid_out_of_range_since_unix, Some(1_765_000_000));
+        assert!(restored.auto_regime_auto_grid_width);
+        assert!(restored.auto_regime_trend_directional_grid);
+        assert_eq!(restored.auto_regime_max_daily_switches, 3);
+        assert_eq!(restored.daily_auto_regime_switches, 1);
+        assert_eq!(restored.auto_predict_unwind_started_unix, 1_765_000_123);
+        assert!((restored.auto_predict_grid_half_pct - 12.0).abs() < 1e-9);
 
-        // Legacy state file without `grid_out_of_range_since_unix` defaults cleanly to None
+        // Legacy state file without newly added top-level or nested fields loads cleanly with defaults
         let raw = fs::read_to_string(&state_path).unwrap();
         let mut val: serde_json::Value = serde_json::from_str(&raw).unwrap();
-        val.as_object_mut().unwrap().remove("grid_out_of_range_since_unix");
+        let obj = val.as_object_mut().unwrap();
+        for key in [
+            "grid_out_of_range_since_unix",
+            "auto_regime_auto_grid_width",
+            "auto_regime_trend_directional_grid",
+            "auto_regime_max_daily_switches",
+            "daily_auto_regime_switches",
+            "last_grid_width_switch_unix",
+            "auto_predict_unwind_started_unix",
+            "auto_predict_unwind_order_oid",
+            "auto_predict_unwind_order_px",
+            "auto_predict_grid_half_pct",
+        ] {
+            obj.remove(key);
+        }
+        if let Some(sp) = obj.get_mut("strategy_params").and_then(|v| v.as_object_mut()) {
+            sp.remove("auto_predict_allow_directional_grid");
+        }
+        if let Some(ab) = obj.get_mut("auto_best_config").and_then(|v| v.as_object_mut()) {
+            ab.remove("allowed_strategies");
+        }
         fs::write(&state_path, serde_json::to_string_pretty(&val).unwrap()).unwrap();
 
         let mut legacy = HlLiveManager::initialize(Client::new(), &cfg).unwrap();
         assert!(legacy.load_from_disk(&state_path).unwrap());
         assert_eq!(legacy.grid_out_of_range_since_unix, None);
+        assert!(!legacy.auto_regime_auto_grid_width);
+        assert!(!legacy.auto_regime_trend_directional_grid);
+        assert_eq!(legacy.auto_regime_max_daily_switches, 2);
+        assert_eq!(legacy.daily_auto_regime_switches, 0);
+        assert!((legacy.auto_predict_grid_half_pct - 0.0).abs() < 1e-9);
+        assert!(legacy.strategy_params.auto_predict_allow_directional_grid);
+        assert!(!legacy.auto_best_config.allowed_strategies.is_empty());
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn select_feasible_hl_grid_rungs_falls_back_from_10_to_4_for_small_budgets() {
+        assert_eq!(
+            select_feasible_hl_grid_rungs("SOL", 60.0, 2, 10, 7.0, 100.0, 2).map(|(r, _)| r),
+            Some(10)
+        );
+        assert_eq!(
+            select_feasible_hl_grid_rungs("SOL", 60.0, 2, 8, 4.0, 100.0, 2).map(|(r, _)| r),
+            Some(8)
+        );
+        assert_eq!(
+            select_feasible_hl_grid_rungs("SOL", 45.0, 2, 10, 7.0, 100.0, 2).map(|(r, _)| r),
+            Some(8)
+        );
+        assert_eq!(
+            select_feasible_hl_grid_rungs("SOL", 35.0, 2, 10, 12.0, 100.0, 2).map(|(r, _)| r),
+            Some(6)
+        );
+        assert_eq!(
+            select_feasible_hl_grid_rungs("SOL", 25.0, 2, 10, 12.0, 100.0, 2).map(|(r, _)| r),
+            Some(4)
+        );
+        assert!(select_feasible_hl_grid_rungs("SOL", 15.0, 2, 10, 12.0, 100.0, 2).is_none());
     }
 }

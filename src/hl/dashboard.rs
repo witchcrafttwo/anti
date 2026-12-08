@@ -86,6 +86,12 @@ struct HlModeRequest {
     #[serde(default)]
     auto_regime_allow_mn: Option<bool>,
     #[serde(default)]
+    auto_regime_auto_grid_width: Option<bool>,
+    #[serde(default)]
+    auto_regime_trend_directional_grid: Option<bool>,
+    #[serde(default)]
+    auto_regime_max_daily_switches: Option<u32>,
+    #[serde(default)]
     volatile_action: Option<String>,
     #[serde(default)]
     range_return_action: Option<String>,
@@ -329,6 +335,9 @@ async fn mode_handler(
                 ws_enabled: req.ws_enabled,
                 auto_regime_enabled: req.auto_regime_enabled,
                 auto_regime_allow_mn: req.auto_regime_allow_mn,
+                auto_regime_auto_grid_width: req.auto_regime_auto_grid_width,
+                auto_regime_trend_directional_grid: req.auto_regime_trend_directional_grid,
+                auto_regime_max_daily_switches: req.auto_regime_max_daily_switches,
                 volatile_action: req.volatile_action,
                 range_return_action: req.range_return_action,
                 portfolio_primary_strategy: req.portfolio_primary_strategy,
@@ -413,5 +422,55 @@ async fn mode_handler(
                 "error": "Hyperliquid 応答がタイムアウトしました",
             })),
         ),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::HlModeRequest;
+
+    #[test]
+    fn legacy_api_mode_requests_deserialize_without_new_optional_fields() {
+        let legacy_auto: HlModeRequest = serde_json::from_str(
+            r#"{
+                "action": "update_automation",
+                "auto_regime_enabled": true,
+                "auto_regime_allow_mn": false,
+                "volatile_action": "pause_only",
+                "range_return_action": "grid_std"
+            }"#,
+        )
+        .unwrap();
+        assert_eq!(legacy_auto.action.as_deref(), Some("update_automation"));
+        assert!(legacy_auto.auto_regime_auto_grid_width.is_none());
+        assert!(legacy_auto.auto_regime_trend_directional_grid.is_none());
+        assert!(legacy_auto.auto_regime_max_daily_switches.is_none());
+
+        let legacy_best: HlModeRequest = serde_json::from_str(
+            r#"{
+                "action": "update_auto_best",
+                "auto_best_config": {
+                    "enabled": true,
+                    "min_elapsed_hours": 48,
+                    "min_fills": 10
+                }
+            }"#,
+        )
+        .unwrap();
+        let ab = legacy_best.auto_best_config.unwrap();
+        assert!(ab.enabled);
+        assert!(ab.is_strategy_allowed("auto_predict"));
+
+        let legacy_params: HlModeRequest = serde_json::from_str(
+            r#"{
+                "action": "update_strategy_params",
+                "strategy_params": {
+                    "auto_predict_min_er": 0.42
+                }
+            }"#,
+        )
+        .unwrap();
+        let sp = legacy_params.strategy_params.unwrap();
+        assert!(sp.auto_predict_allow_directional_grid);
     }
 }

@@ -47,7 +47,8 @@ impl HlLiveManager {
         };
         let mn_feasible = base_eq * (safe_mn_lev as f64) >= 48.0 && self.mn_candles.len() >= 8;
 
-        let assessment = evaluate_market_regime(
+        let atr_14_pct = active_candles.and_then(compute_atr_14_pct);
+        let assessment = evaluate_market_regime_with_opts(
             self.current_regime,
             &self.crash_shield_eval,
             vol_1m * 100.0,
@@ -57,6 +58,10 @@ impl HlLiveManager {
             mn_feasible,
             self.volatile_action,
             self.range_return_action,
+            self.auto_regime_auto_grid_width,
+            atr_14_pct,
+            Some(&self.preset_id),
+            self.auto_regime_trend_directional_grid,
         );
         self.current_regime = assessment.regime;
         self.last_regime_eval = assessment;
@@ -117,6 +122,11 @@ impl HlLiveManager {
             || self.circuit_breaker_tripped
             || !self.auto_best_config.enabled
             || !self.last_auto_best_eval.should_switch
+        {
+            return;
+        }
+        if self.auto_regime_max_daily_switches > 0
+            && self.daily_auto_regime_switches >= self.auto_regime_max_daily_switches
         {
             return;
         }
@@ -199,7 +209,11 @@ impl HlLiveManager {
         self.auto_entered_mn = false;
         self.auto_predict_sub_mode = "cash".to_string();
         self.auto_predict_active_coin.clear();
+        self.auto_predict_grid_half_pct = 0.0;
         self.auto_predict_last_switch_unix = 0;
+        self.auto_predict_unwind_started_unix = 0;
+        self.auto_predict_unwind_order_oid = None;
+        self.auto_predict_unwind_order_px = 0.0;
         self.directional_grid_bias = None;
         self.directional_grid_ema168 = None;
         self.cash_carry_coin = None;
@@ -233,6 +247,9 @@ impl HlLiveManager {
 
         self.last_auto_best_switch_unix = now_unix;
         self.auto_best_switches = self.auto_best_switches.saturating_add(1);
+        if !is_manual {
+            self.daily_auto_regime_switches = self.daily_auto_regime_switches.saturating_add(1);
+        }
         self.last_status_message = Some(format!(
             "[{tag}完了] {} ({} {}x / スコア {:+.2}・損益 {:+.2}%) へ移行しました{}",
             cand.display_name,
@@ -267,18 +284,33 @@ impl HlLiveManager {
         } else {
             None
         };
+        let atr_14_pct = self
+            .mn_candles
+            .get(&self.symbol)
+            .and_then(|c| compute_atr_14_pct(c));
+        let elapsed_since_width = if self.last_grid_width_switch_unix > 0 {
+            Some(now_unix.saturating_sub(self.last_grid_width_switch_unix))
+        } else {
+            None
+        };
 
-        let decision = decide_auto_regime_switch(
-            self.strategy_mode,
-            &self.preset_id,
-            self.current_regime,
-            self.volatile_action,
-            self.range_return_action,
-            self.auto_regime_allow_mn,
-            self.auto_entered_mn,
+        let decision = decide_auto_regime_switch_with_opts(&AutoRegimeDecisionInput {
+            current_strategy: self.strategy_mode,
+            current_preset: &self.preset_id,
+            regime: self.current_regime,
+            volatile_action: self.volatile_action,
+            range_return_action: self.range_return_action,
+            allow_mn: self.auto_regime_allow_mn,
+            auto_entered_mn: self.auto_entered_mn,
             mn_feasible,
-            elapsed_since_last,
-        );
+            elapsed_since_last_switch_secs: elapsed_since_last,
+            trend_to_directional_grid: self.auto_regime_trend_directional_grid,
+            auto_grid_width: self.auto_regime_auto_grid_width,
+            atr_14_pct,
+            elapsed_since_last_grid_width_switch_secs: elapsed_since_width,
+            daily_switches_used: self.daily_auto_regime_switches,
+            max_daily_switches: self.auto_regime_max_daily_switches,
+        });
         if decision == RegimeSwitchDecision::NoChange {
             return;
         }
@@ -462,9 +494,202 @@ impl HlLiveManager {
                 self.auto_entered_mn = false;
                 self.last_regime_switch_unix = now_unix;
                 self.auto_regime_switches = self.auto_regime_switches.saturating_add(1);
+                self.daily_auto_regime_switches = self.daily_auto_regime_switches.saturating_add(1);
                 let _synced = self.sync_account_checked(config, markets, "risk_regime_best").await;
                 self.last_status_message = Some(format!(
                     "[自動レジーム切替 → 防御 MM] 既存建玉を保持したまま動的防御へ移行 ({reason})"
+                ));
+                self.persist_live_state_checked(config, markets, "risk_regime_best").await;
+            }
+            RegimeSwitchDecision::AdjustGridWidth { preset_id } => {
+                let Some(mkt) = markets.get(&self.symbol).cloned() else {
+                    return;
+                };
+                let safe_lev = self
+                    .leverage
+                    .clamp(1, MAX_HL_LEVERAGE)
+                    .min(mkt.max_leverage.max(1));
+                let effective_budget =
+                    self.budget_usd.min(self.last_account.account_value_usd * 0.90);
+                let Ok(plan) = compute_dynamic_grid_plan(
+                    preset_id,
+                    &mkt.coin,
+                    effective_budget,
+                    safe_lev,
+                    mkt.mark_px,
+                    mkt.sz_decimals,
+                    atr_14_pct,
+                    mkt.funding_apr_pct,
+                ) else {
+                    return;
+                };
+                let prev_preset = self.preset_id.clone();
+                let _cancelled = self
+                    .cancel_all_open_orders_checked(config, markets, "regime_adjust_grid_width")
+                    .await;
+                self.preset_id = preset_id.to_string();
+                self.grid_lower_usd = Some(plan.lower_usd);
+                self.grid_upper_usd = Some(plan.upper_usd);
+                self.grid_out_of_range_since_unix = None;
+                self.grid_count = plan.grid_count;
+                self.order_size = plan.order_size;
+                self.crash_shield_cancelled_buys = false;
+                self.squeeze_shield_cancelled_sells = false;
+                if let Err(err) = self
+                    .populate_grid_orders(
+                        config,
+                        &mkt,
+                        plan.lower_usd,
+                        plan.upper_usd,
+                        plan.grid_count,
+                        plan.order_size,
+                    )
+                    .await
+                {
+                    let msg = format!("{err:#}");
+                    self.record_critical_exec_error(
+                        config,
+                        markets,
+                        "regime_width_grid_populate",
+                        &msg,
+                    )
+                    .await;
+                } else {
+                    self.critical_exec_error_streak = 0;
+                }
+                self.last_grid_width_switch_unix = now_unix;
+                self.last_regime_switch_unix = now_unix;
+                self.auto_regime_switches = self.auto_regime_switches.saturating_add(1);
+                self.daily_auto_regime_switches = self.daily_auto_regime_switches.saturating_add(1);
+                let _synced = self.sync_account_checked(config, markets, "risk_regime_best").await;
+                self.last_status_message = Some(format!(
+                    "[自動グリッド幅調整] {} ATR {:.2}% に合わせ {} → {} へ更新",
+                    mkt.coin,
+                    atr_14_pct.unwrap_or(0.0),
+                    prev_preset,
+                    preset_id
+                ));
+                self.persist_live_state_checked(config, markets, "risk_regime_best").await;
+            }
+            RegimeSwitchDecision::SwitchToDirectionalGrid => {
+                let Some(mkt) = markets.get(&self.symbol).cloned() else {
+                    return;
+                };
+                let Some(bars) = self.mn_candles.get(&mkt.coin) else {
+                    return;
+                };
+                let Some(ev) = evaluate_grid_ema168_bias(
+                    bars,
+                    mkt.mid_px,
+                    self.directional_grid_bias,
+                    self.strategy_params.dir_grid_ema_band_pct,
+                ) else {
+                    return;
+                };
+                let safe_lev = self
+                    .leverage
+                    .clamp(1, 2)
+                    .min(mkt.max_leverage.max(1));
+                let effective_budget =
+                    self.budget_usd.min(self.last_account.account_value_usd * 0.90);
+                let Ok(plan) = compute_dynamic_grid_plan(
+                    "grid_std",
+                    &mkt.coin,
+                    effective_budget,
+                    safe_lev,
+                    mkt.mark_px,
+                    mkt.sz_decimals,
+                    atr_14_pct,
+                    mkt.funding_apr_pct,
+                ) else {
+                    return;
+                };
+                if self.strategy_mode == HlStrategyMode::MarketNeutral {
+                    if let Err(err) = self.close_all_orders_and_positions(markets).await {
+                        let msg = format!("{err:#}");
+                        self.record_critical_exec_error(
+                            config,
+                            markets,
+                            "regime_switch_mn_to_dir_grid",
+                            &msg,
+                        )
+                        .await;
+                        return;
+                    }
+                    self.critical_exec_error_streak = 0;
+                    let synced = self
+                        .sync_account_checked(config, markets, "regime_switch_mn_to_dir_grid_sync")
+                        .await;
+                    if !synced || self.last_account.positions.iter().any(|p| p.szi.abs() > 1e-8) {
+                        return;
+                    }
+                } else {
+                    let _cancelled = self
+                        .cancel_all_open_orders_checked(config, markets, "regime_switch_dir_grid")
+                        .await;
+                }
+                if let Some(signer) = self.signer.clone() {
+                    if let Err(err) = self
+                        .client
+                        .update_leverage(&signer, mkt.asset_index, true, safe_lev)
+                        .await
+                    {
+                        warn!(
+                            coin = %mkt.coin,
+                            leverage = safe_lev,
+                            error = %err,
+                            "Failed updating leverage during auto-regime switch to DirectionalGrid"
+                        );
+                    }
+                }
+                self.strategy_mode = HlStrategyMode::DirectionalGrid;
+                self.preset_id = "grid_std".to_string();
+                self.leverage = safe_lev;
+                self.mm_bid_order = None;
+                self.mm_ask_order = None;
+                self.auto_entered_mn = false;
+                self.directional_grid_bias = Some(ev.bias);
+                self.directional_grid_ema168 = Some(ev.ema_168);
+                self.grid_lower_usd = Some(plan.lower_usd);
+                self.grid_upper_usd = Some(plan.upper_usd);
+                self.grid_out_of_range_since_unix = None;
+                self.grid_count = plan.grid_count;
+                self.order_size = plan.order_size;
+                self.crash_shield_cancelled_buys = false;
+                self.squeeze_shield_cancelled_sells = false;
+                if let Err(err) = self
+                    .populate_grid_orders_with_opts(
+                        config,
+                        &mkt,
+                        plan.lower_usd,
+                        plan.upper_usd,
+                        plan.grid_count,
+                        plan.order_size,
+                        false,
+                        ev.bias,
+                    )
+                    .await
+                {
+                    let msg = format!("{err:#}");
+                    self.record_critical_exec_error(
+                        config,
+                        markets,
+                        "regime_switch_dir_grid_populate",
+                        &msg,
+                    )
+                    .await;
+                } else {
+                    self.critical_exec_error_streak = 0;
+                }
+                self.last_regime_switch_unix = now_unix;
+                self.auto_regime_switches = self.auto_regime_switches.saturating_add(1);
+                self.daily_auto_regime_switches = self.daily_auto_regime_switches.saturating_add(1);
+                let _synced = self.sync_account_checked(config, markets, "risk_regime_best").await;
+                self.last_status_message = Some(format!(
+                    "[自動レジーム切替 → 方向限定グリッド] {} {} {}x ±7% へ移行 ({reason})",
+                    mkt.coin,
+                    ev.bias.label(),
+                    safe_lev
                 ));
                 self.persist_live_state_checked(config, markets, "risk_regime_best").await;
             }
@@ -510,6 +735,7 @@ impl HlLiveManager {
                 self.mn_locked_until_rebal_unix = 0;
                 self.last_regime_switch_unix = now_unix;
                 self.auto_regime_switches = self.auto_regime_switches.saturating_add(1);
+                self.daily_auto_regime_switches = self.daily_auto_regime_switches.saturating_add(1);
                 let trigger_label = if from_volatile {
                     "急変検知により"
                 } else {
@@ -567,6 +793,8 @@ impl HlLiveManager {
                     self.mm_bid_order = None;
                     self.mm_ask_order = None;
                     self.auto_entered_mn = false;
+                    self.directional_grid_bias = None;
+                    self.directional_grid_ema168 = None;
                     if let Err(err) = self.start_live_strategy(config, markets).await {
                         warn!(error = %err, "Failed transitioning MN -> Grid on Range");
                         self.mode = HlExecutionMode::DryRun;
@@ -576,16 +804,20 @@ impl HlLiveManager {
                         self.persist_live_state_checked(config, markets, "risk_regime_best").await;
                         return;
                     }
+                    self.last_grid_width_switch_unix = now_unix;
                     self.last_regime_switch_unix = now_unix;
                     self.auto_regime_switches = self.auto_regime_switches.saturating_add(1);
+                    self.daily_auto_regime_switches = self.daily_auto_regime_switches.saturating_add(1);
                     self.last_status_message = Some(format!(
-                        "[自動レジーム切替 → 固定グリッド] レンジ安定を検知し MN から標準グリッドへ復帰 ({reason})"
+                        "[自動レジーム切替 → 固定グリッド] レンジ安定を検知し MN からグリッド ({preset_id}) へ復帰 ({reason})"
                     ));
                     self.persist_live_state_checked(config, markets, "risk_regime_best").await;
                 } else {
                     let _cancelled = self.cancel_all_open_orders_checked(config, markets, "regime_switch").await;
                     self.strategy_mode = HlStrategyMode::Grid;
                     self.preset_id = preset_id.to_string();
+                    self.directional_grid_bias = None;
+                    self.directional_grid_ema168 = None;
                     self.grid_lower_usd = Some(plan.lower_usd);
                     self.grid_upper_usd = Some(plan.upper_usd);
                     self.grid_out_of_range_since_unix = None;
@@ -617,10 +849,12 @@ impl HlLiveManager {
                         self.critical_exec_error_streak = 0;
                     }
                     let _synced = self.sync_account_checked(config, markets, "risk_regime_best").await;
+                    self.last_grid_width_switch_unix = now_unix;
                     self.last_regime_switch_unix = now_unix;
                     self.auto_regime_switches = self.auto_regime_switches.saturating_add(1);
+                    self.daily_auto_regime_switches = self.daily_auto_regime_switches.saturating_add(1);
                     self.last_status_message = Some(format!(
-                        "[自動レジーム切替 → 固定グリッド] レンジ安定を検知し標準グリッドへ復帰 ({reason})"
+                        "[自動レジーム切替 → 固定グリッド] レンジ安定を検知しグリッド ({preset_id}) へ復帰 ({reason})"
                     ));
                     self.persist_live_state_checked(config, markets, "risk_regime_best").await;
                 }

@@ -5,12 +5,16 @@ use serde::{Deserialize, Serialize};
 use crate::{
     client::{HlAssetMarket, HlCandle},
     config::MAX_HL_MACRO_TREND_LEVERAGE,
-    live::check_trend_exit_with_pcts,
+    live::{
+        evaluate_soft_unwind_action, evaluate_trend_exit_status, SoftUnwindAction,
+        AUTO_PREDICT_SOFT_UNWIND_TIMEOUT_SECS, TREND_TRAIL_ACTIVATE_PROFIT_PCT,
+    },
     strategies::{
         auto_predict_effective_leverage, check_bb_reversion_exit, check_dip_buyer_exit,
         check_macro_trend_exit, check_pair_exit, check_wick_exit, evaluate_auto_predict,
         evaluate_bb_reversion, evaluate_dip_buyer, evaluate_macro_tsmom, evaluate_pair_spread,
-        evaluate_wick_catcher, resolve_pair_alt_coin, HlStrategyParams, MACRO_TREND_COOLDOWN_SECS,
+        evaluate_wick_catcher, resolve_calm_grid_atr_spec, resolve_pair_alt_coin,
+        GridDirectionBias, HlStrategyParams, MACRO_TREND_COOLDOWN_SECS,
     },
 };
 
@@ -741,6 +745,14 @@ pub(super) struct SimAutoPredictLane {
     pub(super) grid_levels: Vec<SimGridOrder>,
     #[serde(default)]
     pub(super) grid_rungs: usize,
+    #[serde(default)]
+    pub(super) grid_half_pct: f64,
+    #[serde(default)]
+    pub(super) grid_bias: Option<GridDirectionBias>,
+    #[serde(default)]
+    pub(super) unwind_started_unix: u64,
+    #[serde(default)]
+    pub(super) unwind_maker_px: f64,
     pub(super) grid_start_equity: f64,
     pub(super) last_switch_unix: u64,
     pub(super) realized_pnl_usd: f64,
@@ -768,6 +780,10 @@ impl SimAutoPredictLane {
             grid_center: 0.0,
             grid_levels: Vec::new(),
             grid_rungs: 0,
+            grid_half_pct: 0.0,
+            grid_bias: None,
+            unwind_started_unix: 0,
+            unwind_maker_px: 0.0,
             grid_start_equity: capital_usd,
             last_switch_unix: 0,
             realized_pnl_usd: 0.0,
@@ -857,17 +873,29 @@ impl SimAutoPredictLane {
         self.avg_entry = 0.0;
         self.grid_levels.clear();
         self.grid_rungs = 0;
+        self.grid_half_pct = 0.0;
+        self.grid_bias = None;
+        self.unwind_started_unix = 0;
+        self.unwind_maker_px = 0.0;
         true
     }
 
-    pub(super) fn init_calm_grid(&mut self, center_px: f64, eq_base: f64) {
-        let rungs = if eq_base * 1.5 * 0.85 >= 84.0 {
-            8usize
-        } else {
-            4usize
-        };
-        let lo = center_px * 0.955;
-        let hi = center_px * 1.045;
+    pub(super) fn init_grid(
+        &mut self,
+        center_px: f64,
+        eq_base: f64,
+        half_pct: f64,
+        target_rungs: usize,
+        bias: Option<GridDirectionBias>,
+    ) {
+        let total_notional = eq_base * 1.5 * 0.85;
+        let cap = target_rungs.clamp(4, 10);
+        let rungs = [10usize, 8, 6, 4]
+            .into_iter()
+            .find(|&r| r <= cap && total_notional / (r as f64) >= 10.5)
+            .unwrap_or(4);
+        let lo = center_px * (1.0 - half_pct / 100.0);
+        let hi = center_px * (1.0 + half_pct / 100.0);
         let step = (hi - lo) / (rungs as f64);
         let anchor = ((center_px - lo) / step).round().clamp(0.0, rungs as f64) as usize;
         let mut levels = Vec::with_capacity(rungs);
@@ -876,15 +904,56 @@ impl SimAutoPredictLane {
                 continue;
             }
             let px = lo + step * (k as f64);
-            levels.push(SimGridOrder {
-                is_buy: px < center_px,
-                px,
-            });
+            let is_buy = px < center_px;
+            let allowed = match bias {
+                Some(GridDirectionBias::LongOnly) => is_buy,
+                Some(GridDirectionBias::ShortOnly) => !is_buy,
+                _ => true,
+            };
+            if allowed {
+                levels.push(SimGridOrder { is_buy, px });
+            }
         }
         self.grid_center = center_px;
         self.grid_levels = levels;
         self.grid_rungs = rungs;
+        self.grid_half_pct = half_pct;
+        self.grid_bias = bias;
         self.grid_start_equity = eq_base;
+    }
+
+    #[cfg(test)]
+    pub(super) fn init_calm_grid(&mut self, center_px: f64, eq_base: f64) {
+        self.init_grid(center_px, eq_base, 4.0, 8, None);
+    }
+
+    fn begin_soft_unwind(&mut self, now_unix: u64, px: f64, reason: &str) -> bool {
+        self.grid_levels.clear();
+        self.grid_rungs = 0;
+        self.grid_half_pct = 0.0;
+        self.grid_bias = None;
+        if self.qty.abs() <= 1e-10 {
+            self.qty = 0.0;
+            self.avg_entry = 0.0;
+            self.active_sub_mode = "cash".to_string();
+            self.active_coin = None;
+            self.unwind_started_unix = 0;
+            self.unwind_maker_px = 0.0;
+            return false;
+        }
+        let target_px = if self.qty > 0.0 {
+            px * 1.0003
+        } else {
+            px * 0.9997
+        };
+        self.active_sub_mode = "unwinding".to_string();
+        self.unwind_started_unix = now_unix;
+        self.unwind_maker_px = target_px;
+        self.status_note = format!(
+            "[Maker縮小撤退開始: {reason}] Reduce-Only 指値 @ ${:.3} (最大20分)",
+            target_px
+        );
+        true
     }
 
     pub(super) fn on_tick(
@@ -914,31 +983,40 @@ impl SimAutoPredictLane {
                         if (is_long && px > self.peak_px) || (!is_long && px < self.peak_px) {
                             self.peak_px = px;
                         }
-                        let (should_exit, reason, trail_stop, hard_stop) =
-                            check_trend_exit_with_pcts(
-                                is_long,
-                                self.avg_entry,
-                                self.peak_px,
-                                px,
-                                self.trail_pct,
-                                self.sl_pct,
-                            );
-                        if should_exit && self.close_active(px) {
+                        let st = evaluate_trend_exit_status(
+                            is_long,
+                            self.avg_entry,
+                            self.peak_px,
+                            px,
+                            self.trail_pct,
+                            self.sl_pct,
+                        );
+                        if st.should_exit && self.close_active(px) {
                             self.active_sub_mode = "cash".to_string();
                             self.active_coin = None;
                             self.last_switch_unix = now_unix;
                             self.status_note = format!(
-                                "[トレンド{reason}] {coin} {} 決済 → 現金待機へ",
+                                "[トレンド{}] {coin} {} 決済 → 現金待機へ",
+                                st.reason,
                                 if is_long { "L" } else { "S" }
                             );
                             changed = true;
-                        } else {
+                        } else if let Some(trail_stop) = st.trail_stop_px {
                             self.status_note = format!(
-                                "[トレンド{}運用] {coin} @ ${:.3} | 利確 ${:.3} / 損切 ${:.3}",
+                                "[トレンド{}運用] {coin} @ ${:.3} | トレール ${:.3} / 建値SL ${:.3}",
                                 if is_long { "L" } else { "S" },
                                 self.avg_entry,
                                 trail_stop,
-                                hard_stop
+                                st.effective_sl_px
+                            );
+                        } else {
+                            self.status_note = format!(
+                                "[トレンド{}運用] {coin} @ ${:.3} | 損切 ${:.3} (+{:.1}%到達 ${:.3} で建値SL+)",
+                                if is_long { "L" } else { "S" },
+                                self.avg_entry,
+                                st.effective_sl_px,
+                                TREND_TRAIL_ACTIVATE_PROFIT_PCT,
+                                st.activation_px
                             );
                         }
                     }
@@ -946,196 +1024,338 @@ impl SimAutoPredictLane {
             } else {
                 self.active_sub_mode = "cash".to_string();
             }
+        } else if self.active_sub_mode == "unwinding" {
+            let coin = self.active_coin.clone().unwrap_or_default();
+            let px = markets.get(&coin).map(|m| m.mark_px).unwrap_or(self.avg_entry);
+            let eq_now = self.equity(markets);
+            let loss_pct = if self.grid_start_equity > 0.0 {
+                (eq_now - self.grid_start_equity) / self.grid_start_equity * 100.0
+            } else {
+                0.0
+            };
+            let sl_breached = loss_pct <= -params.auto_predict_grid_stop_pct;
+            match evaluate_soft_unwind_action(
+                self.qty.abs() > 1e-10,
+                sl_breached,
+                self.unwind_started_unix,
+                now_unix,
+                AUTO_PREDICT_SOFT_UNWIND_TIMEOUT_SECS,
+            ) {
+                SoftUnwindAction::CompleteNoPosition => {
+                    self.qty = 0.0;
+                    self.avg_entry = 0.0;
+                    self.active_sub_mode = "cash".to_string();
+                    self.active_coin = None;
+                    self.unwind_started_unix = 0;
+                    self.unwind_maker_px = 0.0;
+                    self.last_switch_unix = now_unix;
+                    changed = true;
+                }
+                SoftUnwindAction::ForceIocStopLoss | SoftUnwindAction::ForceIocTimeout => {
+                    if px > 0.0 && self.close_active(px) {
+                        self.active_sub_mode = "cash".to_string();
+                        self.active_coin = None;
+                        self.last_switch_unix = now_unix;
+                        if sl_breached {
+                            self.stop_loss_count += 1;
+                        }
+                        self.status_note = format!(
+                            "[{}] {coin} 残建玉IOC決済 → 現金待機へ",
+                            if sl_breached { "SL強制撤退" } else { "20分タイムアウト" }
+                        );
+                        changed = true;
+                    }
+                }
+                SoftUnwindAction::KeepMakerUnwind => {
+                    if px > 0.0 {
+                        let filled_maker = (self.qty > 0.0 && px >= self.unwind_maker_px)
+                            || (self.qty < 0.0 && px <= self.unwind_maker_px);
+                        if filled_maker {
+                            let maker_px = self.unwind_maker_px;
+                            self.apply_fill(self.qty < 0.0, self.qty.abs(), maker_px, false);
+                            self.qty = 0.0;
+                            self.avg_entry = 0.0;
+                            self.active_sub_mode = "cash".to_string();
+                            self.active_coin = None;
+                            self.unwind_started_unix = 0;
+                            self.unwind_maker_px = 0.0;
+                            self.last_switch_unix = now_unix;
+                            self.status_note = format!(
+                                "[ソフト撤退完了] {coin} Maker Reduce-Only @ ${maker_px:.3} → 現金待機へ"
+                            );
+                            changed = true;
+                        } else {
+                            let target = if self.qty > 0.0 {
+                                px * 1.0003
+                            } else {
+                                px * 0.9997
+                            };
+                            if self.unwind_maker_px <= 0.0
+                                || (target - self.unwind_maker_px).abs() / target > 0.0025
+                            {
+                                self.unwind_maker_px = target;
+                            }
+                            let rem_min = AUTO_PREDICT_SOFT_UNWIND_TIMEOUT_SECS
+                                .saturating_sub(now_unix.saturating_sub(self.unwind_started_unix))
+                                .div_ceil(60);
+                            self.status_note = format!(
+                                "[Maker縮小撤退中] {coin} 指値 @ ${:.3} (残り{rem_min}分)",
+                                self.unwind_maker_px
+                            );
+                        }
+                    }
+                }
+            }
         } else {
             let can_switch = self.last_switch_unix == 0
                 || now_unix.saturating_sub(self.last_switch_unix)
                     >= (params.auto_predict_cooldown_hours as u64) * 3600;
 
-            if let (Some(cand), true) = (eval.best_trend.as_ref(), can_switch) {
-                if self.active_sub_mode == "grid" {
-                    let close_px = self
-                        .active_coin
-                        .as_deref()
-                        .and_then(|c| markets.get(c))
-                        .map(|m| m.mark_px)
-                        .unwrap_or(self.avg_entry);
-                    if !self.close_active(close_px) {
-                        return changed;
+            if matches!(
+                self.active_sub_mode.as_str(),
+                "grid" | "directional_grid"
+            ) {
+                let is_dir_sub = self.active_sub_mode == "directional_grid";
+                if let Some(coin) = self.active_coin.clone() {
+                    if let Some(mkt) = markets.get(&coin) {
+                        let px = mkt.mark_px;
+                        if !px.is_finite() || px <= 0.0 {
+                            return changed;
+                        }
+                        let half_pct = if self.grid_half_pct > 0.0 {
+                            self.grid_half_pct
+                        } else if is_dir_sub {
+                            7.0
+                        } else {
+                            4.5
+                        };
+                        let max_drift = half_pct + 0.5;
+                        let eq_now = self.equity(markets);
+                        let loss_pct = if self.grid_start_equity > 0.0 {
+                            (eq_now - self.grid_start_equity) / self.grid_start_equity * 100.0
+                        } else {
+                            0.0
+                        };
+                        let drift_pct = if self.grid_center > 0.0 {
+                            ((px - self.grid_center) / self.grid_center).abs() * 100.0
+                        } else {
+                            0.0
+                        };
+
+                        if loss_pct <= -params.auto_predict_grid_stop_pct
+                            || drift_pct > max_drift
+                        {
+                            if self.close_active(px) {
+                                self.active_sub_mode = "cash".to_string();
+                                self.active_coin = None;
+                                self.last_switch_unix = now_unix;
+                                self.stop_loss_count += 1;
+                                self.status_note = format!(
+                                    "[{}防御撤退] {coin} 損益 {loss_pct:+.1}% / 乖離 {drift_pct:.1}% → 現金退避",
+                                    if is_dir_sub { "方向グリッド" } else { "静穏グリッド" }
+                                );
+                                changed = true;
+                            }
+                        } else {
+                            let same_phase_valid = if is_dir_sub {
+                                eval.phase == "DIRECTIONAL_GRID"
+                                    && params.auto_predict_allow_directional_grid
+                                    && eval.best_directional_grid.as_ref().is_some_and(|dg| {
+                                        let nb = if dg.is_long {
+                                            GridDirectionBias::LongOnly
+                                        } else {
+                                            GridDirectionBias::ShortOnly
+                                        };
+                                        dg.coin == coin && self.grid_bias == Some(nb)
+                                    })
+                            } else {
+                                eval.phase == "CALM_GRID"
+                                    && params.auto_predict_allow_calm_grid
+                                    && eval.best_grid.as_ref().is_some_and(|bg| bg.coin == coin)
+                            };
+
+                            if !same_phase_valid {
+                                self.begin_soft_unwind(now_unix, px, &eval.phase);
+                                changed = true;
+                                if self.active_sub_mode == "cash"
+                                    && !(eval.best_trend.is_some() && can_switch)
+                                {
+                                    self.last_switch_unix = now_unix;
+                                }
+                            } else if eq_now > 10.0 {
+                                let rung_count = if self.grid_rungs >= 4 {
+                                    self.grid_rungs
+                                } else {
+                                    self.grid_levels.len().max(4)
+                                };
+                                let rung_notional =
+                                    (eq_now * 1.5 * 0.85 / (rung_count as f64)).max(10.0);
+                                let cap_ntl = eq_now * 1.35;
+                                let lo = self.grid_center * (1.0 - half_pct / 100.0);
+                                let hi = self.grid_center * (1.0 + half_pct / 100.0);
+                                let step = (hi - lo) / (rung_count as f64);
+
+                                let mut filled = Vec::new();
+                                let mut kept = Vec::with_capacity(self.grid_levels.len());
+                                for ord in self.grid_levels.drain(..) {
+                                    let hit =
+                                        (ord.is_buy && px <= ord.px) || (!ord.is_buy && px >= ord.px);
+                                    if hit {
+                                        filled.push(ord);
+                                    } else {
+                                        kept.push(ord);
+                                    }
+                                }
+                                self.grid_levels = kept;
+
+                                for ord in filled {
+                                    let cur_ntl = self.qty * px;
+                                    let mut fill_sz = rung_notional / ord.px;
+                                    let allowed = match self.grid_bias {
+                                        Some(GridDirectionBias::LongOnly) => {
+                                            if ord.is_buy {
+                                                cur_ntl + rung_notional <= cap_ntl
+                                            } else {
+                                                fill_sz = fill_sz.min(self.qty.max(0.0));
+                                                fill_sz * ord.px >= 10.0 && self.qty > 1e-10
+                                            }
+                                        }
+                                        Some(GridDirectionBias::ShortOnly) => {
+                                            if !ord.is_buy {
+                                                -(cur_ntl - rung_notional) <= cap_ntl
+                                            } else {
+                                                fill_sz = fill_sz.min((-self.qty).max(0.0));
+                                                fill_sz * ord.px >= 10.0 && self.qty < -1e-10
+                                            }
+                                        }
+                                        _ => {
+                                            if ord.is_buy {
+                                                cur_ntl + rung_notional <= cap_ntl || cur_ntl < 0.0
+                                            } else {
+                                                -(cur_ntl - rung_notional) <= cap_ntl || cur_ntl > 0.0
+                                            }
+                                        }
+                                    };
+                                    if allowed {
+                                        self.apply_fill(ord.is_buy, fill_sz, ord.px, false);
+                                        changed = true;
+                                        let next_px = if ord.is_buy {
+                                            ord.px + step
+                                        } else {
+                                            ord.px - step
+                                        };
+                                        if next_px >= lo * 0.999
+                                            && next_px <= hi * 1.001
+                                            && !self
+                                                .grid_levels
+                                                .iter()
+                                                .any(|o| (o.px - next_px).abs() < step * 0.4)
+                                        {
+                                            self.grid_levels.push(SimGridOrder {
+                                                is_buy: !ord.is_buy,
+                                                px: next_px,
+                                            });
+                                        }
+                                    } else {
+                                        self.grid_levels.push(ord);
+                                    }
+                                }
+                                let mode_icon = if is_dir_sub { "🧭 方向グリッド" } else { "🔄 静穏グリッド" };
+                                self.status_note = format!(
+                                    "{mode_icon}稼働中: {coin} (±{half_pct:.1}% / {rung_count}本 / 損益 {loss_pct:+.1}%)"
+                                );
+                            }
+                        }
                     }
+                } else {
                     self.active_sub_mode = "cash".to_string();
-                    self.active_coin = None;
-                    self.last_switch_unix = now_unix;
-                    changed = true;
                 }
-                let eq = self.equity(markets).max(0.0);
-                let eff_lev = auto_predict_effective_leverage(
-                    params.auto_predict_risk_pct,
-                    cand.sl_pct,
-                    safe_max_lev,
-                );
-                let notional = eq * eff_lev * 0.92;
-                if notional >= 10.5 && cand.entry_px > 0.0 {
-                    let sz = notional / cand.entry_px;
-                    self.apply_fill(cand.is_long, sz, cand.entry_px, false);
-                    self.active_sub_mode = "trend".to_string();
-                    self.active_coin = Some(cand.coin.clone());
-                    self.peak_px = cand.entry_px;
-                    self.sl_pct = cand.sl_pct;
-                    self.trail_pct = cand.trail_pct;
-                    self.last_switch_unix = now_unix;
-                    self.switches_count += 1;
-                    self.status_note = format!(
-                        "🚀 トレンド切替: {} {} ({:.2}x / SL -{:.1}%・トレール -{:.1}%)",
-                        cand.coin,
-                        if cand.is_long { "L" } else { "S" },
-                        eff_lev,
+            }
+
+            if self.active_sub_mode == "cash" {
+                if let (Some(cand), true) = (eval.best_trend.as_ref(), can_switch) {
+                    let eq = self.equity(markets).max(0.0);
+                    let eff_lev = auto_predict_effective_leverage(
+                        params.auto_predict_risk_pct,
                         cand.sl_pct,
-                        cand.trail_pct
+                        safe_max_lev,
                     );
-                    changed = true;
-                }
-            } else if eval.phase == "CALM_GRID" {
-                if let Some(bg) = eval.best_grid.as_ref() {
-                    if self.active_sub_mode != "grid" && can_switch {
+                    let notional = eq * eff_lev * 0.92;
+                    if notional >= 10.5 && cand.entry_px > 0.0 {
+                        let sz = notional / cand.entry_px;
+                        self.apply_fill(cand.is_long, sz, cand.entry_px, false);
+                        self.active_sub_mode = "trend".to_string();
+                        self.active_coin = Some(cand.coin.clone());
+                        self.peak_px = cand.entry_px;
+                        self.sl_pct = cand.sl_pct;
+                        self.trail_pct = cand.trail_pct;
+                        self.last_switch_unix = now_unix;
+                        self.switches_count += 1;
+                        self.status_note = format!(
+                            "🚀 トレンド切替: {} {} ({:.2}x / SL -{:.1}%・トレール -{:.1}%)",
+                            cand.coin,
+                            if cand.is_long { "L" } else { "S" },
+                            eff_lev,
+                            cand.sl_pct,
+                            cand.trail_pct
+                        );
+                        changed = true;
+                    }
+                } else if eval.phase == "CALM_GRID" && can_switch {
+                    if let Some(bg) = eval.best_grid.as_ref() {
                         let eq_now = self.equity(markets).max(10.0);
                         if eq_now * 1.5 * 0.85 >= 42.0 && bg.mark_px > 0.0 {
+                            let (preset_id, half_pct, target_rungs) = resolve_calm_grid_atr_spec(
+                                (bg.atr_14_pct > 0.0).then_some(bg.atr_14_pct),
+                            );
                             self.active_sub_mode = "grid".to_string();
                             self.active_coin = Some(bg.coin.clone());
-                            self.init_calm_grid(bg.mark_px, eq_now);
+                            self.init_grid(bg.mark_px, eq_now, half_pct, target_rungs, None);
                             self.last_switch_unix = now_unix;
                             self.switches_count += 1;
                             self.status_note = format!(
-                                "🔄 静穏グリッド切替: {} (±4.5% / {}本 / 1.5x)",
+                                "🔄 静穏グリッド切替: {} ({} ±{:.0}% / {}本 / 1.5x)",
                                 bg.coin,
+                                preset_id,
+                                half_pct,
+                                self.grid_rungs
+                            );
+                            changed = true;
+                        }
+                    }
+                } else if eval.phase == "DIRECTIONAL_GRID"
+                    && params.auto_predict_allow_directional_grid
+                    && can_switch
+                {
+                    if let Some(dg) = eval.best_directional_grid.as_ref() {
+                        let eq_now = self.equity(markets).max(10.0);
+                        if eq_now * 1.5 * 0.85 >= 42.0 && dg.mark_px > 0.0 {
+                            let bias = if dg.is_long {
+                                GridDirectionBias::LongOnly
+                            } else {
+                                GridDirectionBias::ShortOnly
+                            };
+                            self.active_sub_mode = "directional_grid".to_string();
+                            self.active_coin = Some(dg.coin.clone());
+                            self.init_grid(dg.mark_px, eq_now, 7.0, 10, Some(bias));
+                            self.last_switch_unix = now_unix;
+                            self.switches_count += 1;
+                            self.status_note = format!(
+                                "🧭 方向限定グリッド切替: {} {} (±7.0% / {}本 / 1.5x)",
+                                dg.coin,
+                                bias.label(),
                                 self.grid_levels.len()
                             );
                             changed = true;
                         }
                     }
-                    if self.active_sub_mode == "grid" {
-                        if let Some(coin) = self.active_coin.clone() {
-                            if let Some(mkt) = markets.get(&coin) {
-                                let px = mkt.mark_px;
-                                if !px.is_finite() || px <= 0.0 {
-                                    return changed;
-                                }
-                                let eq_now = self.equity(markets);
-                                let loss_pct = if self.grid_start_equity > 0.0 {
-                                    (eq_now - self.grid_start_equity) / self.grid_start_equity
-                                        * 100.0
-                                } else {
-                                    0.0
-                                };
-                                let drift_pct = if self.grid_center > 0.0 {
-                                    ((px - self.grid_center) / self.grid_center).abs() * 100.0
-                                } else {
-                                    0.0
-                                };
-                                if loss_pct <= -params.auto_predict_grid_stop_pct
-                                    || drift_pct > 4.5
-                                {
-                                    if self.close_active(px) {
-                                        self.active_sub_mode = "cash".to_string();
-                                        self.active_coin = None;
-                                        self.last_switch_unix = now_unix;
-                                        self.stop_loss_count += 1;
-                                        self.status_note = format!(
-                                            "[静穏グリッド防御撤退] {coin} 損益 {loss_pct:+.1}% / 乖離 {drift_pct:.1}% → 現金退避"
-                                        );
-                                        changed = true;
-                                    }
-                                } else if eq_now > 10.0 {
-                                    let rung_count = if self.grid_rungs >= 4 {
-                                        self.grid_rungs
-                                    } else {
-                                        self.grid_levels.len().max(4)
-                                    };
-                                    let rung_notional =
-                                        (eq_now * 1.5 * 0.85 / (rung_count as f64)).max(10.0);
-                                    let cap_ntl = eq_now * 1.35;
-                                    let step = (self.grid_center * 0.09) / (rung_count as f64);
-                                    let lo = self.grid_center * 0.955;
-                                    let hi = self.grid_center * 1.045;
-
-                                    let mut filled = Vec::new();
-                                    let mut kept = Vec::with_capacity(self.grid_levels.len());
-                                    for ord in self.grid_levels.drain(..) {
-                                        let hit = (ord.is_buy && px <= ord.px)
-                                            || (!ord.is_buy && px >= ord.px);
-                                        if hit {
-                                            filled.push(ord);
-                                        } else {
-                                            kept.push(ord);
-                                        }
-                                    }
-                                    self.grid_levels = kept;
-
-                                    for ord in filled {
-                                        let cur_ntl = self.qty * px;
-                                        let allowed = if ord.is_buy {
-                                            cur_ntl + rung_notional <= cap_ntl || cur_ntl < 0.0
-                                        } else {
-                                            -(cur_ntl - rung_notional) <= cap_ntl || cur_ntl > 0.0
-                                        };
-                                        if allowed {
-                                            self.apply_fill(
-                                                ord.is_buy,
-                                                rung_notional / ord.px,
-                                                ord.px,
-                                                false,
-                                            );
-                                            changed = true;
-                                            let next_px = if ord.is_buy {
-                                                ord.px + step
-                                            } else {
-                                                ord.px - step
-                                            };
-                                            if next_px >= lo * 0.999
-                                                && next_px <= hi * 1.001
-                                                && !self
-                                                    .grid_levels
-                                                    .iter()
-                                                    .any(|o| (o.px - next_px).abs() < step * 0.4)
-                                            {
-                                                self.grid_levels.push(SimGridOrder {
-                                                    is_buy: !ord.is_buy,
-                                                    px: next_px,
-                                                });
-                                            }
-                                        } else {
-                                            self.grid_levels.push(ord);
-                                        }
-                                    }
-                                    self.status_note = format!(
-                                        "🔄 静穏グリッド稼働中: {coin} (±4.5% / {rung_count}本 / 損益 {loss_pct:+.1}%)"
-                                    );
-                                }
-                            }
-                        }
-                    }
-                }
-            } else {
-                if self.active_sub_mode == "grid" {
-                    let close_px = self
-                        .active_coin
-                        .as_deref()
-                        .and_then(|c| markets.get(c))
-                        .map(|m| m.mark_px)
-                        .unwrap_or(self.avg_entry);
-                    if self.close_active(close_px) {
-                        self.active_sub_mode = "cash".to_string();
-                        self.active_coin = None;
-                        self.last_switch_unix = now_unix;
-                        changed = true;
-                    } else {
-                        return changed;
-                    }
-                }
-                self.status_note = if ready_count < 7 {
-                    format!("7銘柄 1h足読込中 ({ready_count}/7)")
                 } else {
-                    eval.reason.clone()
-                };
+                    self.status_note = if ready_count < 7 {
+                        format!("7銘柄 1h足読込中 ({ready_count}/7)")
+                    } else {
+                        eval.reason.clone()
+                    };
+                }
             }
         }
 

@@ -299,7 +299,7 @@ impl HlLiveManager {
                     self.persist_live_state_checked(config, markets, "directional").await;
                 }
 
-                let (should_exit, reason, trail_stop_px, hard_stop_px) = check_trend_exit_with_pcts(
+                let st = evaluate_trend_exit_status(
                     is_long,
                     pos.entry_px,
                     self.trend_peak_px,
@@ -308,7 +308,8 @@ impl HlLiveManager {
                     self.strategy_params.trend_sl_pct,
                 );
 
-                if should_exit {
+                if st.should_exit {
+                    let reason = st.reason;
                     if self.close_single_position_ioc(&signer, &mkt, &pos).await? {
                         let net_upnl = pos.unrealized_pnl_usd - pos.cum_funding_since_open;
                         self.daily_orders_placed += 1;
@@ -340,20 +341,361 @@ impl HlLiveManager {
                             .await;
                     }
                 } else {
+                    let stop_summary = if let Some(trail_px) = st.trail_stop_px {
+                        format!(
+                            "トレール利確 ${:.4} / 建値SL ${:.4}",
+                            trail_px, st.effective_sl_px
+                        )
+                    } else {
+                        format!(
+                            "損切 ${:.4} (トレール未発動 / +{:.1}%到達 ${:.4} で建値SL+開始)",
+                            st.effective_sl_px, TREND_TRAIL_ACTIVATE_PROFIT_PCT, st.activation_px
+                        )
+                    };
                     self.last_status_message = Some(format!(
-                        "[トレンド{}保有中] {} {:.4} | 現在 ${:.4} (含み {:+.2}$) | 利確ライン ${:.4} / 損切 ${:.4}",
+                        "[トレンド{}保有中] {} {:.4} | 現在 ${:.4} (含み {:+.2}$) | {stop_summary}",
                         if is_long { "ロング" } else { "ショート" },
                         mkt.coin,
                         pos.szi.abs(),
                         mkt.mark_px,
                         pos.unrealized_pnl_usd,
-                        trail_stop_px,
-                        hard_stop_px
                     ));
                 }
             }
         }
         Ok(())
+    }
+
+    fn reset_auto_predict_to_cash(&mut self, set_cooldown_now: Option<u64>) {
+        self.auto_predict_sub_mode = "cash".to_string();
+        self.auto_predict_active_coin.clear();
+        self.auto_predict_grid_half_pct = 0.0;
+        self.grid_lower_usd = None;
+        self.grid_upper_usd = None;
+        self.grid_out_of_range_since_unix = None;
+        self.tracked_orders.clear();
+        self.directional_grid_bias = None;
+        self.directional_grid_ema168 = None;
+        self.auto_predict_unwind_started_unix = 0;
+        self.auto_predict_unwind_order_oid = None;
+        self.auto_predict_unwind_order_px = 0.0;
+        if let Some(now_unix) = set_cooldown_now {
+            self.auto_predict_last_switch_unix = now_unix;
+        }
+    }
+
+    async fn step_auto_predict_soft_unwind(
+        &mut self,
+        config: &HlBotConfig,
+        markets: &HashMap<String, HlAssetMarket>,
+        signer: &PrivateKeySigner,
+        now_unix: u64,
+    ) -> Result<()> {
+        let pos = if !self.auto_predict_active_coin.is_empty() {
+            self.last_account
+                .positions
+                .iter()
+                .find(|p| {
+                    p.coin.eq_ignore_ascii_case(&self.auto_predict_active_coin)
+                        && p.szi.abs() > 1e-8
+                })
+                .cloned()
+        } else {
+            None
+        }
+        .or_else(|| {
+            self.last_account
+                .positions
+                .iter()
+                .find(|p| p.szi.abs() > 1e-8)
+                .cloned()
+        });
+
+        let eq_now = self.last_account.account_value_usd;
+        let eq_chg_pct = if self.auto_predict_grid_start_equity_usd > 0.0 && eq_now > 0.0 {
+            (eq_now - self.auto_predict_grid_start_equity_usd)
+                / self.auto_predict_grid_start_equity_usd
+                * 100.0
+        } else {
+            0.0
+        };
+        let sl_breached = eq_chg_pct <= -self.strategy_params.auto_predict_grid_stop_pct;
+
+        match evaluate_soft_unwind_action(
+            pos.is_some(),
+            sl_breached,
+            self.auto_predict_unwind_started_unix,
+            now_unix,
+            AUTO_PREDICT_SOFT_UNWIND_TIMEOUT_SECS,
+        ) {
+            SoftUnwindAction::CompleteNoPosition => {
+                let _cancelled = self.cancel_all_open_orders(markets).await?;
+                let coin_lbl = self.auto_predict_active_coin.clone();
+                self.reset_auto_predict_to_cash(Some(now_unix));
+                self.last_status_message = Some(format!(
+                    "[予測・ソフト撤退完了] {} 既存建玉のMaker決済完了 → 現金待機へ",
+                    if coin_lbl.is_empty() {
+                        &self.symbol
+                    } else {
+                        &coin_lbl
+                    }
+                ));
+                self.persist_live_state_checked(config, markets, "directional")
+                    .await;
+                return Ok(());
+            }
+            SoftUnwindAction::ForceIocStopLoss | SoftUnwindAction::ForceIocTimeout => {
+                let reason = if sl_breached {
+                    format!("安全SL到達 ({eq_chg_pct:+.1}%)")
+                } else {
+                    "Maker撤退20分タイムアウト".to_string()
+                };
+                let (_cancelled, _closed) = self.close_all_orders_and_positions(markets).await?;
+                let synced = self
+                    .sync_account_checked(config, markets, "auto_predict_soft_unwind_force")
+                    .await;
+                if !synced
+                    || self
+                        .last_account
+                        .positions
+                        .iter()
+                        .any(|p| p.szi.abs() > 1e-8)
+                {
+                    warn!(
+                        synced,
+                        reason = %reason,
+                        "AutoPredict soft unwind IOC fallback left residual position; retrying"
+                    );
+                    self.last_status_message = Some(format!(
+                        "[予測・ソフト撤退 ({reason})] IOC再試行・約定確認待ち"
+                    ));
+                    return Ok(());
+                }
+                let coin_lbl = self.auto_predict_active_coin.clone();
+                self.reset_auto_predict_to_cash(Some(now_unix));
+                self.last_status_message = Some(format!(
+                    "[予測・強制撤退完了: {reason}] {} → 現金待機へ",
+                    if coin_lbl.is_empty() {
+                        &self.symbol
+                    } else {
+                        &coin_lbl
+                    }
+                ));
+                self.persist_live_state_checked(config, markets, "directional")
+                    .await;
+                return Ok(());
+            }
+            SoftUnwindAction::KeepMakerUnwind => {}
+        }
+
+        let Some(p) = pos else {
+            return Ok(());
+        };
+        let Some(mkt) = markets.get(&p.coin).cloned() else {
+            return Ok(());
+        };
+        self.symbol = mkt.coin.clone();
+        self.auto_predict_active_coin = mkt.coin.clone();
+
+        let is_buy_close = p.szi < 0.0;
+        let base_px = if mkt.mid_px > 0.0 && mkt.mid_px.is_finite() {
+            mkt.mid_px
+        } else {
+            mkt.mark_px
+        };
+        if !base_px.is_finite() || base_px <= 0.0 {
+            return Ok(());
+        }
+        let target_px = if is_buy_close {
+            base_px * 0.9997
+        } else {
+            base_px * 1.0003
+        };
+        let sz_str = format_hl_size(p.szi.abs(), mkt.sz_decimals);
+        if sz_str == "0" {
+            let (_cancelled, _closed) = self.close_all_orders_and_positions(markets).await?;
+            let synced = self
+                .sync_account_checked(config, markets, "auto_predict_unwind_dust")
+                .await;
+            if synced
+                && !self
+                    .last_account
+                    .positions
+                    .iter()
+                    .any(|x| x.szi.abs() > 1e-8)
+            {
+                self.reset_auto_predict_to_cash(Some(now_unix));
+                self.persist_live_state_checked(config, markets, "directional")
+                    .await;
+            }
+            return Ok(());
+        }
+
+        let existing_open = self.auto_predict_unwind_order_oid.and_then(|oid| {
+            self.last_open_orders
+                .iter()
+                .find(|o| o.oid == oid && o.coin.eq_ignore_ascii_case(&mkt.coin))
+                .cloned()
+        });
+        let tick_tol = 10_f64.powi(-(mkt.sz_decimals as i32)) * 2.0;
+        let keep_existing = existing_open.as_ref().is_some_and(|o| {
+            let px_drift = ((o.limit_px - target_px) / target_px).abs();
+            let sz_diff = (o.sz - p.szi.abs()).abs();
+            px_drift <= 0.0025 && sz_diff <= tick_tol.max(1e-6)
+        });
+
+        let rem_secs = AUTO_PREDICT_SOFT_UNWIND_TIMEOUT_SECS
+            .saturating_sub(now_unix.saturating_sub(self.auto_predict_unwind_started_unix));
+        let rem_min = rem_secs.div_ceil(60);
+
+        if keep_existing {
+            self.last_status_message = Some(format!(
+                "[予測・Maker縮小撤退中] {} {:.4} Reduce-Only 指値 @ ${:.4} (残り約{}分 / 期限切れ時IOC)",
+                mkt.coin, p.szi.abs(), self.auto_predict_unwind_order_px, rem_min
+            ));
+            return Ok(());
+        }
+
+        let _cancelled = self.cancel_all_open_orders(markets).await?;
+        self.auto_predict_unwind_order_oid = None;
+
+        let mut order_px = target_px;
+        let wire1 = HlOrderWire {
+            asset: mkt.asset_index,
+            is_buy: is_buy_close,
+            price: format_hl_price(order_px, mkt.sz_decimals),
+            size: sz_str.clone(),
+            reduce_only: true,
+            tif: "Alo",
+        };
+        let placed = match self.client.place_order(signer, &wire1).await {
+            Ok(res) => Ok(res),
+            Err(first_err) => {
+                warn!(
+                    coin = %mkt.coin,
+                    error = %first_err,
+                    "Reduce-Only Alo soft-unwind rejected; backing off 0.10%"
+                );
+                order_px = if is_buy_close {
+                    base_px * 0.9990
+                } else {
+                    base_px * 1.0010
+                };
+                let wire2 = HlOrderWire {
+                    asset: mkt.asset_index,
+                    is_buy: is_buy_close,
+                    price: format_hl_price(order_px, mkt.sz_decimals),
+                    size: sz_str,
+                    reduce_only: true,
+                    tif: "Alo",
+                };
+                self.client.place_order(signer, &wire2).await
+            }
+        };
+
+        match placed {
+            Ok(HlOrderResult::Filled { total_sz, .. }) => {
+                self.daily_orders_placed += 1;
+                if total_sz > 0.0 {
+                    self.live_fills_count += 1;
+                }
+                let synced = self
+                    .sync_account_checked(config, markets, "auto_predict_soft_unwind_fill")
+                    .await;
+                if synced
+                    && !self
+                        .last_account
+                        .positions
+                        .iter()
+                        .any(|x| x.szi.abs() > 1e-8)
+                {
+                    self.reset_auto_predict_to_cash(Some(now_unix));
+                    self.last_status_message = Some(format!(
+                        "[予測・ソフト撤退完了] {} Reduce-Only Maker約定 → 現金待機へ",
+                        mkt.coin
+                    ));
+                }
+                self.persist_live_state_checked(config, markets, "directional")
+                    .await;
+            }
+            Ok(HlOrderResult::Resting { oid }) => {
+                self.daily_orders_placed += 1;
+                self.auto_predict_unwind_order_oid = Some(oid);
+                self.auto_predict_unwind_order_px = order_px;
+                self.last_status_message = Some(format!(
+                    "[予測・Maker縮小撤退中] {} {:.4} Reduce-Only 指値 @ ${:.4} (残り約{}分)",
+                    mkt.coin, p.szi.abs(), order_px, rem_min
+                ));
+                self.persist_live_state_checked(config, markets, "directional")
+                    .await;
+            }
+            Err(err) => {
+                warn!(
+                    coin = %mkt.coin,
+                    error = %err,
+                    "Failed placing Reduce-Only Alo soft-unwind order; will retry next tick"
+                );
+                self.last_status_message = Some(format!(
+                    "[予測・Maker撤退再試行中] {} 残り約{}分: {err:#}",
+                    mkt.coin, rem_min
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    /// Cancels all grid orders cleanly and starts a up-to-20m Reduce-Only Maker unwind if a position remains.
+    /// Returns `Ok(true)` if soft unwind is active (`"unwinding"`), or `Ok(false)` if already flat & reset to `"cash"`.
+    async fn begin_auto_predict_soft_unwind(
+        &mut self,
+        config: &HlBotConfig,
+        markets: &HashMap<String, HlAssetMarket>,
+        signer: &PrivateKeySigner,
+        now_unix: u64,
+        reason: &str,
+        set_cooldown_when_flat: bool,
+    ) -> Result<bool> {
+        let _cancelled = self.cancel_all_open_orders(markets).await?;
+        let synced = self
+            .sync_account_checked(config, markets, "auto_predict_soft_unwind_begin")
+            .await;
+        let has_pos = self
+            .last_account
+            .positions
+            .iter()
+            .any(|p| p.szi.abs() > 1e-8);
+        if !synced {
+            self.last_status_message = Some(format!(
+                "[予測・グリッド終了待機] 口座同期確認待ちのため再試行 ({reason})"
+            ));
+            return Ok(true);
+        }
+        if !has_pos {
+            self.reset_auto_predict_to_cash(if set_cooldown_when_flat {
+                Some(now_unix)
+            } else {
+                None
+            });
+            self.persist_live_state_checked(config, markets, "directional")
+                .await;
+            return Ok(false);
+        }
+        self.auto_predict_sub_mode = "unwinding".to_string();
+        self.auto_predict_grid_half_pct = 0.0;
+        self.grid_lower_usd = None;
+        self.grid_upper_usd = None;
+        self.grid_out_of_range_since_unix = None;
+        self.tracked_orders.clear();
+        self.directional_grid_bias = None;
+        self.directional_grid_ema168 = None;
+        self.auto_predict_unwind_started_unix = now_unix;
+        self.auto_predict_unwind_order_oid = None;
+        self.auto_predict_unwind_order_px = 0.0;
+        self.persist_live_state_checked(config, markets, "directional")
+            .await;
+        self.step_auto_predict_soft_unwind(config, markets, signer, now_unix)
+            .await?;
+        Ok(true)
     }
 
     pub(super) async fn tick_live_auto_predict(
@@ -413,16 +755,16 @@ impl HlLiveManager {
                     } else {
                         3.2
                     };
-                    let (should_exit, reason, trail_stop_px, hard_stop_px) =
-                        check_trend_exit_with_pcts(
-                            is_long,
-                            pos.entry_px,
-                            self.trend_peak_px,
-                            mkt.mark_px,
-                            trail_pct,
-                            sl_pct,
-                        );
-                    if should_exit {
+                    let st = evaluate_trend_exit_status(
+                        is_long,
+                        pos.entry_px,
+                        self.trend_peak_px,
+                        mkt.mark_px,
+                        trail_pct,
+                        sl_pct,
+                    );
+                    if st.should_exit {
+                        let reason = st.reason;
                         let closed = self.close_single_position_ioc(&signer, &mkt, &pos).await?;
                         if closed {
                             let net_upnl = pos.unrealized_pnl_usd - pos.cum_funding_since_open;
@@ -430,9 +772,7 @@ impl HlLiveManager {
                             self.live_fills_count += 1;
                             self.live_realized_pnl_usd += net_upnl;
                             self.trend_peak_px = 0.0;
-                            self.auto_predict_sub_mode = "cash".to_string();
-                            self.auto_predict_active_coin.clear();
-                            self.auto_predict_last_switch_unix = now_unix;
+                            self.reset_auto_predict_to_cash(Some(now_unix));
                             self.last_status_message = Some(format!(
                                 "[予測・トレンド決済: {reason}] {} {} @ ${:.4} (確定目安 {:+.2}$) → 現金待機へ",
                                 mkt.coin,
@@ -457,31 +797,161 @@ impl HlLiveManager {
                                 .await;
                         }
                     } else {
+                        let stop_summary = if let Some(trail_px) = st.trail_stop_px {
+                            format!(
+                                "トレール利確 ${:.4} / 建値SL ${:.4}",
+                                trail_px, st.effective_sl_px
+                            )
+                        } else {
+                            format!(
+                                "損切 ${:.4} (トレール未発動 / +{:.1}%到達 ${:.4} で建値SL+開始)",
+                                st.effective_sl_px, TREND_TRAIL_ACTIVATE_PROFIT_PCT, st.activation_px
+                            )
+                        };
                         self.last_status_message = Some(format!(
-                            "[予測・トレンド{}保有中] {} {:.4} | 現在 ${:.4} (含み {:+.2}$) | 利確 ${:.4} / 損切 ${:.4}",
+                            "[予測・トレンド{}保有中] {} {:.4} | 現在 ${:.4} (含み {:+.2}$) | {stop_summary}",
                             if is_long { "ロング" } else { "ショート" },
                             mkt.coin,
                             pos.szi.abs(),
                             mkt.mark_px,
                             pos.unrealized_pnl_usd,
-                            trail_stop_px,
-                            hard_stop_px
                         ));
                     }
                     return Ok(());
                 }
             } else {
                 self.trend_peak_px = 0.0;
-                self.auto_predict_sub_mode = "cash".to_string();
-                self.auto_predict_active_coin.clear();
-                self.auto_predict_last_switch_unix = now_unix;
+                self.reset_auto_predict_to_cash(Some(now_unix));
                 self.persist_live_state_checked(config, markets, "directional").await;
             }
+        }
+
+        if self.auto_predict_sub_mode == "unwinding" {
+            self.step_auto_predict_soft_unwind(config, markets, &signer, now_unix)
+                .await?;
+            return Ok(());
         }
 
         let cd_secs = (self.strategy_params.auto_predict_cooldown_hours as u64).saturating_mul(3600);
         let can_switch = self.auto_predict_last_switch_unix == 0
             || now_unix.saturating_sub(self.auto_predict_last_switch_unix) >= cd_secs;
+
+        if matches!(
+            self.auto_predict_sub_mode.as_str(),
+            "grid" | "directional_grid"
+        ) {
+            let is_dir_sub = self.auto_predict_sub_mode == "directional_grid";
+            if !self.auto_predict_active_coin.is_empty() {
+                self.symbol = self.auto_predict_active_coin.clone();
+            }
+            let eq_now = self.last_account.account_value_usd;
+            let eq_chg_pct = if self.auto_predict_grid_start_equity_usd > 0.0 && eq_now > 0.0 {
+                (eq_now - self.auto_predict_grid_start_equity_usd)
+                    / self.auto_predict_grid_start_equity_usd
+                    * 100.0
+            } else {
+                0.0
+            };
+            let mark_px = markets
+                .get(&self.symbol)
+                .map(|m| m.mark_px)
+                .unwrap_or(0.0);
+            let drift_pct = if self.auto_predict_grid_center > 0.0 && mark_px > 0.0 {
+                ((mark_px - self.auto_predict_grid_center) / self.auto_predict_grid_center).abs()
+                    * 100.0
+            } else {
+                0.0
+            };
+            let active_half_pct = if self.auto_predict_grid_half_pct > 0.0 {
+                self.auto_predict_grid_half_pct
+            } else if is_dir_sub {
+                7.0
+            } else {
+                4.5
+            };
+            let max_drift_pct = active_half_pct + 0.5;
+
+            // Immediate hard IOC exit only on SL / range-drift breach
+            if eq_chg_pct <= -self.strategy_params.auto_predict_grid_stop_pct
+                || drift_pct > max_drift_pct
+            {
+                let (_cancelled, _closed) = self.close_all_orders_and_positions(markets).await?;
+                let synced = self
+                    .sync_account_checked(config, markets, "auto_predict_grid_exit")
+                    .await;
+                if !synced
+                    || self
+                        .last_account
+                        .positions
+                        .iter()
+                        .any(|p| p.szi.abs() > 1e-8)
+                {
+                    warn!(
+                        synced,
+                        "AutoPredict grid SL exit left residual position; retrying next tick"
+                    );
+                    self.last_status_message = Some(
+                        "[予測・グリッドSL撤退中] 全建玉の決済確認待ち・再試行します"
+                            .to_string(),
+                    );
+                    return Ok(());
+                }
+                let exited_coin = self.symbol.clone();
+                let kind_lbl = if is_dir_sub { "方向限定グリッド" } else { "静穏グリッド" };
+                self.reset_auto_predict_to_cash(Some(now_unix));
+                self.last_status_message = Some(format!(
+                    "[予測・{kind_lbl}SL撤退] {exited_coin} 損益 {eq_chg_pct:+.1}% / 中心乖離 {drift_pct:.1}% → 現金待機"
+                ));
+                self.persist_live_state_checked(config, markets, "directional")
+                    .await;
+                return Ok(());
+            }
+
+            let shield_paused =
+                self.crash_shield_eval.active || self.crash_shield_eval.squeeze_active;
+            let same_phase_valid = if is_dir_sub {
+                eval.phase == "DIRECTIONAL_GRID"
+                    && self.strategy_params.auto_predict_allow_directional_grid
+                    && !shield_paused
+                    && eval.best_directional_grid.as_ref().is_some_and(|dg| {
+                        let next_bias = if dg.is_long {
+                            GridDirectionBias::LongOnly
+                        } else {
+                            GridDirectionBias::ShortOnly
+                        };
+                        dg.coin.eq_ignore_ascii_case(&self.symbol)
+                            && self.directional_grid_bias == Some(next_bias)
+                    })
+            } else {
+                eval.phase == "CALM_GRID"
+                    && self.strategy_params.auto_predict_allow_calm_grid
+                    && eval
+                        .best_grid
+                        .as_ref()
+                        .is_some_and(|bg| bg.coin.eq_ignore_ascii_case(&self.symbol))
+            };
+
+            if same_phase_valid {
+                self.tick_live_grid(config, markets).await?;
+                return Ok(());
+            }
+
+            // Phase changed (non-SL): attempt soft Maker reduce-only landing first (up to 20m)
+            let enter_trend_immediately = eval.best_trend.is_some() && can_switch;
+            let still_unwinding = self
+                .begin_auto_predict_soft_unwind(
+                    config,
+                    markets,
+                    &signer,
+                    now_unix,
+                    &eval.phase,
+                    !enter_trend_immediately,
+                )
+                .await?;
+            if still_unwinding || !enter_trend_immediately {
+                return Ok(());
+            }
+        }
 
         if let (Some(cand), true) = (eval.best_trend.as_ref(), can_switch) {
             if let Some(mkt) = markets.get(&cand.coin).cloned() {
@@ -501,27 +971,6 @@ impl HlLiveManager {
                 if target_notional >= 10.5
                     && self.daily_orders_placed < self.effective_max_daily_orders(config)
                 {
-                    if self.auto_predict_sub_mode == "grid" {
-                        let (_cancelled, _closed) = self.close_all_orders_and_positions(markets).await?;
-                        let synced = self
-                            .sync_account_checked(config, markets, "auto_predict_grid_to_trend")
-                            .await;
-                        if !synced || self.last_account.positions.iter().any(|p| p.szi.abs() > 1e-8) {
-                            warn!(
-                                synced,
-                                "AutoPredict grid->trend close incomplete; deferring trend entry"
-                            );
-                            self.last_status_message = Some(
-                                "[予測・切替保留] 静穏グリッド決済完了待ちのためトレンド突入を保留中"
-                                    .to_string(),
-                            );
-                            return Ok(());
-                        }
-                        self.grid_lower_usd = None;
-                        self.grid_upper_usd = None;
-                        self.grid_out_of_range_since_unix = None;
-                        self.tracked_orders.clear();
-                    }
                     let sz_str = format_hl_size(target_notional / mkt.mark_px, mkt.sz_decimals);
                     if is_valid_hl_order_size(&sz_str) {
                         self.client
@@ -553,7 +1002,7 @@ impl HlLiveManager {
                             self.auto_predict_last_switch_unix = now_unix;
                             self.auto_predict_switches = self.auto_predict_switches.saturating_add(1);
                             self.last_status_message = Some(format!(
-                                "[予測・トレンド{}突入 (Post-Only Maker)] {} 実効{:.2}x (${:.1} @ ${:.4}) | ATR損切 -{:.1}%・建値+トレール -{:.1}%",
+                                "[予測・トレンド{}突入 (Post-Only Maker)] {} 実効{:.2}x (${:.1} @ ${:.4}) | ATR損切 -{:.1}%・建値(+1.5%で開始)+トレール -{:.1}%",
                                 if cand.is_long { "ロング" } else { "ショート" },
                                 mkt.coin,
                                 eff_lev,
@@ -565,13 +1014,7 @@ impl HlLiveManager {
                             let _synced = self.sync_account_checked(config, markets, "directional").await;
                             self.persist_live_state_checked(config, markets, "directional").await;
                         } else {
-                            self.auto_predict_sub_mode = "cash".to_string();
-                            self.auto_predict_active_coin.clear();
-                            self.grid_lower_usd = None;
-                            self.grid_upper_usd = None;
-                            self.grid_out_of_range_since_unix = None;
-                            self.tracked_orders.clear();
-                            self.auto_predict_last_switch_unix = now_unix;
+                            self.reset_auto_predict_to_cash(Some(now_unix));
                             self.last_status_message = Some(format!(
                                 "[予測・Maker見送り] {} {} は20秒以内にPost-Only約定しなかったため見送り（Taker追従回避）",
                                 mkt.coin,
@@ -591,23 +1034,18 @@ impl HlLiveManager {
                             .leverage
                             .clamp(1, 2)
                             .min(mkt.max_leverage.max(1));
-                        let half_pct = 4.5;
-                        let mut chosen: Option<(usize, f64)> = None;
-                        for rungs in [8usize, 6, 4] {
-                            if let Ok(sz) = validate_hl_grid_feasibility(
-                                &mkt.coin,
-                                base_eq,
-                                grid_lev,
-                                rungs,
-                                half_pct,
-                                mkt.mid_px,
-                                mkt.sz_decimals,
-                            ) {
-                                chosen = Some((rungs, sz));
-                                break;
-                            }
-                        }
-                        if let Some((rungs, order_sz)) = chosen {
+                        let (preset_id, half_pct, target_rungs) = resolve_calm_grid_atr_spec(
+                            (bg.atr_14_pct > 0.0).then_some(bg.atr_14_pct),
+                        );
+                        if let Some((rungs, order_sz)) = select_feasible_hl_grid_rungs(
+                            &mkt.coin,
+                            base_eq,
+                            grid_lev,
+                            target_rungs,
+                            half_pct,
+                            mkt.mid_px,
+                            mkt.sz_decimals,
+                        ) {
                             let _cancelled = self.cancel_all_open_orders(markets).await?;
                             self.client
                                 .update_leverage(&signer, mkt.asset_index, true, grid_lev)
@@ -621,6 +1059,8 @@ impl HlLiveManager {
                             self.grid_out_of_range_since_unix = None;
                             self.grid_count = rungs;
                             self.order_size = order_sz;
+                            self.directional_grid_bias = None;
+                            self.directional_grid_ema168 = None;
                             let (buys, sells) = self
                                 .populate_grid_orders(config, &mkt, lower, upper, rungs, order_sz)
                                 .await?;
@@ -628,14 +1068,18 @@ impl HlLiveManager {
                             self.auto_predict_sub_mode = "grid".to_string();
                             self.auto_predict_active_coin = mkt.coin.clone();
                             self.auto_predict_grid_center = mkt.mark_px;
+                            self.auto_predict_grid_half_pct = half_pct;
                             self.auto_predict_grid_start_equity_usd =
                                 self.last_account.account_value_usd;
                             self.auto_predict_last_switch_unix = now_unix;
                             self.auto_predict_switches = self.auto_predict_switches.saturating_add(1);
                             self.last_status_message = Some(format!(
-                                "[予測・静穏グリッド開始] {} {}x ±4.5% ({rungs}本 / 買{buys}・売{sells}本 | 安全SL -{:.1}%)",
+                                "[予測・静穏グリッド開始] {} {}x {} ±{:.0}% ({rungs}本 / 買{buys}・売{sells}本 | ATR {:.2}% | 安全SL -{:.1}%)",
                                 mkt.coin,
                                 grid_lev,
+                                preset_id,
+                                half_pct,
+                                bg.atr_14_pct,
                                 self.strategy_params.auto_predict_grid_stop_pct
                             ));
                             self.persist_live_state_checked(config, markets, "directional").await;
@@ -648,84 +1092,83 @@ impl HlLiveManager {
                             return Ok(());
                         }
                     }
-                } else if self.auto_predict_sub_mode == "grid" {
-                    if !self.auto_predict_active_coin.is_empty() {
-                        self.symbol = self.auto_predict_active_coin.clone();
-                    }
-                    let eq_now = self.last_account.account_value_usd;
-                    let eq_chg_pct = if self.auto_predict_grid_start_equity_usd > 0.0 && eq_now > 0.0
-                    {
-                        (eq_now - self.auto_predict_grid_start_equity_usd)
-                            / self.auto_predict_grid_start_equity_usd
-                            * 100.0
-                    } else {
-                        0.0
-                    };
-                    let mark_px = markets
-                        .get(&self.symbol)
-                        .map(|m| m.mark_px)
-                        .unwrap_or(0.0);
-                    let drift_pct = if self.auto_predict_grid_center > 0.0 && mark_px > 0.0 {
-                        ((mark_px - self.auto_predict_grid_center) / self.auto_predict_grid_center)
-                            .abs()
-                            * 100.0
-                    } else {
-                        0.0
-                    };
-                    if eq_chg_pct <= -self.strategy_params.auto_predict_grid_stop_pct
-                        || drift_pct > 4.5
-                    {
-                        let (_cancelled, _closed) = self.close_all_orders_and_positions(markets).await?;
-                        let synced = self
-                            .sync_account_checked(config, markets, "auto_predict_grid_exit")
-                            .await;
-                        if !synced || self.last_account.positions.iter().any(|p| p.szi.abs() > 1e-8) {
-                            warn!(synced, "AutoPredict grid exit left residual position; retrying next tick");
-                            self.last_status_message = Some(
-                                "[予測・静穏グリッド撤退中] 全建玉の決済確認待ち・再試行します"
-                                    .to_string(),
-                            );
-                            return Ok(());
-                        }
-                        let exited_coin = self.symbol.clone();
-                        self.auto_predict_sub_mode = "cash".to_string();
-                        self.auto_predict_active_coin.clear();
-                        self.grid_lower_usd = None;
-                        self.grid_upper_usd = None;
-                        self.grid_out_of_range_since_unix = None;
-                        self.tracked_orders.clear();
-                        self.auto_predict_last_switch_unix = now_unix;
-                        self.last_status_message = Some(format!(
-                            "[予測・静穏グリッド撤退] {exited_coin} 損益 {eq_chg_pct:+.1}% / 中心乖離 {drift_pct:.1}% → 現金待機"
-                        ));
-                        self.persist_live_state_checked(config, markets, "directional").await;
-                    } else {
-                        self.tick_live_grid(config, markets).await?;
-                    }
-                    return Ok(());
                 }
             }
-        } else if self.auto_predict_sub_mode == "grid" {
-            let (_cancelled, _closed) = self.close_all_orders_and_positions(markets).await?;
-            let synced = self
-                .sync_account_checked(config, markets, "auto_predict_grid_leave")
-                .await;
-            if !synced || self.last_account.positions.iter().any(|p| p.szi.abs() > 1e-8) {
-                warn!(synced, "AutoPredict grid leave left residual position; keeping grid state");
-                self.last_status_message = Some(
-                    "[予測・静穏グリッド終了待ち] 残留建玉の決済確認待ちのため再試行します"
-                        .to_string(),
-                );
-                return Ok(());
+        } else if eval.phase == "DIRECTIONAL_GRID"
+            && self.strategy_params.auto_predict_allow_directional_grid
+            && !self.crash_shield_eval.active
+            && !self.crash_shield_eval.squeeze_active
+        {
+            if let Some(dg) = eval.best_directional_grid.as_ref() {
+                if self.auto_predict_sub_mode != "directional_grid" && can_switch {
+                    if let Some(mkt) = markets.get(&dg.coin).cloned() {
+                        let grid_lev = self
+                            .leverage
+                            .clamp(1, 2)
+                            .min(mkt.max_leverage.max(1));
+                        let half_pct = 7.0;
+                        if let Some((rungs, order_sz)) = select_feasible_hl_grid_rungs(
+                            &mkt.coin,
+                            base_eq,
+                            grid_lev,
+                            10,
+                            half_pct,
+                            mkt.mid_px,
+                            mkt.sz_decimals,
+                        ) {
+                            let bias = if dg.is_long {
+                                GridDirectionBias::LongOnly
+                            } else {
+                                GridDirectionBias::ShortOnly
+                            };
+                            let _cancelled = self.cancel_all_open_orders(markets).await?;
+                            self.client
+                                .update_leverage(&signer, mkt.asset_index, true, grid_lev)
+                                .await
+                                .context("Failed setting AutoPredict directional grid leverage")?;
+                            self.symbol = mkt.coin.clone();
+                            let lower = mkt.mid_px * (1.0 - half_pct / 100.0);
+                            let upper = mkt.mid_px * (1.0 + half_pct / 100.0);
+                            self.grid_lower_usd = Some(lower);
+                            self.grid_upper_usd = Some(upper);
+                            self.grid_out_of_range_since_unix = None;
+                            self.grid_count = rungs;
+                            self.order_size = order_sz;
+                            self.directional_grid_bias = Some(bias);
+                            self.directional_grid_ema168 = Some(dg.ema_168);
+                            let (buys, sells) = self
+                                .populate_grid_orders_with_opts(
+                                    config, &mkt, lower, upper, rungs, order_sz, false, bias,
+                                )
+                                .await?;
+                            let _synced = self.sync_account_checked(config, markets, "directional").await;
+                            self.auto_predict_sub_mode = "directional_grid".to_string();
+                            self.auto_predict_active_coin = mkt.coin.clone();
+                            self.auto_predict_grid_center = mkt.mark_px;
+                            self.auto_predict_grid_half_pct = half_pct;
+                            self.auto_predict_grid_start_equity_usd =
+                                self.last_account.account_value_usd;
+                            self.auto_predict_last_switch_unix = now_unix;
+                            self.auto_predict_switches = self.auto_predict_switches.saturating_add(1);
+                            self.last_status_message = Some(format!(
+                                "[予測・方向限定グリッド開始 (Maker)] {} {} {}x ±7.0% ({rungs}本 / 買{buys}・売{sells}本 | 安全SL -{:.1}%)",
+                                mkt.coin,
+                                bias.label(),
+                                grid_lev,
+                                self.strategy_params.auto_predict_grid_stop_pct
+                            ));
+                            self.persist_live_state_checked(config, markets, "directional").await;
+                            return Ok(());
+                        } else {
+                            self.last_status_message = Some(format!(
+                                "[予測・方向限定グリッド] {} 候補も運用予算 ${:.0} が最小グリッド額未満のため現金待機",
+                                mkt.coin, base_eq
+                            ));
+                            return Ok(());
+                        }
+                    }
+                }
             }
-            self.auto_predict_sub_mode = "cash".to_string();
-            self.auto_predict_active_coin.clear();
-            self.grid_lower_usd = None;
-            self.grid_upper_usd = None;
-            self.grid_out_of_range_since_unix = None;
-            self.tracked_orders.clear();
-            self.auto_predict_last_switch_unix = now_unix;
-            self.persist_live_state_checked(config, markets, "directional").await;
         }
 
         self.last_status_message = Some(format!(

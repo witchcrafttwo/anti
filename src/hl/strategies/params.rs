@@ -54,6 +54,7 @@ pub struct HlStrategyParams {
     pub funding_sl_pct: f64,
     // 9. Predictive 7-Coin Auto-Switcher
     pub auto_predict_allow_calm_grid: bool,
+    pub auto_predict_allow_directional_grid: bool,
     pub auto_predict_min_er: f64,
     pub auto_predict_calm_hours: u32,
     pub auto_predict_risk_pct: f64,
@@ -106,6 +107,7 @@ impl Default for HlStrategyParams {
             funding_exit_apr_pct: 5.0,
             funding_sl_pct: 5.5,
             auto_predict_allow_calm_grid: true,
+            auto_predict_allow_directional_grid: true,
             auto_predict_min_er: 0.42,
             auto_predict_calm_hours: 8,
             auto_predict_risk_pct: 3.5,

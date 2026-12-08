@@ -33,12 +33,15 @@ use crate::{
         compute_atr_14_pct, compute_cash_carry_leg_notional, compute_mm_quote, compute_mn_plan,
         compute_mn_plan_with_vol_brake, compute_reversal_plan,
         compute_reversal_plan_with_vol_brake, compute_short_vol_and_mom,
-        decide_auto_regime_switch, evaluate_auto_best, evaluate_auto_predict,
+        decide_auto_regime_switch_with_opts, evaluate_auto_best, evaluate_auto_predict,
         evaluate_bb_reversion_with_params, evaluate_cash_carry_entry, evaluate_crash_shield,
         evaluate_dip_buyer_with_params, evaluate_grid_ema168_bias, evaluate_macro_tsmom_with_params,
-        evaluate_market_regime, evaluate_pair_spread_with_params, evaluate_portfolio_readiness,
+        evaluate_market_regime_with_opts, evaluate_pair_spread_with_params,
+        evaluate_portfolio_readiness, AutoRegimeDecisionInput,
+        DEFAULT_AUTO_REGIME_MAX_DAILY_SWITCHES,
         evaluate_wick_catcher_with_params, funding_short_entry_allowed, mm_preset_spec,
-        mn_preset_spec, needs_requote, resolve_pair_alt_coin, validate_hl_mm_order_size,
+        mn_preset_spec, needs_requote, resolve_calm_grid_atr_spec, resolve_pair_alt_coin,
+        validate_hl_mm_order_size,
         AutoBestCandidate, AutoBestConfig, AutoBestEval, AutoBestLaneInput, AutoPredictAssessment,
         BrakedMnPlan, CrashShieldConfig, CrashShieldEval, GridDirectionBias, HlStrategyParams,
         MarketRegime, MnVolBrakeOpts, PortfolioConfig, PortfolioReadinessTelemetry,
@@ -66,11 +69,15 @@ use persistence::{current_utc_day, derive_sim_state_path};
 pub use persistence::{
     build_hl_grid_levels, check_trend_exit, check_trend_exit_with_pcts,
     classify_missing_grid_order, compute_dynamic_grid_plan, compute_grid_inventory_skew,
-    evaluate_trend_breakout, grid_inventory_caps_reached, hl_grid_level_price, hl_preset_spec,
-    is_ioc_fill_complete, plan_skip_fill_consolidated_tp, should_auto_resume_live,
-    should_clear_shield_restore_flag, should_rebaseline_peak_on_start, unix_now_secs,
-    update_grid_out_of_range_dwell, validate_hl_grid_feasibility, ConsolidatedTpOrder,
-    DynamicGridPlan, GridOrderSkew, MissingOrderDisposition, GRID_RECENTER_DWELL_SECS,
+    evaluate_soft_unwind_action, evaluate_trend_breakout, evaluate_trend_exit_status,
+    grid_inventory_caps_reached, hl_grid_level_price, hl_preset_spec, is_ioc_fill_complete,
+    plan_skip_fill_consolidated_tp, select_feasible_hl_grid_rungs, should_auto_resume_live,
+    should_clear_shield_restore_flag,
+    should_rebaseline_peak_on_start, unix_now_secs, update_grid_out_of_range_dwell,
+    validate_hl_grid_feasibility, ConsolidatedTpOrder, DynamicGridPlan, GridOrderSkew,
+    MissingOrderDisposition, SoftUnwindAction, TrendExitStatus,
+    AUTO_PREDICT_SOFT_UNWIND_TIMEOUT_SECS, GRID_RECENTER_DWELL_SECS,
+    TREND_TRAIL_ACTIVATE_PROFIT_PCT,
 };
 #[allow(unused_imports)]
 pub use risk::should_trip_critical_error_breaker;
@@ -83,6 +90,10 @@ struct MnExecResult {
 
 fn default_true_live() -> bool {
     true
+}
+
+fn default_max_daily_auto_switches() -> u32 {
+    DEFAULT_AUTO_REGIME_MAX_DAILY_SWITCHES
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -145,6 +156,16 @@ struct HlLiveDiskState {
     #[serde(default)]
     auto_regime_allow_mn: bool,
     #[serde(default)]
+    auto_regime_auto_grid_width: bool,
+    #[serde(default)]
+    auto_regime_trend_directional_grid: bool,
+    #[serde(default = "default_max_daily_auto_switches")]
+    auto_regime_max_daily_switches: u32,
+    #[serde(default)]
+    daily_auto_regime_switches: u32,
+    #[serde(default)]
+    last_grid_width_switch_unix: u64,
+    #[serde(default)]
     volatile_action: VolatileAction,
     #[serde(default)]
     range_return_action: RangeReturnAction,
@@ -189,11 +210,19 @@ struct HlLiveDiskState {
     #[serde(default)]
     auto_predict_grid_center: f64,
     #[serde(default)]
+    auto_predict_grid_half_pct: f64,
+    #[serde(default)]
     auto_predict_grid_start_equity_usd: f64,
     #[serde(default)]
     auto_predict_last_switch_unix: u64,
     #[serde(default)]
     auto_predict_switches: u64,
+    #[serde(default)]
+    auto_predict_unwind_started_unix: u64,
+    #[serde(default)]
+    auto_predict_unwind_order_oid: Option<u64>,
+    #[serde(default)]
+    auto_predict_unwind_order_px: f64,
     #[serde(default)]
     directional_grid_bias: Option<GridDirectionBias>,
     #[serde(default)]
@@ -281,6 +310,10 @@ pub struct HlLiveTelemetry {
     // Feature 3: Market Regime & Auto-Switch
     pub auto_regime_enabled: bool,
     pub auto_regime_allow_mn: bool,
+    pub auto_regime_auto_grid_width: bool,
+    pub auto_regime_trend_directional_grid: bool,
+    pub auto_regime_max_daily_switches: u32,
+    pub daily_auto_regime_switches: u32,
     pub volatile_action: String,
     pub volatile_action_label: String,
     pub range_return_action: String,
@@ -309,6 +342,7 @@ pub struct HlLiveTelemetry {
     pub auto_predict_sub_mode: String,
     pub auto_predict_active_coin: String,
     pub auto_predict_switches: u64,
+    pub auto_predict_unwind_remaining_secs: Option<u64>,
     // Unified Spot + Directional Grid + Cash & Carry Telemetry
     pub spot_balances: Vec<HlSpotBalance>,
     pub spot_non_usdc_value_usd: f64,
@@ -422,6 +456,9 @@ pub enum HlControlAction {
         ws_enabled: Option<bool>,
         auto_regime_enabled: Option<bool>,
         auto_regime_allow_mn: Option<bool>,
+        auto_regime_auto_grid_width: Option<bool>,
+        auto_regime_trend_directional_grid: Option<bool>,
+        auto_regime_max_daily_switches: Option<u32>,
         volatile_action: Option<String>,
         range_return_action: Option<String>,
         portfolio_primary_strategy: Option<String>,
@@ -508,9 +545,13 @@ pub struct HlLiveManager {
     auto_predict_sl_pct: f64,
     auto_predict_trail_pct: f64,
     auto_predict_grid_center: f64,
+    auto_predict_grid_half_pct: f64,
     auto_predict_grid_start_equity_usd: f64,
     auto_predict_last_switch_unix: u64,
     auto_predict_switches: u64,
+    auto_predict_unwind_started_unix: u64,
+    auto_predict_unwind_order_oid: Option<u64>,
+    auto_predict_unwind_order_px: f64,
     mn_target_shorts: Vec<String>,
     mn_preview_summary: Option<String>,
     mn_vol_brake_enabled: bool,
@@ -541,6 +582,11 @@ pub struct HlLiveManager {
     // Feature 3: Market Regime & Auto-Switch
     auto_regime_enabled: bool,
     auto_regime_allow_mn: bool,
+    auto_regime_auto_grid_width: bool,
+    auto_regime_trend_directional_grid: bool,
+    auto_regime_max_daily_switches: u32,
+    daily_auto_regime_switches: u32,
+    last_grid_width_switch_unix: u64,
     volatile_action: VolatileAction,
     range_return_action: RangeReturnAction,
     auto_entered_mn: bool,
@@ -662,9 +708,13 @@ impl HlLiveManager {
             auto_predict_sl_pct: 2.5,
             auto_predict_trail_pct: 3.2,
             auto_predict_grid_center: 0.0,
+            auto_predict_grid_half_pct: 0.0,
             auto_predict_grid_start_equity_usd: 0.0,
             auto_predict_last_switch_unix: 0,
             auto_predict_switches: 0,
+            auto_predict_unwind_started_unix: 0,
+            auto_predict_unwind_order_oid: None,
+            auto_predict_unwind_order_px: 0.0,
             mn_target_shorts: Vec::new(),
             mn_preview_summary: None,
             mn_vol_brake_enabled: true,
@@ -704,6 +754,11 @@ impl HlLiveManager {
             last_ws_fast_tick_at: Instant::now() - Duration::from_secs(30),
             auto_regime_enabled: false,
             auto_regime_allow_mn: false,
+            auto_regime_auto_grid_width: false,
+            auto_regime_trend_directional_grid: false,
+            auto_regime_max_daily_switches: DEFAULT_AUTO_REGIME_MAX_DAILY_SWITCHES,
+            daily_auto_regime_switches: 0,
+            last_grid_width_switch_unix: 0,
             volatile_action: VolatileAction::default(),
             range_return_action: RangeReturnAction::default(),
             auto_entered_mn: false,
@@ -883,7 +938,12 @@ impl HlLiveManager {
                 self.tracked_orders.values().filter(|o| o.is_buy).count(),
                 self.tracked_orders.values().filter(|o| !o.is_buy).count(),
             ),
-            HlStrategyMode::AutoPredict if self.auto_predict_sub_mode == "grid" => (
+            HlStrategyMode::AutoPredict
+                if matches!(
+                    self.auto_predict_sub_mode.as_str(),
+                    "grid" | "directional_grid"
+                ) =>
+            (
                 self.tracked_orders.values().filter(|o| o.is_buy).count(),
                 self.tracked_orders.values().filter(|o| !o.is_buy).count(),
             ),
@@ -986,6 +1046,10 @@ impl HlLiveManager {
             ws: self.ws_telemetry.clone(),
             auto_regime_enabled: self.auto_regime_enabled,
             auto_regime_allow_mn: self.auto_regime_allow_mn,
+            auto_regime_auto_grid_width: self.auto_regime_auto_grid_width,
+            auto_regime_trend_directional_grid: self.auto_regime_trend_directional_grid,
+            auto_regime_max_daily_switches: self.auto_regime_max_daily_switches,
+            daily_auto_regime_switches: self.daily_auto_regime_switches,
             volatile_action: self.volatile_action.id().to_string(),
             volatile_action_label: self.volatile_action.label().to_string(),
             range_return_action: self.range_return_action.id().to_string(),
@@ -1014,6 +1078,15 @@ impl HlLiveManager {
             auto_predict_sub_mode: self.auto_predict_sub_mode.clone(),
             auto_predict_active_coin: self.auto_predict_active_coin.clone(),
             auto_predict_switches: self.auto_predict_switches,
+            auto_predict_unwind_remaining_secs: if self.auto_predict_sub_mode == "unwinding"
+                && self.auto_predict_unwind_started_unix > 0
+            {
+                Some(AUTO_PREDICT_SOFT_UNWIND_TIMEOUT_SECS.saturating_sub(
+                    unix_now_secs().saturating_sub(self.auto_predict_unwind_started_unix),
+                ))
+            } else {
+                None
+            },
             spot_balances: self.last_account.spot_balances.clone(),
             spot_non_usdc_value_usd: self.last_account.spot_non_usdc_value_usd,
             is_unified_account: self.last_account.is_unified_account,
@@ -1312,6 +1385,9 @@ impl HlLiveManager {
                 ws_enabled,
                 auto_regime_enabled,
                 auto_regime_allow_mn,
+                auto_regime_auto_grid_width,
+                auto_regime_trend_directional_grid,
+                auto_regime_max_daily_switches,
                 volatile_action,
                 range_return_action,
                 portfolio_primary_strategy,
@@ -1368,6 +1444,15 @@ impl HlLiveManager {
                 }
                 if let Some(en) = auto_regime_allow_mn {
                     self.auto_regime_allow_mn = en;
+                }
+                if let Some(en) = auto_regime_auto_grid_width {
+                    self.auto_regime_auto_grid_width = en;
+                }
+                if let Some(en) = auto_regime_trend_directional_grid {
+                    self.auto_regime_trend_directional_grid = en;
+                }
+                if let Some(max_sw) = auto_regime_max_daily_switches {
+                    self.auto_regime_max_daily_switches = max_sw.clamp(1, 10);
                 }
                 if let Some(va) = volatile_action {
                     self.volatile_action = VolatileAction::from_str_loose(&va);
@@ -1657,7 +1742,13 @@ impl HlLiveManager {
                         HlStrategyMode::AutoPredict => {
                             self.auto_predict_sub_mode = "cash".to_string();
                             self.auto_predict_active_coin.clear();
+                            self.auto_predict_grid_half_pct = 0.0;
                             self.auto_predict_last_switch_unix = now_unix;
+                            self.auto_predict_unwind_started_unix = 0;
+                            self.auto_predict_unwind_order_oid = None;
+                            self.auto_predict_unwind_order_px = 0.0;
+                            self.directional_grid_bias = None;
+                            self.directional_grid_ema168 = None;
                             self.trend_peak_px = 0.0;
                             self.grid_lower_usd = None;
                             self.grid_upper_usd = None;

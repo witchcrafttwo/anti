@@ -5,7 +5,7 @@ use serde::{Deserialize, Serialize};
 use crate::{
     client::{HlAssetMarket, HlCandle},
     config::{CASH_CARRY_ELIGIBLE_COINS, MAX_HL_CASH_CARRY_LEVERAGE, MAX_HL_MN_LEVERAGE},
-    live::{check_trend_exit, evaluate_trend_breakout},
+    live::{evaluate_trend_breakout, evaluate_trend_exit_status, TREND_TRAIL_ACTIVATE_PROFIT_PCT},
     strategies::{
         check_cash_carry_exit_with_params, check_funding_short_exit_with_params,
         check_mn_basket_exit, compute_cash_carry_leg_notional, compute_mm_quote,
@@ -522,20 +522,27 @@ impl SimTrendLane {
             {
                 self.peak_px = px;
             }
-            let (should_exit, reason, trail_px, hard_px) =
-                check_trend_exit(is_long, self.acc.avg_entry, self.peak_px, px);
-            if should_exit {
+            let st = evaluate_trend_exit_status(is_long, self.acc.avg_entry, self.peak_px, px, 3.0, 2.5);
+            if st.should_exit {
                 self.acc.fill(!is_long, self.acc.qty.abs(), px, true);
                 self.peak_px = 0.0;
                 self.last_exit_unix = now_unix;
-                self.note = format!("決済 ({reason}) @ ${px:.3} → 1h冷却");
+                self.note = format!("決済 ({}) @ ${px:.3} → 1h冷却", st.reason);
                 changed = true;
-            } else {
+            } else if let Some(trail_px) = st.trail_stop_px {
                 self.note = format!(
-                    "{}保有 | 利確 ${:.2} / 損切 ${:.2}",
+                    "{}保有 | トレール ${:.2} / 建値SL ${:.2}",
                     if is_long { "L" } else { "S" },
                     trail_px,
-                    hard_px
+                    st.effective_sl_px
+                );
+            } else {
+                self.note = format!(
+                    "{}保有 | 損切 ${:.2} (+{:.1}%到達 ${:.2} で建値SL+)",
+                    if is_long { "L" } else { "S" },
+                    st.effective_sl_px,
+                    TREND_TRAIL_ACTIVATE_PROFIT_PCT,
+                    st.activation_px
                 );
             }
         }

@@ -98,6 +98,12 @@ impl HlLiveManager {
         }
     }
 
+    pub(super) fn is_active_directional_grid(&self) -> bool {
+        self.strategy_mode == HlStrategyMode::DirectionalGrid
+            || (self.strategy_mode == HlStrategyMode::AutoPredict
+                && self.auto_predict_sub_mode == "directional_grid")
+    }
+
     #[allow(clippy::too_many_arguments)]
     async fn restore_tracked_grid_side(
         &mut self,
@@ -112,7 +118,7 @@ impl HlLiveManager {
         if blocked || self.order_size <= 0.0 {
             return (0, false);
         }
-        if self.strategy_mode == HlStrategyMode::DirectionalGrid {
+        if self.is_active_directional_grid() {
             match self.directional_grid_bias {
                 Some(GridDirectionBias::LongOnly) if !restore_buys => return (0, true),
                 Some(GridDirectionBias::ShortOnly) if restore_buys => return (0, true),
@@ -237,9 +243,15 @@ impl HlLiveManager {
         let Some((lo, hi)) = self.grid_lower_usd.zip(self.grid_upper_usd) else {
             return Ok(());
         };
-        let is_directional_grid = self.strategy_mode == HlStrategyMode::DirectionalGrid;
-        let mut bias = GridDirectionBias::Neutral;
-        if is_directional_grid {
+        let standalone_directional_grid = self.strategy_mode == HlStrategyMode::DirectionalGrid;
+        let is_directional_grid = self.is_active_directional_grid();
+        let mut bias = if is_directional_grid {
+            self.directional_grid_bias
+                .unwrap_or(GridDirectionBias::Neutral)
+        } else {
+            GridDirectionBias::Neutral
+        };
+        if standalone_directional_grid {
             let Some(candles) = self.mn_candles.get(&mkt.coin) else {
                 self.last_status_message = Some(format!(
                     "[方向限定グリッド準備中] {} の 1時間足 (EMA168) データを収集中...",

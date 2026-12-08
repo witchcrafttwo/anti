@@ -269,6 +269,12 @@ fn auto_best_selector_filters_ranks_and_enforces_hysteresis_and_cooldown() {
         dd_penalty_weight: 0.5,
         require_positive_pnl: true,
         max_leverage: 2,
+        allowed_strategies: vec![
+            "grid_tight".into(),
+            "grid_std".into(),
+            "macro_trend".into(),
+            "market_neutral".into(),
+        ],
     };
     cfg.sanitize();
 
@@ -1166,6 +1172,7 @@ fn auto_predict_rejects_wick_only_breakout_counter_trend_and_low_er() {
     }
     let params = HlStrategyParams {
         auto_predict_allow_calm_grid: false,
+        auto_predict_allow_directional_grid: false,
         ..Default::default()
     };
     let eval = evaluate_auto_predict(&markets, &candles, &params);
@@ -1273,4 +1280,381 @@ fn cash_carry_entry_and_6h_low_fr_exit_work_safely() {
     let (ex5, r5, _) = check_cash_carry_exit_with_params(-6.0, 58.0, Some(100.0), None, 2_000, &params);
     assert!(ex5);
     assert!(r5.contains("マイナス"));
+}
+
+#[test]
+fn auto_predict_selects_directional_grid_when_trend_aligned_and_blocks_on_rapid_move() {
+    let mut candles = HashMap::new();
+    let mut markets = HashMap::new();
+    for &coin in MONITORED_HL_COINS {
+        let mut bars = Vec::with_capacity(185);
+        for i in 0..185 {
+            // Smooth oscillating uptrend (~+42% over 7d, so BTC 72h move blocks calm_grid
+            // and 24h move >= 3.5% classifies the coin as DIR_GRID_L rather than RANGE_OK).
+            // Keep final completed close slightly below recent 20h peak so TREND_SIGNAL stays off.
+            let osc = if i % 2 == 0 { 0.25 } else { -0.25 };
+            let close = if i == 183 {
+                100.0 + (i as f64) * 0.23 - 0.6
+            } else {
+                100.0 + (i as f64) * 0.23 + osc
+            };
+            bars.push(HlCandle {
+                open_time_ms: 0,
+                high: close + 0.5,
+                low: close - 0.5,
+                close,
+            });
+        }
+        let last_c = bars.last().unwrap().close;
+        candles.insert(coin.to_string(), bars);
+        markets.insert(
+            coin.to_string(),
+            HlAssetMarket {
+                coin: coin.to_string(),
+                asset_index: 0,
+                sz_decimals: 2,
+                max_leverage: 20,
+                mark_px: last_c - 0.1,
+                mid_px: last_c - 0.1,
+                funding_1h: 0.0,
+                funding_apr_pct: 5.0,
+                day_ntl_vlm: 100_000_000.0,
+            },
+        );
+    }
+
+    let params = HlStrategyParams::default();
+    let eval_dir = evaluate_auto_predict(&markets, &candles, &params);
+    assert_eq!(eval_dir.phase, "DIRECTIONAL_GRID");
+    let dg = eval_dir.best_directional_grid.as_ref().unwrap();
+    assert!(dg.is_long);
+    assert!(eval_dir
+        .coins
+        .iter()
+        .any(|c| c.signal == "DIR_GRID_L"));
+
+    // Simulate a -4.0% rapid pullback on BTC (exceeds 2.5% 1h rapid-move guard vs last closed bar)
+    let btc_last = candles.get("BTC").unwrap().last().unwrap().close;
+    markets.get_mut("BTC").unwrap().mark_px = btc_last * 0.96;
+    markets.get_mut("BTC").unwrap().mid_px = btc_last * 0.96;
+    let eval_blocked = evaluate_auto_predict(&markets, &candles, &params);
+    assert_eq!(eval_blocked.phase, "CASH_WAIT");
+    assert!(eval_blocked.best_directional_grid.is_none());
+}
+
+#[test]
+fn atr_grid_width_auto_adjust_enforces_hysteresis_and_4h_cooldown() {
+    // Fresh selection thresholds: <1.0% tight, 1.0..=2.0% std, >2.0% wide
+    assert_eq!(select_atr_grid_preset(Some(0.75), None), "grid_tight");
+    assert_eq!(select_atr_grid_preset(Some(1.40), None), "grid_std");
+    assert_eq!(select_atr_grid_preset(Some(2.35), None), "grid_wide");
+    assert_eq!(select_atr_grid_preset(None, Some("grid_tight")), "grid_tight");
+
+    // Deadband (+/-0.15%) around 1.0% and 2.0% prevents jittery width hopping
+    assert_eq!(select_atr_grid_preset(Some(0.95), Some("grid_std")), "grid_std");
+    assert_eq!(select_atr_grid_preset(Some(2.05), Some("grid_std")), "grid_std");
+    assert_eq!(select_atr_grid_preset(Some(0.84), Some("grid_std")), "grid_tight");
+    assert_eq!(select_atr_grid_preset(Some(2.16), Some("grid_std")), "grid_wide");
+
+    // 4h cooldown blocks early width adjustment even when ATR crosses cleanly outside deadband
+    assert_eq!(
+        decide_auto_grid_width_switch("grid_std", Some(2.40), Some(3 * 3600 + 1800)),
+        None
+    );
+    assert_eq!(
+        decide_auto_grid_width_switch("grid_std", Some(2.40), Some(4 * 3600)),
+        Some("grid_wide")
+    );
+}
+
+#[test]
+fn auto_regime_switches_to_directional_grid_on_sustained_trend_and_enforces_daily_cap() {
+    // 1. SustainedTrend with DirectionalGrid option enabled switches Grid -> SwitchToDirectionalGrid
+    let dec1 = decide_auto_regime_switch_with_opts(&AutoRegimeDecisionInput {
+        current_strategy: HlStrategyMode::Grid,
+        current_preset: "grid_std",
+        regime: MarketRegime::SustainedTrend,
+        volatile_action: VolatileAction::MmDefensive,
+        range_return_action: RangeReturnAction::GridStd,
+        allow_mn: false,
+        auto_entered_mn: false,
+        mn_feasible: true,
+        elapsed_since_last_switch_secs: Some(7_200),
+        trend_to_directional_grid: true,
+        auto_grid_width: true,
+        atr_14_pct: Some(0.80),
+        elapsed_since_last_grid_width_switch_secs: Some(5 * 3600),
+        daily_switches_used: 0,
+        max_daily_switches: 2,
+    });
+    assert_eq!(dec1, RegimeSwitchDecision::SwitchToDirectionalGrid);
+
+    // 2. Range return from DirectionalGrid with auto_grid_width uses ATR-selected preset
+    let dec2 = decide_auto_regime_switch_with_opts(&AutoRegimeDecisionInput {
+        current_strategy: HlStrategyMode::DirectionalGrid,
+        current_preset: "grid_std",
+        regime: MarketRegime::Range,
+        volatile_action: VolatileAction::DirectionalGrid,
+        range_return_action: RangeReturnAction::GridStd,
+        allow_mn: false,
+        auto_entered_mn: false,
+        mn_feasible: true,
+        elapsed_since_last_switch_secs: Some(4_000),
+        trend_to_directional_grid: true,
+        auto_grid_width: true,
+        atr_14_pct: Some(2.4),
+        elapsed_since_last_grid_width_switch_secs: Some(5 * 3600),
+        daily_switches_used: 1,
+        max_daily_switches: 2,
+    });
+    assert_eq!(
+        dec2,
+        RegimeSwitchDecision::SwitchToGrid {
+            preset_id: "grid_wide"
+        }
+    );
+
+    // 3. Daily cap (2/2) blocks normal switches & ATR width adjustments...
+    let blocked = decide_auto_regime_switch_with_opts(&AutoRegimeDecisionInput {
+        current_strategy: HlStrategyMode::Grid,
+        current_preset: "grid_std",
+        regime: MarketRegime::Range,
+        volatile_action: VolatileAction::DirectionalGrid,
+        range_return_action: RangeReturnAction::GridStd,
+        allow_mn: false,
+        auto_entered_mn: false,
+        mn_feasible: true,
+        elapsed_since_last_switch_secs: Some(20_000),
+        trend_to_directional_grid: true,
+        auto_grid_width: true,
+        atr_14_pct: Some(2.4),
+        elapsed_since_last_grid_width_switch_secs: Some(20_000),
+        daily_switches_used: 2,
+        max_daily_switches: 2,
+    });
+    assert_eq!(blocked, RegimeSwitchDecision::NoChange);
+
+    // ...except emergency CloseAndWait evacuation on VolatileCrash always bypasses daily cap
+    let emergency = decide_auto_regime_switch_with_opts(&AutoRegimeDecisionInput {
+        current_strategy: HlStrategyMode::Grid,
+        current_preset: "grid_std",
+        regime: MarketRegime::VolatileCrash,
+        volatile_action: VolatileAction::CloseAndWait,
+        range_return_action: RangeReturnAction::GridStd,
+        allow_mn: false,
+        auto_entered_mn: false,
+        mn_feasible: true,
+        elapsed_since_last_switch_secs: Some(10),
+        trend_to_directional_grid: false,
+        auto_grid_width: false,
+        atr_14_pct: None,
+        elapsed_since_last_grid_width_switch_secs: None,
+        daily_switches_used: 2,
+        max_daily_switches: 2,
+    });
+    assert_eq!(emergency, RegimeSwitchDecision::EvacuateToUsdc);
+}
+
+#[test]
+fn auto_best_enforces_default_sample_thresholds_and_whitelist() {
+    let cfg = AutoBestConfig {
+        enabled: true,
+        ..AutoBestConfig::default()
+    };
+    assert_eq!(cfg.min_elapsed_hours, 48);
+    assert_eq!(cfg.min_fills, 10);
+    assert_eq!(
+        cfg.allowed_strategies,
+        vec![
+            "grid_std",
+            "grid_wide",
+            "grid_tight",
+            "directional_grid",
+            "auto_predict",
+            "bb_reversion",
+        ]
+    );
+
+    let lanes = vec![
+        // High PnL but not in default whitelist (trend) -> excluded
+        AutoBestLaneInput {
+            lane_id: "l_trend".into(),
+            display_name: "Trend SOL".into(),
+            sim_strategy: "trend".into(),
+            sim_symbol: "SOL".into(),
+            pnl_pct: 12.0,
+            max_drawdown_pct: 1.0,
+            fills_count: 20,
+            elapsed_secs: 60 * 3600,
+        },
+        // Whitelisted (bb_reversion) but only 9 fills (<10) -> excluded
+        AutoBestLaneInput {
+            lane_id: "l_low_fills".into(),
+            display_name: "BB XRP".into(),
+            sim_strategy: "bb_reversion".into(),
+            sim_symbol: "XRP".into(),
+            pnl_pct: 9.0,
+            max_drawdown_pct: 1.0,
+            fills_count: 9,
+            elapsed_secs: 60 * 3600,
+        },
+        // Whitelisted (grid_tight) & 15 fills, but only 47h (<48h) -> excluded
+        AutoBestLaneInput {
+            lane_id: "l_young".into(),
+            display_name: "Grid Tight SOL".into(),
+            sim_strategy: "grid_tight".into(),
+            sim_symbol: "SOL".into(),
+            pnl_pct: 8.0,
+            max_drawdown_pct: 1.0,
+            fills_count: 15,
+            elapsed_secs: 47 * 3600,
+        },
+        // Whitelisted (directional_grid), 12 fills, 50h -> qualifies & wins!
+        AutoBestLaneInput {
+            lane_id: "l_ok".into(),
+            display_name: "DirGrid HYPE".into(),
+            sim_strategy: "directional_grid".into(),
+            sim_symbol: "HYPE".into(),
+            pnl_pct: 4.5,
+            max_drawdown_pct: 1.0,
+            fills_count: 12,
+            elapsed_secs: 50 * 3600,
+        },
+    ];
+
+    let ev = evaluate_auto_best(
+        &cfg,
+        &lanes,
+        HlStrategyMode::Grid,
+        "grid_std",
+        "SOL",
+        200_000,
+        0,
+    );
+    assert_eq!(ev.qualified_count, 1);
+    assert!(ev.should_switch);
+    assert_eq!(ev.best_candidate.as_ref().unwrap().sim_strategy, "directional_grid");
+}
+
+#[test]
+fn calm_grid_selects_atr_width_and_rungs() {
+    assert_eq!(resolve_calm_grid_atr_spec(Some(0.65)), ("grid_tight", 4.0, 8));
+    assert_eq!(resolve_calm_grid_atr_spec(Some(1.50)), ("grid_std", 7.0, 10));
+    assert_eq!(resolve_calm_grid_atr_spec(Some(2.60)), ("grid_wide", 12.0, 10));
+    assert_eq!(resolve_calm_grid_atr_spec(None), ("grid_std", 7.0, 10));
+
+    let eval_with_sol_wick = |sol_wick: f64| {
+        let mut candles = HashMap::new();
+        let mut markets = HashMap::new();
+        for &coin in MONITORED_HL_COINS {
+            let (osc_amp, wick) = if coin == "SOL" {
+                (0.10, sol_wick)
+            } else {
+                (0.04, 0.20)
+            };
+            let mut bars = Vec::with_capacity(185);
+            for i in 0..185 {
+                let osc = if i % 2 == 0 { osc_amp } else { -osc_amp };
+                let close = 100.0 + osc;
+                bars.push(HlCandle {
+                    open_time_ms: i as u64 * 3_600_000,
+                    high: close + wick,
+                    low: close - wick,
+                    close,
+                });
+            }
+            let last_c = bars.last().unwrap().close;
+            candles.insert(coin.to_string(), bars);
+            markets.insert(
+                coin.to_string(),
+                HlAssetMarket {
+                    coin: coin.to_string(),
+                    asset_index: 0,
+                    sz_decimals: 2,
+                    max_leverage: 20,
+                    mark_px: last_c,
+                    mid_px: last_c,
+                    funding_1h: 0.0,
+                    funding_apr_pct: 5.0,
+                    day_ntl_vlm: 100_000_000.0,
+                },
+            );
+        }
+        evaluate_auto_predict(&markets, &candles, &HlStrategyParams::default())
+    };
+
+    let low = eval_with_sol_wick(0.20);
+    assert_eq!(low.phase, "CALM_GRID");
+    let bg_low = low.best_grid.as_ref().unwrap();
+    assert_eq!(bg_low.coin, "SOL");
+    assert_eq!(bg_low.preset_id, "grid_tight");
+    assert!((bg_low.half_pct - 4.0).abs() < 1e-9);
+    assert_eq!(bg_low.rungs, 8);
+    assert!(bg_low.atr_14_pct < 1.0);
+
+    let mid = eval_with_sol_wick(0.65);
+    assert_eq!(mid.phase, "CALM_GRID");
+    let bg_mid = mid.best_grid.as_ref().unwrap();
+    assert_eq!(bg_mid.coin, "SOL");
+    assert_eq!(bg_mid.preset_id, "grid_std");
+    assert!((bg_mid.half_pct - 7.0).abs() < 1e-9);
+    assert_eq!(bg_mid.rungs, 10);
+    assert!((1.0..=2.0).contains(&bg_mid.atr_14_pct));
+
+    let wide = eval_with_sol_wick(1.25);
+    assert_eq!(wide.phase, "CALM_GRID");
+    let bg_wide = wide.best_grid.as_ref().unwrap();
+    assert_eq!(bg_wide.coin, "SOL");
+    assert_eq!(bg_wide.preset_id, "grid_wide");
+    assert!((bg_wide.half_pct - 12.0).abs() < 1e-9);
+    assert_eq!(bg_wide.rungs, 10);
+    assert!(bg_wide.atr_14_pct > 2.0);
+}
+
+#[test]
+fn legacy_json_deserializes_strategy_structs_without_new_fields() {
+    let legacy_params: HlStrategyParams =
+        serde_json::from_str(r#"{"auto_predict_min_er": 0.45, "auto_predict_calm_hours": 10}"#)
+            .unwrap();
+    assert!((legacy_params.auto_predict_min_er - 0.45).abs() < 1e-9);
+    assert_eq!(legacy_params.auto_predict_calm_hours, 10);
+    assert!(legacy_params.auto_predict_allow_directional_grid);
+
+    let legacy_best: AutoBestConfig = serde_json::from_str(
+        r#"{"enabled": true, "min_elapsed_hours": 24, "min_fills": 6}"#,
+    )
+    .unwrap();
+    assert!(legacy_best.enabled);
+    assert_eq!(
+        legacy_best.allowed_strategies.len(),
+        DEFAULT_AUTO_BEST_ALLOWED_STRATEGIES.len()
+    );
+    assert!(legacy_best.is_strategy_allowed("grid_std"));
+
+    let legacy_assess: AutoPredictAssessment = serde_json::from_str(
+        r#"{
+            "phase": "CALM_GRID",
+            "phase_label": "calm",
+            "calm_hours": 8,
+            "calm_hours_required": 8,
+            "avg_er_24": 0.15,
+            "btc_calm": true,
+            "best_trend": null,
+            "best_grid": {
+                "coin": "SOL",
+                "grid_score": 3.2,
+                "zigzag_24_pct": 4.0,
+                "er_24": 0.2,
+                "mark_px": 150.0
+            },
+            "reason": "legacy",
+            "coins": []
+        }"#,
+    )
+    .unwrap();
+    let bg = legacy_assess.best_grid.as_ref().unwrap();
+    assert_eq!(bg.coin, "SOL");
+    assert_eq!(bg.preset_id, "");
+    assert_eq!(bg.rungs, 0);
+    assert!(legacy_assess.best_directional_grid.is_none());
 }

@@ -312,12 +312,90 @@ impl MarketRegime {
     }
 }
 
+pub const GRID_WIDTH_SWITCH_COOLDOWN_SECS: u64 = 4 * 3600;
+pub const GRID_WIDTH_ATR_LOW_PCT: f64 = 1.0;
+pub const GRID_WIDTH_ATR_HIGH_PCT: f64 = 2.0;
+pub const GRID_WIDTH_ATR_DEADBAND_PCT: f64 = 0.15;
+pub const DEFAULT_AUTO_REGIME_MAX_DAILY_SWITCHES: u32 = 2;
+
+/// Selects a grid width preset (`grid_tight`, `grid_std`, `grid_wide`) from 1h ATR%
+/// with hysteresis (`GRID_WIDTH_ATR_DEADBAND_PCT`) when transitioning from an active preset.
+pub fn select_atr_grid_preset(
+    atr_14_pct: Option<f64>,
+    current_preset: Option<&str>,
+) -> &'static str {
+    let fallback = match current_preset.map(|s| s.trim()) {
+        Some("grid_tight") => "grid_tight",
+        Some("grid_wide") => "grid_wide",
+        _ => "grid_std",
+    };
+    let Some(atr) = atr_14_pct.filter(|v| v.is_finite() && *v > 0.0) else {
+        return fallback;
+    };
+    let Some(cur) = current_preset.map(|s| s.trim()) else {
+        if atr < GRID_WIDTH_ATR_LOW_PCT {
+            return "grid_tight";
+        }
+        if atr > GRID_WIDTH_ATR_HIGH_PCT {
+            return "grid_wide";
+        }
+        return "grid_std";
+    };
+    match cur {
+        "grid_tight" => {
+            if atr >= GRID_WIDTH_ATR_HIGH_PCT + GRID_WIDTH_ATR_DEADBAND_PCT {
+                "grid_wide"
+            } else if atr >= GRID_WIDTH_ATR_LOW_PCT + GRID_WIDTH_ATR_DEADBAND_PCT {
+                "grid_std"
+            } else {
+                "grid_tight"
+            }
+        }
+        "grid_wide" => {
+            if atr <= GRID_WIDTH_ATR_LOW_PCT - GRID_WIDTH_ATR_DEADBAND_PCT {
+                "grid_tight"
+            } else if atr <= GRID_WIDTH_ATR_HIGH_PCT - GRID_WIDTH_ATR_DEADBAND_PCT {
+                "grid_std"
+            } else {
+                "grid_wide"
+            }
+        }
+        _ => {
+            if atr <= GRID_WIDTH_ATR_LOW_PCT - GRID_WIDTH_ATR_DEADBAND_PCT {
+                "grid_tight"
+            } else if atr >= GRID_WIDTH_ATR_HIGH_PCT + GRID_WIDTH_ATR_DEADBAND_PCT {
+                "grid_wide"
+            } else {
+                "grid_std"
+            }
+        }
+    }
+}
+
+/// Evaluates whether the active Grid preset should change based on 1h ATR% and a 4h cooldown.
+pub fn decide_auto_grid_width_switch(
+    current_preset: &str,
+    atr_14_pct: Option<f64>,
+    elapsed_since_last_width_switch_secs: Option<u64>,
+) -> Option<&'static str> {
+    if elapsed_since_last_width_switch_secs.is_some_and(|e| e < GRID_WIDTH_SWITCH_COOLDOWN_SECS) {
+        return None;
+    }
+    let next = select_atr_grid_preset(atr_14_pct, Some(current_preset));
+    if next != current_preset {
+        Some(next)
+    } else {
+        None
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum VolatileAction {
     PauseOnly,
     #[default]
     MmDefensive,
+    DirectionalGrid,
     MarketNeutral,
     CloseAndWait,
 }
@@ -327,6 +405,7 @@ impl VolatileAction {
         match self {
             Self::PauseOnly => "pause_only",
             Self::MmDefensive => "mm_defensive",
+            Self::DirectionalGrid => "directional_grid",
             Self::MarketNeutral => "market_neutral",
             Self::CloseAndWait => "close_and_wait",
         }
@@ -336,6 +415,7 @@ impl VolatileAction {
         match self {
             Self::PauseOnly => "片側停止のみ (現行戦略維持)",
             Self::MmDefensive => "防御 MM へ移行 (推奨)",
+            Self::DirectionalGrid => "方向限定グリッド (EMA168順方向のみ) へ移行",
             Self::MarketNeutral => "マーケットニュートラル (12銘柄) へ移行",
             Self::CloseAndWait => "全決済して USDC 退避 (一時停止)",
         }
@@ -345,6 +425,7 @@ impl VolatileAction {
         match self {
             Self::PauseOnly => "片側停止のみ",
             Self::MmDefensive => "防御MM",
+            Self::DirectionalGrid => "方向限定グリッド",
             Self::MarketNeutral => "MN 12銘柄",
             Self::CloseAndWait => "USDC退避",
         }
@@ -353,6 +434,7 @@ impl VolatileAction {
     pub fn from_str_loose(s: &str) -> Self {
         match s.trim().to_ascii_lowercase().as_str() {
             "pause_only" | "pause" | "stay" | "keep" => Self::PauseOnly,
+            "directional_grid" | "dir_grid" | "biased_grid" => Self::DirectionalGrid,
             "market_neutral" | "mn" | "mn_24h" => Self::MarketNeutral,
             "close_and_wait" | "close" | "usdc" | "evacuate" | "stop" => Self::CloseAndWait,
             _ => Self::MmDefensive,
@@ -402,64 +484,115 @@ impl RangeReturnAction {
 pub enum RegimeSwitchDecision {
     NoChange,
     SwitchToGrid { preset_id: &'static str },
+    AdjustGridWidth { preset_id: &'static str },
+    SwitchToDirectionalGrid,
     SwitchToMmDefensive,
     SwitchToMarketNeutral { from_volatile: bool },
     EvacuateToUsdc,
 }
 
-#[allow(clippy::too_many_arguments)]
-pub fn decide_auto_regime_switch(
-    current_strategy: HlStrategyMode,
-    current_preset: &str,
-    regime: MarketRegime,
-    volatile_action: VolatileAction,
-    range_return_action: RangeReturnAction,
-    allow_mn: bool,
-    auto_entered_mn: bool,
-    mn_feasible: bool,
-    elapsed_since_last_switch_secs: Option<u64>,
+#[derive(Debug, Clone, Copy)]
+pub struct AutoRegimeDecisionInput<'a> {
+    pub current_strategy: HlStrategyMode,
+    pub current_preset: &'a str,
+    pub regime: MarketRegime,
+    pub volatile_action: VolatileAction,
+    pub range_return_action: RangeReturnAction,
+    pub allow_mn: bool,
+    pub auto_entered_mn: bool,
+    pub mn_feasible: bool,
+    pub elapsed_since_last_switch_secs: Option<u64>,
+    pub trend_to_directional_grid: bool,
+    pub auto_grid_width: bool,
+    pub atr_14_pct: Option<f64>,
+    pub elapsed_since_last_grid_width_switch_secs: Option<u64>,
+    pub daily_switches_used: u32,
+    pub max_daily_switches: u32,
+}
+
+pub fn decide_auto_regime_switch_with_opts(
+    input: &AutoRegimeDecisionInput<'_>,
 ) -> RegimeSwitchDecision {
     if !matches!(
-        current_strategy,
-        HlStrategyMode::Grid | HlStrategyMode::DynamicMm | HlStrategyMode::MarketNeutral
+        input.current_strategy,
+        HlStrategyMode::Grid
+            | HlStrategyMode::DirectionalGrid
+            | HlStrategyMode::DynamicMm
+            | HlStrategyMode::MarketNeutral
     ) {
         return RegimeSwitchDecision::NoChange;
     }
 
+    let daily_cap_hit =
+        input.max_daily_switches > 0 && input.daily_switches_used >= input.max_daily_switches;
+
     // MarketNeutral is already dollar-neutral: never disturb on VolatileCrash or SustainedTrend.
     // On Range, only return to Grid if user opted into GridStd AND MN was auto-entered or allow_mn is enabled.
-    if current_strategy == HlStrategyMode::MarketNeutral {
-        if regime != MarketRegime::Range || range_return_action != RangeReturnAction::GridStd {
+    if input.current_strategy == HlStrategyMode::MarketNeutral {
+        if input.regime != MarketRegime::Range
+            || input.range_return_action != RangeReturnAction::GridStd
+            || daily_cap_hit
+        {
             return RegimeSwitchDecision::NoChange;
         }
-        if !allow_mn && !auto_entered_mn {
+        if !input.allow_mn && !input.auto_entered_mn {
             return RegimeSwitchDecision::NoChange;
         }
-        if elapsed_since_last_switch_secs.is_some_and(|e| e < 21_600) {
+        if input
+            .elapsed_since_last_switch_secs
+            .is_some_and(|e| e < 21_600)
+        {
             return RegimeSwitchDecision::NoChange;
         }
-        return RegimeSwitchDecision::SwitchToGrid {
-            preset_id: "grid_std",
+        let preset_id = if input.auto_grid_width {
+            select_atr_grid_preset(input.atr_14_pct, None)
+        } else {
+            "grid_std"
         };
+        return RegimeSwitchDecision::SwitchToGrid { preset_id };
     }
 
     let switch_to_mm_defensive = || {
-        let already_defensive =
-            current_strategy == HlStrategyMode::DynamicMm && current_preset == "mm_defensive";
-        if already_defensive || elapsed_since_last_switch_secs.is_some_and(|e| e < 300) {
+        let already_defensive = input.current_strategy == HlStrategyMode::DynamicMm
+            && input.current_preset == "mm_defensive";
+        if daily_cap_hit
+            || already_defensive
+            || input
+                .elapsed_since_last_switch_secs
+                .is_some_and(|e| e < 300)
+        {
             RegimeSwitchDecision::NoChange
         } else {
             RegimeSwitchDecision::SwitchToMmDefensive
         }
     };
 
-    match regime {
-        MarketRegime::VolatileCrash => match volatile_action {
+    let switch_to_directional_grid = || {
+        if daily_cap_hit
+            || input.current_strategy == HlStrategyMode::DirectionalGrid
+            || input
+                .elapsed_since_last_switch_secs
+                .is_some_and(|e| e < 300)
+        {
+            RegimeSwitchDecision::NoChange
+        } else {
+            RegimeSwitchDecision::SwitchToDirectionalGrid
+        }
+    };
+
+    match input.regime {
+        MarketRegime::VolatileCrash => match input.volatile_action {
             VolatileAction::PauseOnly => RegimeSwitchDecision::NoChange,
             VolatileAction::CloseAndWait => RegimeSwitchDecision::EvacuateToUsdc,
+            VolatileAction::DirectionalGrid => switch_to_directional_grid(),
             VolatileAction::MarketNeutral => {
-                if mn_feasible {
-                    if elapsed_since_last_switch_secs.is_some_and(|e| e < 3_600) {
+                if daily_cap_hit {
+                    RegimeSwitchDecision::NoChange
+                } else if input.mn_feasible {
+                    if input
+                        .elapsed_since_last_switch_secs
+                        .is_some_and(|e| e < 3_600)
+                    {
                         RegimeSwitchDecision::NoChange
                     } else {
                         RegimeSwitchDecision::SwitchToMarketNeutral {
@@ -473,34 +606,95 @@ pub fn decide_auto_regime_switch(
             VolatileAction::MmDefensive => switch_to_mm_defensive(),
         },
         MarketRegime::SustainedTrend => {
-            if (allow_mn || volatile_action == VolatileAction::MarketNeutral) && mn_feasible {
-                if elapsed_since_last_switch_secs.is_some_and(|e| e < 3_600) {
+            if daily_cap_hit {
+                return RegimeSwitchDecision::NoChange;
+            }
+            if input.volatile_action == VolatileAction::DirectionalGrid
+                || input.trend_to_directional_grid
+            {
+                switch_to_directional_grid()
+            } else if (input.allow_mn || input.volatile_action == VolatileAction::MarketNeutral)
+                && input.mn_feasible
+            {
+                if input
+                    .elapsed_since_last_switch_secs
+                    .is_some_and(|e| e < 3_600)
+                {
                     RegimeSwitchDecision::NoChange
                 } else {
                     RegimeSwitchDecision::SwitchToMarketNeutral {
                         from_volatile: false,
                     }
                 }
-            } else if volatile_action == VolatileAction::PauseOnly {
+            } else if input.volatile_action == VolatileAction::PauseOnly {
                 RegimeSwitchDecision::NoChange
             } else {
                 switch_to_mm_defensive()
             }
         }
         MarketRegime::Range => {
-            if range_return_action != RangeReturnAction::GridStd
-                || current_strategy == HlStrategyMode::Grid
+            if input.current_strategy == HlStrategyMode::Grid {
+                if input.auto_grid_width && !daily_cap_hit {
+                    if let Some(next_preset) = decide_auto_grid_width_switch(
+                        input.current_preset,
+                        input.atr_14_pct,
+                        input.elapsed_since_last_grid_width_switch_secs,
+                    ) {
+                        return RegimeSwitchDecision::AdjustGridWidth {
+                            preset_id: next_preset,
+                        };
+                    }
+                }
+                return RegimeSwitchDecision::NoChange;
+            }
+            if daily_cap_hit
+                || input.range_return_action != RangeReturnAction::GridStd
+                || input
+                    .elapsed_since_last_switch_secs
+                    .is_some_and(|e| e < 3_600)
             {
                 return RegimeSwitchDecision::NoChange;
             }
-            if elapsed_since_last_switch_secs.is_some_and(|e| e < 3_600) {
-                return RegimeSwitchDecision::NoChange;
-            }
-            RegimeSwitchDecision::SwitchToGrid {
-                preset_id: "grid_std",
-            }
+            let preset_id = if input.auto_grid_width {
+                select_atr_grid_preset(input.atr_14_pct, None)
+            } else {
+                "grid_std"
+            };
+            RegimeSwitchDecision::SwitchToGrid { preset_id }
         }
     }
+}
+
+#[allow(dead_code)]
+#[allow(clippy::too_many_arguments)]
+pub fn decide_auto_regime_switch(
+    current_strategy: HlStrategyMode,
+    current_preset: &str,
+    regime: MarketRegime,
+    volatile_action: VolatileAction,
+    range_return_action: RangeReturnAction,
+    allow_mn: bool,
+    auto_entered_mn: bool,
+    mn_feasible: bool,
+    elapsed_since_last_switch_secs: Option<u64>,
+) -> RegimeSwitchDecision {
+    decide_auto_regime_switch_with_opts(&AutoRegimeDecisionInput {
+        current_strategy,
+        current_preset,
+        regime,
+        volatile_action,
+        range_return_action,
+        allow_mn,
+        auto_entered_mn,
+        mn_feasible,
+        elapsed_since_last_switch_secs,
+        trend_to_directional_grid: false,
+        auto_grid_width: false,
+        atr_14_pct: None,
+        elapsed_since_last_grid_width_switch_secs: None,
+        daily_switches_used: 0,
+        max_daily_switches: 0,
+    })
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -516,7 +710,7 @@ pub struct RegimeAssessment {
 }
 
 #[allow(clippy::too_many_arguments)]
-pub fn evaluate_market_regime(
+pub fn evaluate_market_regime_with_opts(
     prev_regime: MarketRegime,
     shield: &CrashShieldEval,
     vol_1m_pct: f64,
@@ -526,6 +720,10 @@ pub fn evaluate_market_regime(
     mn_feasible: bool,
     volatile_action: VolatileAction,
     range_return_action: RangeReturnAction,
+    auto_grid_width: bool,
+    atr_14_pct: Option<f64>,
+    current_preset: Option<&str>,
+    trend_to_directional_grid: bool,
 ) -> RegimeAssessment {
     let coin_chg_24h = active_candles_1h
         .and_then(|c| candle_change_pct(c, 24, current_px))
@@ -594,14 +792,20 @@ pub fn evaluate_market_regime(
         )
     };
 
+    let range_preset = if auto_grid_width {
+        select_atr_grid_preset(atr_14_pct, current_preset)
+    } else {
+        "grid_std"
+    };
     let (recommended_strategy, recommended_preset) = match regime {
         MarketRegime::Range => match range_return_action {
-            RangeReturnAction::GridStd => (HlStrategyMode::Grid.id(), "grid_std"),
+            RangeReturnAction::GridStd => (HlStrategyMode::Grid.id(), range_preset),
             RangeReturnAction::StayCurrent => ("stay_current", "stay_current"),
         },
         MarketRegime::VolatileCrash => match volatile_action {
             VolatileAction::PauseOnly => ("pause_only", "pause_only"),
             VolatileAction::MmDefensive => (HlStrategyMode::DynamicMm.id(), "mm_defensive"),
+            VolatileAction::DirectionalGrid => (HlStrategyMode::DirectionalGrid.id(), "grid_std"),
             VolatileAction::MarketNeutral => {
                 if mn_feasible {
                     (HlStrategyMode::MarketNeutral.id(), "mn_24h")
@@ -612,7 +816,10 @@ pub fn evaluate_market_regime(
             VolatileAction::CloseAndWait => ("close_and_wait", "close_and_wait"),
         },
         MarketRegime::SustainedTrend => {
-            if (allow_mn || volatile_action == VolatileAction::MarketNeutral) && mn_feasible {
+            if volatile_action == VolatileAction::DirectionalGrid || trend_to_directional_grid {
+                (HlStrategyMode::DirectionalGrid.id(), "grid_std")
+            } else if (allow_mn || volatile_action == VolatileAction::MarketNeutral) && mn_feasible
+            {
                 (HlStrategyMode::MarketNeutral.id(), "mn_24h")
             } else if volatile_action == VolatileAction::PauseOnly {
                 ("pause_only", "pause_only")
@@ -632,6 +839,36 @@ pub fn evaluate_market_regime(
         coin_chg_24h_pct: coin_chg_24h,
         vol_1m_pct,
     }
+}
+
+#[allow(dead_code)]
+#[allow(clippy::too_many_arguments)]
+pub fn evaluate_market_regime(
+    prev_regime: MarketRegime,
+    shield: &CrashShieldEval,
+    vol_1m_pct: f64,
+    current_px: f64,
+    active_candles_1h: Option<&[HlCandle]>,
+    allow_mn: bool,
+    mn_feasible: bool,
+    volatile_action: VolatileAction,
+    range_return_action: RangeReturnAction,
+) -> RegimeAssessment {
+    evaluate_market_regime_with_opts(
+        prev_regime,
+        shield,
+        vol_1m_pct,
+        current_px,
+        active_candles_1h,
+        allow_mn,
+        mn_feasible,
+        volatile_action,
+        range_return_action,
+        false,
+        None,
+        None,
+        false,
+    )
 }
 
 // =========================================================================

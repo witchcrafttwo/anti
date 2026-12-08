@@ -619,3 +619,162 @@ fn directional_grid_sim_never_opens_short_when_above_ema168() {
     g.on_price(105.0, 200.0, 2, false, false, Some(&candles), &params);
     assert!(g.acc.qty >= -1e-12);
 }
+
+#[test]
+fn auto_predict_sim_runs_directional_grid_and_soft_unwinds_before_20m_timeout() {
+    let mut candles = HashMap::new();
+    let mut mkts = HashMap::new();
+    for &coin in MONITORED_HL_COINS {
+        let mut bars = Vec::with_capacity(185);
+        for i in 0..185 {
+            let osc = if i % 2 == 0 { 0.25 } else { -0.25 };
+            let close = if i == 183 {
+                100.0 + (i as f64) * 0.23 - 0.6
+            } else {
+                100.0 + (i as f64) * 0.23 + osc
+            };
+            bars.push(HlCandle {
+                open_time_ms: 0,
+                high: close + 0.5,
+                low: close - 0.5,
+                close,
+            });
+        }
+        let last_c = bars.last().unwrap().close;
+        candles.insert(coin.to_string(), bars);
+        mkts.insert(coin.to_string(), mk_market(coin, last_c - 0.1));
+    }
+
+    let params = HlStrategyParams::default();
+    let mut lane = SimAutoPredictLane::new(200.0);
+    let t0 = 1_700_200_000u64;
+    assert!(lane.on_tick(t0, 2, &mkts, &candles, &params));
+    assert_eq!(lane.active_sub_mode, "directional_grid");
+    assert_eq!(lane.grid_bias, Some(GridDirectionBias::LongOnly));
+    assert!((lane.grid_half_pct - 7.0).abs() < 1e-9);
+    assert!(lane.grid_levels.iter().all(|o| o.is_buy));
+
+    // Small pullback (-1.6%) fills a LongOnly buy rung while staying within EMA168 uptrend
+    let active_coin = lane.active_coin.clone().unwrap();
+    let center = lane.grid_center;
+    mkts.insert(active_coin.clone(), mk_market(&active_coin, center * 0.984));
+    assert!(lane.on_tick(t0 + 60, 2, &mkts, &candles, &params));
+    assert!(lane.qty > 0.0);
+
+    // Sudden BTC -4.0% drop leaves DIRECTIONAL_GRID -> starts 20m Reduce-Only Maker soft unwind
+    let btc_last = candles.get("BTC").unwrap().last().unwrap().close;
+    mkts.insert("BTC".to_string(), mk_market("BTC", btc_last * 0.96));
+    assert!(lane.on_tick(t0 + 120, 2, &mkts, &candles, &params));
+    assert_eq!(lane.active_sub_mode, "unwinding");
+    assert!(lane.qty > 0.0);
+    let maker_target = lane.unwind_maker_px;
+    assert!(maker_target > 0.0);
+
+    // Price rebounds to Maker unwind target inside 20m -> closes as Maker cleanly to cash
+    mkts.insert(active_coin.clone(), mk_market(&active_coin, maker_target * 1.001));
+    assert!(lane.on_tick(t0 + 180, 2, &mkts, &candles, &params));
+    assert_eq!(lane.active_sub_mode, "cash");
+    assert!(lane.qty.abs() < 1e-12);
+
+    // Verify 20m timeout fallback forces Taker IOC close when Maker does not fill
+    let mut timeout_lane = SimAutoPredictLane::new(200.0);
+    timeout_lane.active_sub_mode = "unwinding".to_string();
+    timeout_lane.active_coin = Some(active_coin.clone());
+    timeout_lane.qty = 1.0;
+    timeout_lane.avg_entry = 125.0;
+    timeout_lane.grid_start_equity = 200.0;
+    timeout_lane.unwind_started_unix = t0;
+    timeout_lane.unwind_maker_px = 140.0;
+    for &c in MONITORED_HL_COINS {
+        if let Some(m) = mkts.get_mut(c) {
+            m.mark_px = 125.0;
+            m.mid_px = 125.0;
+        }
+    }
+    timeout_lane.on_tick(t0 + 1_199, 2, &mkts, &candles, &params);
+    assert_eq!(timeout_lane.active_sub_mode, "unwinding");
+    assert!(timeout_lane.on_tick(t0 + 1_200, 2, &mkts, &candles, &params));
+    assert_eq!(timeout_lane.active_sub_mode, "cash");
+    assert!(timeout_lane.qty.abs() < 1e-12);
+    let _ = active_coin;
+}
+
+#[test]
+fn auto_predict_calm_grid_adapts_width_and_rungs_and_loads_legacy_json() {
+    // Small capital falls back cleanly across 10 -> 8 -> 6 -> 4 rungs
+    let mut lane = SimAutoPredictLane::new(200.0);
+    lane.init_grid(100.0, 90.0, 12.0, 10, None);
+    assert_eq!(lane.grid_rungs, 10);
+    lane.init_grid(100.0, 70.0, 7.0, 10, None);
+    assert_eq!(lane.grid_rungs, 8);
+    lane.init_grid(100.0, 52.0, 7.0, 10, None);
+    assert_eq!(lane.grid_rungs, 6);
+    lane.init_grid(100.0, 36.0, 7.0, 10, None);
+    assert_eq!(lane.grid_rungs, 4);
+
+    let run_calm_atr_tick = |sol_wick: f64| {
+        let mut candles = HashMap::new();
+        let mut mkts = HashMap::new();
+        for &coin in MONITORED_HL_COINS {
+            let (osc_amp, wick) = if coin == "SOL" {
+                (0.10, sol_wick)
+            } else {
+                (0.04, 0.20)
+            };
+            let mut bars = Vec::with_capacity(185);
+            for i in 0..185 {
+                let osc = if i % 2 == 0 { osc_amp } else { -osc_amp };
+                let close = 100.0 + osc;
+                bars.push(HlCandle {
+                    open_time_ms: i as u64 * 3_600_000,
+                    high: close + wick,
+                    low: close - wick,
+                    close,
+                });
+            }
+            let last_c = bars.last().unwrap().close;
+            candles.insert(coin.to_string(), bars);
+            mkts.insert(coin.to_string(), mk_market(coin, last_c));
+        }
+        let mut sim = SimAutoPredictLane::new(200.0);
+        assert!(sim.on_tick(
+            1_700_300_000,
+            2,
+            &mkts,
+            &candles,
+            &HlStrategyParams::default()
+        ));
+        sim
+    };
+
+    let tight = run_calm_atr_tick(0.20);
+    assert_eq!(tight.active_sub_mode, "grid");
+    assert_eq!(tight.active_coin.as_deref(), Some("SOL"));
+    assert!((tight.grid_half_pct - 4.0).abs() < 1e-9);
+    assert_eq!(tight.grid_rungs, 8);
+
+    let std_sim = run_calm_atr_tick(0.65);
+    assert!((std_sim.grid_half_pct - 7.0).abs() < 1e-9);
+    assert_eq!(std_sim.grid_rungs, 10);
+
+    let wide = run_calm_atr_tick(1.25);
+    assert!((wide.grid_half_pct - 12.0).abs() < 1e-9);
+    assert_eq!(wide.grid_rungs, 10);
+
+    // Strip newly added serde fields to confirm legacy simulator JSON loads without error
+    let mut val = serde_json::to_value(&wide).unwrap();
+    let obj = val.as_object_mut().unwrap();
+    for key in [
+        "grid_rungs",
+        "grid_half_pct",
+        "grid_bias",
+        "unwind_started_unix",
+        "unwind_maker_px",
+    ] {
+        obj.remove(key);
+    }
+    let legacy: SimAutoPredictLane = serde_json::from_value(val).unwrap();
+    assert_eq!(legacy.grid_rungs, 0);
+    assert!((legacy.grid_half_pct - 0.0).abs() < 1e-9);
+    assert!(legacy.grid_bias.is_none());
+}
