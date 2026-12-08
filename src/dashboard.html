@@ -294,6 +294,42 @@
       font-size: 0.74rem;
       color: #cbd5e1;
     }
+    .ai-committee-panel {
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+      padding: 10px 12px;
+      margin: 8px 0;
+      background: rgba(15, 23, 42, 0.72);
+      border: 1px solid rgba(139, 92, 246, 0.42);
+      border-radius: 10px;
+      font-size: 0.79rem;
+    }
+    .ai-stage-grid {
+      display: grid;
+      grid-template-columns: repeat(4, minmax(0, 1fr));
+      gap: 8px;
+    }
+    @media (max-width: 1100px) {
+      .ai-stage-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+    }
+    @media (max-width: 640px) {
+      .ai-stage-grid { grid-template-columns: 1fr; }
+    }
+    .ai-stage-card {
+      padding: 8px 10px;
+      border-radius: 8px;
+      background: rgba(30, 41, 59, 0.72);
+      border: 1px solid rgba(71, 85, 105, 0.5);
+      line-height: 1.45;
+      min-width: 0;
+    }
+    .ai-stage-title {
+      font-weight: 700;
+      font-size: 0.76rem;
+      margin-bottom: 4px;
+      color: #e2e8f0;
+    }
     .predict-coin-chip.sig-long {
       background: rgba(16, 185, 129, 0.16);
       border-color: rgba(16, 185, 129, 0.65);
@@ -1343,6 +1379,7 @@ docker compose --profile hl up -d --build</div>
                 <option value="market_neutral">🏆 マーケットニュートラル (12銘柄 2L/2S〜3L/3S)</option>
                 <option value="short_term_reversal">🔄 短期平均回帰バスケット (12銘柄 24-48h・最大3x)</option>
                 <option value="auto_predict">🤖 相場予測・自動切替 (7銘柄 初動トレンド↔静穏グリッド・最大3x)</option>
+                <option value="ai_committee">🧠 AI 議論・自動切替 (4段階 Gemini 議論 + ハードガード・最大2x)</option>
                 <option value="macro_trend">📈 長期マクロ順張り (7日+14日 TSMOM・最大3x)</option>
                 <option value="wick_catcher">🎯 暴落ヒゲ刈りスナイパー (-4%待ち伏せ・最大3x)</option>
                 <option value="dip_buyer">🪝 上昇押し目買い (RSI+EMA60・最大3x)</option>
@@ -1425,6 +1462,60 @@ docker compose --profile hl up -d --build</div>
             <div class="predict-radar-head" id="hlPredictRadarHead">🤖 7銘柄・相場予測レーダー: 1h足スキャン中...</div>
             <div class="predict-coin-strip" id="hlPredictRadarCoins"></div>
           </div>
+          <div id="hlAiCommitteeCard" class="ai-committee-panel">
+            <div class="predict-radar-head">
+              <div style="display:flex; flex-wrap:wrap; align-items:center; gap:6px;">
+                <strong>🧠 AI 議論・自動切替 (Gemini 4段階会議)</strong>
+                <span id="hlAiGeminiBadge" class="pill pill-unknown">Gemini 未設定</span>
+                <span id="hlAiPgBadge" class="pill pill-unknown">DB ローカルJSON</span>
+                <span id="hlAiDebateStateBadge" class="pill pill-cold">待機中</span>
+              </div>
+              <div style="display:flex; flex-wrap:wrap; align-items:center; gap:8px;">
+                <label class="toggle" style="font-size:0.77rem; margin:0;" title="OFF時は4段階議論とPostgreSQL記録のみ行い、実売買の切替は行いません">
+                  <input type="checkbox" id="hlAiAutoExecCheck" onchange="toggleHlAiAutoExecute(this.checked)" />
+                  <span>自動切替実行 ON</span>
+                </label>
+                <button id="hlAiRunNowBtn" class="btn-sim" style="padding:4px 10px; font-size:0.76rem;" onclick="runHlAiCommitteeNow()">🧠 今すぐ1回議論テスト実行</button>
+              </div>
+            </div>
+            <div class="grid-4" style="gap:6px;">
+              <div class="tier-box" style="padding:7px 9px;">
+                <div class="tier-name">採用サブプラン / 予算倍率</div>
+                <div class="tier-count mono" id="hlAiActiveSubValue" style="font-size:0.86rem;">cash_wait (1.0x)</div>
+              </div>
+              <div class="tier-box" style="padding:7px 9px;">
+                <div class="tier-name">答え合わせ (的中率 / Brier / 校正係数)</div>
+                <div class="tier-count mono" id="hlAiCalibrationValue" style="font-size:0.86rem;">0件 / -</div>
+              </div>
+              <div class="tier-box" style="padding:7px 9px;">
+                <div class="tier-name">日次切替 / 次回定期議論</div>
+                <div class="tier-count mono" id="hlAiSwitchLimitValue" style="font-size:0.86rem;">0/2回 | -</div>
+              </div>
+              <div class="tier-box" style="padding:7px 9px;">
+                <div class="tier-name">議論回数 / Gemini 推定累計コスト</div>
+                <div class="tier-count mono" id="hlAiCostValue" style="font-size:0.86rem;">0回 / $0.0000</div>
+              </div>
+            </div>
+            <div class="ai-stage-grid">
+              <div class="ai-stage-card">
+                <div class="ai-stage-title">🐂 Bull 主張 (推奨案)</div>
+                <div id="hlAiBullBox" class="text-muted">まだ議論結果がありません</div>
+              </div>
+              <div class="ai-stage-card">
+                <div class="ai-stage-title">🐻 Bear 懸念 (リスク監査)</div>
+                <div id="hlAiBearBox" class="text-muted">まだ議論結果がありません</div>
+              </div>
+              <div class="ai-stage-card">
+                <div class="ai-stage-title">⚖️ Judge 裁定</div>
+                <div id="hlAiJudgeBox" class="text-muted">まだ議論結果がありません</div>
+              </div>
+              <div class="ai-stage-card">
+                <div class="ai-stage-title">🛡️ Rust ハードガード &amp; 執行</div>
+                <div id="hlAiGuardBox" class="text-muted">Fail-Closed 安全ガード待機中</div>
+              </div>
+            </div>
+            <div id="hlAiRecentRunsBox" class="card-sub mono" style="margin:0;">直近議論履歴: なし</div>
+          </div>
           <div class="hl-compact-bar">
             <span id="hlWsBadge" class="pill pill-unknown">WS 確認中</span>
             <span id="hlCrashBadge" class="pill pill-cold">買停止ガード 監視中</span>
@@ -1444,7 +1535,7 @@ docker compose --profile hl up -d --build</div>
           <div class="section-header" style="margin-bottom: 10px;">
             <div>
               <h2 class="section-title">📖 各プラン完全ガイド＆使い方（仕組み・得意相場・推奨設定・切替タイミング）</h2>
-              <div class="text-muted" style="font-size:0.78rem; margin-top:2px;">LIVE 稼働中でも下のタブを自由に切り替えて全 14 戦略の詳細・比較表を確認できます（クリックしても本番設定は変わりません）</div>
+              <div class="text-muted" style="font-size:0.78rem; margin-top:2px;">LIVE 稼働中でも下のタブを自由に切り替えて全 15 戦略の詳細・比較表を確認できます（クリックしても本番設定は変わりません）</div>
             </div>
             <button id="hlPlanGuideToggleBtn" class="btn-ghost" style="font-size:0.76rem; padding:5px 10px;" onclick="toggleHlPlanGuide()">折りたたむ ▲</button>
           </div>
@@ -1453,6 +1544,7 @@ docker compose --profile hl up -d --build</div>
               <button class="plan-tab active" data-plan="market_neutral" onclick="selectHlPlanGuide('market_neutral')">🏆 MN v2.5 (12銘柄)</button>
               <button class="plan-tab" data-plan="short_term_reversal" onclick="selectHlPlanGuide('short_term_reversal')">🔄 短期平均回帰 (12銘柄)</button>
               <button class="plan-tab" data-plan="auto_predict" onclick="selectHlPlanGuide('auto_predict')">🤖 相場予測 (7銘柄)</button>
+              <button class="plan-tab" data-plan="ai_committee" onclick="selectHlPlanGuide('ai_committee')">🧠 AI 議論・自動切替</button>
               <button class="plan-tab" data-plan="macro_trend" onclick="selectHlPlanGuide('macro_trend')">📈 長期マクロ順張り</button>
               <button class="plan-tab" data-plan="wick_catcher" onclick="selectHlPlanGuide('wick_catcher')">🎯 暴落ヒゲ刈り</button>
               <button class="plan-tab" data-plan="dip_buyer" onclick="selectHlPlanGuide('dip_buyer')">🪝 上昇押し目買い</button>
@@ -1464,7 +1556,7 @@ docker compose --profile hl up -d --build</div>
               <button class="plan-tab" data-plan="trend" onclick="selectHlPlanGuide('trend')">⚡ 短期順張り 20h</button>
               <button class="plan-tab" data-plan="funding" onclick="selectHlPlanGuide('funding')">💰 FR 金利ショート</button>
               <button class="plan-tab" data-plan="cash_carry" onclick="selectHlPlanGuide('cash_carry')">🛡️ Cash &amp; Carry</button>
-              <button class="plan-tab" data-plan="compare" onclick="selectHlPlanGuide('compare')">📊 全14プラン比較早見表</button>
+              <button class="plan-tab" data-plan="compare" onclick="selectHlPlanGuide('compare')">📊 全15プラン比較早見表</button>
             </div>
             <div id="hlPlanGuideBody"></div>
           </div>
@@ -2991,6 +3083,36 @@ docker compose --profile hl up -d --build</div>
     }
 
     const HL_PLAN_GUIDES = {
+      ai_committee: {
+        title: "🧠 AI 議論・自動切替 — Gemini 4段階会議 ＋ Rust 厳格ハードガード ＋ 答え合わせ校正",
+        badge: "Fail-Closed 安全設計 / 4h周期・最大2回/日",
+        badgeCls: "pill-chain",
+        summary: "Analyst（現状分析）→ Bull（収益主張）∥ Bear（暴落・FR・ニュース警戒）の並列討論 → Judge（裁定JSON）の4段階を Rust から Gemini REST API で直接実行し、さらに Python 不要の厳格な Rust 側ハードガードで許可7プラン・最大2x・根拠検査・DD60%制限・Brier/的中率校正を通してから最大20分 Reduce-Only Maker ソフト着地で切り替えます。",
+        mechanism: [
+          "<strong>① 4段階 Gemini 議論パイプライン</strong>: 7銘柄テクニカル (1h/4h/24h/7d・ATR14・ER12/24・FR) ＋ 最新ニュース10件＆Fear&amp;Greed ＋ 口座DD/シミュ成績を入力し、モデルをロール別（<code>AI_MODEL_ANALYST</code>/<code>BULL</code>/<code>BEAR</code>/<code>JUDGE</code>）に .env で柔軟に差し替え可能",
+          "<strong>② 絶対に緩められない Rust ハードガード</strong>: 許可7戦略以外や 2x超のレバ変更は強制拒否、thesis/invalidation/対抗リスク空欄や Bear CRITICAL 無視は NO_GO/GO_SMALLER (予算0.5x) へ格下げ、4時間クールダウン・日次2回上限・DD>SL60%時は防御プランのみ許可、API 429/5xx/パース失敗時は現状維持 (Fail-Closed)",
+          "<strong>③ 4h/24h 答え合わせ校正 (Keep Score)</strong>: 判定から4時間後・24時間後の結果で的中率と Brier Score を自動計算。解決20件以上で実測的中率が確信度を下回る場合は <code>confidence × (hit_rate / mean_conf)</code> で自動下方補正します",
+          "<strong>④ PostgreSQL 統合ストア (非同期・非ブロック)</strong>: 有界キュー経由で議論履歴・約定全件・口座推移・切替イベント・シミュ全レーン推移を永続化。<code>DATABASE_URL</code> 未設定や DB 障害時もローカル JSON で無停止継続します"
+        ],
+        regimes: [
+          "<strong>推奨使い方</strong>: まず初期値「自動切替 OFF（提案＋記録のみ）」で数回〜数日の判定と答え合わせ精度を確認してから、必要に応じて UI トグルで「自動切替 ON」を有効化できます",
+          "<strong>無料枠コスト配慮</strong>: 既定 <code>AI_DEBATE_INTERVAL_SECS=14400</code>（4時間おき・1日6回）で無理なく継続運用でき、履歴から推定 API コストも可視化します"
+        ],
+        recommended: [
+          "<strong>必須環境変数</strong>: <code>.env.hl</code> に <code>GEMINI_API_KEY</code>（未設定時は AI 議論・LIVE開始を安全拒否）",
+          "<strong>レバレッジ上限</strong>: <strong>最大 2x 固定ロック</strong>（AI によるレバ引き上げは Rust 側で不可）",
+          "<strong>任意 DB 連携</strong>: <code>docker compose --profile db --profile all up -d</code> ＋ <code>DATABASE_URL</code> 設定で全データを PostgreSQL 蓄積"
+        ],
+        howto: [
+          "1. <code>.env.hl</code> に <code>GEMINI_API_KEY=...</code> を設定（必要に応じて <code>DATABASE_URL</code> も設定）",
+          "2. まず画面上の「🧠 今すぐ1回議論テスト実行」ボタンで 4段階議論・コスト・ハードガード結果を安全に試運転",
+          "3. 自動反映したい場合は「自動切替実行 ON」トグルを入れ、戦略「🧠 AI 議論・自動切替」・予算・レバ(≤2x)を選んで「本番運用開始 (LIVE)」"
+        ],
+        timing: [
+          "<strong>始めるタイミング</strong>: いつでもOK（自動切替 OFF なら相場を問わず提案＋答え合わせログの収集から始められます）",
+          "<strong>併用注意</strong>: AI 議論がサブ戦略を統括するため、<code>ai_committee</code> 稼働中は Auto-Regime / Auto-Best の自動戦略切替を自動で抑止します"
+        ]
+      },
       auto_predict: {
         title: "🤖 相場予測・自動切替 (7銘柄) — 初動トレンド ↔ 静穏/方向限定グリッド 4フェーズ全自動",
         badge: "4フェーズ判定 / Makerソフト撤退・建値トレール",
@@ -3490,7 +3612,7 @@ docker compose --profile hl up -d --build</div>
         box.innerHTML = `
           <div class="plan-hero">
             <div class="plan-hero-head">
-              <div class="plan-hero-title">📊 全 14 プラン比較早見表 ＆ 他 Bot (Base LP / bitbank 現物) との使い分け</div>
+              <div class="plan-hero-title">📊 全 15 プラン比較早見表 ＆ 他 Bot (Base LP / bitbank 現物) との使い分け</div>
               <span class="pill pill-chain">一目で選ぶガイド</span>
             </div>
             <div class="plan-hero-sub">「今の相場がレンジか・暴落か・上昇か」と「放置したいか・自分で切り替えたいか」で選ぶのがコツです。迷った時は <strong>MN v2.5 (2x)</strong> を土台にし、気になる戦略はまず下の <strong>シミュレーター（リスク$0）</strong> で数日〜1週間並走させてから判断するのが最も安全です。</div>
@@ -3508,6 +3630,14 @@ docker compose --profile hl up -d --build</div>
                 </tr>
               </thead>
               <tbody>
+                <tr class="${activeMode === "ai_committee" ? "row-live" : ""}">
+                  <td><strong>🧠 AI 議論・自動切替</strong></td>
+                  <td class="text-green">複合相場 (ニュース＋テクニカル＋DD防衛)</td>
+                  <td>4h周期のため秒スキャ不向き</td>
+                  <td class="mono"><strong>≤2x</strong> (ハードロック)</td>
+                  <td class="text-green"><strong>◎ 高い</strong></td>
+                  <td>4段階Gemini＋ハードガード＋Brier校正 (20分Maker撤退)</td>
+                </tr>
                 <tr class="${activeMode === "auto_predict" ? "row-live" : ""}">
                   <td><strong>🤖 相場予測・自動切替 (7銘柄)</strong></td>
                   <td class="text-green">トレンド初動＋静穏レンジ</td>
@@ -3860,6 +3990,8 @@ docker compose --profile hl up -d --build</div>
             ? `12超メジャー銘柄 短期平均回帰 (24-48h) / 実効レバ最大 ${Math.min(levVal, 3)}x`
             : stratVal === "auto_predict"
               ? `主要7銘柄リアルタイム自動選定 (初動トレンド↔静穏グリッド) / 実効レバ最大 ${Math.min(levVal, 3)}x`
+              : stratVal === "ai_committee"
+                ? `4段階 Gemini 議論 + Rust ハードガード / 最大 ${Math.min(levVal, 2)}x (2xロック)`
               : stratVal === "cash_carry"
                 ? `${symText} (Spot買い + Perpショート両建て) / 最大 ${Math.min(levVal, 2)}x`
                 : stratVal === "pair_trade"
@@ -4112,6 +4244,11 @@ docker compose --profile hl up -d --build</div>
             : "🛡️ 現金待機 (初動・静穏待ち)";
         document.getElementById("hlLivePosSub").textContent =
           `相場予測7銘柄 [${subLabel} / 切替${Number(live.auto_predict_switches || 0)}回] | ${posSummary}`;
+      } else if (live.strategy_mode === "ai_committee") {
+        const aiSub = live.ai_committee?.active_sub_plan || "cash_wait";
+        const aiPend = live.ai_committee?.pending_switch_plan ? ` → 切替待機中:${live.ai_committee.pending_switch_plan}` : "";
+        document.getElementById("hlLivePosSub").textContent =
+          `🧠 AI 議論 [サブ:${aiSub} (${Number(live.ai_committee?.budget_scale ?? 1).toFixed(1)}x)${aiPend}] | ${posSummary}`;
       } else if (live.strategy_mode === "trend") {
         document.getElementById("hlLivePosSub").textContent =
           `短期トレンド順張り (20h高安ブレイク・利確${Number(sp.trend_trail_pct).toFixed(1)}% / 損切${Number(sp.trend_sl_pct).toFixed(1)}% / ${sp.trend_cooldown_hours}h冷却) | ${posSummary}`;
@@ -4151,7 +4288,7 @@ docker compose --profile hl up -d --build</div>
           : `実効 ${Number(live.mn_effective_leverage || Math.min(Number(live.leverage || 2), 3)).toFixed(1)}x (最大 ${Math.min(Number(live.leverage || 2), 3)}x)`)
         : ["auto_predict", "macro_trend", "wick_catcher", "dip_buyer", "bb_reversion", "pair_trade"].includes(live.strategy_mode)
           ? `実効最大 ${Math.min(Number(live.leverage || 2), 3)}x`
-          : (live.strategy_mode === "funding" || live.strategy_mode === "cash_carry")
+          : (live.strategy_mode === "funding" || live.strategy_mode === "cash_carry" || live.strategy_mode === "ai_committee")
             ? `実効最大 ${Math.min(Number(live.leverage || 2), 2)}x`
             : `レバ上限 ${Number(live.leverage || 2)}x`;
       document.getElementById("hlLiveSafetySub").textContent = live.circuit_breaker_tripped
@@ -4162,7 +4299,7 @@ docker compose --profile hl up -d --build</div>
         live.last_status_message || "DRY_RUN 待機中";
 
       if (stratSel) stratSel.disabled = isLive;
-      if (symSel) symSel.disabled = isLive || ["market_neutral", "short_term_reversal", "auto_predict"].includes(live.strategy_mode);
+      if (symSel) symSel.disabled = isLive || ["market_neutral", "short_term_reversal", "auto_predict", "ai_committee"].includes(live.strategy_mode);
       if (levSel) levSel.disabled = isLive;
       if (budSel) budSel.disabled = isLive;
       if (preSel) preSel.disabled = isLive || !["grid", "directional_grid", "mm", "market_neutral", "short_term_reversal"].includes(live.strategy_mode || "grid");
@@ -4179,6 +4316,7 @@ docker compose --profile hl up -d --build</div>
       if (btnRst) btnRst.classList.toggle("hidden", !live.circuit_breaker_tripped);
 
       renderHlAutomationPanel(live);
+      renderHlAiCommitteePanel(live);
       if (!hlPlanGuideUserPicked && live.strategy_mode && HL_PLAN_GUIDES[live.strategy_mode]) {
         selectHlPlanGuide(live.strategy_mode, true);
       } else {
@@ -4187,6 +4325,136 @@ docker compose --profile hl up -d --build</div>
     }
 
     let hlAutoConfigSynced = false;
+    let hlAiAutoExecSynced = false;
+
+    function renderHlAiCommitteePanel(live) {
+      const ai = live?.ai_committee || {};
+      const geminiOk = Boolean(ai.gemini_configured);
+      const running = Boolean(ai.debate_in_progress);
+      const pgConf = Boolean(ai.pg_configured);
+      const pgConn = Boolean(ai.pg_connected);
+
+      const gBadge = document.getElementById("hlAiGeminiBadge");
+      if (gBadge) {
+        gBadge.textContent = geminiOk ? `Gemini 設定済 (${ai.models?.judge || "gemini-4-hydrogen"})` : "Gemini API 未設定";
+        gBadge.className = "pill " + (geminiOk ? "pill-profit" : "pill-unknown");
+      }
+      const pgBadge = document.getElementById("hlAiPgBadge");
+      if (pgBadge) {
+        pgBadge.textContent = pgConf ? (pgConn ? "PostgreSQL 接続中" : "PostgreSQL 再接続待 (ローカル継続)") : "PostgreSQL 未設定 (ローカルJSON)";
+        pgBadge.className = "pill " + (pgConn ? "pill-cold" : (pgConf ? "pill-warm" : "pill-unknown"));
+        pgBadge.title = ai.pg_last_error ? String(ai.pg_last_error) : `dropped=${Number(ai.pg_dropped_events || 0)}`;
+      }
+      const stBadge = document.getElementById("hlAiDebateStateBadge");
+      if (stBadge) {
+        if (running) {
+          stBadge.textContent = "議論実行中...";
+          stBadge.className = "pill pill-warm";
+        } else if (ai.last_error) {
+          stBadge.textContent = "Fail-Closed 待機";
+          stBadge.className = "pill pill-hot";
+        } else {
+          stBadge.textContent = ai.pending_switch_plan ? `ソフト切替中: ${ai.pending_switch_plan}` : "監視待機";
+          stBadge.className = "pill pill-chain";
+        }
+      }
+
+      const chk = document.getElementById("hlAiAutoExecCheck");
+      if (chk && (!hlAiAutoExecSynced || document.activeElement !== chk)) {
+        chk.checked = Boolean(ai.auto_execute);
+      }
+      const runBtn = document.getElementById("hlAiRunNowBtn");
+      if (runBtn) {
+        runBtn.disabled = running || !geminiOk;
+        runBtn.textContent = running ? "議論中..." : "🧠 今すぐ1回議論テスト実行";
+      }
+
+      const subEl = document.getElementById("hlAiActiveSubValue");
+      if (subEl) {
+        subEl.textContent = `${ai.active_sub_plan || "cash_wait"} (${ai.active_symbol || "SOL"} / ${Number(ai.budget_scale ?? 1).toFixed(1)}x)`;
+      }
+      const cal = ai.calibration || {};
+      const calEl = document.getElementById("hlAiCalibrationValue");
+      if (calEl) {
+        const resCnt = Number(cal.resolved_count || 0);
+        const brier = (cal.brier_score !== null && cal.brier_score !== undefined) ? Number(cal.brier_score).toFixed(3) : "-";
+        calEl.textContent = resCnt > 0
+          ? `${Number(cal.hit_rate_pct || 0).toFixed(1)}% (${resCnt}件) | Brier ${brier} | ×${Number(cal.calibration_factor ?? 1).toFixed(2)}`
+          : `0件 (20件以上で自動校正) | Brier -`;
+      }
+      const swEl = document.getElementById("hlAiSwitchLimitValue");
+      if (swEl) {
+        const nextMins = (ai.next_debate_in_secs !== null && ai.next_debate_in_secs !== undefined)
+          ? `約${Math.ceil(Number(ai.next_debate_in_secs) / 60)}分後`
+          : "手動/LIVE開始時";
+        swEl.textContent = `${Number(ai.daily_switches_used || 0)}/${Number(ai.max_daily_switches || 2)}回 | ${nextMins}`;
+      }
+      const costEl = document.getElementById("hlAiCostValue");
+      if (costEl) {
+        costEl.textContent = `${Number(ai.total_runs || 0)}回 / $${Number(ai.total_estimated_cost_usd || 0).toFixed(4)}`;
+      }
+
+      const latest = ai.latest_run;
+      const bullBox = document.getElementById("hlAiBullBox");
+      const bearBox = document.getElementById("hlAiBearBox");
+      const judgeBox = document.getElementById("hlAiJudgeBox");
+      const guardBox = document.getElementById("hlAiGuardBox");
+      if (latest) {
+        const b = latest.bull || {};
+        const br = latest.bear || {};
+        const j = latest.judge || {};
+        const g = latest.guard || {};
+        if (bullBox) {
+          bullBox.innerHTML = `<div><strong>${escapeHtml(b.recommended_plan || "-")}</strong> (${escapeHtml(b.target_symbol || "-")})</div><div>${escapeHtml(b.thesis || "-")}</div>`;
+        }
+        if (bearBox) {
+          const risks = Array.isArray(br.major_risks) ? br.major_risks.slice(0, 3).join(" / ") : "";
+          bearBox.innerHTML = `<div>深刻度: <strong>${escapeHtml(br.severity || "-")}</strong></div><div>${escapeHtml(risks || br.funding_and_news_concerns || "-")}</div>`;
+        }
+        if (judgeBox) {
+          judgeBox.innerHTML = `<div>裁定: <strong>${escapeHtml(j.verdict || "-")}</strong> → ${escapeHtml(j.target_plan || "-")} (${escapeHtml(j.target_symbol || "-")}) / 確信度 ${Number(j.confidence || 0)}%</div><div>${escapeHtml(j.thesis || "-")}</div>`;
+        }
+        if (guardBox) {
+          const gReasons = Array.isArray(g.reasons) ? g.reasons.join(" / ") : "";
+          guardBox.innerHTML = `<div>最終: <strong>${escapeHtml(g.final_verdict || "-")}</strong> → <strong>${escapeHtml(g.adopted_plan || "-")}</strong> (${escapeHtml(g.adopted_symbol || "-")} / 校正 ${Number(g.calibrated_confidence || 0).toFixed(1)}%)</div><div>${escapeHtml(latest.execution_note || gReasons || "-")}</div>`;
+        }
+      } else if (ai.last_error) {
+        if (guardBox) guardBox.textContent = `最新エラー (Fail-Closed): ${String(ai.last_error)}`;
+      }
+
+      const histEl = document.getElementById("hlAiRecentRunsBox");
+      if (histEl) {
+        const runs = Array.isArray(ai.recent_runs) ? ai.recent_runs : [];
+        if (runs.length === 0) {
+          histEl.textContent = ai.last_error ? `直近エラー: ${ai.last_error}` : "直近議論履歴: まだ議論が実行されていません";
+        } else {
+          histEl.innerHTML = "直近議論履歴: " + runs.slice(0, 4).map((r) => {
+            const ts = r.run_unix ? new Date(Number(r.run_unix) * 1000).toLocaleTimeString("ja-JP", { hour: "2-digit", minute: "2-digit" }) : "--:--";
+            const execTag = r.executed ? "✅実行" : "📝提案";
+            return `[${escapeHtml(ts)} ${escapeHtml(r.final_verdict || "-")}→${escapeHtml(r.adopted_plan || "-")}(${escapeHtml(r.adopted_symbol || "-")}) ${Number(r.calibrated_confidence || 0).toFixed(0)}% ${execTag} $${Number(r.estimated_cost_usd || 0).toFixed(4)}]`;
+          }).join(" | ");
+        }
+      }
+    }
+
+    async function toggleHlAiAutoExecute(enabled) {
+      hlAiAutoExecSynced = true;
+      await postHlModePayload({
+        action: "update_ai_committee",
+        ai_committee_auto_execute: Boolean(enabled),
+      });
+      hlAiAutoExecSynced = false;
+    }
+
+    async function runHlAiCommitteeNow() {
+      const btn = document.getElementById("hlAiRunNowBtn");
+      if (btn) btn.disabled = true;
+      try {
+        await postHlModePayload({ action: "ai_committee_run_now" });
+      } finally {
+        if (btn) btn.disabled = false;
+      }
+    }
 
     function renderHlAutomationPanel(live) {
       const ws = live.ws || {};

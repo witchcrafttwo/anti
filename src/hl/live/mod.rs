@@ -10,10 +10,15 @@ use alloy::{primitives::Address, signers::local::PrivateKeySigner};
 use anyhow::{anyhow, Context, Result};
 use reqwest::Client;
 use serde::{Deserialize, Serialize};
-use tokio::sync::oneshot;
+use tokio::sync::{mpsc, oneshot};
 use tracing::{error, warn};
 
 use crate::{
+    ai_committee::{
+        compute_local_calibration, AiCalibrationStats, AiCommitteeModels, AiCommitteeRunBrief,
+        AiCommitteeRunOutcome, AiCommitteeRunSummary, AiCommitteeTelemetry, LocalAiOutcomeRecord,
+        AI_MAX_DAILY_SWITCHES, AI_MAX_LEVERAGE,
+    },
     client::{
         format_hl_price, format_hl_size, format_hl_spot_price, HlAccountState, HlAssetMarket,
         HlCandle, HlOpenOrder, HlOrderResult, HlOrderWire, HlPosition, HlSpotBalance,
@@ -24,6 +29,7 @@ use crate::{
         CASH_CARRY_ELIGIBLE_COINS, MAX_HL_CASH_CARRY_LEVERAGE, MAX_HL_LEVERAGE,
         MAX_HL_MACRO_TREND_LEVERAGE, MAX_HL_MN_LEVERAGE, MN_UNIVERSE_COINS, MONITORED_HL_COINS,
     },
+    pg_store::{PgStoreHandle, PgSwitchEventRecord, PgWriteEvent},
     simulator::{HlPaperSimulator, HlSimConfig, HlSimSnapshot},
     strategies::{
         auto_predict_effective_leverage, check_bb_reversion_exit_with_params,
@@ -57,6 +63,7 @@ const MN_MAKER_WAIT_MS: u64 = 4_500;
 pub const MAX_CONSECUTIVE_CRITICAL_EXEC_ERRORS: u32 = 3;
 pub const MAX_CONSECUTIVE_DISK_SAVE_ERRORS: u32 = 3;
 
+mod exec_ai_pg;
 mod exec_directional;
 mod exec_mm_mn;
 mod orders;
@@ -94,6 +101,19 @@ fn default_true_live() -> bool {
 
 fn default_max_daily_auto_switches() -> u32 {
     DEFAULT_AUTO_REGIME_MAX_DAILY_SWITCHES
+}
+
+fn default_one_f64_live() -> f64 {
+    1.0
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(default)]
+pub(super) struct AiCommitteePendingSwitch {
+    pub target_plan: String,
+    pub target_symbol: String,
+    pub budget_scale: f64,
+    pub reason: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -239,6 +259,34 @@ struct HlLiveDiskState {
     cash_carry_entry_unix: u64,
     #[serde(default)]
     cash_carry_low_fr_since_unix: Option<u64>,
+    #[serde(default)]
+    ai_committee_auto_execute: Option<bool>,
+    #[serde(default)]
+    ai_committee_sub_plan: String,
+    #[serde(default = "default_one_f64_live")]
+    ai_committee_budget_scale: f64,
+    #[serde(default)]
+    ai_committee_last_run_unix: u64,
+    #[serde(default)]
+    ai_committee_last_switch_unix: u64,
+    #[serde(default)]
+    ai_committee_daily_switches: u32,
+    #[serde(default)]
+    ai_committee_total_runs: u64,
+    #[serde(default)]
+    ai_committee_total_cost_usd: f64,
+    #[serde(default)]
+    ai_committee_last_error: Option<String>,
+    #[serde(default)]
+    ai_committee_last_error_unix: u64,
+    #[serde(default)]
+    ai_committee_latest_run: Option<AiCommitteeRunSummary>,
+    #[serde(default)]
+    ai_committee_recent_runs: Vec<AiCommitteeRunBrief>,
+    #[serde(default)]
+    ai_committee_local_outcomes: Vec<LocalAiOutcomeRecord>,
+    #[serde(default)]
+    ai_committee_pending_switch: Option<AiCommitteePendingSwitch>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -353,6 +401,8 @@ pub struct HlLiveTelemetry {
     pub cash_carry_spot_qty: f64,
     pub cash_carry_spot_entry_px: f64,
     pub cash_carry_perp_entry_px: f64,
+    // Feature 6: AI Committee + PostgreSQL Unified Store
+    pub ai_committee: AiCommitteeTelemetry,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -470,6 +520,10 @@ pub enum HlControlAction {
         mn_vol_brake_enabled: Option<bool>,
         stop_loss_pct: Option<f64>,
     },
+    UpdateAiCommittee {
+        auto_execute: Option<bool>,
+    },
+    RunAiCommitteeNow,
 }
 
 #[derive(Debug)]
@@ -616,6 +670,30 @@ pub struct HlLiveManager {
     cash_carry_perp_entry_px: f64,
     cash_carry_entry_unix: u64,
     cash_carry_low_fr_since_unix: Option<u64>,
+    // Feature 6: AI Committee & PostgreSQL Unified Store
+    ai_committee_auto_execute: bool,
+    ai_committee_sub_plan: String,
+    ai_committee_budget_scale: f64,
+    ai_committee_last_run_unix: u64,
+    ai_committee_last_switch_unix: u64,
+    ai_committee_daily_switches: u32,
+    ai_committee_total_runs: u64,
+    ai_committee_total_cost_usd: f64,
+    ai_committee_last_error: Option<String>,
+    ai_committee_last_error_unix: u64,
+    ai_committee_latest_run: Option<AiCommitteeRunSummary>,
+    ai_committee_recent_runs: Vec<AiCommitteeRunBrief>,
+    ai_committee_local_outcomes: Vec<LocalAiOutcomeRecord>,
+    ai_committee_pending_switch: Option<AiCommitteePendingSwitch>,
+    ai_debate_in_progress: bool,
+    ai_result_tx: mpsc::UnboundedSender<AiCommitteeRunOutcome>,
+    ai_result_rx: Option<mpsc::UnboundedReceiver<AiCommitteeRunOutcome>>,
+    pg_store: PgStoreHandle,
+    last_pg_equity_snap_unix: u64,
+    last_pg_sim_snap_unix: u64,
+    last_pg_fills_poll_at: Instant,
+    seen_fill_keys: HashSet<String>,
+    last_fear_greed_value: Option<i32>,
 }
 
 impl HlLiveManager {
@@ -639,6 +717,8 @@ impl HlLiveManager {
             mn_leverage: 2,
         };
         let simulator = HlPaperSimulator::load_or_default(&sim_path, default_sim_cfg, unix_now_secs());
+        let (ai_result_tx, ai_result_rx) = mpsc::unbounded_channel();
+        let pg_store = PgStoreHandle::start(config.database_url.clone());
 
         let mut mgr = Self {
             client: HyperliquidClient::new(http),
@@ -795,6 +875,29 @@ impl HlLiveManager {
             cash_carry_perp_entry_px: 0.0,
             cash_carry_entry_unix: 0,
             cash_carry_low_fr_since_unix: None,
+            ai_committee_auto_execute: config.ai_committee_auto_execute,
+            ai_committee_sub_plan: "cash_wait".to_string(),
+            ai_committee_budget_scale: 1.0,
+            ai_committee_last_run_unix: 0,
+            ai_committee_last_switch_unix: 0,
+            ai_committee_daily_switches: 0,
+            ai_committee_total_runs: 0,
+            ai_committee_total_cost_usd: 0.0,
+            ai_committee_last_error: None,
+            ai_committee_last_error_unix: 0,
+            ai_committee_latest_run: None,
+            ai_committee_recent_runs: Vec::new(),
+            ai_committee_local_outcomes: Vec::new(),
+            ai_committee_pending_switch: None,
+            ai_debate_in_progress: false,
+            ai_result_tx,
+            ai_result_rx: Some(ai_result_rx),
+            pg_store,
+            last_pg_equity_snap_unix: 0,
+            last_pg_sim_snap_unix: 0,
+            last_pg_fills_poll_at: Instant::now() - Duration::from_secs(120),
+            seen_fill_keys: HashSet::new(),
+            last_fear_greed_value: None,
         };
 
         if let Err(err) = mgr.load_from_disk(&config.live_state_path) {
@@ -834,6 +937,70 @@ impl HlLiveManager {
             });
         }
         Ok(mgr)
+    }
+
+    pub fn take_ai_result_rx(&mut self) -> mpsc::UnboundedReceiver<AiCommitteeRunOutcome> {
+        self.ai_result_rx
+            .take()
+            .expect("ai_result_rx already taken")
+    }
+
+    pub(super) fn effective_trading_budget_usd(&self) -> f64 {
+        let cap = if self.last_account.account_value_usd > 0.0 {
+            self.budget_usd
+                .min(self.last_account.account_value_usd * 0.90)
+        } else {
+            self.budget_usd
+        };
+        if self.strategy_mode == HlStrategyMode::AiCommittee {
+            cap * self.ai_committee_budget_scale.clamp(0.0, 1.0)
+        } else {
+            cap
+        }
+    }
+
+    pub(super) fn effective_trading_leverage(&self, market_max: u32) -> u32 {
+        let cap = if self.strategy_mode == HlStrategyMode::AiCommittee {
+            AI_MAX_LEVERAGE
+        } else {
+            MAX_HL_LEVERAGE
+        };
+        self.leverage.clamp(1, cap).min(market_max.max(1))
+    }
+
+    pub(super) fn effective_calibration_stats(&self) -> AiCalibrationStats {
+        let pg = self.pg_store.snapshot_stats();
+        if pg.connected && pg.calibration.resolved_count > 0 {
+            pg.calibration
+        } else {
+            compute_local_calibration(&self.ai_committee_local_outcomes)
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn record_switch_event(
+        &self,
+        event_type: &str,
+        from_strategy: &str,
+        from_preset: &str,
+        from_symbol: &str,
+        to_strategy: &str,
+        to_preset: &str,
+        to_symbol: &str,
+        reason: &str,
+    ) {
+        self.pg_store.enqueue(PgWriteEvent::SwitchEvent(PgSwitchEventRecord {
+            event_unix: unix_now_secs(),
+            event_type: event_type.to_string(),
+            from_strategy: from_strategy.to_string(),
+            from_preset: from_preset.to_string(),
+            from_symbol: from_symbol.to_string(),
+            to_strategy: to_strategy.to_string(),
+            to_preset: to_preset.to_string(),
+            to_symbol: to_symbol.to_string(),
+            reason: reason.to_string(),
+            equity_usd: self.last_account.account_value_usd,
+        }));
     }
 
     pub fn client(&self) -> &HyperliquidClient {
@@ -924,6 +1091,13 @@ impl HlLiveManager {
                 mn_preset_spec(&self.preset_id).2
             }
             HlStrategyMode::CashCarry => "Spot買い + Perpショート (1x〜2x)",
+            HlStrategyMode::AiCommittee => match self.ai_committee_sub_plan.as_str() {
+                "grid_tight" | "grid_std" | "grid_wide" => hl_preset_spec(&self.preset_id).2,
+                "directional_grid" => "方向限定グリッド (Maker)",
+                "bb_reversion" => "BB 2.2σ 逆張り",
+                "auto_predict" => "7銘柄 相場予測",
+                _ => "AI 現金待機 (cash_wait)",
+            },
             _ => hl_preset_spec(&self.preset_id).2,
         };
         let drawdown_pct = if self.peak_equity_usd > 0.0 && self.last_account.account_value_usd > 0.0 {
@@ -943,6 +1117,19 @@ impl HlLiveManager {
                     self.auto_predict_sub_mode.as_str(),
                     "grid" | "directional_grid"
                 ) =>
+            (
+                self.tracked_orders.values().filter(|o| o.is_buy).count(),
+                self.tracked_orders.values().filter(|o| !o.is_buy).count(),
+            ),
+            HlStrategyMode::AiCommittee
+                if matches!(
+                    self.ai_committee_sub_plan.as_str(),
+                    "grid_tight" | "grid_std" | "grid_wide" | "directional_grid"
+                ) || (self.ai_committee_sub_plan == "auto_predict"
+                    && matches!(
+                        self.auto_predict_sub_mode.as_str(),
+                        "grid" | "directional_grid"
+                    )) =>
             (
                 self.tracked_orders.values().filter(|o| o.is_buy).count(),
                 self.tracked_orders.values().filter(|o| !o.is_buy).count(),
@@ -1096,6 +1283,61 @@ impl HlLiveManager {
             cash_carry_spot_qty: self.cash_carry_spot_qty,
             cash_carry_spot_entry_px: self.cash_carry_spot_entry_px,
             cash_carry_perp_entry_px: self.cash_carry_perp_entry_px,
+            ai_committee: self.build_ai_committee_telemetry(config),
+        }
+    }
+
+    fn build_ai_committee_telemetry(&self, config: &HlBotConfig) -> AiCommitteeTelemetry {
+        let now_unix = unix_now_secs();
+        let pg_stats = self.pg_store.snapshot_stats();
+        let calibration = self.effective_calibration_stats();
+        let next_debate_in_secs = if self.ai_debate_in_progress {
+            Some(0)
+        } else if config.gemini_api_key.is_some()
+            && self.strategy_mode == HlStrategyMode::AiCommittee
+            && self.ai_committee_last_run_unix > 0
+        {
+            Some(
+                config
+                    .ai_debate_interval_secs
+                    .saturating_sub(now_unix.saturating_sub(self.ai_committee_last_run_unix)),
+            )
+        } else {
+            None
+        };
+        AiCommitteeTelemetry {
+            gemini_configured: config.gemini_api_key.is_some(),
+            auto_execute: self.ai_committee_auto_execute,
+            debate_in_progress: self.ai_debate_in_progress,
+            active_sub_plan: self.ai_committee_sub_plan.clone(),
+            active_symbol: self.symbol.clone(),
+            budget_scale: self.ai_committee_budget_scale,
+            pending_switch_plan: self
+                .ai_committee_pending_switch
+                .as_ref()
+                .map(|p| format!("{} ({})", p.target_plan, p.target_symbol)),
+            debate_interval_secs: config.ai_debate_interval_secs,
+            next_debate_in_secs,
+            last_run_unix: self.ai_committee_last_run_unix,
+            total_runs: self.ai_committee_total_runs,
+            daily_switches_used: self.ai_committee_daily_switches,
+            max_daily_switches: AI_MAX_DAILY_SWITCHES,
+            total_estimated_cost_usd: self.ai_committee_total_cost_usd,
+            last_error: self.ai_committee_last_error.clone(),
+            last_error_unix: self.ai_committee_last_error_unix,
+            models: AiCommitteeModels {
+                analyst: config.ai_model_analyst.clone(),
+                bull: config.ai_model_bull.clone(),
+                bear: config.ai_model_bear.clone(),
+                judge: config.ai_model_judge.clone(),
+            },
+            pg_configured: pg_stats.configured,
+            pg_connected: pg_stats.connected,
+            pg_last_error: pg_stats.last_error,
+            pg_dropped_events: pg_stats.dropped_events,
+            calibration,
+            latest_run: self.ai_committee_latest_run.clone(),
+            recent_runs: self.ai_committee_recent_runs.clone(),
         }
     }
 
@@ -1161,6 +1403,10 @@ impl HlLiveManager {
                     HlStrategyMode::AutoPredict => format!(
                         "7銘柄・自動予測 (最大{}x)",
                         self.leverage.clamp(1, MAX_HL_MACRO_TREND_LEVERAGE)
+                    ),
+                    HlStrategyMode::AiCommittee => format!(
+                        "4段階 Gemini 議論 (最大{}x)",
+                        self.leverage.clamp(1, AI_MAX_LEVERAGE)
                     ),
                     HlStrategyMode::CashCarry => format!(
                         "{} Spot+Perp (最大{}x)",
@@ -1759,6 +2005,29 @@ impl HlLiveManager {
                                 upnl_before
                             ));
                         }
+                        HlStrategyMode::AiCommittee => {
+                            self.ai_committee_sub_plan = "cash_wait".to_string();
+                            self.ai_committee_budget_scale = 1.0;
+                            self.ai_committee_pending_switch = None;
+                            self.ai_committee_last_switch_unix = now_unix;
+                            self.auto_predict_sub_mode = "cash".to_string();
+                            self.auto_predict_active_coin.clear();
+                            self.auto_predict_grid_half_pct = 0.0;
+                            self.auto_predict_unwind_started_unix = 0;
+                            self.auto_predict_unwind_order_oid = None;
+                            self.auto_predict_unwind_order_px = 0.0;
+                            self.directional_grid_bias = None;
+                            self.directional_grid_ema168 = None;
+                            self.trend_peak_px = 0.0;
+                            self.grid_lower_usd = None;
+                            self.grid_upper_usd = None;
+                            self.grid_out_of_range_since_unix = None;
+                            self.tracked_orders.clear();
+                            self.last_status_message = Some(format!(
+                                "[手動利益確定完了] 注文 {cancelled}件取消 / {closed}件決済 (目安 {:+.2}$) → AI 現金待機 (cash_wait / LIVE継続)",
+                                upnl_before
+                            ));
+                        }
                         HlStrategyMode::Grid
                         | HlStrategyMode::DirectionalGrid
                         | HlStrategyMode::DynamicMm
@@ -1802,6 +2071,30 @@ impl HlLiveManager {
                     self.strategy_mode.label()
                 ));
                 self.persist_live_state_checked(config, markets, "control_or_tick").await;
+                Ok(self.build_telemetry(config))
+            }
+            HlControlAction::UpdateAiCommittee { auto_execute } => {
+                if let Some(en) = auto_execute {
+                    self.ai_committee_auto_execute = en;
+                }
+                self.last_status_message = Some(format!(
+                    "🧠 AI 議論・自動切替設定を更新: {}",
+                    if self.ai_committee_auto_execute {
+                        "自動切替 ON (ハードガード通過時のみソフト撤退・移行)"
+                    } else {
+                        "提案＋記録のみ (実注文は切り替えません)"
+                    }
+                ));
+                self.persist_live_state_checked(config, markets, "update_ai_committee")
+                    .await;
+                Ok(self.build_telemetry(config))
+            }
+            HlControlAction::RunAiCommitteeNow => {
+                self.trigger_ai_committee_debate(config, markets, true)
+                    .await
+                    .map_err(|e| format!("{e:#}"))?;
+                self.persist_live_state_checked(config, markets, "run_ai_committee_now")
+                    .await;
                 Ok(self.build_telemetry(config))
             }
             HlControlAction::UpdateAutoBest(mut cfg) => {
@@ -1932,6 +2225,19 @@ impl HlLiveManager {
             self.last_sim_save_at = Instant::now();
         }
         self.refresh_auto_best_eval(now_unix, markets);
+        self.emit_pg_periodic_snapshots(now_unix, config, markets).await;
+
+        if self.strategy_mode == HlStrategyMode::AiCommittee
+            && config.gemini_api_key.is_some()
+            && !self.ai_debate_in_progress
+            && (self.ai_committee_last_run_unix == 0
+                || now_unix.saturating_sub(self.ai_committee_last_run_unix)
+                    >= config.ai_debate_interval_secs)
+        {
+            if let Err(err) = self.trigger_ai_committee_debate(config, markets, false).await {
+                warn!(error = %err, "Scheduled AI committee debate launch skipped");
+            }
+        }
 
         if self.account_address.is_none() {
             self.refresh_dry_run_preview(markets);
@@ -2060,6 +2366,7 @@ impl HlLiveManager {
             HlStrategyMode::BbReversion => self.tick_live_bb_reversion(config, markets).await,
             HlStrategyMode::PairTrade => self.tick_live_pair_trade(config, markets).await,
             HlStrategyMode::AutoPredict => self.tick_live_auto_predict(config, markets).await,
+            HlStrategyMode::AiCommittee => self.tick_live_ai_committee(config, markets).await,
             HlStrategyMode::Funding => self.tick_live_funding(config, markets).await,
             HlStrategyMode::CashCarry => self.tick_live_cash_carry(config, markets).await,
             HlStrategyMode::Trend => self.tick_live_trend(config, markets).await,

@@ -126,6 +126,8 @@ struct DiscordRuntimeState {
     last_crash_shield_active: bool,
     last_squeeze_shield_active: bool,
     last_seen_auto_evacuate_unix: u64,
+    last_seen_ai_committee_run_unix: u64,
+    last_seen_ai_committee_error_unix: u64,
     last_breaker_tripped: bool,
     last_unhealthy_status: Option<String>,
     last_report_unix: u64,
@@ -820,6 +822,98 @@ fn collect_risk_alerts(
         st.last_unhealthy_status = None;
     }
 
+    // 2b. AI Committee debate completion & fail-closed API error alerts (even in DRY_RUN proposal mode)
+    if let Some(ai) = live.get("ai_committee") {
+        let ai_run_ts = ai
+            .get("last_run_unix")
+            .and_then(|v| v.as_u64())
+            .unwrap_or(0);
+        if ai_run_ts > 0 && ai_run_ts != st.last_seen_ai_committee_run_unix {
+            if let Some(latest) = ai.get("latest_run") {
+                if latest.get("run_unix").and_then(|v| v.as_u64()).unwrap_or(0) == ai_run_ts {
+                    st.last_seen_ai_committee_run_unix = ai_run_ts;
+                    if now_unix.saturating_sub(ai_run_ts) <= 600 {
+                        let final_v = latest
+                            .pointer("/guard/final_verdict")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("NO_GO");
+                        let judge_v = latest
+                            .pointer("/judge/verdict")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("-");
+                        let plan = latest
+                            .pointer("/guard/adopted_plan")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("cash_wait");
+                        let coin = latest
+                            .pointer("/guard/adopted_symbol")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("SOL");
+                        let cal_conf = latest
+                            .pointer("/guard/calibrated_confidence")
+                            .and_then(|v| v.as_f64())
+                            .unwrap_or(0.0);
+                        let thesis = latest
+                            .pointer("/judge/thesis")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("");
+                        let note = latest
+                            .get("execution_note")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("");
+                        let cost_usd = latest
+                            .pointer("/usage/estimated_cost_usd")
+                            .and_then(|v| v.as_f64())
+                            .unwrap_or(0.0);
+                        let color = match final_v {
+                            "GO" => 0x10B981,
+                            "GO_SMALLER" => 0xF59E0B,
+                            _ => 0x64748B,
+                        };
+                        out.push(AlertMessage {
+                            key: format!("ai_committee_run_{ai_run_ts}"),
+                            cooldown_secs: 60,
+                            title: format!("🧠 AI 議論判定: {final_v} → {plan} ({coin})"),
+                            description: format!(
+                                "**根拠**: {}\n**結果**: {note}",
+                                thesis.chars().take(180).collect::<String>()
+                            ),
+                            color,
+                            fields: vec![
+                                ("Judge / 校正確信度".to_string(), format!("{judge_v} / {cal_conf:.1}%"), true),
+                                ("実行ステータス".to_string(), note.to_string(), true),
+                                ("推定 API コスト".to_string(), format!("${cost_usd:.5}"), true),
+                            ],
+                        });
+                    }
+                }
+            }
+        }
+        let ai_err_ts = ai
+            .get("last_error_unix")
+            .and_then(|v| v.as_u64())
+            .unwrap_or(0);
+        if ai_err_ts > 0 && ai_err_ts != st.last_seen_ai_committee_error_unix {
+            st.last_seen_ai_committee_error_unix = ai_err_ts;
+            if now_unix.saturating_sub(ai_err_ts) <= 300 {
+                let err_msg = ai
+                    .get("last_error")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("Gemini API error");
+                out.push(AlertMessage {
+                    key: format!("ai_committee_err_{ai_err_ts}"),
+                    cooldown_secs: 300,
+                    title: "⚠️ AI 議論 Fail-Closed（現状維持）".to_string(),
+                    description: format!(
+                        "Gemini 議論中にエラーが発生したため切替せず既存建玉・設定を維持しました。\n内容: `{err_msg}`"
+                    ),
+                    color: 0xF97316,
+                    fields: vec![("現在モード".to_string(), mode.to_string(), true)],
+                });
+            }
+        }
+    }
+
     if mode != "LIVE" {
         st.last_dd_tier = 0;
         st.last_range_edge_alerted = false;
@@ -1389,5 +1483,55 @@ mod tests {
         assert_eq!(status.report_interval_hours, 6);
 
         let _ = fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn collects_ai_committee_completion_and_error_alerts_without_duplicates() {
+        let now = unix_now_secs();
+        let mut st = DiscordRuntimeState::default();
+        let overview = json!({
+            "hl_bots": [{
+                "status": "HEALTHY",
+                "live": {
+                    "mode": "DRY_RUN",
+                    "selected_symbol": "SOL",
+                    "strategy_mode": "ai_committee",
+                    "account_value_usd": 180.0,
+                    "current_drawdown_pct": 1.0,
+                    "stop_loss_pct": 12.0,
+                    "circuit_breaker_tripped": false,
+                    "ai_committee": {
+                        "last_run_unix": now - 10,
+                        "last_error_unix": now - 5,
+                        "last_error": "HTTP 429 quota",
+                        "latest_run": {
+                            "run_unix": now - 10,
+                            "judge": {
+                                "verdict": "GO",
+                                "thesis": "SOL 1h range tight with mild funding"
+                            },
+                            "guard": {
+                                "final_verdict": "GO_SMALLER",
+                                "adopted_plan": "grid_wide",
+                                "adopted_symbol": "SOL",
+                                "calibrated_confidence": 74.5
+                            },
+                            "usage": { "estimated_cost_usd": 0.00042 },
+                            "execution_note": "Bear CRITICAL 警告のため GO_SMALLER"
+                        }
+                    }
+                }
+            }]
+        });
+
+        let mut alerts = Vec::new();
+        collect_risk_alerts(&mut st, &overview, now, &mut alerts);
+        assert_eq!(alerts.len(), 2);
+        assert!(alerts[0].title.contains("AI 議論判定: GO_SMALLER"));
+        assert!(alerts[1].title.contains("Fail-Closed"));
+
+        let mut alerts2 = Vec::new();
+        collect_risk_alerts(&mut st, &overview, now + 10, &mut alerts2);
+        assert!(alerts2.is_empty());
     }
 }

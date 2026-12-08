@@ -1,0 +1,1300 @@
+use std::time::Duration;
+
+use serde::{de::DeserializeOwned, Deserialize, Serialize};
+use serde_json::{json, Value};
+
+use crate::config::MONITORED_HL_COINS;
+
+pub const GEMINI_API_BASE_URL: &str = "https://generativelanguage.googleapis.com/v1beta";
+pub const AI_ALLOWED_PLANS: &[&str] = &[
+    "grid_std",
+    "grid_wide",
+    "grid_tight",
+    "directional_grid",
+    "bb_reversion",
+    "auto_predict",
+    "cash_wait",
+];
+pub const AI_SWITCH_COOLDOWN_SECS: u64 = 4 * 3600;
+pub const AI_MAX_DAILY_SWITCHES: u32 = 2;
+pub const AI_MAX_LEVERAGE: u32 = 2;
+pub const AI_DD_OFFENSIVE_BLOCK_RATIO: f64 = 0.60;
+pub const AI_CALIBRATION_MIN_SAMPLES: u64 = 20;
+pub const AI_MIN_CALIBRATED_CONFIDENCE: f64 = 65.0;
+pub const GEMINI_CALL_TIMEOUT_SECS: u64 = 30;
+pub const MAX_RECENT_LOCAL_OUTCOMES: usize = 200;
+pub const MAX_RECENT_RUN_BRIEFS: usize = 8;
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq, Eq)]
+#[serde(default)]
+pub struct AiCommitteeModels {
+    pub analyst: String,
+    pub bull: String,
+    pub bear: String,
+    pub judge: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(default)]
+pub struct AiCoinMetric {
+    pub coin: String,
+    pub mark_px: f64,
+    pub chg_1h_pct: f64,
+    pub chg_4h_pct: f64,
+    pub chg_24h_pct: f64,
+    pub chg_7d_pct: f64,
+    pub atr_14_pct: f64,
+    pub er_12: f64,
+    pub er_24: f64,
+    pub funding_apr_pct: f64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(default)]
+pub struct AiNewsHeadline {
+    pub title: String,
+    pub source: String,
+    pub published_jst: String,
+    pub is_high_impact: bool,
+    pub coins: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(default)]
+pub struct AiPositionBrief {
+    pub coin: String,
+    pub szi: f64,
+    pub entry_px: f64,
+    pub mark_px: f64,
+    pub unrealized_pnl_usd: f64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(default)]
+pub struct AiAccountSnapshot {
+    pub account_value_usd: f64,
+    pub withdrawable_usd: f64,
+    pub total_margin_used_usd: f64,
+    pub drawdown_pct: f64,
+    pub stop_loss_pct: f64,
+    pub daily_realized_pnl_usd: f64,
+    pub positions: Vec<AiPositionBrief>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(default)]
+pub struct AiSimLaneBrief {
+    pub lane_id: String,
+    pub strategy: String,
+    pub symbol: String,
+    pub pnl_pct: f64,
+    pub max_drawdown_pct: f64,
+    pub fills_count: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(default)]
+pub struct AiMarketContextPack {
+    pub timestamp_unix: u64,
+    pub regime_id: String,
+    pub regime_label: String,
+    pub current_sub_plan: String,
+    pub current_symbol: String,
+    pub fear_greed_value: Option<u32>,
+    pub fear_greed_label: Option<String>,
+    pub coins: Vec<AiCoinMetric>,
+    pub news_headlines: Vec<AiNewsHeadline>,
+    pub account: AiAccountSnapshot,
+    pub sim_top_lanes: Vec<AiSimLaneBrief>,
+    pub recent_outcomes_summary: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(default)]
+pub struct AnalystOutput {
+    pub market_summary: String,
+    pub dominant_regime: String,
+    pub key_catalysts: Vec<String>,
+    pub favored_coins: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(default)]
+pub struct BullOutput {
+    pub recommended_plan: String,
+    pub target_symbol: String,
+    pub thesis: String,
+    pub expected_edge: String,
+    pub catalysts: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(default)]
+pub struct BearOutput {
+    pub severity: String,
+    pub major_risks: Vec<String>,
+    pub funding_and_news_concerns: String,
+    pub recommended_caution: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(default)]
+pub struct JudgeOutput {
+    pub verdict: String,
+    pub target_plan: String,
+    pub target_symbol: String,
+    pub confidence: u8,
+    pub thesis: String,
+    pub invalidation: String,
+    pub counterparty_risk: String,
+    pub unpaid_risks: Vec<String>,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, Default)]
+#[serde(default)]
+pub struct GeminiUsage {
+    pub prompt_tokens: u64,
+    pub output_tokens: u64,
+    pub total_tokens: u64,
+    pub estimated_cost_usd: f64,
+}
+
+impl GeminiUsage {
+    pub fn add(&mut self, other: &Self) {
+        self.prompt_tokens = self.prompt_tokens.saturating_add(other.prompt_tokens);
+        self.output_tokens = self.output_tokens.saturating_add(other.output_tokens);
+        self.total_tokens = self.total_tokens.saturating_add(other.total_tokens);
+        self.estimated_cost_usd += other.estimated_cost_usd;
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct AiCalibrationStats {
+    pub resolved_count: u64,
+    pub resolved_4h_count: u64,
+    pub resolved_24h_count: u64,
+    pub hit_count: u64,
+    pub hit_rate_pct: f64,
+    pub mean_confidence_pct: f64,
+    pub brier_score: Option<f64>,
+    pub calibration_factor: f64,
+}
+
+impl Default for AiCalibrationStats {
+    fn default() -> Self {
+        Self {
+            resolved_count: 0,
+            resolved_4h_count: 0,
+            resolved_24h_count: 0,
+            hit_count: 0,
+            hit_rate_pct: 0.0,
+            mean_confidence_pct: 0.0,
+            brier_score: None,
+            calibration_factor: 1.0,
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct HardGuardInput {
+    pub current_sub_plan: String,
+    pub current_symbol: String,
+    pub user_leverage: u32,
+    pub user_budget_usd: f64,
+    pub current_dd_pct: f64,
+    pub stop_loss_pct: f64,
+    pub elapsed_since_last_switch_secs: Option<u64>,
+    pub daily_switches_used: u32,
+    pub calibration: AiCalibrationStats,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(default)]
+pub struct HardGuardDecision {
+    pub final_verdict: String,
+    pub adopted_plan: String,
+    pub adopted_symbol: String,
+    pub effective_leverage: u32,
+    pub budget_scale: f64,
+    pub raw_confidence: u8,
+    pub calibrated_confidence: f64,
+    pub rejected_or_downgraded: bool,
+    pub reasons: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(default)]
+pub struct AiCommitteeRunSummary {
+    pub run_unix: u64,
+    pub models: AiCommitteeModels,
+    pub analyst: AnalystOutput,
+    pub bull: BullOutput,
+    pub bear: BearOutput,
+    pub judge: JudgeOutput,
+    pub guard: HardGuardDecision,
+    pub usage: GeminiUsage,
+    pub auto_executed: bool,
+    pub execution_note: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(default)]
+pub struct AiCommitteeRunBrief {
+    pub run_unix: u64,
+    pub judge_verdict: String,
+    pub final_verdict: String,
+    pub adopted_plan: String,
+    pub adopted_symbol: String,
+    pub raw_confidence: u8,
+    pub calibrated_confidence: f64,
+    pub executed: bool,
+    pub estimated_cost_usd: f64,
+    pub guard_reason: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(default)]
+pub struct LocalAiOutcomeRecord {
+    pub run_unix: u64,
+    pub target_plan: String,
+    pub target_symbol: String,
+    pub verdict: String,
+    pub raw_confidence: u8,
+    pub entry_equity_usd: f64,
+    pub entry_symbol_px: f64,
+    pub hit_4h: Option<bool>,
+    pub hit_24h: Option<bool>,
+    pub brier_score: Option<f64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(default)]
+pub struct AiCommitteeTelemetry {
+    pub gemini_configured: bool,
+    pub auto_execute: bool,
+    pub debate_in_progress: bool,
+    pub active_sub_plan: String,
+    pub active_symbol: String,
+    pub budget_scale: f64,
+    pub pending_switch_plan: Option<String>,
+    pub debate_interval_secs: u64,
+    pub next_debate_in_secs: Option<u64>,
+    pub last_run_unix: u64,
+    pub total_runs: u64,
+    pub daily_switches_used: u32,
+    pub max_daily_switches: u32,
+    pub total_estimated_cost_usd: f64,
+    pub last_error: Option<String>,
+    pub last_error_unix: u64,
+    pub models: AiCommitteeModels,
+    pub pg_configured: bool,
+    pub pg_connected: bool,
+    pub pg_last_error: Option<String>,
+    pub pg_dropped_events: u64,
+    pub calibration: AiCalibrationStats,
+    pub latest_run: Option<AiCommitteeRunSummary>,
+    pub recent_runs: Vec<AiCommitteeRunBrief>,
+}
+
+#[derive(Debug, Clone)]
+pub struct AiCommitteeSuccessOutcome {
+    pub run_unix: u64,
+    pub models: AiCommitteeModels,
+    pub input_summary_json: Value,
+    pub analyst: AnalystOutput,
+    pub bull: BullOutput,
+    pub bear: BearOutput,
+    pub judge: JudgeOutput,
+    pub usage: GeminiUsage,
+    pub entry_equity_usd: f64,
+    pub entry_symbol_px: f64,
+    pub fear_greed_value: Option<i32>,
+}
+
+#[derive(Debug, Clone)]
+pub enum AiCommitteeRunOutcome {
+    Success(Box<AiCommitteeSuccessOutcome>),
+    Failed {
+        at_unix: u64,
+        message: String,
+        is_rate_limited: bool,
+    },
+}
+
+#[derive(Debug)]
+pub enum GeminiCallError {
+    RateLimited(String),
+    ServerError(String),
+    ParseError(String),
+    Transport(String),
+}
+
+impl std::fmt::Display for GeminiCallError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::RateLimited(s) => write!(f, "Gemini 429 レート制限: {s}"),
+            Self::ServerError(s) => write!(f, "Gemini サーバーエラー (5xx): {s}"),
+            Self::ParseError(s) => write!(f, "Gemini JSON 解析失敗: {s}"),
+            Self::Transport(s) => write!(f, "Gemini 通信エラー: {s}"),
+        }
+    }
+}
+
+/// Estimates USD cost for one Gemini API call from prompt and output token counts.
+pub fn estimate_gemini_cost_usd(model: &str, prompt_tokens: u64, output_tokens: u64) -> f64 {
+    let lc = model.trim().to_ascii_lowercase();
+    let (in_per_m, out_per_m) = if lc.contains("carbon") || lc.contains("ultra") {
+        (2.50, 10.00)
+    } else if lc.contains("neon") || lc.contains("pro") {
+        (1.25, 5.00)
+    } else if lc.contains("hydrogen") {
+        (0.30, 1.20)
+    } else {
+        // flash / lite tier
+        (0.15, 0.60)
+    };
+    (prompt_tokens as f64 / 1_000_000.0) * in_per_m
+        + (output_tokens as f64 / 1_000_000.0) * out_per_m
+}
+
+/// Computes calibrated confidence when at least 20 resolved outcomes exist (`Keep Score`).
+pub fn calibrate_confidence(raw_confidence: u8, stats: &AiCalibrationStats) -> f64 {
+    let raw = (raw_confidence.min(100)) as f64;
+    if stats.resolved_count >= AI_CALIBRATION_MIN_SAMPLES
+        && stats.mean_confidence_pct.is_finite()
+        && stats.mean_confidence_pct > 1e-6
+        && stats.hit_rate_pct.is_finite()
+    {
+        let factor = (stats.hit_rate_pct / stats.mean_confidence_pct).clamp(0.0, 1.0);
+        (raw * factor).clamp(0.0, 100.0)
+    } else {
+        raw
+    }
+}
+
+/// Computes individual Brier score `((confidence / 100) - actual_hit)^2` in `[0.0, 1.0]`.
+pub fn compute_brier_score(raw_confidence: u8, hit: bool) -> f64 {
+    let p = (raw_confidence.min(100) as f64) / 100.0;
+    let y = if hit { 1.0 } else { 0.0 };
+    (p - y).powi(2)
+}
+
+/// Evaluates whether a past AI judgment succeeded over the 4h/24h observation window.
+pub fn evaluate_outcome_hit(
+    verdict: &str,
+    target_plan: &str,
+    entry_equity_usd: f64,
+    equity_chg_pct: f64,
+    symbol_chg_pct: f64,
+) -> bool {
+    let v = verdict.trim().to_ascii_uppercase();
+    let plan = target_plan.trim().to_ascii_lowercase();
+    if v == "NO_GO" {
+        return equity_chg_pct >= -0.5;
+    }
+    if plan == "cash_wait" {
+        return symbol_chg_pct <= 0.25 || equity_chg_pct >= -0.20;
+    }
+    if entry_equity_usd > 0.0 && equity_chg_pct.abs() > 1e-6 {
+        return equity_chg_pct > 0.0;
+    }
+    // Dry-run or flat equity fallback: evaluate market stability vs planned strategy band
+    match plan.as_str() {
+        "grid_tight" => symbol_chg_pct.abs() <= 4.5,
+        "grid_std" => symbol_chg_pct.abs() <= 7.5,
+        "grid_wide" => symbol_chg_pct.abs() <= 12.5,
+        "bb_reversion" => symbol_chg_pct.abs() <= 6.0,
+        "directional_grid" | "auto_predict" => symbol_chg_pct >= -4.5,
+        _ => false,
+    }
+}
+
+/// Aggregates calibration statistics from in-memory outcome records (used when PostgreSQL is absent).
+pub fn compute_local_calibration(records: &[LocalAiOutcomeRecord]) -> AiCalibrationStats {
+    let mut resolved = 0u64;
+    let mut resolved_4h = 0u64;
+    let mut resolved_24h = 0u64;
+    let mut hits = 0u64;
+    let mut conf_sum = 0.0;
+    let mut brier_sum = 0.0;
+    let mut brier_cnt = 0u64;
+
+    for r in records {
+        if r.hit_4h.is_some() {
+            resolved_4h += 1;
+        }
+        if r.hit_24h.is_some() {
+            resolved_24h += 1;
+        }
+        let final_hit = r.hit_24h.or(r.hit_4h);
+        if let Some(hit) = final_hit {
+            resolved += 1;
+            if hit {
+                hits += 1;
+            }
+            conf_sum += (r.raw_confidence.min(100)) as f64;
+            let b = r
+                .brier_score
+                .unwrap_or_else(|| compute_brier_score(r.raw_confidence, hit));
+            brier_sum += b;
+            brier_cnt += 1;
+        }
+    }
+
+    if resolved == 0 {
+        return AiCalibrationStats::default();
+    }
+    let hit_rate_pct = (hits as f64 / resolved as f64) * 100.0;
+    let mean_confidence_pct = conf_sum / resolved as f64;
+    let calibration_factor = if resolved >= AI_CALIBRATION_MIN_SAMPLES && mean_confidence_pct > 1e-6
+    {
+        (hit_rate_pct / mean_confidence_pct).clamp(0.0, 1.0)
+    } else {
+        1.0
+    };
+
+    AiCalibrationStats {
+        resolved_count: resolved,
+        resolved_4h_count: resolved_4h,
+        resolved_24h_count: resolved_24h,
+        hit_count: hits,
+        hit_rate_pct,
+        mean_confidence_pct,
+        brier_score: (brier_cnt > 0).then_some(brier_sum / brier_cnt as f64),
+        calibration_factor,
+    }
+}
+
+/// Applies strict Rust-side fail-closed hard guards over the AI Judge verdict.
+/// AI can suggest plans, never bypass risk caps, whitelists, cooldowns, or calibration gates.
+pub fn apply_hard_guards(
+    judge: &JudgeOutput,
+    bear: &BearOutput,
+    ctx: &HardGuardInput,
+) -> HardGuardDecision {
+    let mut reasons = Vec::new();
+    let mut downgraded = false;
+
+    let raw_conf = judge.confidence.min(100);
+    let calibrated_conf = calibrate_confidence(raw_conf, &ctx.calibration);
+    let effective_leverage = ctx.user_leverage.clamp(1, AI_MAX_LEVERAGE);
+    let _user_budget_cap = ctx.user_budget_usd.max(10.0);
+
+    let safe_cur_plan = if AI_ALLOWED_PLANS.contains(&ctx.current_sub_plan.as_str()) {
+        ctx.current_sub_plan.clone()
+    } else {
+        "cash_wait".to_string()
+    };
+    let safe_cur_sym = if MONITORED_HL_COINS.contains(&ctx.current_symbol.as_str()) {
+        ctx.current_symbol.clone()
+    } else {
+        "SOL".to_string()
+    };
+
+    let mut verdict = match judge.verdict.trim().to_ascii_uppercase().as_str() {
+        "GO" => "GO".to_string(),
+        "GO_SMALLER" => "GO_SMALLER".to_string(),
+        _ => {
+            if !judge.verdict.trim().eq_ignore_ascii_case("NO_GO") {
+                reasons.push(format!("不明な verdict '{}' のため NO_GO", judge.verdict));
+                downgraded = true;
+            }
+            "NO_GO".to_string()
+        }
+    };
+
+    let plan = judge.target_plan.trim().to_ascii_lowercase();
+    let mut symbol = judge.target_symbol.trim().to_ascii_uppercase();
+
+    // 1. Whitelist enforcement
+    if !AI_ALLOWED_PLANS.contains(&plan.as_str()) {
+        reasons.push(format!(
+            "ホワイトリスト外プラン '{}' を拒否 (許可7種のみ)",
+            judge.target_plan
+        ));
+        verdict = "NO_GO".to_string();
+        downgraded = true;
+    }
+
+    if plan == "cash_wait" {
+        if !MONITORED_HL_COINS.contains(&symbol.as_str()) {
+            symbol = safe_cur_sym.clone();
+        }
+    } else if !MONITORED_HL_COINS.contains(&symbol.as_str()) {
+        reasons.push(format!(
+            "非対応銘柄 '{}' を拒否 (監視7銘柄のみ)",
+            judge.target_symbol
+        ));
+        verdict = "NO_GO".to_string();
+        downgraded = true;
+    }
+
+    // 2. Non-empty thesis / invalidation / counterparty_risk (anti-rubber-stamp)
+    if verdict != "NO_GO"
+        && (judge.thesis.trim().is_empty()
+            || judge.invalidation.trim().is_empty()
+            || judge.counterparty_risk.trim().is_empty())
+    {
+        reasons.push("thesis / invalidation / counterparty_risk が空のため NO_GO".to_string());
+        verdict = "NO_GO".to_string();
+        downgraded = true;
+    }
+
+    // 3. Bear critical / high risk negligence gate
+    let bear_sev = bear.severity.trim().to_ascii_uppercase();
+    if verdict != "NO_GO" && plan != "cash_wait" && !bear.major_risks.is_empty() {
+        if bear_sev == "CRITICAL" {
+            if judge.unpaid_risks.is_empty() || judge.counterparty_risk.trim().chars().count() < 15
+            {
+                reasons.push(
+                    "Bear の CRITICAL 警告に対する未計上リスク説明不足のため NO_GO".to_string(),
+                );
+                verdict = "NO_GO".to_string();
+                downgraded = true;
+            } else if verdict == "GO" {
+                reasons.push("Bear CRITICAL 警告のため GO_SMALLER (予算0.5x) へ格下げ".to_string());
+                verdict = "GO_SMALLER".to_string();
+                downgraded = true;
+            }
+        } else if bear_sev == "HIGH" && judge.unpaid_risks.is_empty() && verdict == "GO" {
+            reasons.push(
+                "Bear HIGH 警告に対し unpaid_risks 未明記のため GO_SMALLER へ格下げ".to_string(),
+            );
+            verdict = "GO_SMALLER".to_string();
+            downgraded = true;
+        }
+    }
+
+    // 4. Calibrated confidence floor (< 65 fails closed)
+    if verdict != "NO_GO" && calibrated_conf < AI_MIN_CALIBRATED_CONFIDENCE {
+        if plan == "cash_wait" && calibrated_conf >= 55.0 {
+            if verdict == "GO" {
+                reasons.push(format!(
+                    "校正後確信度 {calibrated_conf:.1} < 65 のため cash_wait を GO_SMALLER へ格下げ"
+                ));
+                verdict = "GO_SMALLER".to_string();
+                downgraded = true;
+            }
+        } else {
+            reasons.push(format!(
+                "校正後確信度 {calibrated_conf:.1} < {AI_MIN_CALIBRATED_CONFIDENCE:.0} のため NO_GO (元 {raw_conf})"
+            ));
+            verdict = "NO_GO".to_string();
+            downgraded = true;
+        }
+    }
+
+    // 5. Drawdown protection (> 60% of SL blocks offensive plans)
+    if verdict != "NO_GO"
+        && ctx.stop_loss_pct > 0.0
+        && ctx.current_dd_pct > ctx.stop_loss_pct * AI_DD_OFFENSIVE_BLOCK_RATIO
+        && !matches!(plan.as_str(), "cash_wait" | "directional_grid")
+    {
+        reasons.push(format!(
+            "現在DD -{:.1}% > 自動損切 -{:.1}% の60%超のため '{}' を禁止",
+            ctx.current_dd_pct, ctx.stop_loss_pct, plan
+        ));
+        verdict = "NO_GO".to_string();
+        downgraded = true;
+    }
+
+    // 6. 4h cooldown & max 2/day switch limit when changing active plan or symbol
+    let is_strategy_change = plan != safe_cur_plan
+        || (plan != "cash_wait" && !symbol.eq_ignore_ascii_case(&safe_cur_sym));
+    if verdict != "NO_GO" && is_strategy_change {
+        if let Some(elapsed) = ctx.elapsed_since_last_switch_secs {
+            if elapsed < AI_SWITCH_COOLDOWN_SECS {
+                reasons.push(format!(
+                    "切替クールダウン中 (経過 {}分 / 必要 {}分) のため NO_GO",
+                    elapsed / 60,
+                    AI_SWITCH_COOLDOWN_SECS / 60
+                ));
+                verdict = "NO_GO".to_string();
+                downgraded = true;
+            }
+        }
+        if verdict != "NO_GO" && ctx.daily_switches_used >= AI_MAX_DAILY_SWITCHES {
+            reasons.push(format!(
+                "日次自動切替上限到達 ({}/{AI_MAX_DAILY_SWITCHES}) のため NO_GO",
+                ctx.daily_switches_used
+            ));
+            verdict = "NO_GO".to_string();
+            downgraded = true;
+        }
+    }
+
+    let (adopted_plan, adopted_symbol, budget_scale) = match verdict.as_str() {
+        "GO" => (plan, symbol, 1.0),
+        "GO_SMALLER" => (plan, symbol, 0.5),
+        _ => (safe_cur_plan, safe_cur_sym, 0.0),
+    };
+
+    if reasons.is_empty() {
+        reasons.push(format!(
+            "全ハードガード通過 (校正確信度 {calibrated_conf:.1} / レバ上限 {effective_leverage}x / 予算倍率 {budget_scale:.1}x)"
+        ));
+    }
+
+    HardGuardDecision {
+        final_verdict: verdict,
+        adopted_plan,
+        adopted_symbol,
+        effective_leverage,
+        budget_scale,
+        raw_confidence: raw_conf,
+        calibrated_confidence: calibrated_conf,
+        rejected_or_downgraded: downgraded,
+        reasons,
+    }
+}
+
+/// Fetches latest top 10 headlines and Fear & Greed index from `dashboard-hub` (with direct FnG fallback).
+pub async fn fetch_news_and_fng(
+    client: &reqwest::Client,
+    hub_url: &str,
+) -> (Vec<AiNewsHeadline>, Option<(u32, String)>) {
+    let trimmed = hub_url.trim().trim_end_matches('/');
+    if !trimmed.is_empty() {
+        let news_url = format!("{trimmed}/api/news");
+        if let Ok(resp) = client
+            .get(&news_url)
+            .timeout(Duration::from_secs(5))
+            .send()
+            .await
+        {
+            if resp.status().is_success() {
+                if let Ok(val) = resp.json::<Value>().await {
+                    let fng = val.get("fear_greed").and_then(|fg| {
+                        let v = fg.get("value").and_then(|x| x.as_u64())? as u32;
+                        let lbl = fg
+                            .get("classification_ja")
+                            .or_else(|| fg.get("classification"))
+                            .and_then(|x| x.as_str())
+                            .unwrap_or("Unknown")
+                            .to_string();
+                        Some((v, lbl))
+                    });
+                    let mut headlines = Vec::new();
+                    if let Some(items) = val.get("items").and_then(|x| x.as_array()) {
+                        for item in items.iter().take(10) {
+                            let title = item
+                                .get("title")
+                                .and_then(|x| x.as_str())
+                                .unwrap_or("")
+                                .trim()
+                                .to_string();
+                            if title.is_empty() {
+                                continue;
+                            }
+                            headlines.push(AiNewsHeadline {
+                                title,
+                                source: item
+                                    .get("source")
+                                    .and_then(|x| x.as_str())
+                                    .unwrap_or("")
+                                    .to_string(),
+                                published_jst: item
+                                    .get("published_jst")
+                                    .and_then(|x| x.as_str())
+                                    .unwrap_or("")
+                                    .to_string(),
+                                is_high_impact: item
+                                    .get("is_high_impact")
+                                    .and_then(|x| x.as_bool())
+                                    .unwrap_or(false),
+                                coins: item
+                                    .get("coins")
+                                    .and_then(|x| x.as_array())
+                                    .map(|arr| {
+                                        arr.iter()
+                                            .filter_map(|c| c.as_str().map(str::to_string))
+                                            .collect()
+                                    })
+                                    .unwrap_or_default(),
+                            });
+                        }
+                    }
+                    if !headlines.is_empty() || fng.is_some() {
+                        return (headlines, fng);
+                    }
+                }
+            }
+        }
+    }
+
+    // Fallback: Fear & Greed API directly
+    let mut fng = None;
+    if let Ok(resp) = client
+        .get("https://api.alternative.me/fng/?limit=1")
+        .timeout(Duration::from_secs(5))
+        .send()
+        .await
+    {
+        if resp.status().is_success() {
+            if let Ok(val) = resp.json::<Value>().await {
+                fng = val.pointer("/data/0").and_then(|d| {
+                    let v = d.get("value").and_then(|x| x.as_str())?.parse::<u32>().ok()?;
+                    let lbl = d
+                        .get("value_classification")
+                        .and_then(|x| x.as_str())
+                        .unwrap_or("Unknown")
+                        .to_string();
+                    Some((v, lbl))
+                });
+            }
+        }
+    }
+    (Vec::new(), fng)
+}
+
+/// Calls Gemini REST `generateContent` with `responseMimeType: "application/json"`, 30s timeout,
+/// zero secret leakage in errors, immediate fail-closed on 429, and at most 1 retry on 5xx.
+pub async fn call_gemini_json<T: DeserializeOwned>(
+    client: &reqwest::Client,
+    base_url: &str,
+    api_key: &str,
+    model: &str,
+    system_prompt: &str,
+    user_payload: &Value,
+) -> std::result::Result<(T, GeminiUsage), GeminiCallError> {
+    let url = format!(
+        "{}/models/{}:generateContent",
+        base_url.trim_end_matches('/'),
+        model.trim()
+    );
+    let body = json!({
+        "systemInstruction": {
+            "parts": [{ "text": system_prompt }]
+        },
+        "contents": [{
+            "role": "user",
+            "parts": [{ "text": serde_json::to_string(user_payload).unwrap_or_else(|_| "{}".to_string()) }]
+        }],
+        "generationConfig": {
+            "responseMimeType": "application/json",
+            "temperature": 0.2
+        }
+    });
+
+    for attempt in 0..=1 {
+        let resp = client
+            .post(&url)
+            .timeout(Duration::from_secs(GEMINI_CALL_TIMEOUT_SECS))
+            .header("x-goog-api-key", api_key)
+            .json(&body)
+            .send()
+            .await
+            .map_err(|e| GeminiCallError::Transport(sanitize_error_str(&e.to_string(), api_key)))?;
+
+        let status = resp.status();
+        if status.as_u16() == 429 {
+            let snippet = resp
+                .text()
+                .await
+                .unwrap_or_default()
+                .chars()
+                .take(180)
+                .collect::<String>();
+            return Err(GeminiCallError::RateLimited(sanitize_error_str(
+                &snippet, api_key,
+            )));
+        }
+        if status.is_server_error() {
+            let snippet = resp
+                .text()
+                .await
+                .unwrap_or_default()
+                .chars()
+                .take(180)
+                .collect::<String>();
+            if attempt == 0 {
+                tokio::time::sleep(Duration::from_millis(1500)).await;
+                continue;
+            }
+            return Err(GeminiCallError::ServerError(format!(
+                "HTTP {} {}",
+                status.as_u16(),
+                sanitize_error_str(&snippet, api_key)
+            )));
+        }
+        if !status.is_success() {
+            let snippet = resp
+                .text()
+                .await
+                .unwrap_or_default()
+                .chars()
+                .take(180)
+                .collect::<String>();
+            return Err(GeminiCallError::Transport(format!(
+                "HTTP {} {}",
+                status.as_u16(),
+                sanitize_error_str(&snippet, api_key)
+            )));
+        }
+
+        let raw: Value = resp
+            .json()
+            .await
+            .map_err(|e| GeminiCallError::ParseError(sanitize_error_str(&e.to_string(), api_key)))?;
+        let text = extract_gemini_text(&raw)
+            .ok_or_else(|| GeminiCallError::ParseError("candidates[0].content.parts text missing".to_string()))?;
+        let cleaned = strip_markdown_json_fence(&text);
+        let parsed: T = serde_json::from_str(cleaned).map_err(|e| {
+            GeminiCallError::ParseError(format!(
+                "{model}: {e} (raw='{}')",
+                cleaned.chars().take(160).collect::<String>()
+            ))
+        })?;
+        let usage = extract_gemini_usage(&raw, model);
+        return Ok((parsed, usage));
+    }
+
+    Err(GeminiCallError::ServerError("max retries exhausted".to_string()))
+}
+
+fn sanitize_error_str(msg: &str, api_key: &str) -> String {
+    if !api_key.is_empty() {
+        msg.replace(api_key, "[REDACTED]")
+    } else {
+        msg.to_string()
+    }
+}
+
+fn extract_gemini_text(raw: &Value) -> Option<String> {
+    let parts = raw.pointer("/candidates/0/content/parts")?.as_array()?;
+    let mut buf = String::new();
+    for p in parts {
+        if let Some(t) = p.get("text").and_then(|v| v.as_str()) {
+            buf.push_str(t);
+        }
+    }
+    if buf.trim().is_empty() {
+        None
+    } else {
+        Some(buf)
+    }
+}
+
+fn strip_markdown_json_fence(raw: &str) -> &str {
+    let trimmed = raw.trim();
+    if let Some(rest) = trimmed.strip_prefix("```json") {
+        rest.trim().strip_suffix("```").map(str::trim).unwrap_or(rest.trim())
+    } else if let Some(rest) = trimmed.strip_prefix("```") {
+        rest.trim().strip_suffix("```").map(str::trim).unwrap_or(rest.trim())
+    } else {
+        trimmed
+    }
+}
+
+fn extract_gemini_usage(raw: &Value, model: &str) -> GeminiUsage {
+    let meta = raw.get("usageMetadata");
+    let prompt_tokens = meta
+        .and_then(|m| m.get("promptTokenCount"))
+        .and_then(|v| v.as_u64())
+        .unwrap_or(0);
+    let cand_tokens = meta
+        .and_then(|m| m.get("candidatesTokenCount"))
+        .and_then(|v| v.as_u64())
+        .unwrap_or(0);
+    let thought_tokens = meta
+        .and_then(|m| m.get("thoughtsTokenCount"))
+        .and_then(|v| v.as_u64())
+        .unwrap_or(0);
+    let output_tokens = cand_tokens.saturating_add(thought_tokens);
+    let total_tokens = meta
+        .and_then(|m| m.get("totalTokenCount"))
+        .and_then(|v| v.as_u64())
+        .unwrap_or_else(|| prompt_tokens.saturating_add(output_tokens));
+    GeminiUsage {
+        prompt_tokens,
+        output_tokens,
+        total_tokens,
+        estimated_cost_usd: estimate_gemini_cost_usd(model, prompt_tokens, output_tokens),
+    }
+}
+
+/// Executes the full 4-stage AI committee debate: Analyst -> (Bull || Bear) -> Judge.
+pub async fn run_four_stage_debate(
+    client: &reqwest::Client,
+    base_url: &str,
+    api_key: &str,
+    models: &AiCommitteeModels,
+    context: &AiMarketContextPack,
+) -> std::result::Result<(AnalystOutput, BullOutput, BearOutput, JudgeOutput, GeminiUsage), GeminiCallError> {
+    let mut total_usage = GeminiUsage::default();
+    let ctx_val = serde_json::to_value(context).unwrap_or_else(|_| json!({}));
+
+    // Stage 1: Analyst
+    let analyst_prompt = "You are a quantitative crypto market Analyst for Hyperliquid perpetuals. \
+Summarize objective technical indicators (1h/4h/24h/7d returns, ATR14, ER12/ER24, funding APR), news catalysts, and account drawdown concisely in Japanese/English JSON. \
+Return ONLY JSON with keys: {\"market_summary\": string, \"dominant_regime\": string, \"key_catalysts\": [string], \"favored_coins\": [string]}.";
+    let (analyst, u1) = call_gemini_json::<AnalystOutput>(
+        client,
+        base_url,
+        api_key,
+        &models.analyst,
+        analyst_prompt,
+        &json!({ "market_context": ctx_val }),
+    )
+    .await?;
+    total_usage.add(&u1);
+
+    // Stage 2 & 3: Bull and Bear in parallel via tokio::join!
+    let stage_payload = json!({
+        "analyst_summary": analyst,
+        "market_context": ctx_val,
+        "allowed_plans": AI_ALLOWED_PLANS,
+        "monitored_coins": MONITORED_HL_COINS,
+    });
+    let bull_prompt = "You are the Bull Strategist on a conservative Hyperliquid risk committee. \
+Identify the highest risk-adjusted edge among ONLY the allowed plans (`grid_std`, `grid_wide`, `grid_tight`, `directional_grid`, `bb_reversion`, `auto_predict`, `cash_wait`) and monitored coins (`SOL`, `ETH`, `BTC`, `DOGE`, `XRP`, `SUI`, `HYPE`). \
+Return ONLY JSON: {\"recommended_plan\": string, \"target_symbol\": string, \"thesis\": string, \"expected_edge\": string, \"catalysts\": [string]}.";
+    let bear_prompt = "You are the adversarial Bear Risk Officer on a Hyperliquid trading committee. \
+Scrutinize flash-crash risk, extreme funding squeeze, macro/news traps, whipsaw costs, and current drawdown. Rate severity strictly as LOW, MEDIUM, HIGH, or CRITICAL. \
+Return ONLY JSON: {\"severity\": \"LOW|MEDIUM|HIGH|CRITICAL\", \"major_risks\": [string], \"funding_and_news_concerns\": string, \"recommended_caution\": string}.";
+
+    let (bull_res, bear_res) = tokio::join!(
+        call_gemini_json::<BullOutput>(
+            client,
+            base_url,
+            api_key,
+            &models.bull,
+            bull_prompt,
+            &stage_payload,
+        ),
+        call_gemini_json::<BearOutput>(
+            client,
+            base_url,
+            api_key,
+            &models.bear,
+            bear_prompt,
+            &stage_payload,
+        ),
+    );
+    let (bull, u2) = bull_res?;
+    let (bear, u3) = bear_res?;
+    total_usage.add(&u2);
+    total_usage.add(&u3);
+
+    // Stage 4: Judge
+    let judge_payload = json!({
+        "analyst": analyst,
+        "bull": bull,
+        "bear": bear,
+        "market_context": ctx_val,
+        "allowed_plans": AI_ALLOWED_PLANS,
+        "monitored_coins": MONITORED_HL_COINS,
+    });
+    let judge_prompt = "You are the Final Portfolio Judge enforcing strict risk discipline. \
+Capital preservation beats FOMO: if Bull's thesis has unmitigated Bear risks or weak asymmetric edge, choose `NO_GO` or `cash_wait` or `GO_SMALLER`. \
+`target_plan` MUST be one of `grid_std`, `grid_wide`, `grid_tight`, `directional_grid`, `bb_reversion`, `auto_predict`, `cash_wait`. \
+`verdict` MUST be `GO`, `GO_SMALLER`, or `NO_GO`. `confidence` MUST be integer 0..=100. All text fields MUST be substantive and non-empty. \
+Return ONLY JSON: {\"verdict\": string, \"target_plan\": string, \"target_symbol\": string, \"confidence\": integer, \"thesis\": string, \"invalidation\": string, \"counterparty_risk\": string, \"unpaid_risks\": [string]}.";
+
+    let (judge, u4) = call_gemini_json::<JudgeOutput>(
+        client,
+        base_url,
+        api_key,
+        &models.judge,
+        judge_prompt,
+        &judge_payload,
+    )
+    .await?;
+    total_usage.add(&u4);
+
+    Ok((analyst, bull, bear, judge, total_usage))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::{
+        io::{AsyncReadExt, AsyncWriteExt},
+        net::TcpListener,
+    };
+
+    fn sample_judge(verdict: &str, plan: &str, conf: u8) -> JudgeOutput {
+        JudgeOutput {
+            verdict: verdict.to_string(),
+            target_plan: plan.to_string(),
+            target_symbol: "SOL".to_string(),
+            confidence: conf,
+            thesis: "SOL 1h ATR stays range-bound with stable BTC".to_string(),
+            invalidation: "BTC 1h drop > 2.5% or ATR > 2.5%".to_string(),
+            counterparty_risk: "Hyperliquid Perp liquidity & sudden funding inversion risk".to_string(),
+            unpaid_risks: vec!["Weekend gap volatility".to_string()],
+        }
+    }
+
+    fn sample_bear(severity: &str) -> BearOutput {
+        BearOutput {
+            severity: severity.to_string(),
+            major_risks: if severity == "LOW" {
+                Vec::new()
+            } else {
+                vec!["Macro CPI Volatility".to_string()]
+            },
+            funding_and_news_concerns: "Elevated perp OI".to_string(),
+            recommended_caution: "Keep <= 2x leverage".to_string(),
+        }
+    }
+
+    fn base_guard_ctx() -> HardGuardInput {
+        HardGuardInput {
+            current_sub_plan: "grid_std".to_string(),
+            current_symbol: "SOL".to_string(),
+            user_leverage: 3, // User set 3x, hard guard MUST cap at 2x!
+            user_budget_usd: 100.0,
+            current_dd_pct: 2.0,
+            stop_loss_pct: 12.0,
+            elapsed_since_last_switch_secs: Some(5 * 3600),
+            daily_switches_used: 0,
+            calibration: AiCalibrationStats::default(),
+        }
+    }
+
+    #[test]
+    fn hard_guard_enforces_whitelist_leverage_cap_and_smaller_budget() {
+        // 1. Disallowed plan (`macro_trend` / `trend`) -> forced NO_GO
+        let mut bad_plan = sample_judge("GO", "macro_trend", 88);
+        let d_bad = apply_hard_guards(&bad_plan, &sample_bear("MEDIUM"), &base_guard_ctx());
+        assert_eq!(d_bad.final_verdict, "NO_GO");
+        assert!(d_bad.rejected_or_downgraded);
+        assert!((d_bad.budget_scale - 0.0).abs() < 1e-9);
+        assert_eq!(d_bad.adopted_plan, "grid_std");
+
+        bad_plan.target_plan = "trend".to_string();
+        let d_bad2 = apply_hard_guards(&bad_plan, &sample_bear("LOW"), &base_guard_ctx());
+        assert_eq!(d_bad2.final_verdict, "NO_GO");
+
+        // 2. Unknown symbol rejected
+        let mut bad_sym = sample_judge("GO", "grid_wide", 80);
+        bad_sym.target_symbol = "PEPE".to_string();
+        let d_sym = apply_hard_guards(&bad_sym, &sample_bear("LOW"), &base_guard_ctx());
+        assert_eq!(d_sym.final_verdict, "NO_GO");
+
+        // 3. GO_SMALLER cuts effective budget scale to 0.5x and locks leverage at <= 2x
+        let smaller = sample_judge("GO_SMALLER", "grid_wide", 78);
+        let d_small = apply_hard_guards(&smaller, &sample_bear("MEDIUM"), &base_guard_ctx());
+        assert_eq!(d_small.final_verdict, "GO_SMALLER");
+        assert_eq!(d_small.adopted_plan, "grid_wide");
+        assert_eq!(d_small.effective_leverage, 2);
+        assert!((d_small.budget_scale - 0.5).abs() < 1e-9);
+    }
+
+    #[test]
+    fn hard_guard_rejects_missing_evidence_bear_neglect_calibration_dd_cooldown_and_daily_cap() {
+        // Empty thesis / invalidation / counterparty_risk -> NO_GO
+        let mut empty_ev = sample_judge("GO", "grid_wide", 90);
+        empty_ev.invalidation.clear();
+        let d1 = apply_hard_guards(&empty_ev, &sample_bear("LOW"), &base_guard_ctx());
+        assert_eq!(d1.final_verdict, "NO_GO");
+
+        // Bear CRITICAL ignored (no unpaid_risks) -> NO_GO; acknowledged -> downgraded GO_SMALLER
+        let mut bear_crit = sample_judge("GO", "grid_wide", 85);
+        bear_crit.unpaid_risks.clear();
+        let d2 = apply_hard_guards(&bear_crit, &sample_bear("CRITICAL"), &base_guard_ctx());
+        assert_eq!(d2.final_verdict, "NO_GO");
+        bear_crit.unpaid_risks.push("Short squeeze risk".to_string());
+        let d2b = apply_hard_guards(&bear_crit, &sample_bear("CRITICAL"), &base_guard_ctx());
+        assert_eq!(d2b.final_verdict, "GO_SMALLER");
+        assert!((d2b.budget_scale - 0.5).abs() < 1e-9);
+
+        // Calibrated confidence < 65 forces NO_GO even when raw_confidence == 75
+        let mut cal_ctx = base_guard_ctx();
+        cal_ctx.calibration = AiCalibrationStats {
+            resolved_count: 25,
+            hit_count: 15,
+            hit_rate_pct: 60.0,
+            mean_confidence_pct: 80.0,
+            brier_score: Some(0.18),
+            calibration_factor: 0.75,
+            ..Default::default()
+        };
+        let judge_75 = sample_judge("GO", "grid_wide", 75);
+        // 75 * (60 / 80) = 56.25 < 65
+        let d3 = apply_hard_guards(&judge_75, &sample_bear("LOW"), &cal_ctx);
+        assert_eq!(d3.final_verdict, "NO_GO");
+        assert!((d3.calibrated_confidence - 56.25).abs() < 1e-6);
+
+        // DD > 60% of SL blocks offensive grid_wide, permits directional_grid / cash_wait
+        let mut dd_ctx = base_guard_ctx();
+        dd_ctx.current_dd_pct = 7.5; // 62.5% of 12% SL
+        let d4 = apply_hard_guards(&sample_judge("GO", "grid_wide", 88), &sample_bear("LOW"), &dd_ctx);
+        assert_eq!(d4.final_verdict, "NO_GO");
+        let d4_ok = apply_hard_guards(
+            &sample_judge("GO", "directional_grid", 88),
+            &sample_bear("LOW"),
+            &dd_ctx,
+        );
+        assert_eq!(d4_ok.final_verdict, "GO");
+
+        // 4h cooldown & daily 2/2 cap block switches
+        let mut cd_ctx = base_guard_ctx();
+        cd_ctx.elapsed_since_last_switch_secs = Some(2 * 3600);
+        let d5 = apply_hard_guards(&sample_judge("GO", "grid_wide", 88), &sample_bear("LOW"), &cd_ctx);
+        assert_eq!(d5.final_verdict, "NO_GO");
+
+        let mut cap_ctx = base_guard_ctx();
+        cap_ctx.daily_switches_used = 2;
+        let d6 = apply_hard_guards(&sample_judge("GO", "grid_wide", 88), &sample_bear("LOW"), &cap_ctx);
+        assert_eq!(d6.final_verdict, "NO_GO");
+    }
+
+    #[test]
+    fn brier_score_and_calibration_require_20_resolved_samples() {
+        assert!((compute_brier_score(80, true) - 0.04).abs() < 1e-9);
+        assert!((compute_brier_score(80, false) - 0.64).abs() < 1e-9);
+
+        let mut recs = Vec::new();
+        for i in 0..19 {
+            recs.push(LocalAiOutcomeRecord {
+                run_unix: 1_000 + i,
+                target_plan: "grid_std".to_string(),
+                target_symbol: "SOL".to_string(),
+                verdict: "GO".to_string(),
+                raw_confidence: 80,
+                hit_24h: Some(i % 2 == 0),
+                ..Default::default()
+            });
+        }
+        let st19 = compute_local_calibration(&recs);
+        assert_eq!(st19.resolved_count, 19);
+        assert!((st19.calibration_factor - 1.0).abs() < 1e-9);
+        assert!((calibrate_confidence(80, &st19) - 80.0).abs() < 1e-9);
+
+        // Add 20th record -> calibration activates (10 hits / 20 = 50%, mean conf 80% -> factor 0.625)
+        recs.push(LocalAiOutcomeRecord {
+            run_unix: 2_000,
+            target_plan: "grid_std".to_string(),
+            target_symbol: "SOL".to_string(),
+            verdict: "GO".to_string(),
+            raw_confidence: 80,
+            hit_24h: Some(false),
+            ..Default::default()
+        });
+        let st20 = compute_local_calibration(&recs);
+        assert_eq!(st20.resolved_count, 20);
+        assert!((st20.hit_rate_pct - 50.0).abs() < 1e-6);
+        assert!((st20.calibration_factor - 0.625).abs() < 1e-6);
+        assert!((calibrate_confidence(80, &st20) - 50.0).abs() < 1e-6);
+        assert!(st20.brier_score.is_some());
+    }
+
+    async fn spawn_mock_http_server(
+        responses: Vec<(u16, String)>,
+    ) -> (String, tokio::task::JoinHandle<()>) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let handle = tokio::spawn(async move {
+            for (code, body) in responses {
+                let (mut sock, _) = listener.accept().await.unwrap();
+                let mut buf = [0u8; 4096];
+                let _ = sock.read(&mut buf).await;
+                let reason = match code {
+                    200 => "OK",
+                    429 => "Too Many Requests",
+                    503 => "Service Unavailable",
+                    _ => "Error",
+                };
+                let reply = format!(
+                    "HTTP/1.1 {code} {reason}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = sock.write_all(reply.as_bytes()).await;
+            }
+        });
+        (format!("http://{addr}"), handle)
+    }
+
+    #[tokio::test]
+    async fn call_gemini_json_parses_fenced_json_usage_and_fails_closed_on_429() {
+        let ok_body = serde_json::json!({
+            "candidates": [{
+                "content": {
+                    "parts": [{
+                        "text": "```json\n{\"market_summary\":\"レンジ推移\",\"dominant_regime\":\"RANGE\",\"key_catalysts\":[\"ETF\"],\"favored_coins\":[\"SOL\"]}\n```"
+                    }]
+                }
+            }],
+            "usageMetadata": {
+                "promptTokenCount": 1200,
+                "candidatesTokenCount": 250,
+                "thoughtsTokenCount": 50,
+                "totalTokenCount": 1500
+            }
+        })
+        .to_string();
+
+        let (base_url, handle) = spawn_mock_http_server(vec![
+            (200, ok_body),
+            (429, r#"{"error":{"message":"quota exceeded"}}"#.to_string()),
+        ])
+        .await;
+
+        let client = reqwest::Client::new();
+        let (parsed, usage) = call_gemini_json::<AnalystOutput>(
+            &client,
+            &base_url,
+            "secret-test-key",
+            "gemini-3.8-flash",
+            "sys",
+            &json!({"x": 1}),
+        )
+        .await
+        .unwrap();
+        assert_eq!(parsed.dominant_regime, "RANGE");
+        assert_eq!(usage.prompt_tokens, 1200);
+        assert_eq!(usage.output_tokens, 300);
+        assert_eq!(usage.total_tokens, 1500);
+        assert!(usage.estimated_cost_usd > 0.0);
+
+        let err = call_gemini_json::<AnalystOutput>(
+            &client,
+            &base_url,
+            "secret-test-key",
+            "gemini-3.8-flash",
+            "sys",
+            &json!({"x": 2}),
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(err, GeminiCallError::RateLimited(_)));
+        assert!(!err.to_string().contains("secret-test-key"));
+        handle.abort();
+    }
+
+    #[tokio::test]
+    async fn call_gemini_json_retries_once_on_5xx_then_fails_closed() {
+        let (base_url, handle) = spawn_mock_http_server(vec![
+            (503, "unavailable".to_string()),
+            (503, "still unavailable".to_string()),
+        ])
+        .await;
+        let client = reqwest::Client::new();
+        let err = call_gemini_json::<JudgeOutput>(
+            &client,
+            &base_url,
+            "secret-k",
+            "gemini-4-hydrogen",
+            "sys",
+            &json!({}),
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(err, GeminiCallError::ServerError(_)));
+        assert!(!err.to_string().contains("secret-k"));
+        handle.abort();
+    }
+
+    #[test]
+    fn outcome_hit_evaluates_live_equity_and_dry_run_bands() {
+        assert!(evaluate_outcome_hit("GO", "grid_std", 200.0, 1.5, 2.0));
+        assert!(!evaluate_outcome_hit("GO", "grid_std", 200.0, -0.8, 2.0));
+        assert!(evaluate_outcome_hit("GO", "grid_tight", 0.0, 0.0, 3.0));
+        assert!(!evaluate_outcome_hit("GO", "grid_tight", 0.0, 0.0, 5.5));
+        assert!(evaluate_outcome_hit("GO", "cash_wait", 200.0, 0.0, -3.0));
+        assert!(evaluate_outcome_hit("NO_GO", "grid_wide", 200.0, -0.2, -5.0));
+    }
+}

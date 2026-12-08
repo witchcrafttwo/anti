@@ -67,3 +67,26 @@ services:
       - "${HL_DASHBOARD_PORT:-18096}:18080"
     env_file:
       - .env.hl
+    environment:
+      DASHBOARD_HUB_URL: "http://defi-dashboard-hub:18080"
+
+  # 統合永続化ストア（PostgreSQL 16 / 任意: `docker compose --profile db --profile all up -d`）
+  postgres:
+    image: postgres:16-alpine
+    container_name: defi-postgres
+    profiles: ["db"]
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: "${POSTGRES_DB:-cryptobot}"
+      POSTGRES_USER: "${POSTGRES_USER:-cryptobot}"
+      POSTGRES_PASSWORD: "${POSTGRES_PASSWORD:-cryptobot_local}"
+    ports:
+      - "127.0.0.1:${POSTGRES_PORT:-5432}:5432"
+    volumes:
+      - ./data/postgres:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U $${POSTGRES_USER:-cryptobot} -d $${POSTGRES_DB:-cryptobot}"]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+      start_period: 10s

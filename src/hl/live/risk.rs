@@ -32,9 +32,29 @@ impl HlLiveManager {
         );
         if self.crash_shield_config.enabled && !prev_active && eval.active {
             self.crash_shield_activations = self.crash_shield_activations.saturating_add(1);
+            self.record_switch_event(
+                "crash_shield",
+                self.strategy_mode.id(),
+                &self.preset_id,
+                &self.symbol,
+                self.strategy_mode.id(),
+                &self.preset_id,
+                &self.symbol,
+                eval.reason.as_deref().unwrap_or("急落買停止ガード発動"),
+            );
         }
         if self.crash_shield_config.squeeze_enabled && !prev_squeeze && eval.squeeze_active {
             self.squeeze_shield_activations = self.squeeze_shield_activations.saturating_add(1);
+            self.record_switch_event(
+                "squeeze_shield",
+                self.strategy_mode.id(),
+                &self.preset_id,
+                &self.symbol,
+                self.strategy_mode.id(),
+                &self.preset_id,
+                &self.symbol,
+                eval.squeeze_reason.as_deref().unwrap_or("急騰売停止ガード発動"),
+            );
         }
         self.crash_shield_eval = eval;
 
@@ -120,6 +140,7 @@ impl HlLiveManager {
     ) {
         if self.mode != HlExecutionMode::Live
             || self.circuit_breaker_tripped
+            || self.strategy_mode == HlStrategyMode::AiCommittee
             || !self.auto_best_config.enabled
             || !self.last_auto_best_eval.should_switch
         {
@@ -149,6 +170,9 @@ impl HlLiveManager {
         markets: &HashMap<String, HlAssetMarket>,
         is_manual: bool,
     ) -> Result<(), String> {
+        let prev_strategy = self.strategy_mode.id().to_string();
+        let prev_preset = self.preset_id.clone();
+        let prev_symbol = self.symbol.clone();
         let was_live = self.mode == HlExecutionMode::Live;
         let next_mode = HlStrategyMode::from_str_loose(&cand.strategy_mode);
         let next_preset = normalize_hl_preset_id(&cand.preset_id, next_mode);
@@ -157,6 +181,7 @@ impl HlLiveManager {
             HlStrategyMode::MarketNeutral
                 | HlStrategyMode::ShortTermReversal
                 | HlStrategyMode::AutoPredict
+                | HlStrategyMode::AiCommittee
         ) {
             self.symbol.clone()
         } else {
@@ -223,6 +248,9 @@ impl HlLiveManager {
         self.cash_carry_perp_entry_px = 0.0;
         self.cash_carry_entry_unix = 0;
         self.cash_carry_low_fr_since_unix = None;
+        self.ai_committee_pending_switch = None;
+        self.ai_committee_sub_plan = "cash_wait".to_string();
+        self.ai_committee_budget_scale = 1.0;
 
         let tag = if is_manual {
             "手動1クリック・ベスト切替"
@@ -259,6 +287,16 @@ impl HlLiveManager {
             cand.pnl_pct,
             if was_live { " (LIVE継続)" } else { " (DRY_RUN設定反映)" }
         ));
+        self.record_switch_event(
+            if is_manual { "auto_best_manual" } else { "auto_best_auto" },
+            &prev_strategy,
+            &prev_preset,
+            &prev_symbol,
+            self.strategy_mode.id(),
+            &self.preset_id,
+            &self.symbol,
+            &format!("{} (score {:+.2})", cand.display_name, cand.score),
+        );
         self.persist_live_state_checked(config, markets, "risk_regime_best").await;
         Ok(())
     }
@@ -269,7 +307,10 @@ impl HlLiveManager {
         config: &HlBotConfig,
         markets: &HashMap<String, HlAssetMarket>,
     ) {
-        if !self.auto_regime_enabled || self.mode != HlExecutionMode::Live {
+        if !self.auto_regime_enabled
+            || self.mode != HlExecutionMode::Live
+            || self.strategy_mode == HlStrategyMode::AiCommittee
+        {
             return;
         }
         let safe_mn_lev = self.leverage.clamp(1, MAX_HL_MN_LEVERAGE);
@@ -316,6 +357,9 @@ impl HlLiveManager {
         }
 
         let reason = self.last_regime_eval.reason.clone();
+        let prev_strategy = self.strategy_mode.id().to_string();
+        let prev_preset = self.preset_id.clone();
+        let prev_symbol = self.symbol.clone();
         match decision {
             RegimeSwitchDecision::NoChange => {}
             RegimeSwitchDecision::EvacuateToUsdc => {
@@ -350,6 +394,16 @@ impl HlLiveManager {
                         self.last_status_message = Some(format!(
                             "[急変退避 → USDC待機] 急変検知のため注文 {cancelled}件取消・建玉 {closed}件決済し DRY_RUN へ安全停止 ({reason})"
                         ));
+                        self.record_switch_event(
+                            "auto_regime_evacuate",
+                            &prev_strategy,
+                            &prev_preset,
+                            &prev_symbol,
+                            "dry_run",
+                            "evacuate",
+                            &self.symbol,
+                            &reason,
+                        );
                         self.persist_live_state_checked(config, markets, "risk_regime_best")
                             .await;
                     }
@@ -499,6 +553,16 @@ impl HlLiveManager {
                 self.last_status_message = Some(format!(
                     "[自動レジーム切替 → 防御 MM] 既存建玉を保持したまま動的防御へ移行 ({reason})"
                 ));
+                self.record_switch_event(
+                    "auto_regime_switch",
+                    &prev_strategy,
+                    &prev_preset,
+                    &prev_symbol,
+                    self.strategy_mode.id(),
+                    &self.preset_id,
+                    &self.symbol,
+                    &reason,
+                );
                 self.persist_live_state_checked(config, markets, "risk_regime_best").await;
             }
             RegimeSwitchDecision::AdjustGridWidth { preset_id } => {
@@ -569,6 +633,16 @@ impl HlLiveManager {
                     prev_preset,
                     preset_id
                 ));
+                self.record_switch_event(
+                    "auto_regime_width_adjust",
+                    &prev_strategy,
+                    &prev_preset,
+                    &mkt.coin,
+                    self.strategy_mode.id(),
+                    preset_id,
+                    &mkt.coin,
+                    &format!("ATR {:.2}%", atr_14_pct.unwrap_or(0.0)),
+                );
                 self.persist_live_state_checked(config, markets, "risk_regime_best").await;
             }
             RegimeSwitchDecision::SwitchToDirectionalGrid => {
@@ -691,6 +765,16 @@ impl HlLiveManager {
                     ev.bias.label(),
                     safe_lev
                 ));
+                self.record_switch_event(
+                    "auto_regime_switch",
+                    &prev_strategy,
+                    &prev_preset,
+                    &prev_symbol,
+                    self.strategy_mode.id(),
+                    &self.preset_id,
+                    &self.symbol,
+                    &reason,
+                );
                 self.persist_live_state_checked(config, markets, "risk_regime_best").await;
             }
             RegimeSwitchDecision::SwitchToMarketNeutral { from_volatile } => {
@@ -744,6 +828,16 @@ impl HlLiveManager {
                 self.last_status_message = Some(format!(
                     "[自動レジーム切替 → マーケットニュートラル] {trigger_label}12銘柄MNへ移行 ({reason})"
                 ));
+                self.record_switch_event(
+                    "auto_regime_switch",
+                    &prev_strategy,
+                    &prev_preset,
+                    &prev_symbol,
+                    self.strategy_mode.id(),
+                    &self.preset_id,
+                    &self.symbol,
+                    &reason,
+                );
                 self.persist_live_state_checked(config, markets, "risk_regime_best").await;
             }
             RegimeSwitchDecision::SwitchToGrid { preset_id } => {
@@ -811,6 +905,16 @@ impl HlLiveManager {
                     self.last_status_message = Some(format!(
                         "[自動レジーム切替 → 固定グリッド] レンジ安定を検知し MN からグリッド ({preset_id}) へ復帰 ({reason})"
                     ));
+                    self.record_switch_event(
+                        "auto_regime_switch",
+                        &prev_strategy,
+                        &prev_preset,
+                        &prev_symbol,
+                        self.strategy_mode.id(),
+                        &self.preset_id,
+                        &self.symbol,
+                        &reason,
+                    );
                     self.persist_live_state_checked(config, markets, "risk_regime_best").await;
                 } else {
                     let _cancelled = self.cancel_all_open_orders_checked(config, markets, "regime_switch").await;
@@ -856,6 +960,16 @@ impl HlLiveManager {
                     self.last_status_message = Some(format!(
                         "[自動レジーム切替 → 固定グリッド] レンジ安定を検知しグリッド ({preset_id}) へ復帰 ({reason})"
                     ));
+                    self.record_switch_event(
+                        "auto_regime_switch",
+                        &prev_strategy,
+                        &prev_preset,
+                        &prev_symbol,
+                        self.strategy_mode.id(),
+                        &self.preset_id,
+                        &self.symbol,
+                        &reason,
+                    );
                     self.persist_live_state_checked(config, markets, "risk_regime_best").await;
                 }
             }

@@ -711,12 +711,7 @@ impl HlLiveManager {
             .clone()
             .ok_or_else(|| anyhow!("No signer configured"))?;
         let now_unix = unix_now_secs();
-        let base_eq = if self.last_account.account_value_usd > 0.0 {
-            self.budget_usd
-                .min(self.last_account.account_value_usd * 0.90)
-        } else {
-            self.budget_usd
-        };
+        let base_eq = self.effective_trading_budget_usd();
 
         if self.auto_predict_sub_mode == "trend" {
             let active_coin = self.auto_predict_active_coin.clone();
@@ -959,9 +954,8 @@ impl HlLiveManager {
                     return Ok(());
                 }
                 let safe_lev = self
-                    .leverage
-                    .clamp(1, MAX_HL_MACRO_TREND_LEVERAGE)
-                    .min(mkt.max_leverage.max(1));
+                    .effective_trading_leverage(mkt.max_leverage)
+                    .min(MAX_HL_MACRO_TREND_LEVERAGE);
                 let eff_lev = auto_predict_effective_leverage(
                     self.strategy_params.auto_predict_risk_pct,
                     cand.sl_pct,
@@ -1030,10 +1024,7 @@ impl HlLiveManager {
             if let Some(bg) = eval.best_grid.as_ref() {
                 if self.auto_predict_sub_mode != "grid" && can_switch {
                     if let Some(mkt) = markets.get(&bg.coin).cloned() {
-                        let grid_lev = self
-                            .leverage
-                            .clamp(1, 2)
-                            .min(mkt.max_leverage.max(1));
+                        let grid_lev = self.effective_trading_leverage(mkt.max_leverage).min(2);
                         let (preset_id, half_pct, target_rungs) = resolve_calm_grid_atr_spec(
                             (bg.atr_14_pct > 0.0).then_some(bg.atr_14_pct),
                         );
@@ -1102,10 +1093,7 @@ impl HlLiveManager {
             if let Some(dg) = eval.best_directional_grid.as_ref() {
                 if self.auto_predict_sub_mode != "directional_grid" && can_switch {
                     if let Some(mkt) = markets.get(&dg.coin).cloned() {
-                        let grid_lev = self
-                            .leverage
-                            .clamp(1, 2)
-                            .min(mkt.max_leverage.max(1));
+                        let grid_lev = self.effective_trading_leverage(mkt.max_leverage).min(2);
                         let half_pct = 7.0;
                         if let Some((rungs, order_sz)) = select_feasible_hl_grid_rungs(
                             &mkt.coin,
@@ -1451,12 +1439,9 @@ impl HlLiveManager {
                 }
                 if sig.trigger_buy {
                     let safe_lev = self
-                        .leverage
-                        .clamp(1, MAX_HL_MACRO_TREND_LEVERAGE)
-                        .min(mkt.max_leverage.max(1));
-                    let notional =
-                        self.budget_usd.min(self.last_account.account_value_usd * 0.90)
-                            * (safe_lev as f64);
+                        .effective_trading_leverage(mkt.max_leverage)
+                        .min(MAX_HL_MACRO_TREND_LEVERAGE);
+                    let notional = self.effective_trading_budget_usd() * (safe_lev as f64);
                     if notional >= 10.5
                         && self.daily_orders_placed < self.effective_max_daily_orders(config)
                         && self
@@ -1591,12 +1576,9 @@ impl HlLiveManager {
                 }
                 if sig.trigger_buy {
                     let safe_lev = self
-                        .leverage
-                        .clamp(1, MAX_HL_MACRO_TREND_LEVERAGE)
-                        .min(mkt.max_leverage.max(1));
-                    let notional =
-                        self.budget_usd.min(self.last_account.account_value_usd * 0.90)
-                            * (safe_lev as f64);
+                        .effective_trading_leverage(mkt.max_leverage)
+                        .min(MAX_HL_MACRO_TREND_LEVERAGE);
+                    let notional = self.effective_trading_budget_usd() * (safe_lev as f64);
                     if notional >= 10.5
                         && self.daily_orders_placed < self.effective_max_daily_orders(config)
                         && self
@@ -1709,12 +1691,9 @@ impl HlLiveManager {
                 if let Some(dir) = sig.entry_dir {
                     let is_long = dir > 0;
                     let safe_lev = self
-                        .leverage
-                        .clamp(1, MAX_HL_MACRO_TREND_LEVERAGE)
-                        .min(mkt.max_leverage.max(1));
-                    let notional =
-                        self.budget_usd.min(self.last_account.account_value_usd * 0.90)
-                            * (safe_lev as f64);
+                        .effective_trading_leverage(mkt.max_leverage)
+                        .min(MAX_HL_MACRO_TREND_LEVERAGE);
+                    let notional = self.effective_trading_budget_usd() * (safe_lev as f64);
                     if notional >= 10.5
                         && self.daily_orders_placed < self.effective_max_daily_orders(config)
                         && self

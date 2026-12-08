@@ -82,6 +82,60 @@ impl HlLiveManager {
             return Ok(());
         }
 
+        if self.strategy_mode == HlStrategyMode::AiCommittee {
+            if config.gemini_api_key.is_none() {
+                return Err(anyhow!(
+                    "GEMINI_API_KEY が未設定のため 🧠 AI 議論・自動切替モードを LIVE 開始できません。.env.hl に GEMINI_API_KEY を設定してください"
+                ));
+            }
+            let effective_budget = self.budget_usd.min(equity * 0.90);
+            if effective_budget < 12.0 {
+                return Err(anyhow!(
+                    "運用予算が不足しています（実質証拠金 ${effective_budget:.1} < $12）"
+                ));
+            }
+            for &coin in MONITORED_HL_COINS {
+                self.ensure_coin_candles(coin, 200, 360).await?;
+            }
+            self.cancel_all_open_orders(markets).await?;
+            self.grid_lower_usd = None;
+            self.grid_upper_usd = None;
+            self.grid_out_of_range_since_unix = None;
+            self.tracked_orders.clear();
+            self.trend_peak_px = 0.0;
+            self.auto_predict_sub_mode = "cash".to_string();
+            self.auto_predict_active_coin.clear();
+            self.auto_predict_grid_half_pct = 0.0;
+            self.auto_predict_last_switch_unix = 0;
+            self.auto_predict_unwind_started_unix = 0;
+            self.auto_predict_unwind_order_oid = None;
+            self.auto_predict_unwind_order_px = 0.0;
+            self.directional_grid_bias = None;
+            self.directional_grid_ema168 = None;
+            self.ai_committee_pending_switch = None;
+            self.ai_committee_sub_plan = "cash_wait".to_string();
+            self.ai_committee_budget_scale = 1.0;
+            self.mode = HlExecutionMode::Live;
+            self.record_switch_event(
+                "ai_committee_live_start",
+                self.strategy_mode.id(),
+                &self.preset_id,
+                &self.symbol,
+                "ai_committee",
+                "cash_wait",
+                &self.symbol,
+                "AI 議論・自動切替 LIVE 開始",
+            );
+            let _ = self.trigger_ai_committee_debate(config, markets, false).await;
+            self.last_status_message = Some(format!(
+                "[LIVE 🧠 AI 議論開始] 7銘柄データ・ニュース取得と4段階 Gemini 議論をバックグラウンド起動しました (自動切替={})",
+                if self.ai_committee_auto_execute { "ON" } else { "提案のみ" }
+            ));
+            self.persist_live_state_checked(config, markets, "start_live_strategy")
+                .await;
+            return Ok(());
+        }
+
         if matches!(
             self.strategy_mode,
             HlStrategyMode::MarketNeutral | HlStrategyMode::ShortTermReversal
@@ -433,6 +487,7 @@ impl HlLiveManager {
                 self.mode = HlExecutionMode::Live;
                 self.tick_live_trend(config, markets).await?;
             }
+            HlStrategyMode::AiCommittee => {}
         }
         Ok(())
     }
@@ -1109,6 +1164,16 @@ impl HlLiveManager {
         self.circuit_breaker_tripped = true;
         self.circuit_breaker_reason = Some(reason.clone());
         self.mode = HlExecutionMode::DryRun;
+        self.record_switch_event(
+            "circuit_breaker",
+            self.strategy_mode.id(),
+            &self.preset_id,
+            &self.symbol,
+            "dry_run",
+            "breaker",
+            &self.symbol,
+            &reason,
+        );
         self.last_status_message = match self.close_all_orders_and_positions(markets).await {
             Ok((cancelled, closed)) => Some(format!(
                 "安全装置発動（取消{cancelled}件・決済{closed}件）: {reason}"

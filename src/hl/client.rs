@@ -95,6 +95,11 @@ pub struct HlOpenOrder {
 #[derive(Debug, Clone)]
 pub struct HlUserFill {
     pub oid: u64,
+    pub tid: Option<u64>,
+    pub hash: Option<String>,
+    pub time_ms: u64,
+    pub side: String,
+    pub dir: String,
     pub coin: String,
     pub px: f64,
     pub sz: f64,
@@ -157,6 +162,10 @@ impl HyperliquidClient {
             unified_mode_cache: Arc::new(AtomicU8::new(0)),
             is_mainnet: true,
         }
+    }
+
+    pub fn http_client(&self) -> &Client {
+        &self.http
     }
 
     fn update_clock_offset(&self, server_ms: u64) {
@@ -1285,6 +1294,22 @@ fn parse_user_fills_value(val: &Value) -> Vec<HlUserFill> {
             };
             out.push(HlUserFill {
                 oid,
+                tid: item.get("tid").and_then(|v| v.as_u64()),
+                hash: item
+                    .get("hash")
+                    .and_then(|v| v.as_str())
+                    .map(|s| s.to_string()),
+                time_ms: item.get("time").and_then(|v| v.as_u64()).unwrap_or(0),
+                side: item
+                    .get("side")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or_default()
+                    .to_string(),
+                dir: item
+                    .get("dir")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or_default()
+                    .to_string(),
                 coin: item
                     .get("coin")
                     .and_then(|v| v.as_str())
@@ -1420,6 +1445,11 @@ mod tests {
             {
                 "coin": "HYPE",
                 "oid": 123456789u64,
+                "tid": 987654321u64,
+                "hash": "0xdeadbeef",
+                "time": 1700000000000u64,
+                "side": "A",
+                "dir": "Close Long",
                 "px": "60.5",
                 "sz": "0.50",
                 "closedPnl": "1.25",
@@ -1433,6 +1463,11 @@ mod tests {
         let fills = parse_user_fills_value(&raw);
         assert_eq!(fills.len(), 1);
         assert_eq!(fills[0].oid, 123456789);
+        assert_eq!(fills[0].tid, Some(987654321));
+        assert_eq!(fills[0].hash.as_deref(), Some("0xdeadbeef"));
+        assert_eq!(fills[0].time_ms, 1_700_000_000_000);
+        assert_eq!(fills[0].side, "A");
+        assert_eq!(fills[0].dir, "Close Long");
         assert_eq!(fills[0].coin, "HYPE");
         assert!((fills[0].px - 60.5).abs() < 1e-9);
         assert!((fills[0].sz - 0.50).abs() < 1e-9);

@@ -306,6 +306,7 @@ impl HlLiveManager {
             self.utc_day = today;
             self.daily_orders_placed = 0;
             self.daily_auto_regime_switches = 0;
+            self.ai_committee_daily_switches = 0;
         }
     }
 
@@ -338,6 +339,7 @@ impl HlLiveManager {
         if d.utc_day == self.utc_day {
             self.daily_orders_placed = d.daily_orders_placed;
             self.daily_auto_regime_switches = d.daily_auto_regime_switches;
+            self.ai_committee_daily_switches = d.ai_committee_daily_switches;
         }
         self.trend_peak_px = d.trend_peak_px;
         self.trend_last_exit_unix = d.trend_last_exit_unix;
@@ -433,6 +435,27 @@ impl HlLiveManager {
         }
         // Never auto-resume if the previous session stopped due to circuit breaker
         self.was_live = d.was_live && !d.last_breaker_tripped;
+        if let Some(ae) = d.ai_committee_auto_execute {
+            self.ai_committee_auto_execute = ae;
+        }
+        if !d.ai_committee_sub_plan.trim().is_empty() {
+            self.ai_committee_sub_plan = d.ai_committee_sub_plan;
+        }
+        if d.ai_committee_budget_scale.is_finite() && d.ai_committee_budget_scale >= 0.0 {
+            self.ai_committee_budget_scale = d.ai_committee_budget_scale.clamp(0.0, 1.0);
+        }
+        self.ai_committee_last_run_unix = d.ai_committee_last_run_unix;
+        self.ai_committee_last_switch_unix = d.ai_committee_last_switch_unix;
+        self.ai_committee_total_runs = d.ai_committee_total_runs;
+        if d.ai_committee_total_cost_usd.is_finite() && d.ai_committee_total_cost_usd >= 0.0 {
+            self.ai_committee_total_cost_usd = d.ai_committee_total_cost_usd;
+        }
+        self.ai_committee_last_error = d.ai_committee_last_error;
+        self.ai_committee_last_error_unix = d.ai_committee_last_error_unix;
+        self.ai_committee_latest_run = d.ai_committee_latest_run;
+        self.ai_committee_recent_runs = d.ai_committee_recent_runs;
+        self.ai_committee_local_outcomes = d.ai_committee_local_outcomes;
+        self.ai_committee_pending_switch = d.ai_committee_pending_switch;
         Ok(true)
     }
 
@@ -517,6 +540,20 @@ impl HlLiveManager {
             was_live: self.mode == HlExecutionMode::Live && !self.circuit_breaker_tripped,
             last_breaker_tripped: self.circuit_breaker_tripped,
             circuit_breaker_reason: self.circuit_breaker_reason.clone(),
+            ai_committee_auto_execute: Some(self.ai_committee_auto_execute),
+            ai_committee_sub_plan: self.ai_committee_sub_plan.clone(),
+            ai_committee_budget_scale: self.ai_committee_budget_scale,
+            ai_committee_last_run_unix: self.ai_committee_last_run_unix,
+            ai_committee_last_switch_unix: self.ai_committee_last_switch_unix,
+            ai_committee_daily_switches: self.ai_committee_daily_switches,
+            ai_committee_total_runs: self.ai_committee_total_runs,
+            ai_committee_total_cost_usd: self.ai_committee_total_cost_usd,
+            ai_committee_last_error: self.ai_committee_last_error.clone(),
+            ai_committee_last_error_unix: self.ai_committee_last_error_unix,
+            ai_committee_latest_run: self.ai_committee_latest_run.clone(),
+            ai_committee_recent_runs: self.ai_committee_recent_runs.clone(),
+            ai_committee_local_outcomes: self.ai_committee_local_outcomes.clone(),
+            ai_committee_pending_switch: self.ai_committee_pending_switch.clone(),
         };
         let json = serde_json::to_string_pretty(&payload)?;
         let tmp = path.with_extension("json.tmp");
@@ -1868,6 +1905,11 @@ mod tests {
         mgr.daily_auto_regime_switches = 1;
         mgr.auto_predict_unwind_started_unix = 1_765_000_123;
         mgr.auto_predict_grid_half_pct = 12.0;
+        mgr.ai_committee_auto_execute = true;
+        mgr.ai_committee_sub_plan = "grid_wide".to_string();
+        mgr.ai_committee_budget_scale = 0.5;
+        mgr.ai_committee_total_runs = 4;
+        mgr.ai_committee_total_cost_usd = 0.0025;
         mgr.save_to_disk(&state_path).unwrap();
 
         let mut restored = HlLiveManager::initialize(Client::new(), &cfg).unwrap();
@@ -1879,6 +1921,10 @@ mod tests {
         assert_eq!(restored.daily_auto_regime_switches, 1);
         assert_eq!(restored.auto_predict_unwind_started_unix, 1_765_000_123);
         assert!((restored.auto_predict_grid_half_pct - 12.0).abs() < 1e-9);
+        assert!(restored.ai_committee_auto_execute);
+        assert_eq!(restored.ai_committee_sub_plan, "grid_wide");
+        assert!((restored.ai_committee_budget_scale - 0.5).abs() < 1e-9);
+        assert_eq!(restored.ai_committee_total_runs, 4);
 
         // Legacy state file without newly added top-level or nested fields loads cleanly with defaults
         let raw = fs::read_to_string(&state_path).unwrap();
@@ -1895,6 +1941,20 @@ mod tests {
             "auto_predict_unwind_order_oid",
             "auto_predict_unwind_order_px",
             "auto_predict_grid_half_pct",
+            "ai_committee_auto_execute",
+            "ai_committee_sub_plan",
+            "ai_committee_budget_scale",
+            "ai_committee_last_run_unix",
+            "ai_committee_last_switch_unix",
+            "ai_committee_daily_switches",
+            "ai_committee_total_runs",
+            "ai_committee_total_cost_usd",
+            "ai_committee_last_error",
+            "ai_committee_last_error_unix",
+            "ai_committee_latest_run",
+            "ai_committee_recent_runs",
+            "ai_committee_local_outcomes",
+            "ai_committee_pending_switch",
         ] {
             obj.remove(key);
         }
@@ -1916,6 +1976,9 @@ mod tests {
         assert!((legacy.auto_predict_grid_half_pct - 0.0).abs() < 1e-9);
         assert!(legacy.strategy_params.auto_predict_allow_directional_grid);
         assert!(!legacy.auto_best_config.allowed_strategies.is_empty());
+        assert_eq!(legacy.ai_committee_sub_plan, "cash_wait");
+        assert!((legacy.ai_committee_budget_scale - 1.0).abs() < 1e-9);
+        assert_eq!(legacy.ai_committee_total_runs, 0);
 
         let _ = fs::remove_dir_all(&dir);
     }

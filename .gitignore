@@ -12,6 +12,7 @@
 /data/**/*.tmp
 /data/**/*.db
 /data/reviews/
+/data/postgres/
 !/data/.gitkeep
 *.log
 

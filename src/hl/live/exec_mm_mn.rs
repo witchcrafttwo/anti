@@ -102,6 +102,8 @@ impl HlLiveManager {
         self.strategy_mode == HlStrategyMode::DirectionalGrid
             || (self.strategy_mode == HlStrategyMode::AutoPredict
                 && self.auto_predict_sub_mode == "directional_grid")
+            || (self.strategy_mode == HlStrategyMode::AiCommittee
+                && self.ai_committee_sub_plan == "directional_grid")
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -243,7 +245,9 @@ impl HlLiveManager {
         let Some((lo, hi)) = self.grid_lower_usd.zip(self.grid_upper_usd) else {
             return Ok(());
         };
-        let standalone_directional_grid = self.strategy_mode == HlStrategyMode::DirectionalGrid;
+        let standalone_directional_grid = self.strategy_mode == HlStrategyMode::DirectionalGrid
+            || (self.strategy_mode == HlStrategyMode::AiCommittee
+                && self.ai_committee_sub_plan == "directional_grid");
         let is_directional_grid = self.is_active_directional_grid();
         let mut bias = if is_directional_grid {
             self.directional_grid_bias
@@ -286,12 +290,8 @@ impl HlLiveManager {
                             .mn_candles
                             .get(&mkt.coin)
                             .and_then(|c| compute_atr_14_pct(c));
-                        let effective_budget =
-                            self.budget_usd.min(self.last_account.account_value_usd * 0.90);
-                        let safe_lev_flip = self
-                            .leverage
-                            .clamp(1, MAX_HL_LEVERAGE)
-                            .min(mkt.max_leverage.max(1));
+                        let effective_budget = self.effective_trading_budget_usd();
+                        let safe_lev_flip = self.effective_trading_leverage(mkt.max_leverage);
                         if let Ok(plan) = compute_dynamic_grid_plan(
                             &self.preset_id,
                             &mkt.coin,
@@ -359,14 +359,8 @@ impl HlLiveManager {
             .find(|p| p.coin.eq_ignore_ascii_case(&mkt.coin))
             .map(|p| (p.szi, p.entry_px, p.unrealized_pnl_usd))
             .unwrap_or((0.0, 0.0, 0.0));
-        let safe_lev = self
-            .leverage
-            .clamp(1, MAX_HL_LEVERAGE)
-            .min(mkt.max_leverage.max(1));
-        let max_notional = self
-            .budget_usd
-            .min(self.last_account.account_value_usd * 0.90)
-            * (safe_lev as f64);
+        let safe_lev = self.effective_trading_leverage(mkt.max_leverage);
+        let max_notional = self.effective_trading_budget_usd() * (safe_lev as f64);
         let (at_max_long, at_max_short) = grid_inventory_caps_reached(
             pos_szi,
             mkt.mid_px,
@@ -496,7 +490,10 @@ impl HlLiveManager {
             None
         } else {
             match self.client.fetch_user_fills(user).await {
-                Ok(fills) => Some(fills.into_iter().map(|f| f.oid).collect()),
+                Ok(fills) => {
+                    self.enqueue_pg_fills(&fills);
+                    Some(fills.into_iter().map(|f| f.oid).collect())
+                }
                 Err(err) => {
                     warn!(
                         coin = %mkt.coin,
@@ -846,7 +843,7 @@ impl HlLiveManager {
                 .mn_candles
                 .get(&mkt.coin)
                 .and_then(|c| compute_atr_14_pct(c));
-            let effective_budget = self.budget_usd.min(self.last_account.account_value_usd * 0.90);
+            let effective_budget = self.effective_trading_budget_usd();
             match compute_dynamic_grid_plan(
                 &self.preset_id,
                 &mkt.coin,
@@ -926,6 +923,19 @@ impl HlLiveManager {
                                             sells,
                                             plan.order_size
                                         ));
+                                        self.record_switch_event(
+                                            "grid_recenter",
+                                            self.strategy_mode.id(),
+                                            &self.preset_id,
+                                            &mkt.coin,
+                                            self.strategy_mode.id(),
+                                            &self.preset_id,
+                                            &mkt.coin,
+                                            &format!(
+                                                "auto recenter ${:.4}..${:.4}",
+                                                plan.lower_usd, plan.upper_usd
+                                            ),
+                                        );
                                     }
                                     Err(err) => {
                                         let msg = format!("{err:#}");

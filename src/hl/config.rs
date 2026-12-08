@@ -60,6 +60,7 @@ pub enum HlStrategyMode {
     MarketNeutral,
     ShortTermReversal,
     AutoPredict,
+    AiCommittee,
     MacroTrend,
     WickCatcher,
     DipBuyer,
@@ -82,6 +83,9 @@ impl HlStrategyMode {
             "auto_predict" | "auto-predict" | "predict" | "ai_predict" | "autopilot" => {
                 Self::AutoPredict
             }
+            "ai_committee" | "ai-committee" | "committee" | "ai_debate" | "ai" => {
+                Self::AiCommittee
+            }
             "macro_trend" | "macro-trend" | "tsmom" | "long_trend" => Self::MacroTrend,
             "wick_catcher" | "wick-catcher" | "wick" | "cascade" => Self::WickCatcher,
             "dip_buyer" | "dip-buyer" | "dip" | "rsi_ema" => Self::DipBuyer,
@@ -102,6 +106,7 @@ impl HlStrategyMode {
             Self::MarketNeutral => "market_neutral",
             Self::ShortTermReversal => "short_term_reversal",
             Self::AutoPredict => "auto_predict",
+            Self::AiCommittee => "ai_committee",
             Self::MacroTrend => "macro_trend",
             Self::WickCatcher => "wick_catcher",
             Self::DipBuyer => "dip_buyer",
@@ -121,6 +126,7 @@ impl HlStrategyMode {
             Self::MarketNeutral => "マーケットニュートラル (12銘柄)",
             Self::ShortTermReversal => "短期平均回帰バスケット (12銘柄 24-48h)",
             Self::AutoPredict => "相場予測・自動切替 (7銘柄 初動トレンド↔静穏グリッド)",
+            Self::AiCommittee => "🧠 AI 議論・自動切替 (4段階 Gemini 議論 + ハードガード)",
             Self::MacroTrend => "長期マクロ順張り (7日+14日 TSMOM)",
             Self::WickCatcher => "暴落ヒゲ刈りスナイパー (-4%待ち伏せ)",
             Self::DipBuyer => "上昇押し目買い (RSI+EMA60)",
@@ -175,6 +181,17 @@ pub struct HlBotConfig {
     pub stop_loss_pct: f64,
     pub fr_min_apr_pct: f64,
     pub max_daily_orders: u32,
+    pub gemini_api_key: Option<String>,
+    pub ai_model_analyst: String,
+    pub ai_model_bull: String,
+    pub ai_model_bear: String,
+    pub ai_model_judge: String,
+    pub ai_debate_interval_secs: u64,
+    pub ai_committee_auto_execute: bool,
+    pub database_url: Option<String>,
+    pub pg_equity_snapshot_secs: u64,
+    pub pg_sim_snapshot_secs: u64,
+    pub dashboard_hub_url: String,
 }
 
 impl HlBotConfig {
@@ -209,6 +226,19 @@ impl HlBotConfig {
         let stop_loss_pct = parse_env("HL_STOP_LOSS_PCT", 12.0f64)?.clamp(3.0, 35.0);
         let fr_min_apr_pct = parse_env("HL_FR_MIN_APR_PCT", 25.0f64)?.clamp(5.0, 200.0);
         let max_daily_orders = parse_env("HL_MAX_DAILY_ORDERS", 300u32)?.clamp(20, 2000);
+        let gemini_api_key = parse_optional_env_string("GEMINI_API_KEY");
+        let ai_model_analyst = env_or_default("AI_MODEL_ANALYST", "gemini-3.8-flash");
+        let ai_model_bull = env_or_default("AI_MODEL_BULL", "gemini-3.8-flash");
+        let ai_model_bear = env_or_default("AI_MODEL_BEAR", "gemini-3.8-flash");
+        let ai_model_judge = env_or_default("AI_MODEL_JUDGE", "gemini-4-hydrogen");
+        let ai_debate_interval_secs =
+            parse_env("AI_DEBATE_INTERVAL_SECS", 14_400u64)?.clamp(300, 604_800);
+        let ai_committee_auto_execute = parse_env_bool("AI_COMMITTEE_AUTO_EXECUTE", false)?;
+        let database_url = parse_optional_env_string("DATABASE_URL");
+        let pg_equity_snapshot_secs =
+            parse_env("PG_EQUITY_SNAPSHOT_SECS", 300u64)?.clamp(30, 86_400);
+        let pg_sim_snapshot_secs = parse_env("PG_SIM_SNAPSHOT_SECS", 900u64)?.clamp(60, 86_400);
+        let dashboard_hub_url = env_or_default("DASHBOARD_HUB_URL", "http://defi-dashboard-hub:18080");
 
         Ok(Self {
             scan_interval_secs,
@@ -227,7 +257,39 @@ impl HlBotConfig {
             stop_loss_pct,
             fr_min_apr_pct,
             max_daily_orders,
+            gemini_api_key,
+            ai_model_analyst,
+            ai_model_bull,
+            ai_model_bear,
+            ai_model_judge,
+            ai_debate_interval_secs,
+            ai_committee_auto_execute,
+            database_url,
+            pg_equity_snapshot_secs,
+            pg_sim_snapshot_secs,
+            dashboard_hub_url,
         })
+    }
+}
+
+fn parse_optional_env_string(key: &str) -> Option<String> {
+    let raw = env_or_default(key, "");
+    if raw.is_empty() || raw.contains("YOUR_") {
+        None
+    } else {
+        Some(raw)
+    }
+}
+
+fn parse_env_bool(key: &str, default: bool) -> Result<bool> {
+    match env::var(key) {
+        Ok(raw) => match raw.trim().to_ascii_lowercase().as_str() {
+            "" => Ok(default),
+            "1" | "true" | "yes" | "on" => Ok(true),
+            "0" | "false" | "no" | "off" => Ok(false),
+            other => bail!("Invalid boolean for {key} ('{other}')"),
+        },
+        Err(_) => Ok(default),
     }
 }
 
@@ -274,5 +336,28 @@ where
                 .map_err(|e| anyhow::anyhow!("Invalid value for {key} ('{trimmed}'): {e}"))
         }
         Err(_) => Ok(default),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ai_committee_mode_and_default_env_values_work() {
+        assert_eq!(
+            HlStrategyMode::from_str_loose("ai_committee"),
+            HlStrategyMode::AiCommittee
+        );
+        assert_eq!(HlStrategyMode::AiCommittee.id(), "ai_committee");
+        let cfg = HlBotConfig::from_env().unwrap();
+        assert_eq!(cfg.ai_model_analyst, "gemini-3.8-flash");
+        assert_eq!(cfg.ai_model_bull, "gemini-3.8-flash");
+        assert_eq!(cfg.ai_model_bear, "gemini-3.8-flash");
+        assert_eq!(cfg.ai_model_judge, "gemini-4-hydrogen");
+        assert_eq!(cfg.ai_debate_interval_secs, 14_400);
+        assert!(!cfg.ai_committee_auto_execute);
+        assert_eq!(cfg.pg_equity_snapshot_secs, 300);
+        assert_eq!(cfg.pg_sim_snapshot_secs, 900);
     }
 }

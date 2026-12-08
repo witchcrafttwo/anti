@@ -115,6 +115,8 @@ struct HlModeRequest {
     strategy_params: Option<HlStrategyParams>,
     #[serde(default)]
     auto_best_config: Option<AutoBestConfig>,
+    #[serde(default)]
+    ai_committee_auto_execute: Option<bool>,
 }
 
 #[derive(Clone)]
@@ -349,6 +351,10 @@ async fn mode_handler(
                 mn_vol_brake_enabled: req.mn_vol_brake_enabled,
                 stop_loss_pct: req.stop_loss_pct,
             },
+            "update_ai_committee" => HlControlAction::UpdateAiCommittee {
+                auto_execute: req.ai_committee_auto_execute,
+            },
+            "ai_committee_run_now" => HlControlAction::RunAiCommitteeNow,
             other => {
                 return (
                     StatusCode::BAD_REQUEST,
@@ -472,5 +478,16 @@ mod tests {
         .unwrap();
         let sp = legacy_params.strategy_params.unwrap();
         assert!(sp.auto_predict_allow_directional_grid);
+
+        let ai_toggle: HlModeRequest = serde_json::from_str(
+            r#"{"action":"update_ai_committee","ai_committee_auto_execute":true}"#,
+        )
+        .unwrap();
+        assert_eq!(ai_toggle.action.as_deref(), Some("update_ai_committee"));
+        assert_eq!(ai_toggle.ai_committee_auto_execute, Some(true));
+
+        let ai_run: HlModeRequest =
+            serde_json::from_str(r#"{"action":"ai_committee_run_now"}"#).unwrap();
+        assert_eq!(ai_run.action.as_deref(), Some("ai_committee_run_now"));
     }
 }

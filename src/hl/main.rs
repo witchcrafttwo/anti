@@ -1,7 +1,9 @@
+mod ai_committee;
 mod client;
 mod config;
 mod dashboard;
 mod live;
+mod pg_store;
 mod simulator;
 mod strategies;
 mod ws;
@@ -68,6 +70,7 @@ async fn main() -> Result<()> {
         .context("Failed to initialize HTTP client for Hyperliquid")?;
 
     let mut live_mgr = HlLiveManager::initialize(http_client, &config)?;
+    let mut ai_result_rx = live_mgr.take_ai_result_rx();
     let (ws_event_tx, mut ws_event_rx) = mpsc::channel::<HlWsEvent>(64);
     let ws_handle = spawn_hyperliquid_ws(
         live_mgr.ws_enabled(),
@@ -138,6 +141,7 @@ async fn main() -> Result<()> {
             &mut power_rx,
             &ws_handle,
             &mut ws_event_rx,
+            &mut ai_result_rx,
         )
         .await
         {
@@ -194,6 +198,7 @@ async fn run_session(
     power_rx: &mut watch::Receiver<bool>,
     ws_handle: &HlWsHandle,
     ws_event_rx: &mut mpsc::Receiver<HlWsEvent>,
+    ai_result_rx: &mut mpsc::UnboundedReceiver<ai_committee::AiCommitteeRunOutcome>,
 ) -> Result<SessionOutcome> {
     let mut markets: HashMap<String, HlAssetMarket> = HashMap::new();
 
@@ -298,6 +303,10 @@ async fn run_session(
                         publish_dashboard(config, started_at, last_feed_at, &markets, live_mgr, dash_tx);
                     }
                 }
+            }
+            Some(ai_outcome) = ai_result_rx.recv() => {
+                live_mgr.apply_ai_committee_outcome(config, &markets, ai_outcome).await;
+                publish_dashboard(config, started_at, last_feed_at, &markets, live_mgr, dash_tx);
             }
             _ = scan_tick.tick() => {
                 match poll_markets_once(live_mgr, &mut markets).await {
