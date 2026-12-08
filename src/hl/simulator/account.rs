@@ -1,6 +1,7 @@
 use serde::{Deserialize, Serialize};
 
 use crate::{
+    ai_committee::AI_MAX_LEVERAGE,
     config::{MAX_HL_CASH_CARRY_LEVERAGE, MAX_HL_MACRO_TREND_LEVERAGE, MAX_HL_MN_LEVERAGE},
     strategies::resolve_pair_alt_coin,
 };
@@ -52,6 +53,7 @@ pub enum SimStrategyKind {
     BbReversion,
     PairTrade,
     AutoPredict,
+    AiCommittee,
     Trend,
     Funding,
     CashCarry,
@@ -79,6 +81,9 @@ impl SimStrategyKind {
             "auto_predict" | "auto-predict" | "predict" | "ai_predict" | "autopilot" => {
                 Self::AutoPredict
             }
+            "ai_committee" | "ai-committee" | "ai" | "gemini_committee" | "committee" => {
+                Self::AiCommittee
+            }
             "trend" | "breakout" => Self::Trend,
             "funding" | "fr" => Self::Funding,
             "cash_carry" | "cash-carry" | "carry" | "dn_fr" | "spot_perp" => Self::CashCarry,
@@ -102,6 +107,7 @@ impl SimStrategyKind {
             Self::BbReversion => "bb_reversion",
             Self::PairTrade => "pair_trade",
             Self::AutoPredict => "auto_predict",
+            Self::AiCommittee => "ai_committee",
             Self::Trend => "trend",
             Self::Funding => "funding",
             Self::CashCarry => "cash_carry",
@@ -124,6 +130,7 @@ impl SimStrategyKind {
             Self::BbReversion => "ボリンジャー逆張り (BB 2.2σ)",
             Self::PairTrade => "ペアトレード (対BTC両建て)",
             Self::AutoPredict => "🤖 相場予測・自動切替 7銘柄",
+            Self::AiCommittee => "🧠 AI 議論・自動切替 (4段階 Gemini + ガード)",
             Self::Trend => "トレンド順張り (20h)",
             Self::Funding => "FR 金利ショート",
             Self::CashCarry => "🛡️ 現物+Perp FR刈り (Cash&Carry)",
@@ -139,7 +146,7 @@ impl SimStrategyKind {
             | Self::BbReversion
             | Self::PairTrade
             | Self::AutoPredict => MAX_HL_MACRO_TREND_LEVERAGE,
-            Self::Funding => 2,
+            Self::AiCommittee | Self::Funding => AI_MAX_LEVERAGE,
             Self::CashCarry => MAX_HL_CASH_CARRY_LEVERAGE,
             _ => 20,
         }
@@ -186,7 +193,10 @@ impl SimLaneSpec {
         } else {
             ""
         };
-        if kind == SimStrategyKind::MarketNeutral || kind == SimStrategyKind::AutoPredict {
+        if kind == SimStrategyKind::MarketNeutral
+            || kind == SimStrategyKind::AutoPredict
+            || kind == SimStrategyKind::AiCommittee
+        {
             format!("{} ({}x / ${:.0})", kind.label(), self.leverage, self.capital_usd)
         } else if kind == SimStrategyKind::PairTrade {
             format!(

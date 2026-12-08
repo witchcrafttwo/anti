@@ -35,6 +35,19 @@ impl HlLiveManager {
         for &coin in MONITORED_HL_COINS {
             vol_mom_by_coin.insert(coin.to_string(), self.short_vol_and_mom(coin));
         }
+        let ai_signal = self
+            .ai_committee_latest_run
+            .as_ref()
+            .map(|r| AiCommitteeSimSignal {
+                run_unix: r.run_unix,
+                judge_verdict: r.judge.verdict.clone(),
+                final_verdict: r.guard.final_verdict.clone(),
+                adopted_plan: r.guard.adopted_plan.clone(),
+                adopted_symbol: r.guard.adopted_symbol.clone(),
+                budget_scale: r.guard.budget_scale,
+                calibrated_confidence: r.guard.calibrated_confidence,
+                guard_reasons: r.guard.reasons.clone(),
+            });
         self.simulator.on_tick(
             now_unix,
             markets,
@@ -43,6 +56,7 @@ impl HlLiveManager {
             &self.crash_shield_config,
             &self.mn_candles,
             &self.strategy_params,
+            ai_signal.as_ref(),
         )
     }
 

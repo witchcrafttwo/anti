@@ -355,6 +355,41 @@ async fn mode_handler(
                 auto_execute: req.ai_committee_auto_execute,
             },
             "ai_committee_run_now" => HlControlAction::RunAiCommitteeNow,
+            "sim_apply_to_live" => {
+                let Some(lane_id) = req.sim_lane_id else {
+                    return (
+                        StatusCode::BAD_REQUEST,
+                        Json(serde_json::json!({
+                            "ok": false,
+                            "error": "sim_lane_id を指定してください",
+                        })),
+                    );
+                };
+                HlControlAction::SimApplyToLive {
+                    lane_id,
+                    budget_usd: req.budget_usd,
+                    ai_committee_auto_execute: req.ai_committee_auto_execute,
+                }
+            }
+            "switch_and_start_live" => {
+                let Some(strategy_mode) = req.strategy_mode else {
+                    return (
+                        StatusCode::BAD_REQUEST,
+                        Json(serde_json::json!({
+                            "ok": false,
+                            "error": "strategy_mode を指定してください",
+                        })),
+                    );
+                };
+                HlControlAction::SwitchAndStartLive {
+                    strategy_mode,
+                    preset_id: req.preset_id,
+                    symbol: req.symbol,
+                    leverage: req.leverage,
+                    budget_usd: req.budget_usd,
+                    ai_committee_auto_execute: req.ai_committee_auto_execute,
+                }
+            }
             other => {
                 return (
                     StatusCode::BAD_REQUEST,
@@ -489,5 +524,21 @@ mod tests {
         let ai_run: HlModeRequest =
             serde_json::from_str(r#"{"action":"ai_committee_run_now"}"#).unwrap();
         assert_eq!(ai_run.action.as_deref(), Some("ai_committee_run_now"));
+
+        let sim_live: HlModeRequest = serde_json::from_str(
+            r#"{"action":"sim_apply_to_live","sim_lane_id":"lane_10","budget_usd":75,"ai_committee_auto_execute":true}"#,
+        )
+        .unwrap();
+        assert_eq!(sim_live.action.as_deref(), Some("sim_apply_to_live"));
+        assert_eq!(sim_live.sim_lane_id.as_deref(), Some("lane_10"));
+        assert_eq!(sim_live.budget_usd, Some(75.0));
+
+        let switch_live: HlModeRequest = serde_json::from_str(
+            r#"{"action":"switch_and_start_live","strategy_mode":"ai_committee","leverage":2,"budget_usd":50,"ai_committee_auto_execute":true}"#,
+        )
+        .unwrap();
+        assert_eq!(switch_live.action.as_deref(), Some("switch_and_start_live"));
+        assert_eq!(switch_live.strategy_mode.as_deref(), Some("ai_committee"));
+        assert_eq!(switch_live.leverage, Some(2));
     }
 }

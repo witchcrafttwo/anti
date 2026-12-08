@@ -1476,6 +1476,7 @@ docker compose --profile hl up -d --build</div>
                   <span>自動切替実行 ON</span>
                 </label>
                 <button id="hlAiRunNowBtn" class="btn-sim" style="padding:4px 10px; font-size:0.76rem;" onclick="runHlAiCommitteeNow()">🧠 今すぐ1回議論テスト実行</button>
+                <button id="hlAiGoLiveBtn" class="btn-live" style="padding:4px 10px; font-size:0.76rem;" onclick="startAiCommitteeLiveNow()">🚀 AI 議論で実弾開始</button>
               </div>
             </div>
             <div class="grid-4" style="gap:6px;">
@@ -1601,7 +1602,7 @@ docker compose --profile hl up -d --build</div>
             <div class="modal-group" id="hlPlanSettingsGroup">
               <div class="section-header" style="margin-bottom: 8px;">
                 <div>
-                  <div class="modal-group-title" style="margin-bottom:2px;">0. 各プラン別パラメータ設定（全 14 プラン個別カスタマイズ）</div>
+                  <div class="modal-group-title" style="margin-bottom:2px;">0. 各プラン別パラメータ設定（全 15 プラン個別カスタマイズ）</div>
                   <div class="card-sub" style="margin:0;">タブでプランを選んで利確・損切・トレール・冷却時間などを自由に調整できます（LIVE 中でも無停止反映）</div>
                 </div>
                 <div class="exec-toolbar" style="gap:6px;">
@@ -1613,6 +1614,7 @@ docker compose --profile hl up -d --build</div>
                 <button class="plan-tab active" data-plan="market_neutral" onclick="selectHlPlanSettingsTab('market_neutral')">🏆 MN v2.5</button>
                 <button class="plan-tab" data-plan="short_term_reversal" onclick="selectHlPlanSettingsTab('short_term_reversal')">🔄 短期回帰</button>
                 <button class="plan-tab" data-plan="auto_predict" onclick="selectHlPlanSettingsTab('auto_predict')">🤖 相場予測</button>
+                <button class="plan-tab" data-plan="ai_committee" onclick="selectHlPlanSettingsTab('ai_committee')">🧠 AI 議論</button>
                 <button class="plan-tab" data-plan="macro_trend" onclick="selectHlPlanSettingsTab('macro_trend')">📈 長期マクロ</button>
                 <button class="plan-tab" data-plan="wick_catcher" onclick="selectHlPlanSettingsTab('wick_catcher')">🎯 ヒゲ刈り</button>
                 <button class="plan-tab" data-plan="dip_buyer" onclick="selectHlPlanSettingsTab('dip_buyer')">🪝 押し目買い</button>
@@ -1830,6 +1832,7 @@ docker compose --profile hl up -d --build</div>
             <div class="exec-toolbar" style="gap: 6px;">
               <span id="hlSimEditBadge" class="pill pill-warm hidden">編集中</span>
               <select id="hlSimAddStrategy" class="form-select" onchange="onHlSimBuilderStrategyChange()">
+                <option value="ai_committee">🧠 AI 議論・自動切替 (4段階 Gemini 議論 + ハードガード・最大2x)</option>
                 <option value="auto_predict">🤖 相場予測・自動切替 (7銘柄 初動トレンド↔静穏グリッド・最大3x)</option>
                 <option value="macro_trend" selected>📈 長期マクロ順張り (7日+14日 TSMOM・最大3x)</option>
                 <option value="wick_catcher">🎯 暴落ヒゲ刈りスナイパー (-4%待ち伏せ・最大3x)</option>
@@ -3562,6 +3565,7 @@ docker compose --profile hl up -d --build</div>
     };
 
     const HL_SIM_STRATEGY_HINTS = {
+      ai_committee: "🧠 AI 議論・自動切替 (4段階 Gemini + ガード): Analyst → Bull∥Bear → Judge の4段階議論と厳格ハードガード結果に連動して仮想運用（最大2x・許可7プラン・日次2回/4h冷却）。",
       auto_predict: "🤖 相場予測・自動切替 (7銘柄): ER12≥0.42初動トレンド(+1.5%で建値SL+トレール) ↔ 静穏グリッド ↔ EMA168順方向限定グリッド (±7%・2x以下) ↔ 現金待機の4フェーズ運用＋最大20分 Maker ソフト撤退。",
       macro_trend: "📈 長期マクロ順張り (TSMOM): 7日＆14日の両方が ±2%超で突入＋急騰/急反転ブレーキ（損切±6% / トレール±7% / 6h冷却・最大3x・推奨 BTC/ETH 2x）。",
       wick_catcher: "🎯 暴落ヒゲ刈りスナイパー: 普段は現金100%待機、1h足終値比 -4%以上の急落パニック時だけロング狙撃（+2.5%利確 / -3%損切 / 6h撤退・推奨 SOL 2x）。",
@@ -3847,9 +3851,9 @@ docker compose --profile hl up -d --build</div>
       const shWrap = document.getElementById("hlSimAddShieldWrap");
       const shChk = document.getElementById("hlSimAddShieldCheck");
       const hintEl = document.getElementById("hlSimStrategyHint");
-      const isMultiCoin = ["market_neutral", "short_term_reversal", "auto_predict"].includes(strat);
+      const isMultiCoin = ["market_neutral", "short_term_reversal", "auto_predict", "ai_committee"].includes(strat);
       const isCap3 = ["market_neutral", "short_term_reversal", "auto_predict", "macro_trend", "wick_catcher", "dip_buyer", "bb_reversion", "pair_trade"].includes(strat);
-      const isCap2 = strat === "funding" || strat === "cash_carry";
+      const isCap2 = strat === "funding" || strat === "cash_carry" || strat === "ai_committee";
       const supportsShield = ["grid_tight", "grid_std", "grid_wide", "directional_grid", "mm_std", "mm_defensive"].includes(strat);
       if (symSel) symSel.disabled = isMultiCoin;
       if (shChk) shChk.disabled = !supportsShield;
@@ -3876,7 +3880,7 @@ docker compose --profile hl up -d --build</div>
       const shChk = document.getElementById("hlSimAddShieldCheck");
       const lblInp = document.getElementById("hlSimAddLabel");
       if (stratSel) stratSel.value = lane.strategy || "grid_std";
-      if (symSel && lane.symbol && lane.symbol !== "12銘柄" && lane.symbol !== "7銘柄") {
+      if (symSel && lane.symbol && lane.symbol !== "12銘柄" && lane.symbol !== "7銘柄" && lane.symbol !== "7銘柄(AI)") {
         symSel.value = String(lane.symbol).split("/")[0];
       }
       if (levSel) {
@@ -3960,6 +3964,77 @@ docker compose --profile hl up -d --build</div>
     async function removeHlSimLane(laneId) {
       if (hlSimEditingLaneId === laneId) cancelEditHlSimLane();
       await postHlModePayload({ action: "sim_remove_lane", sim_lane_id: laneId });
+    }
+
+    async function applyHlSimLaneToLive(laneId) {
+      const hl = (latestOverview?.hl_bots || []).find(b => b.name === selectedHlTab);
+      const live = hl?.live || {};
+      const lane = (hl?.sim?.lanes || []).find(l => l.id === laneId);
+      if (!lane) return;
+      if (!live.can_go_live) {
+        alert(".env.hl に HL_PRIVATE_KEY が未設定のため本番開始できません。");
+        return;
+      }
+      if (lane.strategy === "ai_committee" && !live.ai_committee?.gemini_configured) {
+        alert("GEMINI_API_KEY が未設定のため 🧠 AI 議論・自動切替を本番開始できません。");
+        return;
+      }
+      const curBudget = Number(document.getElementById("hlBudgetSelect")?.value || lane.capital_usd || 50);
+      const liveNotice = String(live.mode || "") === "LIVE"
+        ? "\n⚠ 現在稼働中の LIVE 注文・建玉はいったん全決済/取消してから新しい戦略へ切り替えます。"
+        : "";
+      const capLevNote = lane.strategy === "ai_committee" ? "最大 2x ロック" : `${lane.leverage || 2}x`;
+      if (!confirm(`仮想シミュレーションの戦略で今すぐ本番 (LIVE) 運用を開始しますか？\nレーン: ${lane.name}\n対象: ${lane.symbol || "-"} / レバレッジ ${capLevNote} / 証拠金上限 $${curBudget}${liveNotice}`)) {
+        return;
+      }
+      hlModeBusy = true;
+      try {
+        await postHlModePayload({
+          action: "sim_apply_to_live",
+          sim_lane_id: laneId,
+          budget_usd: curBudget,
+        }, { skipRefresh: true });
+      } finally {
+        hlModeBusy = false;
+        await fetchOverview(true);
+      }
+    }
+
+    async function startAiCommitteeLiveNow() {
+      const hl = (latestOverview?.hl_bots || []).find(b => b.name === selectedHlTab);
+      const live = hl?.live || {};
+      const ai = live?.ai_committee || {};
+      if (!live.can_go_live) {
+        alert(".env.hl に HL_PRIVATE_KEY が未設定のため本番開始できません。");
+        return;
+      }
+      if (!ai.gemini_configured) {
+        alert("GEMINI_API_KEY が未設定のため 🧠 AI 議論・自動切替を本番開始できません。");
+        return;
+      }
+      const curLev = Math.min(Number(document.getElementById("hlLeverageSelect")?.value || live.leverage || 2), 2);
+      const curBudget = Number(document.getElementById("hlBudgetSelect")?.value || live.budget_usd || 50);
+      const liveNotice = String(live.mode || "") === "LIVE"
+        ? "\n⚠ 現在稼働中の LIVE 注文・建玉はいったん全決済/取消してから AI 議論モードへ切り替えます。"
+        : "";
+      const autoLabel = ai.auto_execute ? "自動切替 ON" : "提案＋記録のみ (手動ONで自動切替)";
+      if (!confirm(`🧠 AI 議論・自動切替モードで今すぐ本番 (LIVE) を開始しますか？\nモデル: Analyst=${ai.models?.analyst || "-"} / Judge=${ai.models?.judge || "-"} (Fallback=${ai.models?.fallback || "none"})\nレバレッジ上限: ${curLev}x (2xロック) / 証拠金上限 $${curBudget}\n切替動作: ${autoLabel}${liveNotice}`)) {
+        return;
+      }
+      hlModeBusy = true;
+      const btn = document.getElementById("hlAiGoLiveBtn");
+      if (btn) btn.disabled = true;
+      try {
+        await postHlModePayload({
+          action: "switch_and_start_live",
+          strategy_mode: "ai_committee",
+          leverage: curLev,
+          budget_usd: curBudget,
+        }, { skipRefresh: true });
+      } finally {
+        hlModeBusy = false;
+        await fetchOverview(true);
+      }
     }
 
     async function resetHlSimDefaultFour() {
@@ -4316,7 +4391,8 @@ docker compose --profile hl up -d --build</div>
       if (btnRst) btnRst.classList.toggle("hidden", !live.circuit_breaker_tripped);
 
       renderHlAutomationPanel(live);
-      renderHlAiCommitteePanel(live);
+      const curJpyRate = Number(latestOverview?.lp_bots?.[0]?.usd_jpy_rate || 155);
+      renderHlAiCommitteePanel(live, data.sim, curJpyRate);
       if (!hlPlanGuideUserPicked && live.strategy_mode && HL_PLAN_GUIDES[live.strategy_mode]) {
         selectHlPlanGuide(live.strategy_mode, true);
       } else {
@@ -4327,12 +4403,13 @@ docker compose --profile hl up -d --build</div>
     let hlAutoConfigSynced = false;
     let hlAiAutoExecSynced = false;
 
-    function renderHlAiCommitteePanel(live) {
+    function renderHlAiCommitteePanel(live, sim, jpyRate) {
       const ai = live?.ai_committee || {};
       const geminiOk = Boolean(ai.gemini_configured);
       const running = Boolean(ai.debate_in_progress);
       const pgConf = Boolean(ai.pg_configured);
       const pgConn = Boolean(ai.pg_connected);
+      const rateJpy = Number(jpyRate || 155);
 
       const gBadge = document.getElementById("hlAiGeminiBadge");
       if (gBadge) {
@@ -4371,10 +4448,23 @@ docker compose --profile hl up -d --build</div>
         runBtn.disabled = running || !geminiOk;
         runBtn.textContent = running ? "議論中..." : "🧠 今すぐ1回議論テスト実行";
       }
+      const goLiveBtn = document.getElementById("hlAiGoLiveBtn");
+      if (goLiveBtn) {
+        const isAiLive = String(live?.mode || "") === "LIVE" && live?.strategy_mode === "ai_committee";
+        goLiveBtn.disabled = hlModeBusy || isAiLive || !live?.can_go_live || !geminiOk;
+        goLiveBtn.textContent = isAiLive ? "✅ AI議論 LIVE中" : "🚀 AI 議論で実弾開始";
+      }
 
+      const aiSimLane = (Array.isArray(sim?.lanes) ? sim.lanes : []).find(l => l.strategy === "ai_committee");
       const subEl = document.getElementById("hlAiActiveSubValue");
       if (subEl) {
-        subEl.textContent = `${ai.active_sub_plan || "cash_wait"} (${ai.active_symbol || "SOL"} / ${Number(ai.budget_scale ?? 1).toFixed(1)}x)`;
+        let txt = `${ai.active_sub_plan || "cash_wait"} (${ai.active_symbol || "SOL"} / ${Number(ai.budget_scale ?? 1).toFixed(1)}x)`;
+        if (aiSimLane) {
+          const sp = Number(aiSimLane.pnl_usd || 0);
+          const sign = sp >= 0 ? "+" : "";
+          txt += ` | 仮想損益 ${sign}${fmtUsd(sp, 2)} (${fmtJpy(sp, rateJpy, true)})`;
+        }
+        subEl.textContent = txt;
       }
       const cal = ai.calibration || {};
       const calEl = document.getElementById("hlAiCalibrationValue");
@@ -4916,6 +5006,28 @@ docker compose --profile hl up -d --build</div>
           ${numCard("hlP_apGridStop", "静穏グリッド 防御撤退", "-%", p.auto_predict_grid_stop_pct, 1.0, 5.0, 0.2, "グリッド中の含み損がこの%到達で即現金撤退（初期値: 2.0%）")}
           ${numCard("hlP_apCooldown", "切替後クールダウン", "時間", p.auto_predict_cooldown_hours, 1, 12, 1, "決済・撤退から次の切替までの最短待機時間（初期値: 4h）")}
         </div>`;
+      } else if (plan === "ai_committee") {
+        const ai = curLive.ai_committee || {};
+        const models = ai.models || {};
+        const intHours = Math.max(1, Math.round(Number(ai.debate_interval_secs || 14400) / 3600));
+        box.innerHTML = `<div class="plan-param-grid">
+          <div class="plan-param-card">
+            <div class="plan-param-label"><span>Gemini モデル構成 (環境変数)</span><span class="text-muted mono">${intHours}時間ごと</span></div>
+            <div class="plan-param-hint mono" style="line-height:1.5;">Analyst/Bull/Bear: ${escapeHtml(models.analyst || "gemini-3.8-flash")}<br>Judge: ${escapeHtml(models.judge || "gemini-4-hydrogen")} | Fallback: ${escapeHtml(models.fallback || "none")}</div>
+          </div>
+          <div class="plan-param-card">
+            <div class="plan-param-label"><span>Rust ハードガード (変更不可・Fail-Closed)</span><span class="text-muted mono">安全柵</span></div>
+            <div class="plan-param-hint">レバレッジ最大 <strong>2x</strong> ロック / 許可7プラン限定 / 校正確信度 <strong>65%以上</strong>（20件以上で自動校正） / <strong>4h冷却</strong>・日次2回上限 / 20分 Reduce-Only ソフト撤退。</div>
+          </div>
+          <div class="plan-param-card">
+            <div class="plan-param-label"><span>仮想シミュレーション &amp; クイック起動</span><span class="text-muted mono">${ai.auto_execute ? "自動切替 ON" : "提案モード"}</span></div>
+            <div style="display:flex; flex-wrap:wrap; gap:6px; margin-top:4px;">
+              <button class="btn-sim" style="padding:5px 10px; font-size:0.76rem;" onclick="runHlAiCommitteeNow()" ${(!ai.gemini_configured || ai.debate_in_progress) ? "disabled" : ""}>🧠 今すぐ1回議論テスト</button>
+              <button class="btn-live" style="padding:5px 10px; font-size:0.76rem;" onclick="startAiCommitteeLiveNow()" ${(!curLive.can_go_live || !ai.gemini_configured || hlModeBusy) ? "disabled" : ""}>🚀 AI 議論で実弾開始</button>
+            </div>
+            <div class="plan-param-hint">自動切替の ON/OFF は上の「🧠 AI 議論・自動切替」パネルまたは環境変数からいつでも変更できます。</div>
+          </div>
+        </div>`;
       } else if (plan === "short_term_reversal") {
         const curPre = curLive.strategy_mode === "short_term_reversal" ? (curLive.preset_id || "rev_24h") : "rev_24h";
         box.innerHTML = `<div class="plan-param-grid">
@@ -5262,6 +5374,7 @@ docker compose --profile hl up -d --build</div>
     }
 
     const HL_SIM_PLAN_META = [
+      { key: "ai_committee", label: "🧠 AI 議論・自動切替 (4段階 Gemini + ハードガード)" },
       { key: "auto_predict", label: "🤖 相場予測・自動切替 (7銘柄 初動トレンド↔静穏グリッド)" },
       { key: "market_neutral", label: "🏆 マーケットニュートラル v2.5 (12銘柄)" },
       { key: "short_term_reversal", label: "🔄 短期平均回帰バスケット (12銘柄 24h)" },
@@ -5317,7 +5430,7 @@ docker compose --profile hl up -d --build</div>
       const lev = Number(document.getElementById("hlSimAddLev")?.value || 2);
       const safeCap = Number.isFinite(cap) && cap >= 10 ? cap : 200;
       const safeLev = Number.isFinite(lev) && lev >= 1 ? lev : 2;
-      if (!confirm(`全 17 プラン（予測自動・新3戦略含む全基本戦略）の未追加レーンを一括追加しますか？\n設定: 元本 $${safeCap} / ${safeLev}x（既存レーンの成績は消えずそのまま保持されます）`)) {
+      if (!confirm(`全 18 プラン（AI 議論・相場予測自動・新3戦略含む全基本戦略）の未追加レーンを一括追加しますか？\n設定: 元本 $${safeCap} / ${safeLev}x（既存レーンの成績は消えずそのまま保持されます）`)) {
         return;
       }
       const btn = document.getElementById("hlBtnSimPopulateAll");
@@ -5365,6 +5478,9 @@ docker compose --profile hl up -d --build</div>
         return;
       }
 
+      const liveMeta = data?.live || {};
+      const canGoLive = Boolean(liveMeta.can_go_live);
+      const aiGeminiOk = Boolean(liveMeta.ai_committee?.gemini_configured);
       const rankedAll = lanes.slice().sort((a, b) => Number(b.pnl_pct || 0) - Number(a.pnl_pct || 0));
       const bestGlobal = rankedAll[0];
       const bestId = bestGlobal?.id;
@@ -5410,7 +5526,7 @@ docker compose --profile hl up -d --build</div>
         const topCls = topPnl > 0.0001 ? "text-green" : (topPnl < -0.0001 ? "text-red" : "text-muted");
         const avgCls = avgPct > 0.0001 ? "text-green" : (avgPct < -0.0001 ? "text-red" : "text-muted");
         const safeStrat = escapeHtml(stratKey);
-        const countLabel = (stratKey === "market_neutral" || stratKey === "short_term_reversal") ? `${groupLanes.length}件` : `${groupLanes.length}銘柄`;
+        const countLabel = (stratKey === "market_neutral" || stratKey === "short_term_reversal" || stratKey === "ai_committee" || stratKey === "auto_predict") ? `${groupLanes.length}件` : `${groupLanes.length}銘柄`;
         const unitLabel = (stratKey === "market_neutral" || stratKey === "short_term_reversal") ? "回リバランス" : "回約定";
 
         const rowsHtml = isOpen ? `
@@ -5440,6 +5556,12 @@ docker compose --profile hl up -d --build</div>
                       ? (lane.shields_enabled ? " / ガードON" : " / ガードOFF")
                       : "";
                     const safeId = escapeHtml(lane.id);
+                    const applyDisabled = hlModeBusy || !canGoLive || (lane.strategy === "ai_committee" && !aiGeminiOk);
+                    const applyTitle = !canGoLive
+                      ? "HL_PRIVATE_KEY 未設定のため実弾切替不可"
+                      : (lane.strategy === "ai_committee" && !aiGeminiOk)
+                        ? "GEMINI_API_KEY 未設定のため AI 議論モード不可"
+                        : "この仮想戦略・設定で今すぐ本番(LIVE)開始（既存LIVE建玉は決済後に切替）";
                     return `
                       <tr class="${isGlobalBest ? "row-live" : ""}">
                         <td>
@@ -5454,6 +5576,7 @@ docker compose --profile hl up -d --build</div>
                         <td class="num mono">-${Number(lane.max_drawdown_pct || 0).toFixed(2)}%<span class="dex-sub">損切 ${Number(lane.stop_loss_count || 0)}回</span></td>
                         <td class="mono">${escapeHtml(lane.position_summary || "-")} <span class="text-muted">| ${escapeHtml(lane.quote_summary || "-")}</span><span class="dex-sub">${escapeHtml(lane.status_note || "")}</span></td>
                         <td class="num" style="white-space:nowrap;">
+                          <button class="btn-live" style="padding:3px 8px; font-size:0.74rem; margin-right:4px;" title="${escapeHtml(applyTitle)}" ${applyDisabled ? "disabled" : ""} onclick="applyHlSimLaneToLive('${safeId}')">🚀 実弾</button>
                           <button class="btn-chip" onclick="editHlSimLane('${safeId}')">編集</button>
                           <button class="btn-chip" title="このレーンだけリセット" onclick="resetHlSimLane('${safeId}')">↺</button>
                           <button class="btn-chip" title="このレーンを削除" style="color:#fca5a5;" onclick="removeHlSimLane('${safeId}')">✕</button>

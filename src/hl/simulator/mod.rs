@@ -17,6 +17,7 @@ use crate::{
 };
 
 mod account;
+mod lanes_ai;
 mod lanes_core;
 mod lanes_directional;
 
@@ -24,8 +25,10 @@ mod lanes_directional;
 mod tests;
 
 pub use account::{HlSimConfig, SimLaneSpec, SimStrategyKind, MAX_SIM_LANES};
+pub use lanes_ai::AiCommitteeSimSignal;
 
 use account::SimSingleAssetAccount;
+use lanes_ai::SimAiCommitteeLane;
 use lanes_core::{
     SimCashCarryLane, SimFundingLane, SimGridLane, SimMmLane, SimMnLane, SimTrendLane,
 };
@@ -50,6 +53,7 @@ enum SimLaneEngine {
     BbReversion(SimBbReversionLane),
     PairTrade(SimPairTradeLane),
     AutoPredict(SimAutoPredictLane),
+    AiCommittee(Box<SimAiCommitteeLane>),
     Trend(SimTrendLane),
     Funding(SimFundingLane),
     CashCarry(SimCashCarryLane),
@@ -77,6 +81,9 @@ impl SimLaneEngine {
             SimStrategyKind::PairTrade => Self::PairTrade(SimPairTradeLane::new(capital_usd)),
             SimStrategyKind::AutoPredict => {
                 Self::AutoPredict(SimAutoPredictLane::new(capital_usd))
+            }
+            SimStrategyKind::AiCommittee => {
+                Self::AiCommittee(Box::new(SimAiCommitteeLane::new(capital_usd)))
             }
             SimStrategyKind::Trend => Self::Trend(SimTrendLane::new(capital_usd)),
             SimStrategyKind::Funding => Self::Funding(SimFundingLane::new(capital_usd)),
@@ -303,6 +310,33 @@ impl SimCustomLane {
                     position_summary: pos_summary,
                     quote_summary: ap.quote_summary.clone(),
                     status_note: ap.status_note.clone(),
+                }
+            }
+            SimLaneEngine::AiCommittee(ai) => {
+                let eq = ai.equity(markets);
+                let upnl = ai.unrealized_pnl(markets);
+                let pnl = eq - cap;
+                HlSimLaneTelemetry {
+                    id: self.spec.id.clone(),
+                    name,
+                    strategy: self.spec.strategy.clone(),
+                    symbol: "7銘柄(AI)".to_string(),
+                    capital_usd: self.spec.capital_usd,
+                    leverage: self.spec.leverage,
+                    shields_enabled: false,
+                    elapsed_secs,
+                    equity_usd: eq,
+                    pnl_usd: pnl,
+                    pnl_pct: (pnl / cap) * 100.0,
+                    realized_pnl_usd: ai.realized_pnl(),
+                    unrealized_pnl_usd: upnl,
+                    fees_usd: ai.fees_usd(),
+                    fills_count: ai.fills_count(),
+                    max_drawdown_pct: ai.max_drawdown_pct,
+                    stop_loss_count: ai.stop_loss_count(),
+                    position_summary: ai.position_summary(markets),
+                    quote_summary: ai.quote_summary.clone(),
+                    status_note: ai.status_note.clone(),
                 }
             }
             SimLaneEngine::MarketNeutral(mn) => {
@@ -631,6 +665,28 @@ impl HlPaperSimulator {
         self.lanes.len()
     }
 
+    pub fn has_ai_committee_lane(&self) -> bool {
+        self.lanes
+            .iter()
+            .any(|l| SimStrategyKind::from_str_loose(&l.spec.strategy) == SimStrategyKind::AiCommittee)
+    }
+
+    pub fn ensure_ai_committee_lane(&mut self, capital_usd: f64, now_unix: u64) -> bool {
+        if self.has_ai_committee_lane() || self.lanes.len() >= MAX_SIM_LANES {
+            return false;
+        }
+        let cap = capital_usd.clamp(10.0, 100_000.0);
+        self.add_lane("ai_committee", "BTC", cap, 2, false, None, now_unix)
+            .is_ok()
+    }
+
+    pub fn get_lane_spec(&self, lane_id: &str) -> Option<SimLaneSpec> {
+        self.lanes
+            .iter()
+            .find(|l| l.spec.id == lane_id)
+            .map(|l| l.spec.clone())
+    }
+
     pub fn reset_with(&mut self, cfg: HlSimConfig, now_unix: u64) {
         *self = Self::new(cfg, now_unix);
     }
@@ -663,6 +719,7 @@ impl HlPaperSimulator {
             SimStrategyKind::MarketNeutral
                 | SimStrategyKind::ShortTermReversal
                 | SimStrategyKind::AutoPredict
+                | SimStrategyKind::AiCommittee
         ) {
             "BTC".to_string()
         } else if kind == SimStrategyKind::CashCarry {
@@ -714,6 +771,7 @@ impl HlPaperSimulator {
             ));
         }
         const ALL_SIM_STRATEGIES: &[&str] = &[
+            "ai_committee",
             "auto_predict",
             "market_neutral",
             "short_term_reversal",
@@ -742,6 +800,7 @@ impl HlPaperSimulator {
                 SimStrategyKind::MarketNeutral
                     | SimStrategyKind::ShortTermReversal
                     | SimStrategyKind::AutoPredict
+                    | SimStrategyKind::AiCommittee
             ) {
                 let exists = self
                     .lanes
@@ -809,6 +868,7 @@ impl HlPaperSimulator {
                 SimStrategyKind::MarketNeutral
                     | SimStrategyKind::ShortTermReversal
                     | SimStrategyKind::AutoPredict
+                    | SimStrategyKind::AiCommittee
             ) {
                 "BTC".to_string()
             } else if kind == SimStrategyKind::CashCarry {
@@ -883,7 +943,9 @@ impl HlPaperSimulator {
             if MONITORED_HL_COINS.contains(&sym.as_str()) && !out.contains(sym) {
                 out.push(sym.clone());
             }
-            if lane.spec.strategy == SimStrategyKind::AutoPredict.id() {
+            if lane.spec.strategy == SimStrategyKind::AutoPredict.id()
+                || lane.spec.strategy == SimStrategyKind::AiCommittee.id()
+            {
                 for &mc in MONITORED_HL_COINS {
                     if !out.iter().any(|c| c == mc) {
                         out.push(mc.to_string());
@@ -907,8 +969,10 @@ impl HlPaperSimulator {
         let mut min_b = 26usize;
         for lane in &self.lanes {
             let kind = SimStrategyKind::from_str_loose(&lane.spec.strategy);
-            if kind == SimStrategyKind::AutoPredict
-                && MONITORED_HL_COINS.iter().any(|c| c.eq_ignore_ascii_case(coin))
+            if matches!(
+                kind,
+                SimStrategyKind::AutoPredict | SimStrategyKind::AiCommittee
+            ) && MONITORED_HL_COINS.iter().any(|c| c.eq_ignore_ascii_case(coin))
             {
                 min_b = min_b.max(220);
             } else if kind == SimStrategyKind::DirectionalGrid
@@ -941,6 +1005,7 @@ impl HlPaperSimulator {
         shield_cfg: &CrashShieldConfig,
         mn_candles: &HashMap<String, Vec<HlCandle>>,
         strategy_params: &HlStrategyParams,
+        ai_signal: Option<&AiCommitteeSimSignal>,
     ) -> bool {
         let mut changed = false;
         let mut shield_cache: HashMap<String, (bool, bool)> = HashMap::new();
@@ -1051,6 +1116,11 @@ impl HlPaperSimulator {
                 }
                 SimLaneEngine::AutoPredict(ap) => {
                     if ap.on_tick(now_unix, lev, markets, mn_candles, strategy_params) {
+                        changed = true;
+                    }
+                }
+                SimLaneEngine::AiCommittee(ai) => {
+                    if ai.on_tick(now_unix, lev, markets, mn_candles, strategy_params, ai_signal) {
                         changed = true;
                     }
                 }

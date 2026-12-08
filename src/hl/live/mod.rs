@@ -30,7 +30,7 @@ use crate::{
         MAX_HL_MACRO_TREND_LEVERAGE, MAX_HL_MN_LEVERAGE, MN_UNIVERSE_COINS, MONITORED_HL_COINS,
     },
     pg_store::{PgStoreHandle, PgSwitchEventRecord, PgWriteEvent},
-    simulator::{HlPaperSimulator, HlSimConfig, HlSimSnapshot},
+    simulator::{AiCommitteeSimSignal, HlPaperSimulator, HlSimConfig, HlSimSnapshot},
     strategies::{
         auto_predict_effective_leverage, check_bb_reversion_exit_with_params,
         check_cash_carry_exit_with_params, check_dip_buyer_exit_with_params,
@@ -45,7 +45,8 @@ use crate::{
         evaluate_market_regime_with_opts, evaluate_pair_spread_with_params,
         evaluate_portfolio_readiness, AutoRegimeDecisionInput,
         DEFAULT_AUTO_REGIME_MAX_DAILY_SWITCHES,
-        evaluate_wick_catcher_with_params, funding_short_entry_allowed, mm_preset_spec,
+        evaluate_wick_catcher_with_params, funding_short_entry_allowed, map_sim_strategy_to_live,
+        mm_preset_spec,
         mn_preset_spec, needs_requote, resolve_calm_grid_atr_spec, resolve_pair_alt_coin,
         validate_hl_mm_order_size,
         AutoBestCandidate, AutoBestConfig, AutoBestEval, AutoBestLaneInput, AutoPredictAssessment,
@@ -526,6 +527,30 @@ pub enum HlControlAction {
         auto_execute: Option<bool>,
     },
     RunAiCommitteeNow,
+    SwitchAndStartLive {
+        strategy_mode: String,
+        preset_id: Option<String>,
+        symbol: Option<String>,
+        leverage: Option<u32>,
+        budget_usd: Option<f64>,
+        ai_committee_auto_execute: Option<bool>,
+    },
+    SimApplyToLive {
+        lane_id: String,
+        budget_usd: Option<f64>,
+        ai_committee_auto_execute: Option<bool>,
+    },
+}
+
+struct LiveSwitchRequest {
+    strategy_mode: String,
+    preset_id: Option<String>,
+    symbol: Option<String>,
+    leverage: Option<u32>,
+    budget_usd: Option<f64>,
+    ai_committee_auto_execute: Option<bool>,
+    switch_source: &'static str,
+    note: String,
 }
 
 #[derive(Debug)]
@@ -910,6 +935,14 @@ impl HlLiveManager {
                 error = %err,
                 "Failed loading HL live state from disk; starting with defaults"
             );
+        }
+        if config.gemini_api_key.is_some()
+            && !mgr.simulator.has_ai_committee_lane()
+            && mgr
+                .simulator
+                .ensure_ai_committee_lane(mgr.simulator.config.capital_usd.max(100.0), unix_now_secs())
+        {
+            mgr.save_sim_state_logged("ensure_ai_committee_lane");
         }
         if mgr.signer.is_none() {
             mgr.mode = HlExecutionMode::DryRun;
@@ -1298,7 +1331,8 @@ impl HlLiveManager {
         let next_debate_in_secs = if self.ai_debate_in_progress {
             Some(0)
         } else if config.gemini_api_key.is_some()
-            && self.strategy_mode == HlStrategyMode::AiCommittee
+            && (self.strategy_mode == HlStrategyMode::AiCommittee
+                || self.simulator.has_ai_committee_lane())
         {
             next_ai_debate_due_unix(
                 self.ai_committee_last_run_unix,
@@ -2102,6 +2136,51 @@ impl HlLiveManager {
                     .await;
                 Ok(self.build_telemetry(config))
             }
+            HlControlAction::SwitchAndStartLive {
+                strategy_mode,
+                preset_id,
+                symbol,
+                leverage,
+                budget_usd,
+                ai_committee_auto_execute,
+            } => {
+                let req = LiveSwitchRequest {
+                    note: format!("管理画面 1クリック実弾切替 -> {strategy_mode}"),
+                    strategy_mode,
+                    preset_id,
+                    symbol,
+                    leverage,
+                    budget_usd,
+                    ai_committee_auto_execute,
+                    switch_source: "manual_live_switch",
+                };
+                self.switch_and_start_live(config, markets, req).await?;
+                Ok(self.build_telemetry(config))
+            }
+            HlControlAction::SimApplyToLive {
+                lane_id,
+                budget_usd,
+                ai_committee_auto_execute,
+            } => {
+                let spec = self
+                    .simulator
+                    .get_lane_spec(&lane_id)
+                    .ok_or_else(|| format!("指定された仮想レーン ({lane_id}) が見つかりません"))?;
+                let (live_mode, live_preset, live_sym) =
+                    map_sim_strategy_to_live(&spec.strategy, &spec.symbol);
+                let req = LiveSwitchRequest {
+                    note: format!("シミュレーター実弾適用: {}", spec.display_name()),
+                    strategy_mode: live_mode.to_string(),
+                    preset_id: Some(live_preset.to_string()),
+                    symbol: Some(live_sym),
+                    leverage: Some(spec.leverage),
+                    budget_usd: Some(budget_usd.unwrap_or(spec.capital_usd)),
+                    ai_committee_auto_execute,
+                    switch_source: "sim_apply_to_live",
+                };
+                self.switch_and_start_live(config, markets, req).await?;
+                Ok(self.build_telemetry(config))
+            }
             HlControlAction::UpdateAutoBest(mut cfg) => {
                 cfg.sanitize();
                 self.auto_best_config = cfg;
@@ -2232,7 +2311,8 @@ impl HlLiveManager {
         self.refresh_auto_best_eval(now_unix, markets);
         self.emit_pg_periodic_snapshots(now_unix, config, markets).await;
 
-        if self.strategy_mode == HlStrategyMode::AiCommittee
+        if (self.strategy_mode == HlStrategyMode::AiCommittee
+            || self.simulator.has_ai_committee_lane())
             && config.gemini_api_key.is_some()
             && !self.ai_debate_in_progress
             && next_ai_debate_due_unix(
@@ -2397,6 +2477,197 @@ impl HlLiveManager {
         } else {
             self.consecutive_errors = 0;
         }
+    }
+
+    pub(super) fn reset_strategy_runtime_fields(&mut self) {
+        self.grid_lower_usd = None;
+        self.grid_upper_usd = None;
+        self.grid_out_of_range_since_unix = None;
+        self.mm_bid_order = None;
+        self.mm_ask_order = None;
+        self.mn_last_rebal_unix = 0;
+        self.mn_basket_base_equity_usd = 0.0;
+        self.mn_basket_peak_pnl_pct = 0.0;
+        self.mn_locked_until_rebal_unix = 0;
+        self.trend_peak_px = 0.0;
+        self.trend_last_exit_unix = 0;
+        self.strategy_entry_unix = 0;
+        self.auto_predict_sub_mode = "cash".to_string();
+        self.auto_predict_active_coin.clear();
+        self.auto_predict_grid_half_pct = 0.0;
+        self.auto_predict_last_switch_unix = 0;
+        self.auto_predict_unwind_started_unix = 0;
+        self.auto_predict_unwind_order_oid = None;
+        self.auto_predict_unwind_order_px = 0.0;
+        self.directional_grid_bias = None;
+        self.directional_grid_ema168 = None;
+        self.cash_carry_coin = None;
+        self.cash_carry_spot_base_token = None;
+        self.cash_carry_spot_qty = 0.0;
+        self.cash_carry_spot_entry_px = 0.0;
+        self.cash_carry_perp_entry_px = 0.0;
+        self.cash_carry_entry_unix = 0;
+        self.cash_carry_low_fr_since_unix = None;
+        self.ai_committee_pending_switch = None;
+        self.ai_committee_sub_plan = "cash_wait".to_string();
+        self.ai_committee_budget_scale = 1.0;
+    }
+
+    async fn switch_and_start_live(
+        &mut self,
+        config: &HlBotConfig,
+        markets: &HashMap<String, HlAssetMarket>,
+        req: LiveSwitchRequest,
+    ) -> Result<(), String> {
+        if self.signer.is_none() {
+            return Err(
+                ".env.hl に HL_PRIVATE_KEY (取引専用 API Wallet 推奨) を設定してから本番開始してください"
+                    .to_string(),
+            );
+        }
+        if self.circuit_breaker_tripped {
+            return Err(format!(
+                "サーキットブレーカー停止中のため LIVE 化できません: {}",
+                self.circuit_breaker_reason.as_deref().unwrap_or("上限到達")
+            ));
+        }
+        let next_mode = HlStrategyMode::from_str_loose(&req.strategy_mode);
+        if next_mode == HlStrategyMode::AiCommittee && config.gemini_api_key.is_none() {
+            return Err(
+                "GEMINI_API_KEY が未設定のため 🧠 AI 議論・自動切替モードを LIVE 開始できません。.env.hl に GEMINI_API_KEY を設定してください"
+                    .to_string(),
+            );
+        }
+        let next_budget = if let Some(b) = req.budget_usd {
+            if !b.is_finite() || !(10.0..=100_000.0).contains(&b) {
+                return Err("運用予算は $10 〜 $100,000 の範囲で指定してください".to_string());
+            }
+            b
+        } else {
+            self.budget_usd
+        };
+        let raw_lev = req.leverage.unwrap_or(self.leverage);
+        if !(1..=MAX_HL_LEVERAGE).contains(&raw_lev) {
+            return Err(format!(
+                "レバレッジは 1x 〜 {}x の範囲で指定してください",
+                MAX_HL_LEVERAGE
+            ));
+        }
+        let mode_max_lev = match next_mode {
+            HlStrategyMode::MarketNeutral | HlStrategyMode::ShortTermReversal => MAX_HL_MN_LEVERAGE,
+            HlStrategyMode::MacroTrend
+            | HlStrategyMode::WickCatcher
+            | HlStrategyMode::DipBuyer
+            | HlStrategyMode::BbReversion
+            | HlStrategyMode::PairTrade
+            | HlStrategyMode::AutoPredict => MAX_HL_MACRO_TREND_LEVERAGE,
+            HlStrategyMode::CashCarry => MAX_HL_CASH_CARRY_LEVERAGE,
+            HlStrategyMode::AiCommittee | HlStrategyMode::Funding => AI_MAX_LEVERAGE,
+            _ => MAX_HL_LEVERAGE,
+        };
+        let safe_lev = raw_lev.clamp(1, mode_max_lev);
+        let next_symbol = if let Some(ref sym) = req.symbol {
+            let s = sym.trim().to_ascii_uppercase();
+            if MONITORED_HL_COINS.contains(&s.as_str()) {
+                s
+            } else {
+                return Err(format!("未対応の銘柄: {sym}"));
+            }
+        } else {
+            self.symbol.clone()
+        };
+        let next_preset = normalize_hl_preset_id(
+            req.preset_id.as_deref().unwrap_or(&self.preset_id),
+            next_mode,
+        );
+        if next_mode == HlStrategyMode::CashCarry
+            && !CASH_CARRY_ELIGIBLE_COINS.contains(&next_symbol.as_str())
+        {
+            return Err(
+                "Cash & Carry は Hyperliquid Spot 対応銘柄のみ利用できます (HYPE / BTC / ETH / SOL)"
+                    .to_string(),
+            );
+        }
+        if !matches!(
+            next_mode,
+            HlStrategyMode::MarketNeutral
+                | HlStrategyMode::ShortTermReversal
+                | HlStrategyMode::AutoPredict
+                | HlStrategyMode::AiCommittee
+        ) && !markets.contains_key(&next_symbol)
+        {
+            return Err(format!(
+                "{next_symbol} の Hyperliquid マーケットデータを取得待ちです"
+            ));
+        }
+
+        let prev_strategy = self.strategy_mode.id().to_string();
+        let prev_preset = self.preset_id.clone();
+        let prev_symbol = self.symbol.clone();
+        let was_live = self.mode == HlExecutionMode::Live;
+
+        if was_live {
+            if let Err(err) = self.close_all_orders_and_positions(markets).await {
+                let msg = format!("{err:#}");
+                self.record_critical_exec_error(config, markets, req.switch_source, &msg)
+                    .await;
+                return Err(format!(
+                    "既存建玉の決済・注文取消に失敗したため実弾切替を中断しました: {msg}"
+                ));
+            }
+            self.critical_exec_error_streak = 0;
+            let synced = self
+                .sync_account_checked(config, markets, req.switch_source)
+                .await;
+            if !synced
+                || self.last_account.positions.iter().any(|p| p.szi.abs() > 1e-8)
+                || self.cash_carry_spot_qty > 1e-8
+            {
+                return Err(
+                    "決済後の口座同期失敗または建玉が残留しているため実弾切替を中断しました"
+                        .to_string(),
+                );
+            }
+        }
+
+        self.strategy_mode = next_mode;
+        self.preset_id = next_preset;
+        self.symbol = next_symbol;
+        self.leverage = safe_lev;
+        self.budget_usd = next_budget;
+        if let Some(ae) = req.ai_committee_auto_execute {
+            self.ai_committee_auto_execute = ae;
+        }
+        self.auto_entered_mn = false;
+        self.last_auto_evacuate_unix = 0;
+        self.last_auto_evacuate_reason = None;
+        self.reset_strategy_runtime_fields();
+
+        if let Err(err) = self.start_live_strategy(config, markets).await {
+            self.mode = HlExecutionMode::DryRun;
+            let msg = format!(
+                "[実弾開始失敗 → DRY_RUN] {} への切替失敗: {err:#}",
+                self.strategy_mode.label()
+            );
+            self.last_status_message = Some(msg.clone());
+            self.persist_live_state_checked(config, markets, "switch_and_start_live_err")
+                .await;
+            return Err(msg);
+        }
+
+        self.record_switch_event(
+            req.switch_source,
+            &prev_strategy,
+            &prev_preset,
+            &prev_symbol,
+            self.strategy_mode.id(),
+            &self.preset_id,
+            &self.symbol,
+            &req.note,
+        );
+        self.persist_live_state_checked(config, markets, "switch_and_start_live")
+            .await;
+        Ok(())
     }
 
 }

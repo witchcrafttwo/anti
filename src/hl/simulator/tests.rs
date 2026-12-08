@@ -53,6 +53,7 @@ fn paper_sim_executes_roundtrip_profit_on_oscillating_price() {
             &shield_cfg,
             &empty_candles,
             &HlStrategyParams::default(),
+            None,
         );
     }
     let mut m = HashMap::new();
@@ -136,6 +137,7 @@ fn custom_lanes_support_add_update_reset_delete_and_trend_execution() {
         &CrashShieldConfig::default(),
         &candles_map,
         &HlStrategyParams::default(),
+        None,
     );
     let snap2 = sim.build_snapshot(10_030, &mkts);
     let t_lane = snap2.lanes.iter().find(|l| l.id == trend_id).unwrap();
@@ -222,6 +224,7 @@ fn simulator_disk_roundtrip_preserves_grid_rungs_and_custom_lanes_across_restart
         &CrashShieldConfig::default(),
         &HashMap::new(),
         &HlStrategyParams::default(),
+        None,
     );
     mkts.insert("SOL".to_string(), mk_market("SOL", 98.0));
     sim.on_tick(
@@ -232,6 +235,7 @@ fn simulator_disk_roundtrip_preserves_grid_rungs_and_custom_lanes_across_restart
         &CrashShieldConfig::default(),
         &HashMap::new(),
         &HlStrategyParams::default(),
+        None,
     );
 
     let before = sim.build_snapshot(1_700_000_200, &mkts);
@@ -302,6 +306,7 @@ fn macro_trend_sim_lane_enters_short_profits_on_downtrend_and_roundtrips() {
         &CrashShieldConfig::default(),
         &candles,
         &HlStrategyParams::default(),
+        None,
     );
     // Price drops another 5% -> SHORT should profit cleanly!
     mkts.insert("BTC".to_string(), mk_market("BTC", px * 0.95));
@@ -313,6 +318,7 @@ fn macro_trend_sim_lane_enters_short_profits_on_downtrend_and_roundtrips() {
         &CrashShieldConfig::default(),
         &candles,
         &HlStrategyParams::default(),
+        None,
     );
 
     let snap = sim.build_snapshot(1_700_000_200, &mkts);
@@ -337,6 +343,7 @@ fn macro_trend_sim_lane_enters_short_profits_on_downtrend_and_roundtrips() {
         &CrashShieldConfig::default(),
         &candles,
         &HlStrategyParams::default(),
+        None,
     );
     let snap3 = sim.build_snapshot(1_700_000_300, &mkts);
     let lane3 = snap3.lanes.iter().find(|l| l.id == mt_id).unwrap();
@@ -352,6 +359,7 @@ fn macro_trend_sim_lane_enters_short_profits_on_downtrend_and_roundtrips() {
         &CrashShieldConfig::default(),
         &candles,
         &HlStrategyParams::default(),
+        None,
     );
     let snap4 = sim.build_snapshot(1_700_000_400, &mkts);
     let lane4 = snap4.lanes.iter().find(|l| l.id == mt_id).unwrap();
@@ -425,6 +433,7 @@ fn wick_dip_bb_and_pair_sim_lanes_execute_and_roundtrip_cleanly() {
         &CrashShieldConfig::default(),
         &candles,
         &HlStrategyParams::default(),
+        None,
     );
 
     let snap = sim.build_snapshot(1_700_000_100, &mkts);
@@ -447,13 +456,14 @@ fn wick_dip_bb_and_pair_sim_lanes_execute_and_roundtrip_cleanly() {
         p.position_summary
     );
 
-    // Bulk populate_all_plans adds all remaining plan x coin combinations up to 97 and is idempotent
+    // Bulk populate_all_plans adds all remaining plan x coin combinations up to 98 and is idempotent
     let added1 = sim.populate_all_plans(200.0, 2, 1_700_000_500).unwrap();
     assert!(added1 > 80);
-    assert_eq!(sim.lanes.len(), 97);
+    assert_eq!(sim.lanes.len(), 98);
+    assert!(sim.has_ai_committee_lane());
     let added2 = sim.populate_all_plans(200.0, 2, 1_700_000_600).unwrap();
     assert_eq!(added2, 0);
-    assert_eq!(sim.lanes.len(), 97);
+    assert_eq!(sim.lanes.len(), 98);
 }
 
 #[test]
@@ -777,4 +787,222 @@ fn auto_predict_calm_grid_adapts_width_and_rungs_and_loads_legacy_json() {
     assert_eq!(legacy.grid_rungs, 0);
     assert!((legacy.grid_half_pct - 0.0).abs() < 1e-9);
     assert!(legacy.grid_bias.is_none());
+}
+
+#[test]
+fn ai_committee_sim_lane_switches_plans_respects_guards_and_roundtrips_json() {
+    let t0 = 1_700_400_000u64;
+    let mut sim = HlPaperSimulator::new(
+        HlSimConfig {
+            capital_usd: 100.0,
+            symbol: "SOL".to_string(),
+            mm_leverage: 3,
+            mn_leverage: 2,
+        },
+        t0,
+    );
+    assert!(!sim.has_ai_committee_lane());
+    assert!(sim.ensure_ai_committee_lane(100.0, t0));
+    assert!(sim.has_ai_committee_lane());
+    assert!(!sim.ensure_ai_committee_lane(100.0, t0));
+
+    let ai_id = sim
+        .lanes
+        .iter()
+        .find(|l| l.spec.strategy == "ai_committee")
+        .unwrap()
+        .spec
+        .id
+        .clone();
+
+    let mut mkts = HashMap::new();
+    mkts.insert("SOL".to_string(), mk_market("SOL", 100.0));
+    mkts.insert("ETH".to_string(), mk_market("ETH", 2_000.0));
+    let mut candles = HashMap::new();
+    let eth_bars: Vec<HlCandle> = (0..40)
+        .map(|i| HlCandle {
+            open_time_ms: i as u64 * 3_600_000,
+            high: 2_010.0,
+            low: 1_990.0,
+            close: 2_000.0,
+        })
+        .collect();
+    candles.insert("ETH".to_string(), eth_bars);
+
+    // 1. Initial tick without signal -> cash_wait
+    sim.on_tick(
+        t0,
+        &mkts,
+        &HashMap::new(),
+        &HashMap::new(),
+        &CrashShieldConfig::default(),
+        &candles,
+        &HlStrategyParams::default(),
+        None,
+    );
+    let s0 = sim.build_snapshot(t0, &mkts);
+    let ai0 = s0.lanes.iter().find(|l| l.id == ai_id).unwrap();
+    assert_eq!(ai0.position_summary, "建玉なし (cash_wait)");
+    assert!((ai0.equity_usd - 100.0).abs() < 1e-9);
+
+    // 2. GO -> grid_std on SOL -> dip & rebound fills Maker roundtrip profit
+    let sig_go = AiCommitteeSimSignal {
+        run_unix: t0 + 10,
+        judge_verdict: "GO".to_string(),
+        final_verdict: "GO".to_string(),
+        adopted_plan: "grid_std".to_string(),
+        adopted_symbol: "SOL".to_string(),
+        budget_scale: 1.0,
+        calibrated_confidence: 82.0,
+        guard_reasons: vec![],
+    };
+    sim.on_tick(
+        t0 + 15,
+        &mkts,
+        &HashMap::new(),
+        &HashMap::new(),
+        &CrashShieldConfig::default(),
+        &candles,
+        &HlStrategyParams::default(),
+        Some(&sig_go),
+    );
+    mkts.insert("SOL".to_string(), mk_market("SOL", 96.0));
+    sim.on_tick(
+        t0 + 30,
+        &mkts,
+        &HashMap::new(),
+        &HashMap::new(),
+        &CrashShieldConfig::default(),
+        &candles,
+        &HlStrategyParams::default(),
+        Some(&sig_go),
+    );
+    mkts.insert("SOL".to_string(), mk_market("SOL", 100.0));
+    sim.on_tick(
+        t0 + 45,
+        &mkts,
+        &HashMap::new(),
+        &HashMap::new(),
+        &CrashShieldConfig::default(),
+        &candles,
+        &HlStrategyParams::default(),
+        Some(&sig_go),
+    );
+    let s1 = sim.build_snapshot(t0 + 45, &mkts);
+    let ai1 = s1.lanes.iter().find(|l| l.id == ai_id).unwrap();
+    assert!(ai1.quote_summary.contains("grid_std (SOL / 予算1.0x)"));
+    assert!(ai1.fills_count >= 2);
+    assert!(ai1.realized_pnl_usd > 0.0);
+
+    // 3. NO_GO fails closed and keeps grid_std untouched
+    let sig_nogo = AiCommitteeSimSignal {
+        run_unix: t0 + 100,
+        judge_verdict: "NO_GO".to_string(),
+        final_verdict: "NO_GO".to_string(),
+        adopted_plan: "cash_wait".to_string(),
+        adopted_symbol: "SOL".to_string(),
+        budget_scale: 1.0,
+        calibrated_confidence: 50.0,
+        guard_reasons: vec!["Bear CRITICAL".to_string()],
+    };
+    sim.on_tick(
+        t0 + 105,
+        &mkts,
+        &HashMap::new(),
+        &HashMap::new(),
+        &CrashShieldConfig::default(),
+        &candles,
+        &HlStrategyParams::default(),
+        Some(&sig_nogo),
+    );
+    let s2 = sim.build_snapshot(t0 + 105, &mkts);
+    let ai2 = s2.lanes.iter().find(|l| l.id == ai_id).unwrap();
+    assert!(ai2.quote_summary.contains("grid_std"));
+    assert!(ai2.status_note.contains("NO_GO"));
+
+    // 4. Active-to-active switch during 4h cooldown is blocked
+    let sig_cool = AiCommitteeSimSignal {
+        run_unix: t0 + 200,
+        judge_verdict: "GO_SMALLER".to_string(),
+        final_verdict: "GO_SMALLER".to_string(),
+        adopted_plan: "bb_reversion".to_string(),
+        adopted_symbol: "ETH".to_string(),
+        budget_scale: 0.5,
+        calibrated_confidence: 76.0,
+        guard_reasons: vec![],
+    };
+    sim.on_tick(
+        t0 + 205,
+        &mkts,
+        &HashMap::new(),
+        &HashMap::new(),
+        &CrashShieldConfig::default(),
+        &candles,
+        &HlStrategyParams::default(),
+        Some(&sig_cool),
+    );
+    let s3 = sim.build_snapshot(t0 + 205, &mkts);
+    let ai3 = s3.lanes.iter().find(|l| l.id == ai_id).unwrap();
+    assert!(ai3.quote_summary.contains("grid_std"));
+    assert!(ai3.status_note.contains("4h冷却"));
+
+    // 5. After 4h cooldown -> switches cleanly to bb_reversion ETH at 0.5x budget
+    let t_after = t0 + 15 + 4 * 3600 + 10;
+    let sig_smaller = AiCommitteeSimSignal {
+        run_unix: t_after,
+        judge_verdict: "GO_SMALLER".to_string(),
+        final_verdict: "GO_SMALLER".to_string(),
+        adopted_plan: "bb_reversion".to_string(),
+        adopted_symbol: "ETH".to_string(),
+        budget_scale: 0.5,
+        calibrated_confidence: 78.0,
+        guard_reasons: vec![],
+    };
+    sim.on_tick(
+        t_after,
+        &mkts,
+        &HashMap::new(),
+        &HashMap::new(),
+        &CrashShieldConfig::default(),
+        &candles,
+        &HlStrategyParams::default(),
+        Some(&sig_smaller),
+    );
+    let s4 = sim.build_snapshot(t_after, &mkts);
+    let ai4 = s4.lanes.iter().find(|l| l.id == ai_id).unwrap();
+    assert!(ai4.quote_summary.contains("bb_reversion (ETH / 予算0.5x)"));
+    assert!(ai4.fills_count >= 2);
+
+    // 6. Defensive switch to cash_wait settles immediately and JSON roundtrips cleanly
+    let sig_cash = AiCommitteeSimSignal {
+        run_unix: t_after + 60,
+        judge_verdict: "GO".to_string(),
+        final_verdict: "GO".to_string(),
+        adopted_plan: "cash_wait".to_string(),
+        adopted_symbol: "SOL".to_string(),
+        budget_scale: 1.0,
+        calibrated_confidence: 90.0,
+        guard_reasons: vec![],
+    };
+    sim.on_tick(
+        t_after + 65,
+        &mkts,
+        &HashMap::new(),
+        &HashMap::new(),
+        &CrashShieldConfig::default(),
+        &candles,
+        &HlStrategyParams::default(),
+        Some(&sig_cash),
+    );
+    let s5 = sim.build_snapshot(t_after + 65, &mkts);
+    let ai5 = s5.lanes.iter().find(|l| l.id == ai_id).unwrap();
+    assert!(ai5.quote_summary.contains("cash_wait"));
+    assert_eq!(ai5.position_summary, "建玉なし (cash_wait)");
+
+    let json = serde_json::to_string(&sim).unwrap();
+    let reloaded: HlPaperSimulator = serde_json::from_str(&json).unwrap();
+    let s6 = reloaded.build_snapshot(t_after + 65, &mkts);
+    let ai6 = s6.lanes.iter().find(|l| l.id == ai_id).unwrap();
+    assert!((ai6.equity_usd - ai5.equity_usd).abs() < 1e-9);
+    assert!(ai6.quote_summary.contains("cash_wait"));
 }

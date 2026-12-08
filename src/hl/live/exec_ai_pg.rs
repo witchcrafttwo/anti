@@ -699,6 +699,8 @@ impl HlLiveManager {
                     ));
                 }
 
+                let _ = self.tick_simulator(now_unix, markets);
+                self.save_sim_state_logged("ai_debate_completed");
                 self.persist_live_state_checked(config, markets, "ai_debate_success")
                     .await;
             }

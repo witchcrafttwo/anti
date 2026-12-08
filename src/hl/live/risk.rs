@@ -219,38 +219,8 @@ impl HlLiveManager {
         self.preset_id = next_preset;
         self.symbol = next_symbol;
         self.leverage = safe_lev;
-        self.grid_lower_usd = None;
-        self.grid_upper_usd = None;
-        self.grid_out_of_range_since_unix = None;
-        self.mm_bid_order = None;
-        self.mm_ask_order = None;
-        self.mn_last_rebal_unix = 0;
-        self.mn_basket_base_equity_usd = 0.0;
-        self.mn_basket_peak_pnl_pct = 0.0;
-        self.mn_locked_until_rebal_unix = 0;
-        self.trend_peak_px = 0.0;
-        self.trend_last_exit_unix = 0;
-        self.strategy_entry_unix = 0;
         self.auto_entered_mn = false;
-        self.auto_predict_sub_mode = "cash".to_string();
-        self.auto_predict_active_coin.clear();
-        self.auto_predict_grid_half_pct = 0.0;
-        self.auto_predict_last_switch_unix = 0;
-        self.auto_predict_unwind_started_unix = 0;
-        self.auto_predict_unwind_order_oid = None;
-        self.auto_predict_unwind_order_px = 0.0;
-        self.directional_grid_bias = None;
-        self.directional_grid_ema168 = None;
-        self.cash_carry_coin = None;
-        self.cash_carry_spot_base_token = None;
-        self.cash_carry_spot_qty = 0.0;
-        self.cash_carry_spot_entry_px = 0.0;
-        self.cash_carry_perp_entry_px = 0.0;
-        self.cash_carry_entry_unix = 0;
-        self.cash_carry_low_fr_since_unix = None;
-        self.ai_committee_pending_switch = None;
-        self.ai_committee_sub_plan = "cash_wait".to_string();
-        self.ai_committee_budget_scale = 1.0;
+        self.reset_strategy_runtime_fields();
 
         let tag = if is_manual {
             "手動1クリック・ベスト切替"

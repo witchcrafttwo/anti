@@ -172,9 +172,11 @@ pub fn map_sim_strategy_to_live(
     let norm_sym = if sim_strategy == "market_neutral"
         || sim_strategy == "short_term_reversal"
         || sim_strategy == "auto_predict"
+        || sim_strategy == "ai_committee"
         || base_sym.is_empty()
         || base_sym == "12銘柄"
         || base_sym == "7銘柄"
+        || base_sym == "7銘柄(AI)"
     {
         "BTC".to_string()
     } else {
@@ -184,6 +186,7 @@ pub fn map_sim_strategy_to_live(
         "market_neutral" => ("market_neutral", "mn_24h", "BTC".to_string()),
         "short_term_reversal" => ("short_term_reversal", "rev_24h", "BTC".to_string()),
         "auto_predict" => ("auto_predict", "grid_std", "BTC".to_string()),
+        "ai_committee" => ("ai_committee", "grid_std", "BTC".to_string()),
         "grid_tight" => ("grid", "grid_tight", norm_sym),
         "grid_std" => ("grid", "grid_std", norm_sym),
         "grid_wide" => ("grid", "grid_wide", norm_sym),
@@ -216,7 +219,8 @@ fn live_matches_candidate(
     match cur_mode {
         HlStrategyMode::MarketNeutral
         | HlStrategyMode::ShortTermReversal
-        | HlStrategyMode::AutoPredict => true,
+        | HlStrategyMode::AutoPredict
+        | HlStrategyMode::AiCommittee => true,
         HlStrategyMode::Grid | HlStrategyMode::DirectionalGrid | HlStrategyMode::DynamicMm => {
             cur_preset == cand_preset && cur_symbol.eq_ignore_ascii_case(cand_symbol)
         }
