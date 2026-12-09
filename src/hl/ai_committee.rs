@@ -1,5 +1,5 @@
 use std::{
-    collections::{BTreeMap, HashSet},
+    collections::{BTreeMap, HashMap, HashSet},
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
@@ -34,6 +34,70 @@ pub const AI_MAX_DEBATE_INTERVAL_SECS: u64 = 7 * 24 * 3600;
 pub const MAX_RECENT_LOCAL_OUTCOMES: usize = 200;
 pub const MAX_RECENT_RUN_BRIEFS: usize = 8;
 
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, Default, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum AiThinkingLevel {
+    #[default]
+    Auto,
+    Low,
+    Medium,
+    High,
+    Xhigh,
+}
+
+impl AiThinkingLevel {
+    pub fn parse_str(input: &str) -> Result<Self, String> {
+        match input.trim().to_ascii_lowercase().as_str() {
+            "" | "auto" | "default" => Ok(Self::Auto),
+            "low" => Ok(Self::Low),
+            "medium" | "med" => Ok(Self::Medium),
+            "high" => Ok(Self::High),
+            "xhigh" | "max" => Ok(Self::Xhigh),
+            other => Err(format!(
+                "思考深度 '{other}' は無効です（auto / low / medium / high / xhigh から選択してください）。"
+            )),
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::Low => "low",
+            Self::Medium => "medium",
+            Self::High => "high",
+            Self::Xhigh => "xhigh",
+        }
+    }
+
+    pub fn gemini_level(self) -> Option<&'static str> {
+        match self {
+            Self::Auto => None,
+            Self::Low => Some("LOW"),
+            Self::Medium => Some("MEDIUM"),
+            Self::High => Some("HIGH"),
+            Self::Xhigh => Some("XHIGH"),
+        }
+    }
+
+    pub fn legacy_budget(self) -> Option<u32> {
+        match self {
+            Self::Auto => None,
+            Self::Low => Some(1024),
+            Self::Medium => Some(8192),
+            Self::High | Self::Xhigh => Some(24576),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, Default, PartialEq, Eq)]
+#[serde(default)]
+pub struct AiCommitteeThinking {
+    pub analyst: AiThinkingLevel,
+    pub bull: AiThinkingLevel,
+    pub bear: AiThinkingLevel,
+    pub judge: AiThinkingLevel,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq, Eq)]
 #[serde(default)]
 pub struct AiCommitteeModels {
@@ -48,6 +112,8 @@ pub struct AiCommitteeModels {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct AiCommitteeSettings {
     pub models: AiCommitteeModels,
+    #[serde(default)]
+    pub thinking: AiCommitteeThinking,
     pub debate_interval_secs: u64,
 }
 
@@ -289,6 +355,8 @@ pub struct HardGuardDecision {
 pub struct AiCommitteeRunSummary {
     pub run_unix: u64,
     pub models: AiCommitteeModels,
+    #[serde(default)]
+    pub thinking: AiCommitteeThinking,
     pub analyst: AnalystOutput,
     pub bull: BullOutput,
     pub bear: BearOutput,
@@ -350,6 +418,8 @@ pub struct AiCommitteeTelemetry {
     pub last_error: Option<String>,
     pub last_error_unix: u64,
     pub models: AiCommitteeModels,
+    #[serde(default)]
+    pub thinking: AiCommitteeThinking,
     pub pg_configured: bool,
     pub pg_connected: bool,
     pub pg_last_error: Option<String>,
@@ -363,8 +433,10 @@ pub struct AiCommitteeTelemetry {
 pub struct AiCommitteeSuccessOutcome {
     pub run_unix: u64,
     pub requested_models: AiCommitteeModels,
+    pub requested_thinking: AiCommitteeThinking,
     pub started_for_auto_execution: bool,
     pub models: AiCommitteeModels,
+    pub thinking: AiCommitteeThinking,
     pub fallback_notes: Vec<String>,
     pub input_summary_json: Value,
     pub analyst: AnalystOutput,
@@ -384,6 +456,7 @@ pub struct FourStageDebateResult {
     pub bear: BearOutput,
     pub judge: JudgeOutput,
     pub used_models: AiCommitteeModels,
+    pub used_thinking: AiCommitteeThinking,
     pub fallback_notes: Vec<String>,
     pub usage: GeminiUsage,
 }
@@ -907,10 +980,7 @@ pub async fn fetch_gemini_models(
                 }
             }
             let Some(next) = page.next_page_token.filter(|token| !token.is_empty()) else {
-                return Ok(models
-                    .into_iter()
-                    .map(|(id, display_name)| GeminiModelOption { id, display_name })
-                    .collect());
+                return Ok(filter_and_sort_debate_models(models));
             };
             if !tokens.insert(next.clone()) {
                 return Err("Gemini モデル一覧のページを読み取れませんでした。".to_string());
@@ -922,11 +992,240 @@ pub async fn fetch_gemini_models(
     result.map_err(|_| "Gemini モデル一覧の取得がタイムアウトしました。".to_string())?
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum ParsedDebateModelKind {
+    Versioned {
+        major: u32,
+        minor: u32,
+        family: String,
+        is_preview: bool,
+    },
+    LatestAlias {
+        family: String,
+    },
+}
+
+fn parse_gemini_model_kind(id: &str, display_name: &str) -> Option<ParsedDebateModelKind> {
+    let lc = id.to_ascii_lowercase();
+    let dn = display_name.to_ascii_lowercase();
+    let rest = lc.strip_prefix("gemini-")?;
+
+    let excluded_tokens = [
+        "image",
+        "imagen",
+        "tts",
+        "audio",
+        "transcribe",
+        "speech",
+        "omni",
+        "veo",
+        "video",
+        "lyria",
+        "robotics",
+        "customtools",
+        "cyber",
+        "embedding",
+        "aqa",
+        "live",
+        "exp",
+        "vision",
+        "banana",
+    ];
+    if lc
+        .split(['-', '_'])
+        .any(|part| excluded_tokens.contains(&part))
+    {
+        return None;
+    }
+    if lc.contains("computer-use")
+        || lc.contains("deep-research")
+        || lc.contains("nano-banana")
+        || dn.contains("nano banana")
+        || dn.contains("tts")
+        || dn.contains("image")
+        || dn.contains("transcribe")
+        || dn.contains("robotics")
+        || dn.contains("computer use")
+        || dn.contains("lyria")
+        || dn.contains("omni")
+    {
+        return None;
+    }
+
+    let segments: Vec<&str> = rest.split('-').collect();
+    if segments
+        .iter()
+        .any(|seg| seg.len() >= 3 && seg.bytes().all(|b| b.is_ascii_digit()))
+    {
+        return None;
+    }
+
+    if let Some(family) = rest.strip_suffix("-latest") {
+        let first_starts_digit = segments
+            .first()
+            .and_then(|s| s.as_bytes().first())
+            .is_some_and(u8::is_ascii_digit);
+        if !first_starts_digit && !family.is_empty() {
+            return Some(ParsedDebateModelKind::LatestAlias {
+                family: family.to_string(),
+            });
+        }
+    }
+
+    let (ver_str, tail) = rest.split_once('-')?;
+    let (major, minor) = if let Some((maj_s, min_s)) = ver_str.split_once('.') {
+        let maj = maj_s.parse::<u32>().ok()?;
+        let min = min_s.parse::<u32>().ok()?;
+        (maj, min)
+    } else {
+        (ver_str.parse::<u32>().ok()?, 0)
+    };
+    if major < 3 {
+        return None;
+    }
+
+    let tail_segments: Vec<&str> = tail.split('-').collect();
+    if tail_segments.len() >= 2
+        && tail_segments[tail_segments.len() - 1]
+            .bytes()
+            .all(|b| b.is_ascii_digit())
+        && tail_segments[tail_segments.len() - 2]
+            .bytes()
+            .all(|b| b.is_ascii_digit())
+    {
+        return None;
+    }
+
+    let (family, is_preview) = match tail.strip_suffix("-preview") {
+        Some(base) => (base, true),
+        None => (tail, false),
+    };
+    if family.is_empty() {
+        return None;
+    }
+
+    Some(ParsedDebateModelKind::Versioned {
+        major,
+        minor,
+        family: family.to_string(),
+        is_preview,
+    })
+}
+
+fn debate_model_family_rank(family: &str) -> u8 {
+    match family {
+        "carbon" => 0,
+        "neon" => 1,
+        "argon" => 2,
+        "hydrogen" => 3,
+        "pro" => 4,
+        "flash" => 5,
+        "flash-lite" => 6,
+        _ => 7,
+    }
+}
+
+/// Filters the raw Gemini model catalog down to current text-reasoning/debate models
+/// (removing image, audio/TTS, video, robotics, experimental, dated snapshots, and <3.0 models)
+/// and sorts flagship / newest versions first.
+pub fn filter_and_sort_debate_models(models: BTreeMap<String, String>) -> Vec<GeminiModelOption> {
+    let mut parsed: Vec<(String, String, ParsedDebateModelKind)> = Vec::new();
+    let mut max_major: u32 = 0;
+    let mut best_stable_by_family: HashMap<String, (u32, u32)> = HashMap::new();
+    let mut best_preview_by_family: HashMap<String, (u32, u32)> = HashMap::new();
+
+    for (id, display_name) in models {
+        let Some(kind) = parse_gemini_model_kind(&id, &display_name) else {
+            continue;
+        };
+        if let ParsedDebateModelKind::Versioned {
+            major,
+            minor,
+            ref family,
+            is_preview,
+        } = kind
+        {
+            max_major = max_major.max(major);
+            let ver = (major, minor);
+            let target = if is_preview {
+                &mut best_preview_by_family
+            } else {
+                &mut best_stable_by_family
+            };
+            target
+                .entry(family.clone())
+                .and_modify(|cur| {
+                    if ver > *cur {
+                        *cur = ver;
+                    }
+                })
+                .or_insert(ver);
+        }
+        parsed.push((id, display_name, kind));
+    }
+
+    let mut kept: Vec<(String, String, ParsedDebateModelKind)> = parsed
+        .into_iter()
+        .filter(|(_, _, kind)| match kind {
+            ParsedDebateModelKind::LatestAlias { .. } => true,
+            ParsedDebateModelKind::Versioned {
+                major,
+                minor,
+                family,
+                is_preview,
+            } => {
+                let ver = (*major, *minor);
+                if !*is_preview {
+                    best_stable_by_family.get(family) == Some(&ver)
+                } else {
+                    *major >= max_major
+                        && best_stable_by_family
+                            .get(family)
+                            .is_none_or(|&best| ver > best)
+                        && best_preview_by_family.get(family) == Some(&ver)
+                }
+            }
+        })
+        .collect();
+
+    kept.sort_by(|a, b| {
+        let key = |(id, _, kind): &(String, String, ParsedDebateModelKind)| match kind {
+            ParsedDebateModelKind::Versioned {
+                major,
+                minor,
+                family,
+                is_preview,
+            } => (
+                0u8,
+                std::cmp::Reverse(*major),
+                std::cmp::Reverse(*minor),
+                *is_preview,
+                debate_model_family_rank(family),
+                id.clone(),
+            ),
+            ParsedDebateModelKind::LatestAlias { family } => (
+                1u8,
+                std::cmp::Reverse(0u32),
+                std::cmp::Reverse(0u32),
+                false,
+                debate_model_family_rank(family),
+                id.clone(),
+            ),
+        };
+        key(a).cmp(&key(b))
+    });
+
+    kept.into_iter()
+        .map(|(id, display_name, _)| GeminiModelOption { id, display_name })
+        .collect()
+}
+
 #[derive(Clone, Copy)]
 pub struct GeminiStageRetry<'a> {
     pub stage: &'a str,
     pub primary_model: &'a str,
     pub fallback_model: Option<&'a str>,
+    pub thinking_level: AiThinkingLevel,
     pub primary_delays_ms: &'a [u64],
     pub fallback_delays_ms: &'a [u64],
 }
@@ -1049,6 +1348,53 @@ pub fn format_gemini_http_error(
     }
 }
 
+fn thinking_attempt_ladder(
+    model: &str,
+    level: AiThinkingLevel,
+) -> Vec<(AiThinkingLevel, Option<Value>)> {
+    let lc = model
+        .trim()
+        .strip_prefix("models/")
+        .unwrap_or(model.trim())
+        .to_ascii_lowercase();
+    let legacy_budget = lc.starts_with("gemini-2.5-");
+    let level = if legacy_budget && level == AiThinkingLevel::Xhigh {
+        AiThinkingLevel::High
+    } else {
+        level
+    };
+    match level {
+        AiThinkingLevel::Auto => vec![(AiThinkingLevel::Auto, None)],
+        AiThinkingLevel::Xhigh if !legacy_budget => vec![
+            (
+                AiThinkingLevel::Xhigh,
+                Some(json!({ "thinkingLevel": "XHIGH" })),
+            ),
+            (
+                AiThinkingLevel::High,
+                Some(json!({ "thinkingLevel": "HIGH" })),
+            ),
+            (AiThinkingLevel::Auto, None),
+        ],
+        other => {
+            let cfg = if legacy_budget {
+                other
+                    .legacy_budget()
+                    .map(|budget| json!({ "thinkingBudget": budget }))
+            } else {
+                other
+                    .gemini_level()
+                    .map(|lvl| json!({ "thinkingLevel": lvl }))
+            };
+            vec![(other, cfg), (AiThinkingLevel::Auto, None)]
+        }
+    }
+}
+
+fn is_thinking_config_unsupported_400(status_u16: u16, raw_body: &str) -> bool {
+    status_u16 == 400 && raw_body.to_ascii_lowercase().contains("thinking")
+}
+
 /// Calls Gemini REST `generateContent` with `responseMimeType: "application/json"`,
 /// trimmed `x-goog-api-key` header, full error-chain logging, and 2x retry on transient failures.
 #[cfg(test)]
@@ -1075,6 +1421,7 @@ pub async fn call_gemini_json<T: DeserializeOwned>(
     .await
 }
 
+#[cfg(test)]
 pub async fn call_gemini_json_with_retry_delays<T: DeserializeOwned>(
     endpoint: GeminiEndpoint<'_>,
     model: &str,
@@ -1083,6 +1430,28 @@ pub async fn call_gemini_json_with_retry_delays<T: DeserializeOwned>(
     user_payload: &Value,
     retry_delays_ms: &[u64],
 ) -> std::result::Result<(T, GeminiUsage), GeminiCallError> {
+    let (parsed, usage, _) = call_gemini_json_with_thinking(
+        endpoint,
+        model,
+        stage,
+        system_prompt,
+        user_payload,
+        AiThinkingLevel::Auto,
+        retry_delays_ms,
+    )
+    .await?;
+    Ok((parsed, usage))
+}
+
+pub async fn call_gemini_json_with_thinking<T: DeserializeOwned>(
+    endpoint: GeminiEndpoint<'_>,
+    model: &str,
+    stage: &str,
+    system_prompt: &str,
+    user_payload: &Value,
+    thinking_level: AiThinkingLevel,
+    retry_delays_ms: &[u64],
+) -> std::result::Result<(T, GeminiUsage, AiThinkingLevel), GeminiCallError> {
     let model_trimmed = model.trim();
     let api_key_trimmed = endpoint.api_key.trim();
     let url = format!(
@@ -1090,162 +1459,192 @@ pub async fn call_gemini_json_with_retry_delays<T: DeserializeOwned>(
         endpoint.base_url.trim_end_matches('/'),
         model_trimmed
     );
-    let body = json!({
-        "systemInstruction": {
-            "parts": [{ "text": system_prompt }]
-        },
-        "contents": [{
-            "role": "user",
-            "parts": [{ "text": serde_json::to_string(user_payload).unwrap_or_else(|_| "{}".to_string()) }]
-        }],
-        "generationConfig": {
+    let user_text = serde_json::to_string(user_payload).unwrap_or_else(|_| "{}".to_string());
+    let ladder = thinking_attempt_ladder(model_trimmed, thinking_level);
+
+    'thinking_ladder: for (thinking_idx, &(active_level, ref thinking_cfg)) in
+        ladder.iter().enumerate()
+    {
+        let mut generation_config = json!({
             "responseMimeType": "application/json",
             "temperature": 0.2
+        });
+        if let Some(tc) = thinking_cfg {
+            generation_config["thinkingConfig"] = tc.clone();
         }
-    });
+        let body = json!({
+            "systemInstruction": {
+                "parts": [{ "text": system_prompt }]
+            },
+            "contents": [{
+                "role": "user",
+                "parts": [{ "text": user_text }]
+            }],
+            "generationConfig": generation_config
+        });
 
-    for attempt in 0..=retry_delays_ms.len() {
-        let resp = match endpoint
-            .client
-            .post(&url)
-            .header("x-goog-api-key", api_key_trimmed)
-            .json(&body)
-            .send()
-            .await
-        {
-            Ok(r) => r,
-            Err(e) => {
-                let detail = format_reqwest_error_detail(&e, endpoint.api_key);
-                let formatted = format!("[{stage} / {model_trimmed}] {detail}");
-                if e.is_timeout() || e.is_connect() {
-                    if let Some(delay) = retry_sleep_duration(attempt, retry_delays_ms) {
-                        warn!(
-                            stage,
-                            model = model_trimmed,
-                            attempt = attempt + 1,
-                            retry_in_ms = delay.as_millis() as u64,
-                            error = %formatted,
-                            "Gemini transient network/timeout error; retrying"
-                        );
-                        tokio::time::sleep(delay).await;
-                        continue;
+        for attempt in 0..=retry_delays_ms.len() {
+            let resp = match endpoint
+                .client
+                .post(&url)
+                .header("x-goog-api-key", api_key_trimmed)
+                .json(&body)
+                .send()
+                .await
+            {
+                Ok(r) => r,
+                Err(e) => {
+                    let detail = format_reqwest_error_detail(&e, endpoint.api_key);
+                    let formatted = format!("[{stage} / {model_trimmed}] {detail}");
+                    if e.is_timeout() || e.is_connect() {
+                        if let Some(delay) = retry_sleep_duration(attempt, retry_delays_ms) {
+                            warn!(
+                                stage,
+                                model = model_trimmed,
+                                attempt = attempt + 1,
+                                retry_in_ms = delay.as_millis() as u64,
+                                error = %formatted,
+                                "Gemini transient network/timeout error; retrying"
+                            );
+                            tokio::time::sleep(delay).await;
+                            continue;
+                        }
                     }
+                    warn!(
+                        stage,
+                        model = model_trimmed,
+                        error = %formatted,
+                        "Gemini request failed"
+                    );
+                    return Err(GeminiCallError::Transport(formatted));
+                }
+            };
+
+            let status = resp.status();
+            let status_u16 = status.as_u16();
+            if status_u16 == 429 {
+                let raw_body = resp.text().await.unwrap_or_default();
+                let err_msg = format_gemini_http_error(
+                    stage,
+                    model_trimmed,
+                    429,
+                    &raw_body,
+                    endpoint.api_key,
+                );
+                if let Some(delay) = retry_sleep_duration(attempt, retry_delays_ms) {
+                    warn!(
+                        stage,
+                        model = model_trimmed,
+                        attempt = attempt + 1,
+                        retry_in_ms = delay.as_millis() as u64,
+                        error = %err_msg,
+                        "Gemini HTTP 429 rate limited; retrying"
+                    );
+                    tokio::time::sleep(delay).await;
+                    continue;
                 }
                 warn!(
                     stage,
                     model = model_trimmed,
-                    error = %formatted,
-                    "Gemini request failed"
-                );
-                return Err(GeminiCallError::Transport(formatted));
-            }
-        };
-
-        let status = resp.status();
-        let status_u16 = status.as_u16();
-        if status_u16 == 429 {
-            let raw_body = resp.text().await.unwrap_or_default();
-            let err_msg = format_gemini_http_error(
-                stage,
-                model_trimmed,
-                429,
-                &raw_body,
-                endpoint.api_key,
-            );
-            if let Some(delay) = retry_sleep_duration(attempt, retry_delays_ms) {
-                warn!(
-                    stage,
-                    model = model_trimmed,
-                    attempt = attempt + 1,
-                    retry_in_ms = delay.as_millis() as u64,
                     error = %err_msg,
-                    "Gemini HTTP 429 rate limited; retrying"
+                    "Gemini HTTP 429 retries exhausted"
                 );
-                tokio::time::sleep(delay).await;
-                continue;
+                return Err(GeminiCallError::RateLimited(err_msg));
             }
-            warn!(
-                stage,
-                model = model_trimmed,
-                error = %err_msg,
-                "Gemini HTTP 429 retries exhausted"
-            );
-            return Err(GeminiCallError::RateLimited(err_msg));
-        }
-        if status.is_server_error() {
-            let raw_body = resp.text().await.unwrap_or_default();
-            let err_msg = format_gemini_http_error(
-                stage,
-                model_trimmed,
-                status_u16,
-                &raw_body,
-                endpoint.api_key,
-            );
-            if let Some(delay) = retry_sleep_duration(attempt, retry_delays_ms) {
+            if status.is_server_error() {
+                let raw_body = resp.text().await.unwrap_or_default();
+                let err_msg = format_gemini_http_error(
+                    stage,
+                    model_trimmed,
+                    status_u16,
+                    &raw_body,
+                    endpoint.api_key,
+                );
+                if let Some(delay) = retry_sleep_duration(attempt, retry_delays_ms) {
+                    warn!(
+                        stage,
+                        model = model_trimmed,
+                        status = status_u16,
+                        attempt = attempt + 1,
+                        retry_in_ms = delay.as_millis() as u64,
+                        error = %err_msg,
+                        "Gemini server error; retrying"
+                    );
+                    tokio::time::sleep(delay).await;
+                    continue;
+                }
                 warn!(
                     stage,
                     model = model_trimmed,
                     status = status_u16,
-                    attempt = attempt + 1,
-                    retry_in_ms = delay.as_millis() as u64,
                     error = %err_msg,
-                    "Gemini server error; retrying"
+                    "Gemini server error retries exhausted"
                 );
-                tokio::time::sleep(delay).await;
-                continue;
+                return Err(GeminiCallError::ServerError(err_msg));
             }
-            warn!(
-                stage,
-                model = model_trimmed,
-                status = status_u16,
-                error = %err_msg,
-                "Gemini server error retries exhausted"
-            );
-            return Err(GeminiCallError::ServerError(err_msg));
-        }
-        if !status.is_success() {
-            let raw_body = resp.text().await.unwrap_or_default();
-            let err_msg = format_gemini_http_error(
-                stage,
-                model_trimmed,
-                status_u16,
-                &raw_body,
-                endpoint.api_key,
-            );
-            warn!(
-                stage,
-                model = model_trimmed,
-                status = status_u16,
-                error = %err_msg,
-                "Gemini HTTP non-2xx response (failing closed)"
-            );
-            return Err(GeminiCallError::Transport(err_msg));
+            if !status.is_success() {
+                let raw_body = resp.text().await.unwrap_or_default();
+                let err_msg = format_gemini_http_error(
+                    stage,
+                    model_trimmed,
+                    status_u16,
+                    &raw_body,
+                    endpoint.api_key,
+                );
+                if thinking_cfg.is_some()
+                    && thinking_idx + 1 < ladder.len()
+                    && is_thinking_config_unsupported_400(status_u16, &raw_body)
+                {
+                    let next_level = ladder[thinking_idx + 1].0;
+                    warn!(
+                        stage,
+                        model = model_trimmed,
+                        from = active_level.as_str(),
+                        to = next_level.as_str(),
+                        error = %err_msg,
+                        "Gemini rejected thinkingConfig; retrying with fallback thinking depth"
+                    );
+                    continue 'thinking_ladder;
+                }
+                warn!(
+                    stage,
+                    model = model_trimmed,
+                    status = status_u16,
+                    error = %err_msg,
+                    "Gemini HTTP non-2xx response (failing closed)"
+                );
+                return Err(GeminiCallError::Transport(err_msg));
+            }
+
+            let raw: Value = resp.json().await.map_err(|e| {
+                let detail = format_reqwest_error_detail(&e, endpoint.api_key);
+                warn!(
+                    stage,
+                    model = model_trimmed,
+                    error = %detail,
+                    "Gemini HTTP response body JSON read failed"
+                );
+                GeminiCallError::ParseError(format!("[{stage} / {model_trimmed}] {detail}"))
+            })?;
+            let text = extract_gemini_text(&raw).ok_or_else(|| {
+                GeminiCallError::ParseError(format!(
+                    "[{stage} / {model_trimmed}] candidates[0].content.parts text missing"
+                ))
+            })?;
+            let cleaned = strip_markdown_json_fence(&text);
+            let parsed: T = serde_json::from_str(cleaned).map_err(|e| {
+                GeminiCallError::ParseError(format!(
+                    "[{stage} / {model_trimmed}] {e} (raw='{}')",
+                    collapse_and_cap(cleaned, 160)
+                ))
+            })?;
+            let usage = extract_gemini_usage(&raw, model_trimmed);
+            return Ok((parsed, usage, active_level));
         }
 
-        let raw: Value = resp.json().await.map_err(|e| {
-            let detail = format_reqwest_error_detail(&e, endpoint.api_key);
-            warn!(
-                stage,
-                model = model_trimmed,
-                error = %detail,
-                "Gemini HTTP response body JSON read failed"
-            );
-            GeminiCallError::ParseError(format!("[{stage} / {model_trimmed}] {detail}"))
-        })?;
-        let text = extract_gemini_text(&raw).ok_or_else(|| {
-            GeminiCallError::ParseError(format!(
-                "[{stage} / {model_trimmed}] candidates[0].content.parts text missing"
-            ))
-        })?;
-        let cleaned = strip_markdown_json_fence(&text);
-        let parsed: T = serde_json::from_str(cleaned).map_err(|e| {
-            GeminiCallError::ParseError(format!(
-                "[{stage} / {model_trimmed}] {e} (raw='{}')",
-                collapse_and_cap(cleaned, 160)
-            ))
-        })?;
-        let usage = extract_gemini_usage(&raw, model_trimmed);
-        return Ok((parsed, usage));
+        return Err(GeminiCallError::ServerError(format!(
+            "[{stage} / {model_trimmed}] max retries exhausted"
+        )));
     }
 
     Err(GeminiCallError::ServerError(format!(
@@ -1258,19 +1657,31 @@ async fn call_gemini_stage_with_fallback<T: DeserializeOwned>(
     spec: GeminiStageRetry<'_>,
     system_prompt: &str,
     user_payload: &Value,
-) -> std::result::Result<(T, GeminiUsage, String, Option<String>), GeminiCallError> {
+) -> std::result::Result<(T, GeminiUsage, String, AiThinkingLevel, Vec<String>), GeminiCallError> {
     let primary = spec.primary_model.trim();
-    match call_gemini_json_with_retry_delays::<T>(
+    match call_gemini_json_with_thinking::<T>(
         endpoint,
         primary,
         spec.stage,
         system_prompt,
         user_payload,
+        spec.thinking_level,
         spec.primary_delays_ms,
     )
     .await
     {
-        Ok((parsed, usage)) => Ok((parsed, usage, primary.to_string(), None)),
+        Ok((parsed, usage, used_level)) => {
+            let mut notes = Vec::new();
+            if used_level != spec.thinking_level {
+                notes.push(format!(
+                    "{}: 思考深度 {} -> {} (モデル非対応のため自動調整)",
+                    spec.stage,
+                    spec.thinking_level.as_str(),
+                    used_level.as_str()
+                ));
+            }
+            Ok((parsed, usage, primary.to_string(), used_level, notes))
+        }
         Err(GeminiCallError::ServerError(primary_err)) => {
             let Some(fb_raw) = spec.fallback_model else {
                 return Err(GeminiCallError::ServerError(primary_err));
@@ -1286,22 +1697,32 @@ async fn call_gemini_stage_with_fallback<T: DeserializeOwned>(
                 error = %primary_err,
                 "Gemini 5xx exhausted; retrying stage with fallback model"
             );
-            match call_gemini_json_with_retry_delays::<T>(
+            match call_gemini_json_with_thinking::<T>(
                 endpoint,
                 fb,
                 spec.stage,
                 system_prompt,
                 user_payload,
+                spec.thinking_level,
                 spec.fallback_delays_ms,
             )
             .await
             {
-                Ok((parsed, usage)) => Ok((
-                    parsed,
-                    usage,
-                    fb.to_string(),
-                    Some(format!("{}: {primary} -> {fb} (503 fallback)", spec.stage)),
-                )),
+                Ok((parsed, usage, used_level)) => {
+                    let mut notes = vec![format!(
+                        "{}: {primary} -> {fb} (503 fallback)",
+                        spec.stage
+                    )];
+                    if used_level != spec.thinking_level {
+                        notes.push(format!(
+                            "{}: 思考深度 {} -> {} (モデル非対応のため自動調整)",
+                            spec.stage,
+                            spec.thinking_level.as_str(),
+                            used_level.as_str()
+                        ));
+                    }
+                    Ok((parsed, usage, fb.to_string(), used_level, notes))
+                }
                 Err(GeminiCallError::RateLimited(fb_err)) => {
                     Err(GeminiCallError::RateLimited(fb_err))
                 }
@@ -1331,6 +1752,9 @@ fn extract_gemini_text(raw: &Value) -> Option<String> {
     let parts = raw.pointer("/candidates/0/content/parts")?.as_array()?;
     let mut buf = String::new();
     for p in parts {
+        if p.get("thought").and_then(|v| v.as_bool()).unwrap_or(false) {
+            continue;
+        }
         if let Some(t) = p.get("text").and_then(|v| v.as_str()) {
             buf.push_str(t);
         }
@@ -1386,6 +1810,7 @@ pub async fn run_four_stage_debate(
     base_url: &str,
     api_key: &str,
     models: &AiCommitteeModels,
+    thinking: &AiCommitteeThinking,
     context: &AiMarketContextPack,
 ) -> std::result::Result<FourStageDebateResult, GeminiCallError> {
     run_four_stage_debate_with_delays(
@@ -1395,6 +1820,7 @@ pub async fn run_four_stage_debate(
             api_key,
         },
         models,
+        thinking,
         context,
         GEMINI_RETRY_DELAYS_MS,
         GEMINI_FALLBACK_RETRY_DELAYS_MS,
@@ -1405,6 +1831,7 @@ pub async fn run_four_stage_debate(
 pub async fn run_four_stage_debate_with_delays(
     endpoint: GeminiEndpoint<'_>,
     models: &AiCommitteeModels,
+    thinking: &AiCommitteeThinking,
     context: &AiMarketContextPack,
     primary_delays_ms: &[u64],
     fallback_delays_ms: &[u64],
@@ -1419,23 +1846,23 @@ pub async fn run_four_stage_debate_with_delays(
 1h/4h/24h/7d 騰落率、ATR14、ER12/ER24、FR年率、ニュース要因、現在レジーム、口座ドローダウンを客観的に分析してください。\
 JSON キー名と symbol を除き、すべての文章・要約・項目は必ず自然な日本語で簡潔に記述してください（英語の文章は禁止）。\
 返すのは以下の JSON のみ: {\"market_summary\": string, \"dominant_regime\": string, \"key_catalysts\": [string], \"favored_coins\": [string]}";
-    let (analyst, u1, used_analyst, note1) = call_gemini_stage_with_fallback::<AnalystOutput>(
-        endpoint,
-        GeminiStageRetry {
-            stage: "Analyst",
-            primary_model: &models.analyst,
-            fallback_model: fallback_ref,
-            primary_delays_ms,
-            fallback_delays_ms,
-        },
-        analyst_prompt,
-        &json!({ "market_context": ctx_val }),
-    )
-    .await?;
+    let (analyst, u1, used_analyst, used_thinking_analyst, notes1) =
+        call_gemini_stage_with_fallback::<AnalystOutput>(
+            endpoint,
+            GeminiStageRetry {
+                stage: "Analyst",
+                primary_model: &models.analyst,
+                fallback_model: fallback_ref,
+                thinking_level: thinking.analyst,
+                primary_delays_ms,
+                fallback_delays_ms,
+            },
+            analyst_prompt,
+            &json!({ "market_context": ctx_val }),
+        )
+        .await?;
     total_usage.add(&u1);
-    if let Some(note) = note1 {
-        fallback_notes.push(note);
-    }
+    fallback_notes.extend(notes1);
 
     // Stage 2 & 3: Bull and Bear in parallel via tokio::join!
     let stage_payload = json!({
@@ -1462,6 +1889,7 @@ severity は厳密に LOW / MEDIUM / HIGH / CRITICAL のいずれか 1 つを選
                 stage: "Bull",
                 primary_model: &models.bull,
                 fallback_model: fallback_ref,
+                thinking_level: thinking.bull,
                 primary_delays_ms,
                 fallback_delays_ms,
             },
@@ -1474,6 +1902,7 @@ severity は厳密に LOW / MEDIUM / HIGH / CRITICAL のいずれか 1 つを選
                 stage: "Bear",
                 primary_model: &models.bear,
                 fallback_model: fallback_ref,
+                thinking_level: thinking.bear,
                 primary_delays_ms,
                 fallback_delays_ms,
             },
@@ -1481,16 +1910,12 @@ severity は厳密に LOW / MEDIUM / HIGH / CRITICAL のいずれか 1 つを選
             &stage_payload,
         ),
     );
-    let (bull, u2, used_bull, note2) = bull_res?;
-    let (bear, u3, used_bear, note3) = bear_res?;
+    let (bull, u2, used_bull, used_thinking_bull, notes2) = bull_res?;
+    let (bear, u3, used_bear, used_thinking_bear, notes3) = bear_res?;
     total_usage.add(&u2);
     total_usage.add(&u3);
-    if let Some(note) = note2 {
-        fallback_notes.push(note);
-    }
-    if let Some(note) = note3 {
-        fallback_notes.push(note);
-    }
+    fallback_notes.extend(notes2);
+    fallback_notes.extend(notes3);
 
     // Stage 4: Judge
     let judge_payload = json!({
@@ -1508,23 +1933,23 @@ verdict は `GO` / `GO_SMALLER` / `NO_GO` のみ、confidence は 0〜100 の整
 verdict・target_plan・target_symbol のコード値以外は、thesis・invalidation・counterparty_risk・unpaid_risks の全項目を必ず自然な日本語で中身のある文章として記述してください（空文字や英語の文章は禁止）。\
 返すのは以下の JSON のみ: {\"verdict\": string, \"target_plan\": string, \"target_symbol\": string, \"confidence\": integer, \"thesis\": string, \"invalidation\": string, \"counterparty_risk\": string, \"unpaid_risks\": [string]}";
 
-    let (judge, u4, used_judge, note4) = call_gemini_stage_with_fallback::<JudgeOutput>(
-        endpoint,
-        GeminiStageRetry {
-            stage: "Judge",
-            primary_model: &models.judge,
-            fallback_model: fallback_ref,
-            primary_delays_ms,
-            fallback_delays_ms,
-        },
-        judge_prompt,
-        &judge_payload,
-    )
-    .await?;
+    let (judge, u4, used_judge, used_thinking_judge, notes4) =
+        call_gemini_stage_with_fallback::<JudgeOutput>(
+            endpoint,
+            GeminiStageRetry {
+                stage: "Judge",
+                primary_model: &models.judge,
+                fallback_model: fallback_ref,
+                thinking_level: thinking.judge,
+                primary_delays_ms,
+                fallback_delays_ms,
+            },
+            judge_prompt,
+            &judge_payload,
+        )
+        .await?;
     total_usage.add(&u4);
-    if let Some(note) = note4 {
-        fallback_notes.push(note);
-    }
+    fallback_notes.extend(notes4);
 
     Ok(FourStageDebateResult {
         analyst,
@@ -1537,6 +1962,12 @@ verdict・target_plan・target_symbol のコード値以外は、thesis・invali
             bear: used_bear,
             judge: used_judge,
             fallback: models.fallback.clone(),
+        },
+        used_thinking: AiCommitteeThinking {
+            analyst: used_thinking_analyst,
+            bull: used_thinking_bull,
+            bear: used_thinking_bear,
+            judge: used_thinking_judge,
         },
         fallback_notes,
         usage: total_usage,
@@ -1566,15 +1997,41 @@ mod tests {
                 let page = match uri.query() {
                     Some("pageSize=1000") => json!({
                         "models": [
-                            { "name": "models/gemini-z", "supportedGenerationMethods": ["generateContent"] },
+                            { "name": "models/gemini-3.8-flash", "displayName": "Gemini 3.8 Flash", "supportedGenerationMethods": ["generateContent"] },
+                            { "name": "models/gemini-3.5-flash", "displayName": "Gemini 3.5 Flash", "supportedGenerationMethods": ["generateContent"] },
+                            { "name": "models/gemini-3-flash-preview", "displayName": "Gemini 3 Flash Preview", "supportedGenerationMethods": ["generateContent"] },
+                            { "name": "models/gemini-3.1-pro-preview", "displayName": "Gemini 3.1 Pro Preview", "supportedGenerationMethods": ["generateContent"] },
+                            { "name": "models/gemini-3.1-flash-lite", "displayName": "Gemini 3.1 Flash Lite", "supportedGenerationMethods": ["generateContent"] },
+                            { "name": "models/gemini-3.5-flash-lite", "displayName": "Gemini 3.5 Flash Lite", "supportedGenerationMethods": ["generateContent"] },
+                            { "name": "models/gemini-2.5-pro", "displayName": "Gemini 2.5 Pro", "supportedGenerationMethods": ["generateContent"] },
+                            { "name": "models/gemini-2.5-flash-image", "displayName": "Nano Banana", "supportedGenerationMethods": ["generateContent"] },
+                            { "name": "models/gemini-3-pro-image", "displayName": "Nano Banana Pro", "supportedGenerationMethods": ["generateContent"] },
+                            { "name": "models/gemini-3.8-flash-tts", "displayName": "Gemini 3.8 Flash TTS", "supportedGenerationMethods": ["generateContent"] },
+                            { "name": "models/gemini-3.5-transcribe", "displayName": "Gemini 3.5 Transcribe", "supportedGenerationMethods": ["generateContent"] },
+                            { "name": "models/gemini-omni-1.2-flash", "displayName": "Gemini Omni 1.2 Flash", "supportedGenerationMethods": ["generateContent"] },
+                            { "name": "models/gemini-robotics-er-2-preview", "displayName": "Gemini Robotics-ER 2 Preview", "supportedGenerationMethods": ["generateContent"] },
+                            { "name": "models/gemini-3.1-pro-preview-customtools", "displayName": "Gemini 3.1 Pro Preview Custom Tools", "supportedGenerationMethods": ["generateContent"] },
+                            { "name": "models/gemini-2.5-computer-use-preview-10-2025", "displayName": "Gemini 2.5 Computer Use", "supportedGenerationMethods": ["generateContent"] },
                             { "name": "models/embedding", "supportedGenerationMethods": ["embedContent"] }
                         ],
                         "nextPageToken": "next+page"
                     }),
                     Some("pageSize=1000&pageToken=next%2Bpage") => json!({
                         "models": [
-                            { "name": "models/gemini-z", "displayName": "Gemini Z", "supportedGenerationMethods": ["generateContent"] },
-                            { "name": "models/gemini-a", "displayName": "Gemini A", "supportedGenerationMethods": ["generateContent"] }
+                            { "name": "models/gemini-4-carbon", "displayName": "Gemini 4 Carbon", "supportedGenerationMethods": ["generateContent"] },
+                            { "name": "models/gemini-4-neon", "displayName": "Gemini 4 Neon", "supportedGenerationMethods": ["generateContent"] },
+                            { "name": "models/gemini-4-neon-cyber-permissive", "displayName": "Gemini 4 Neon for Cyber", "supportedGenerationMethods": ["generateContent"] },
+                            { "name": "models/gemini-4-argon", "displayName": "Gemini 4 Argon", "supportedGenerationMethods": ["generateContent"] },
+                            { "name": "models/gemini-4-hydrogen", "displayName": "Gemini 4 Hydrogen", "supportedGenerationMethods": ["generateContent"] },
+                            { "name": "models/gemini-flash-latest", "displayName": "Gemini Flash Latest", "supportedGenerationMethods": ["generateContent"] },
+                            { "name": "models/gemini-flash-lite-latest", "displayName": "Gemini Flash-Lite Latest", "supportedGenerationMethods": ["generateContent"] },
+                            { "name": "models/gemini-pro-latest", "displayName": "Gemini Pro Latest", "supportedGenerationMethods": ["generateContent"] },
+                            { "name": "models/antigravity-preview-latest", "displayName": "Antigravity Agent Preview Latest", "supportedGenerationMethods": ["generateContent"] },
+                            { "name": "models/deep-research-preview-04-2026", "displayName": "Deep Research Preview", "supportedGenerationMethods": ["generateContent"] },
+                            { "name": "models/gemma-4-31b-it", "displayName": "Gemma 4 31B IT", "supportedGenerationMethods": ["generateContent"] },
+                            { "name": "models/lyria-3.5", "displayName": "Lyria 3.5", "supportedGenerationMethods": ["generateContent"] },
+                            { "name": "models/nano-banana-pro-preview", "displayName": "Nano Banana Pro", "supportedGenerationMethods": ["generateContent"] },
+                            { "name": "models/gemini-4-neon-001", "displayName": "Gemini 4 Neon 001", "supportedGenerationMethods": ["generateContent"] }
                         ]
                     }),
                     query => panic!("Unexpected catalog query: {query:?}"),
@@ -1594,10 +2051,45 @@ mod tests {
         .unwrap();
         server.abort();
 
-        assert_eq!(models.len(), 2);
-        assert_eq!(models[0].id, "gemini-a");
-        assert_eq!(models[1].id, "gemini-z");
-        assert_eq!(models[1].display_name, "Gemini Z");
+        let ids: Vec<&str> = models.iter().map(|m| m.id.as_str()).collect();
+        assert_eq!(
+            ids,
+            vec![
+                "gemini-4-carbon",
+                "gemini-4-neon",
+                "gemini-4-argon",
+                "gemini-4-hydrogen",
+                "gemini-3.8-flash",
+                "gemini-3.5-flash-lite",
+                "gemini-pro-latest",
+                "gemini-flash-latest",
+                "gemini-flash-lite-latest",
+            ]
+        );
+        assert_eq!(models[0].display_name, "Gemini 4 Carbon");
+
+        // A preview strictly newer than the latest stable in its family at max_major IS kept
+        let mut with_newer_preview = BTreeMap::new();
+        with_newer_preview.insert("gemini-4-neon".to_string(), "Gemini 4 Neon".to_string());
+        with_newer_preview.insert(
+            "gemini-4.5-neon-preview".to_string(),
+            "Gemini 4.5 Neon Preview".to_string(),
+        );
+        with_newer_preview.insert(
+            "gemini-4-neon-preview".to_string(),
+            "Gemini 4 Neon Preview".to_string(),
+        );
+        let preview_ids: Vec<String> = filter_and_sort_debate_models(with_newer_preview)
+            .into_iter()
+            .map(|m| m.id)
+            .collect();
+        assert_eq!(
+            preview_ids,
+            vec![
+                "gemini-4.5-neon-preview".to_string(),
+                "gemini-4-neon".to_string()
+            ]
+        );
     }
 
     fn sample_judge(verdict: &str, plan: &str, conf: u8) -> JudgeOutput {
@@ -2116,9 +2608,17 @@ mod tests {
                         })
                         .to_string()
                     };
+                    let body_json: Value = req
+                        .split_once("\r\n\r\n")
+                        .and_then(|(_, b)| serde_json::from_str(b).ok())
+                        .unwrap_or(Value::Null);
+                    let req_thinking = body_json
+                        .pointer("/generationConfig/thinkingConfig/thinkingLevel")
+                        .and_then(|v| v.as_str());
                     let (code, body) = if !req.contains("必ず自然な日本語") {
                         (500, "prompt must require Japanese".to_string())
                     } else if req.contains("市場アナリスト (Analyst)") {
+                        assert_eq!(req_thinking, Some("LOW"));
                         (
                             200,
                             wrap(json!({
@@ -2129,6 +2629,7 @@ mod tests {
                             })),
                         )
                     } else if req.contains("強気ストラテジスト (Bull)") {
+                        assert_eq!(req_thinking, Some("MEDIUM"));
                         (
                             200,
                             wrap(json!({
@@ -2140,6 +2641,7 @@ mod tests {
                             })),
                         )
                     } else if req.contains("リスク監査官 (Bear)") {
+                        assert_eq!(req_thinking, Some("HIGH"));
                         (
                             200,
                             wrap(json!({
@@ -2150,6 +2652,7 @@ mod tests {
                             })),
                         )
                     } else if req.contains("models/gemini-4-hydrogen:generateContent") {
+                        assert_eq!(req_thinking, Some("XHIGH"));
                         jp.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                         (
                             503,
@@ -2158,6 +2661,7 @@ mod tests {
                     } else if req.contains("models/gemini-3.8-flash:generateContent")
                         && req.contains("最終投資委員会ジャッジ (Judge)")
                     {
+                        assert_eq!(req_thinking, Some("XHIGH"));
                         jf.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                         (
                             200,
@@ -2187,6 +2691,272 @@ mod tests {
         (format!("http://{addr}"), handle)
     }
 
+    async fn spawn_capturing_mock_http_server(
+        responses: Vec<(u16, String)>,
+    ) -> (
+        String,
+        std::sync::Arc<std::sync::Mutex<Vec<Value>>>,
+        tokio::task::JoinHandle<()>,
+    ) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let captured = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let cap_srv = captured.clone();
+        let handle = tokio::spawn(async move {
+            for (code, body) in responses {
+                let (mut sock, _) = listener.accept().await.unwrap();
+                let mut req_bytes = Vec::new();
+                let mut chunk = [0u8; 4096];
+                while let Ok(n) = sock.read(&mut chunk).await {
+                    if n == 0 {
+                        break;
+                    }
+                    req_bytes.extend_from_slice(&chunk[..n]);
+                    let txt = String::from_utf8_lossy(&req_bytes);
+                    if let Some(hdr_end) = txt.find("\r\n\r\n") {
+                        let headers = &txt[..hdr_end];
+                        let content_len = headers
+                            .lines()
+                            .find_map(|l| {
+                                let (k, v) = l.split_once(':')?;
+                                if k.trim().eq_ignore_ascii_case("content-length") {
+                                    v.trim().parse::<usize>().ok()
+                                } else {
+                                    None
+                                }
+                            })
+                            .unwrap_or(0);
+                        if req_bytes.len() >= hdr_end + 4 + content_len {
+                            let body_slice = &req_bytes[hdr_end + 4..hdr_end + 4 + content_len];
+                            if let Ok(val) = serde_json::from_slice::<Value>(body_slice) {
+                                cap_srv.lock().unwrap().push(val);
+                            }
+                            break;
+                        }
+                    }
+                }
+                let reason = match code {
+                    200 => "OK",
+                    400 => "Bad Request",
+                    429 => "Too Many Requests",
+                    503 => "Service Unavailable",
+                    _ => "Error",
+                };
+                let reply = format!(
+                    "HTTP/1.1 {code} {reason}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = sock.write_all(reply.as_bytes()).await;
+            }
+        });
+        (format!("http://{addr}"), captured, handle)
+    }
+
+    #[tokio::test]
+    async fn call_gemini_json_with_thinking_handles_levels_budgets_thought_parts_and_400_fallback() {
+        let client = reqwest::Client::new();
+        let ok_with_thought = json!({
+            "candidates": [{
+                "content": {
+                    "parts": [
+                        { "thought": true, "text": "internal chain of thought {broken json" },
+                        { "text": "{\"market_summary\":\"OK\",\"dominant_regime\":\"RANGE\",\"key_catalysts\":[],\"favored_coins\":[\"SOL\"]}" }
+                    ]
+                }
+            }],
+            "usageMetadata": { "promptTokenCount": 100, "candidatesTokenCount": 40, "thoughtsTokenCount": 25, "totalTokenCount": 165 }
+        })
+        .to_string();
+
+        // 1. Auto omits thinkingConfig and skips thought:true part during extraction
+        let (url1, cap1, h1) =
+            spawn_capturing_mock_http_server(vec![(200, ok_with_thought.clone())]).await;
+        let (parsed1, usage1, lvl1) = call_gemini_json_with_thinking::<AnalystOutput>(
+            GeminiEndpoint {
+                client: &client,
+                base_url: &url1,
+                api_key: "k",
+            },
+            "gemini-4-hydrogen",
+            "Analyst",
+            "sys",
+            &json!({}),
+            AiThinkingLevel::Auto,
+            &[5],
+        )
+        .await
+        .unwrap();
+        assert_eq!(parsed1.dominant_regime, "RANGE");
+        assert_eq!(lvl1, AiThinkingLevel::Auto);
+        assert_eq!(usage1.output_tokens, 65);
+        assert!(cap1.lock().unwrap()[0]
+            .pointer("/generationConfig/thinkingConfig")
+            .is_none());
+        h1.abort();
+
+        // 2. High on modern model sends thinkingLevel=HIGH
+        let (url2, cap2, h2) =
+            spawn_capturing_mock_http_server(vec![(200, ok_with_thought.clone())]).await;
+        let (_, _, lvl2) = call_gemini_json_with_thinking::<AnalystOutput>(
+            GeminiEndpoint {
+                client: &client,
+                base_url: &url2,
+                api_key: "k",
+            },
+            "gemini-4-hydrogen",
+            "Analyst",
+            "sys",
+            &json!({}),
+            AiThinkingLevel::High,
+            &[5],
+        )
+        .await
+        .unwrap();
+        assert_eq!(lvl2, AiThinkingLevel::High);
+        assert_eq!(
+            cap2.lock().unwrap()[0].pointer("/generationConfig/thinkingConfig/thinkingLevel"),
+            Some(&json!("HIGH"))
+        );
+        h2.abort();
+
+        // Legacy models share the high budget when xhigh is requested.
+        assert_eq!(
+            thinking_attempt_ladder("gemini-2.5-flash", AiThinkingLevel::Xhigh),
+            vec![
+                (AiThinkingLevel::High, Some(json!({ "thinkingBudget": 24576 }))),
+                (AiThinkingLevel::Auto, None),
+            ]
+        );
+
+        // 3. Medium on legacy gemini-2.5-* sends thinkingBudget=8192
+        let (url3, cap3, h3) =
+            spawn_capturing_mock_http_server(vec![(200, ok_with_thought.clone())]).await;
+        let (_, _, lvl3) = call_gemini_json_with_thinking::<AnalystOutput>(
+            GeminiEndpoint {
+                client: &client,
+                base_url: &url3,
+                api_key: "k",
+            },
+            "gemini-2.5-pro",
+            "Analyst",
+            "sys",
+            &json!({}),
+            AiThinkingLevel::Medium,
+            &[5],
+        )
+        .await
+        .unwrap();
+        assert_eq!(lvl3, AiThinkingLevel::Medium);
+        assert_eq!(
+            cap3.lock().unwrap()[0].pointer("/generationConfig/thinkingConfig/thinkingBudget"),
+            Some(&json!(8192))
+        );
+        h3.abort();
+
+        // 4. Xhigh unsupported (400 mentioning thinking) falls back XHIGH -> HIGH -> succeeds
+        let (url4, cap4, h4) = spawn_capturing_mock_http_server(vec![
+            (
+                400,
+                r#"{"error":{"code":400,"message":"Thinking level XHIGH is not supported for this model.","status":"INVALID_ARGUMENT"}}"#
+                    .to_string(),
+            ),
+            (200, ok_with_thought.clone()),
+        ])
+        .await;
+        let (_, _, lvl4) = call_gemini_json_with_thinking::<AnalystOutput>(
+            GeminiEndpoint {
+                client: &client,
+                base_url: &url4,
+                api_key: "k",
+            },
+            "gemini-4-carbon",
+            "Judge",
+            "sys",
+            &json!({}),
+            AiThinkingLevel::Xhigh,
+            &[5],
+        )
+        .await
+        .unwrap();
+        assert_eq!(lvl4, AiThinkingLevel::High);
+        {
+            let reqs = cap4.lock().unwrap();
+            assert_eq!(reqs.len(), 2);
+            assert_eq!(
+                reqs[0].pointer("/generationConfig/thinkingConfig/thinkingLevel"),
+                Some(&json!("XHIGH"))
+            );
+            assert_eq!(
+                reqs[1].pointer("/generationConfig/thinkingConfig/thinkingLevel"),
+                Some(&json!("HIGH"))
+            );
+        }
+        h4.abort();
+
+        // 5. High unsupported (400 mentioning thinking) falls back HIGH -> Auto (no thinkingConfig)
+        let (url5, cap5, h5) = spawn_capturing_mock_http_server(vec![
+            (
+                400,
+                r#"{"error":{"code":400,"message":"Thinking is not supported for this model.","status":"INVALID_ARGUMENT"}}"#
+                    .to_string(),
+            ),
+            (200, ok_with_thought),
+        ])
+        .await;
+        let (_, _, lvl5) = call_gemini_json_with_thinking::<AnalystOutput>(
+            GeminiEndpoint {
+                client: &client,
+                base_url: &url5,
+                api_key: "k",
+            },
+            "gemini-3.8-flash",
+            "Bull",
+            "sys",
+            &json!({}),
+            AiThinkingLevel::High,
+            &[5],
+        )
+        .await
+        .unwrap();
+        assert_eq!(lvl5, AiThinkingLevel::Auto);
+        {
+            let reqs = cap5.lock().unwrap();
+            assert_eq!(reqs.len(), 2);
+            assert_eq!(
+                reqs[0].pointer("/generationConfig/thinkingConfig/thinkingLevel"),
+                Some(&json!("HIGH"))
+            );
+            assert!(reqs[1].pointer("/generationConfig/thinkingConfig").is_none());
+        }
+        h5.abort();
+
+        // 6. Unrelated 400 (API key invalid) must NOT retry or downgrade
+        let (url6, cap6, h6) = spawn_capturing_mock_http_server(vec![(
+            400,
+            r#"{"error":{"code":400,"message":"API key not valid.","status":"INVALID_ARGUMENT"}}"#
+                .to_string(),
+        )])
+        .await;
+        let err6 = call_gemini_json_with_thinking::<AnalystOutput>(
+            GeminiEndpoint {
+                client: &client,
+                base_url: &url6,
+                api_key: "k",
+            },
+            "gemini-4-hydrogen",
+            "Analyst",
+            "sys",
+            &json!({}),
+            AiThinkingLevel::High,
+            &[5],
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(err6, GeminiCallError::Transport(_)));
+        assert_eq!(cap6.lock().unwrap().len(), 1);
+        h6.abort();
+    }
+
     #[tokio::test]
     async fn four_stage_debate_falls_back_on_judge_503_and_never_retries_429() {
         let jp = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
@@ -2201,6 +2971,12 @@ mod tests {
             judge: "gemini-4-hydrogen".to_string(),
             fallback: Some("gemini-3.8-flash".to_string()),
         };
+        let thinking = AiCommitteeThinking {
+            analyst: AiThinkingLevel::Low,
+            bull: AiThinkingLevel::Medium,
+            bear: AiThinkingLevel::High,
+            judge: AiThinkingLevel::Xhigh,
+        };
         let res = run_four_stage_debate_with_delays(
             GeminiEndpoint {
                 client: &client,
@@ -2208,6 +2984,7 @@ mod tests {
                 api_key: "secret-k",
             },
             &models,
+            &thinking,
             &AiMarketContextPack::default(),
             &[5],
             &[5],
@@ -2217,6 +2994,7 @@ mod tests {
         assert_eq!(jp.load(std::sync::atomic::Ordering::SeqCst), 2);
         assert_eq!(jf.load(std::sync::atomic::Ordering::SeqCst), 1);
         assert_eq!(res.used_models.judge, "gemini-3.8-flash");
+        assert_eq!(res.used_thinking, thinking);
         assert_eq!(
             res.fallback_notes,
             vec!["Judge: gemini-4-hydrogen -> gemini-3.8-flash (503 fallback)".to_string()]
@@ -2242,6 +3020,7 @@ mod tests {
                 stage: "Judge",
                 primary_model: "gemini-4-hydrogen",
                 fallback_model: Some("gemini-3.8-flash"),
+                thinking_level: AiThinkingLevel::Auto,
                 primary_delays_ms: &[5, 5],
                 fallback_delays_ms: &[5],
             },

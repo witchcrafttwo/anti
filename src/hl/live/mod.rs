@@ -1467,6 +1467,7 @@ impl HlLiveManager {
             last_error: self.ai_committee_last_error.clone(),
             last_error_unix: self.ai_committee_last_error_unix,
             models: settings.models.clone(),
+            thinking: settings.thinking,
             pg_configured: pg_stats.configured,
             pg_connected: pg_stats.connected,
             pg_last_error: pg_stats.last_error,

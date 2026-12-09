@@ -4,8 +4,8 @@ use alloy::{primitives::Address, signers::local::PrivateKeySigner};
 use anyhow::{bail, Context, Result};
 
 use crate::ai_committee::{
-    AiCommitteeModels, AiCommitteeSettings, AI_MAX_DEBATE_INTERVAL_SECS, AI_MAX_LEVERAGE,
-    AI_MIN_DEBATE_INTERVAL_SECS,
+    AiCommitteeModels, AiCommitteeSettings, AiCommitteeThinking, AiThinkingLevel,
+    AI_MAX_DEBATE_INTERVAL_SECS, AI_MAX_LEVERAGE, AI_MIN_DEBATE_INTERVAL_SECS,
 };
 
 pub const MONITORED_HL_COINS: &[&str] = &["SOL", "ETH", "BTC", "DOGE", "XRP", "SUI", "HYPE"];
@@ -260,6 +260,15 @@ impl HlBotConfig {
                     "gemini-3.8-flash",
                 ),
             },
+            thinking: AiCommitteeThinking {
+                analyst: parse_thinking_level_env(
+                    "AI_THINKING_ANALYST",
+                    AiThinkingLevel::Auto,
+                )?,
+                bull: parse_thinking_level_env("AI_THINKING_BULL", AiThinkingLevel::Auto)?,
+                bear: parse_thinking_level_env("AI_THINKING_BEAR", AiThinkingLevel::Auto)?,
+                judge: parse_thinking_level_env("AI_THINKING_JUDGE", AiThinkingLevel::Auto)?,
+            },
             debate_interval_secs: parse_env("AI_DEBATE_INTERVAL_SECS", 14_400u64)?
                 .clamp(AI_MIN_DEBATE_INTERVAL_SECS, AI_MAX_DEBATE_INTERVAL_SECS),
         };
@@ -363,6 +372,20 @@ fn parse_optional_address(key: &str) -> Result<Option<Address>> {
     Ok(Some(addr))
 }
 
+fn parse_thinking_level_env(key: &str, default: AiThinkingLevel) -> Result<AiThinkingLevel> {
+    match env::var(key) {
+        Ok(raw) => {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                return Ok(default);
+            }
+            AiThinkingLevel::parse_str(trimmed)
+                .map_err(|e| anyhow::anyhow!("Invalid value for {key} ('{trimmed}'): {e}"))
+        }
+        Err(_) => Ok(default),
+    }
+}
+
 fn env_or_default(key: &str, default: &str) -> String {
     env::var(key)
         .ok()
@@ -429,6 +452,16 @@ mod tests {
                 .as_deref(),
             Some("gemini-2.5-flash")
         );
+        assert_eq!(
+            cfg.ai_committee_settings.thinking,
+            AiCommitteeThinking::default()
+        );
+        assert_eq!(AiThinkingLevel::parse_str("auto").unwrap(), AiThinkingLevel::Auto);
+        assert_eq!(AiThinkingLevel::parse_str("LOW").unwrap(), AiThinkingLevel::Low);
+        assert_eq!(AiThinkingLevel::parse_str("medium").unwrap(), AiThinkingLevel::Medium);
+        assert_eq!(AiThinkingLevel::parse_str("high").unwrap(), AiThinkingLevel::High);
+        assert_eq!(AiThinkingLevel::parse_str("xhigh").unwrap(), AiThinkingLevel::Xhigh);
+        assert!(AiThinkingLevel::parse_str("invalid").is_err());
         assert_eq!(cfg.ai_committee_settings.debate_interval_secs, 14_400);
         assert!(!cfg.ai_committee_auto_execute);
         assert_eq!(cfg.pg_equity_snapshot_secs, 300);

@@ -4866,7 +4866,12 @@ docker compose --profile hl up -d --build</div>
           bearBox.innerHTML = `<div>深刻度: <strong>${escapeHtml(br.severity || "-")}</strong></div><div>${escapeHtml(risks || br.funding_and_news_concerns || "-")}</div>`;
         }
         if (judgeBox) {
-          const jModel = latest.models?.judge ? ` [${escapeHtml(latest.models.judge)}]` : "";
+          const tBadge = hlAiThinkingBadge(latest.thinking?.judge);
+          const judgeMetaParts = [
+            latest.models?.judge ? escapeHtml(latest.models.judge) : "",
+            tBadge ? `思考:${escapeHtml(tBadge)}` : "",
+          ].filter(Boolean);
+          const jModel = judgeMetaParts.length ? ` [${judgeMetaParts.join(" / ")}]` : "";
           judgeBox.innerHTML = `<div>裁定: <strong>${escapeHtml(j.verdict || "-")}</strong> → ${escapeHtml(j.target_plan || "-")} (${escapeHtml(j.target_symbol || "-")}) / 確信度 ${Number(j.confidence || 0)}%${jModel}</div><div>${escapeHtml(j.thesis || "-")}</div>`;
         }
         if (guardBox) {
@@ -5233,6 +5238,26 @@ docker compose --profile hl up -d --build</div>
       ["judge", "裁定 (Judge)"],
       ["fallback", "代替モデル"],
     ];
+    const HL_AI_THINKING_OPTIONS = [
+      ["auto", "おまかせ（モデル既定）"],
+      ["low", "低（速め・省コスト）"],
+      ["medium", "中（バランス）"],
+      ["high", "高（深く思考）"],
+      ["xhigh", "最高（対応モデルのみ / xhigh）"],
+    ];
+
+    function hlAiThinkingOptions(selected) {
+      const value = selected || "auto";
+      const known = new Set(HL_AI_THINKING_OPTIONS.map(([k]) => k));
+      const extra = value && !known.has(value) ? [[value, value]] : [];
+      return [...HL_AI_THINKING_OPTIONS, ...extra]
+        .map(([val, label]) => `<option value="${escapeHtml(val)}" ${val === value ? "selected" : ""}>${escapeHtml(label)}</option>`)
+        .join("");
+    }
+
+    function hlAiThinkingBadge(level) {
+      return { low: "低", medium: "中", high: "高", xhigh: "最高" }[String(level || "").toLowerCase()] || "";
+    }
 
     function hlAiModelOptions(role, selected, catalog) {
       const models = new Map((catalog?.models || []).map(model => [model.id, model.display_name]));
@@ -5255,12 +5280,13 @@ docker compose --profile hl up -d --build</div>
     function hlAiCatalogStatus(catalog) {
       if (catalog?.loading) return "Gemini のモデル一覧を取得中…";
       if (catalog?.error) return catalog.error;
-      if (catalog?.models) return `候補 ${catalog.models.length} 件`;
+      if (catalog?.models) return `議論向けモデル ${catalog.models.length} 件（画像・音声・旧世代を除外）`;
       return "モデル ID を直接入力できます。";
     }
 
     function renderHlAiSettingsForm(ai = {}, canGoLive = false) {
       const models = ai.models || {};
+      const thinking = ai.thinking || {};
       const catalog = hlAiModelCatalogs.get(selectedHlTab);
       const intervalMinutes = (Number(ai.debate_interval_secs) || 14400) / 60;
       const fields = HL_AI_MODEL_ROLES.map(([role, label]) => `
@@ -5274,6 +5300,12 @@ docker compose --profile hl up -d --build</div>
             aria-label="${label}のモデル ID" placeholder="gemini-4-hydrogen"
             value="${escapeHtml(models[role] || "")}" maxlength="135" autocomplete="off"
             autocapitalize="none" spellcheck="false" oninput="hlPlanSettingsDirty=true" required />
+          ${role === "fallback"
+            ? '<div class="plan-param-hint" style="margin-top:6px;">503 連発時の切替先。各役割の思考深度を引き継ぎ、非対応時は自動調整します。</div>'
+            : `<label class="plan-param-label" for="hlAiThinking-${role}" style="margin-top:8px;">思考深度</label>
+          <select id="hlAiThinking-${role}" class="form-select" onchange="hlPlanSettingsDirty=true">
+            ${hlAiThinkingOptions(thinking[role] || "auto")}
+          </select>`}
         </div>
       `).join("");
       return `
@@ -5309,7 +5341,7 @@ docker compose --profile hl up -d --build</div>
           </div>
         </fieldset>
         <div class="card-sub" id="hlAiSettingsStatus" role="status">
-          ${ai.settings_overridden ? "画面で保存した設定を使用中。" : "環境設定の初期値を使用中。"} モデルの変更は次回の議論から適用されます。
+          ${ai.settings_overridden ? "画面で保存した設定を使用中。" : "環境設定の初期値を使用中。"} モデル・思考深度の変更は次回の議論から適用されます。
         </div>
       `;
     }
@@ -5369,6 +5401,7 @@ docker compose --profile hl up -d --build</div>
       const seconds = Math.round(interval.valueAsNumber * 60);
       if (!interval.reportValidity()) return null;
       const models = {};
+      const thinking = {};
       for (const [role] of HL_AI_MODEL_ROLES) {
         const select = document.getElementById(`hlAiModel-${role}`);
         const custom = select.value === HL_AI_CUSTOM_MODEL;
@@ -5381,10 +5414,13 @@ docker compose --profile hl up -d --build</div>
           return null;
         }
         models[role] = id || null;
+        if (role !== "fallback") {
+          thinking[role] = document.getElementById(`hlAiThinking-${role}`)?.value || "auto";
+        }
       }
       return {
         ai_committee_auto_execute: document.getElementById("hlAiExecutionMode").value === "auto",
-        ai_committee_settings: { models, debate_interval_secs: seconds },
+        ai_committee_settings: { models, thinking, debate_interval_secs: seconds },
       };
     }
 
@@ -5419,7 +5455,7 @@ docker compose --profile hl up -d --build</div>
           }
           await fetchOverview(true);
           if (selectedHlTab === peer && activeHlPlanSettingsTab === "ai_committee") {
-            document.getElementById("hlAiSettingsStatus").textContent = "AI 議論の設定を保存しました。モデルは次回の議論から適用されます。";
+            document.getElementById("hlAiSettingsStatus").textContent = "AI 議論の設定を保存しました。モデル・思考深度は次回の議論から適用されます。";
           }
         }
       }
@@ -5451,7 +5487,7 @@ docker compose --profile hl up -d --build</div>
       const saveButton = document.getElementById("hlBtnSavePlanParams");
       const resetButton = document.getElementById("hlBtnResetPlanParams");
       saveButton.textContent = isAi ? "AI 設定を保存" : "💾 プラン設定を保存";
-      resetButton.textContent = isAi ? "モデル・間隔を初期値へ" : "↺ このプランを初期値へ";
+      resetButton.textContent = isAi ? "モデル・思考深度・間隔を初期値へ" : "↺ このプランを初期値へ";
       if (isAi) {
         const isAiLive = curLive.mode === "LIVE" && curLive.strategy_mode === "ai_committee";
         box.innerHTML = renderHlAiSettingsForm(curLive.ai_committee, curLive.can_go_live && !isAiLive);

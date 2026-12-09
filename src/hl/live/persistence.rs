@@ -1754,6 +1754,13 @@ mod tests {
         let mut settings = config.ai_committee_settings.clone();
         settings.models.analyst = "  models/gemini-test-analyst  ".to_string();
         settings.models.fallback = None;
+        settings.thinking = crate::ai_committee::AiCommitteeThinking {
+            analyst: crate::ai_committee::AiThinkingLevel::Low,
+            bull: crate::ai_committee::AiThinkingLevel::Medium,
+            bear: crate::ai_committee::AiThinkingLevel::High,
+            judge: crate::ai_committee::AiThinkingLevel::Xhigh,
+        };
+        let expected_thinking = settings.thinking;
         settings.debate_interval_secs = 900;
         let saved = manager
             .handle_control_command(
@@ -1771,12 +1778,14 @@ mod tests {
         assert!(saved.auto_execute && saved.settings_overridden);
         assert_eq!(saved.models.analyst, "gemini-test-analyst");
         assert_eq!(saved.models.fallback, None);
+        assert_eq!(saved.thinking, expected_thinking);
         assert_eq!(saved.debate_interval_secs, 900);
 
         let mut restored = HlLiveManager::initialize(Client::new(), &config).unwrap();
         let after_restart = restored.build_telemetry(&config).ai_committee;
         assert!(after_restart.auto_execute && after_restart.settings_overridden);
         assert_eq!(after_restart.models, saved.models);
+        assert_eq!(after_restart.thinking, saved.thinking);
         assert_eq!(after_restart.debate_interval_secs, 900);
 
         let mut invalid = restored.ai_committee_settings(&config).clone();
@@ -1811,7 +1820,31 @@ mod tests {
         let after_failure = restored.build_telemetry(&config).ai_committee;
         assert!(after_failure.auto_execute && after_failure.settings_overridden);
         assert_eq!(after_failure.models, saved.models);
+        assert_eq!(after_failure.thinking, saved.thinking);
         assert_eq!(after_failure.debate_interval_secs, 900);
+
+        // Legacy persisted state JSON where `thinking` is absent inside `ai_committee_settings_override`
+        let raw_json = fs::read_to_string(&config.live_state_path).unwrap();
+        let mut raw_val: serde_json::Value = serde_json::from_str(&raw_json).unwrap();
+        raw_val
+            .get_mut("ai_committee_settings_override")
+            .and_then(|v| v.as_object_mut())
+            .unwrap()
+            .remove("thinking");
+        fs::write(
+            &config.live_state_path,
+            serde_json::to_string_pretty(&raw_val).unwrap(),
+        )
+        .unwrap();
+        let legacy_override = HlLiveManager::initialize(Client::new(), &config)
+            .unwrap()
+            .build_telemetry(&config)
+            .ai_committee;
+        assert!(legacy_override.settings_overridden);
+        assert_eq!(
+            legacy_override.thinking,
+            crate::ai_committee::AiCommitteeThinking::default()
+        );
 
         let reset = restored
             .handle_control_command(
@@ -1828,6 +1861,7 @@ mod tests {
             .ai_committee;
         assert!(reset.auto_execute && !reset.settings_overridden);
         assert_eq!(reset.models, config.ai_committee_settings.models);
+        assert_eq!(reset.thinking, config.ai_committee_settings.thinking);
         assert_eq!(reset.debate_interval_secs, config.ai_committee_settings.debate_interval_secs);
 
         let after_reset = HlLiveManager::initialize(Client::new(), &config).unwrap()

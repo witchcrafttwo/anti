@@ -371,7 +371,9 @@ impl HlLiveManager {
             recent_outcomes_summary,
         };
 
-        let models = self.ai_committee_settings(config).models.clone();
+        let ai_settings = self.ai_committee_settings(config).clone();
+        let models = ai_settings.models;
+        let thinking = ai_settings.thinking;
         let started_for_auto_execution = self.ai_committee_auto_execute
             && self.is_live()
             && self.strategy_mode == HlStrategyMode::AiCommittee;
@@ -409,6 +411,7 @@ impl HlLiveManager {
                 GEMINI_API_BASE_URL,
                 &api_key,
                 &models,
+                &thinking,
                 &context,
             )
             .await;
@@ -423,8 +426,10 @@ impl HlLiveManager {
                     AiCommitteeRunOutcome::Success(Box::new(AiCommitteeSuccessOutcome {
                         run_unix: now_unix,
                         requested_models: models,
+                        requested_thinking: thinking,
                         started_for_auto_execution,
                         models: debate.used_models,
+                        thinking: debate.used_thinking,
                         fallback_notes: debate.fallback_notes,
                         input_summary_json,
                         analyst: debate.analyst,
@@ -511,8 +516,10 @@ impl HlLiveManager {
                 let AiCommitteeSuccessOutcome {
                     run_unix,
                     requested_models,
+                    requested_thinking,
                     started_for_auto_execution,
                     models,
+                    thinking,
                     fallback_notes,
                     input_summary_json,
                     analyst,
@@ -555,9 +562,11 @@ impl HlLiveManager {
                 };
                 let guard = apply_hard_guards(&judge, &bear, &guard_input);
 
-                let same_models = requested_models == self.ai_committee_settings(config).models;
+                let current_settings = self.ai_committee_settings(config);
+                let same_settings = requested_models == current_settings.models
+                    && requested_thinking == current_settings.thinking;
                 let wants_switch = started_for_auto_execution
-                    && same_models
+                    && same_settings
                     && self.ai_committee_auto_execute
                     && self.mode == HlExecutionMode::Live
                     && self.strategy_mode == HlStrategyMode::AiCommittee
@@ -584,20 +593,21 @@ impl HlLiveManager {
                     "自動切替 OFF のため提案＋記録のみ".to_string()
                 } else if self.mode != HlExecutionMode::Live {
                     "DRY_RUN 中のため提案＋記録のみ".to_string()
-                } else if !same_models {
-                    "モデル変更前の議論結果として記録。新しい設定は次回から適用".to_string()
+                } else if !same_settings {
+                    "モデル・思考深度の変更前の議論結果として記録。新しい設定は次回から適用".to_string()
                 } else if !started_for_auto_execution {
                     "議論開始時の運用状態により提案と記録".to_string()
                 } else {
                     format!("現在稼働中の {} を継続", self.ai_committee_sub_plan)
                 };
                 if !fallback_notes.is_empty() {
-                    execution_note.push_str(&format!(" [代替モデル: {}]", fallback_notes.join("; ")));
+                    execution_note.push_str(&format!(" [自動調整: {}]", fallback_notes.join("; ")));
                 }
 
                 let summary = AiCommitteeRunSummary {
                     run_unix,
                     models: models.clone(),
+                    thinking,
                     analyst: analyst.clone(),
                     bull: bull.clone(),
                     bear: bear.clone(),
