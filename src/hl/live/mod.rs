@@ -19,7 +19,7 @@ use tracing::{error, warn};
 use crate::{
     ai_committee::{
         build_gemini_http_client, compute_local_calibration, AiCalibrationStats,
-        AiCommitteeModels, AiCommitteeRunBrief, AiCommitteeRunOutcome, AiCommitteeRunSummary,
+        AiCommitteeRunBrief, AiCommitteeRunOutcome, AiCommitteeRunSummary, AiCommitteeSettings,
         AiCommitteeTelemetry, LocalAiOutcomeRecord, AI_MAX_DAILY_SWITCHES, AI_MAX_LEVERAGE,
     },
     client::{
@@ -328,6 +328,8 @@ struct HlLiveDiskState {
     #[serde(default)]
     ai_committee_auto_execute: Option<bool>,
     #[serde(default)]
+    ai_committee_settings_override: Option<AiCommitteeSettings>,
+    #[serde(default)]
     ai_committee_sub_plan: String,
     #[serde(default = "default_one_f64_live")]
     ai_committee_budget_scale: f64,
@@ -590,6 +592,8 @@ pub enum HlControlAction {
     },
     UpdateAiCommittee {
         auto_execute: Option<bool>,
+        settings: Option<AiCommitteeSettings>,
+        reset_settings: bool,
     },
     RunAiCommitteeNow,
     SwitchAndStartLive {
@@ -767,6 +771,7 @@ pub struct HlLiveManager {
     cash_carry_low_fr_since_unix: Option<u64>,
     // Feature 6: AI Committee & PostgreSQL Unified Store
     ai_committee_auto_execute: bool,
+    ai_committee_settings_override: Option<AiCommitteeSettings>,
     ai_committee_sub_plan: String,
     ai_committee_budget_scale: f64,
     ai_committee_last_run_unix: u64,
@@ -979,6 +984,7 @@ impl HlLiveManager {
             cash_carry_entry_unix: 0,
             cash_carry_low_fr_since_unix: None,
             ai_committee_auto_execute: config.ai_committee_auto_execute,
+            ai_committee_settings_override: None,
             ai_committee_sub_plan: "cash_wait".to_string(),
             ai_committee_budget_scale: 1.0,
             ai_committee_last_run_unix: 0,
@@ -1413,7 +1419,14 @@ impl HlLiveManager {
         }
     }
 
+    fn ai_committee_settings<'a>(&'a self, config: &'a HlBotConfig) -> &'a AiCommitteeSettings {
+        self.ai_committee_settings_override
+            .as_ref()
+            .unwrap_or(&config.ai_committee_settings)
+    }
+
     fn build_ai_committee_telemetry(&self, config: &HlBotConfig) -> AiCommitteeTelemetry {
+        let settings = self.ai_committee_settings(config);
         let now_unix = unix_now_secs();
         let pg_stats = self.pg_store.snapshot_stats();
         let calibration = self.effective_calibration_stats();
@@ -1426,7 +1439,7 @@ impl HlLiveManager {
             next_ai_debate_due_unix(
                 self.ai_committee_last_run_unix,
                 self.ai_committee_retry_after_unix,
-                config.ai_debate_interval_secs,
+                settings.debate_interval_secs,
             )
             .map(|due| due.saturating_sub(now_unix))
         } else {
@@ -1443,7 +1456,8 @@ impl HlLiveManager {
                 .ai_committee_pending_switch
                 .as_ref()
                 .map(|p| format!("{} ({})", p.target_plan, p.target_symbol)),
-            debate_interval_secs: config.ai_debate_interval_secs,
+            debate_interval_secs: settings.debate_interval_secs,
+            settings_overridden: self.ai_committee_settings_override.is_some(),
             next_debate_in_secs,
             last_run_unix: self.ai_committee_last_run_unix,
             total_runs: self.ai_committee_total_runs,
@@ -1452,13 +1466,7 @@ impl HlLiveManager {
             total_estimated_cost_usd: self.ai_committee_total_cost_usd,
             last_error: self.ai_committee_last_error.clone(),
             last_error_unix: self.ai_committee_last_error_unix,
-            models: AiCommitteeModels {
-                analyst: config.ai_model_analyst.clone(),
-                bull: config.ai_model_bull.clone(),
-                bear: config.ai_model_bear.clone(),
-                judge: config.ai_model_judge.clone(),
-                fallback: config.ai_model_fallback.clone(),
-            },
+            models: settings.models.clone(),
             pg_configured: pg_stats.configured,
             pg_connected: pg_stats.connected,
             pg_last_error: pg_stats.last_error,
@@ -2203,20 +2211,39 @@ impl HlLiveManager {
                 self.persist_live_state_checked(config, markets, "control_or_tick").await;
                 Ok(self.build_telemetry(config))
             }
-            HlControlAction::UpdateAiCommittee { auto_execute } => {
-                if let Some(en) = auto_execute {
-                    self.ai_committee_auto_execute = en;
+            HlControlAction::UpdateAiCommittee {
+                auto_execute,
+                settings,
+                reset_settings,
+            } => {
+                let next_override = match (settings, reset_settings) {
+                    (Some(_), true) => {
+                        return Err("AI 設定の保存と初期値への復元は別々に実行してください。".to_string());
+                    }
+                    (Some(settings), false) => Some(settings.validated()?),
+                    (None, true) => None,
+                    (None, false) => self.ai_committee_settings_override.clone(),
+                };
+                let previous =
+                    std::mem::replace(&mut self.ai_committee_settings_override, next_override);
+                let previous_auto_execute = self.ai_committee_auto_execute;
+                if let Some(enabled) = auto_execute {
+                    self.ai_committee_auto_execute = enabled;
                 }
+                if let Err(err) = self.save_to_disk(&config.live_state_path) {
+                    self.ai_committee_settings_override = previous;
+                    self.ai_committee_auto_execute = previous_auto_execute;
+                    return Err(format!("AI 議論の設定を保存できませんでした（{err:#}）"));
+                }
+                self.disk_save_error_streak = 0;
                 self.last_status_message = Some(format!(
-                    "🧠 AI 議論・自動切替設定を更新: {}",
+                    "AI 議論の設定を保存しました（{}）",
                     if self.ai_committee_auto_execute {
-                        "自動切替 ON (ハードガード通過時のみソフト撤退・移行)"
+                        "自動切替 ON"
                     } else {
-                        "提案＋記録のみ (実注文は切り替えません)"
+                        "提案と記録"
                     }
                 ));
-                self.persist_live_state_checked(config, markets, "update_ai_committee")
-                    .await;
                 Ok(self.build_telemetry(config))
             }
             HlControlAction::RunAiCommitteeNow => {
@@ -2416,7 +2443,7 @@ impl HlLiveManager {
             && next_ai_debate_due_unix(
                 self.ai_committee_last_run_unix,
                 self.ai_committee_retry_after_unix,
-                config.ai_debate_interval_secs,
+                self.ai_committee_settings(config).debate_interval_secs,
             )
             .is_none_or(|due| now_unix >= due)
         {

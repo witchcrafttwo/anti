@@ -4,10 +4,9 @@ use tracing::{info, warn};
 use crate::{
     ai_committee::{
         apply_hard_guards, compute_brier_score, evaluate_outcome_hit, fetch_news_and_fng,
-        run_four_stage_debate, AiAccountSnapshot, AiCoinMetric, AiCommitteeModels,
-        AiCommitteeRunBrief, AiCommitteeRunOutcome, AiCommitteeRunSummary,
-        AiCommitteeSuccessOutcome, AiMarketContextPack,
-        AiPositionBrief, AiSimLaneBrief, HardGuardInput, LocalAiOutcomeRecord,
+        run_four_stage_debate, AiAccountSnapshot, AiCoinMetric, AiCommitteeRunBrief,
+        AiCommitteeRunOutcome, AiCommitteeRunSummary, AiCommitteeSuccessOutcome,
+        AiMarketContextPack, AiPositionBrief, AiSimLaneBrief, HardGuardInput, LocalAiOutcomeRecord,
         GEMINI_API_BASE_URL, MAX_RECENT_LOCAL_OUTCOMES, MAX_RECENT_RUN_BRIEFS,
     },
     client::{HlCandle, HlOrderWire, HlUserFill},
@@ -372,13 +371,10 @@ impl HlLiveManager {
             recent_outcomes_summary,
         };
 
-        let models = AiCommitteeModels {
-            analyst: config.ai_model_analyst.clone(),
-            bull: config.ai_model_bull.clone(),
-            bear: config.ai_model_bear.clone(),
-            judge: config.ai_model_judge.clone(),
-            fallback: config.ai_model_fallback.clone(),
-        };
+        let models = self.ai_committee_settings(config).models.clone();
+        let started_for_auto_execution = self.ai_committee_auto_execute
+            && self.is_live()
+            && self.strategy_mode == HlStrategyMode::AiCommittee;
         let mark_px_map: HashMap<String, f64> = markets
             .iter()
             .filter(|(_, m)| m.mark_px.is_finite() && m.mark_px > 0.0)
@@ -394,7 +390,7 @@ impl HlLiveManager {
         self.ai_committee_retry_after_unix = 0;
         self.last_status_message = Some(format!(
             "🧠 AI 議論を実行中 ({} / Bull∥Bear={} / Judge={})...",
-            if is_manual { "手動テスト" } else { "定期" },
+            if is_manual { "手動" } else { "定期" },
             models.bull,
             models.judge
         ));
@@ -426,6 +422,8 @@ impl HlLiveManager {
                         .unwrap_or(0.0);
                     AiCommitteeRunOutcome::Success(Box::new(AiCommitteeSuccessOutcome {
                         run_unix: now_unix,
+                        requested_models: models,
+                        started_for_auto_execution,
                         models: debate.used_models,
                         fallback_notes: debate.fallback_notes,
                         input_summary_json,
@@ -479,7 +477,7 @@ impl HlLiveManager {
                 self.ai_committee_last_error_unix = at_unix;
                 if is_transient_server_error && !is_rate_limited {
                     let short_wait = crate::ai_committee::AI_TRANSIENT_RETRY_INTERVAL_SECS
-                        .min(config.ai_debate_interval_secs);
+                        .min(self.ai_committee_settings(config).debate_interval_secs);
                     self.ai_committee_retry_after_unix = at_unix.saturating_add(short_wait);
                 } else {
                     self.ai_committee_retry_after_unix = 0;
@@ -512,6 +510,8 @@ impl HlLiveManager {
             AiCommitteeRunOutcome::Success(outcome_box) => {
                 let AiCommitteeSuccessOutcome {
                     run_unix,
+                    requested_models,
+                    started_for_auto_execution,
                     models,
                     fallback_notes,
                     input_summary_json,
@@ -555,7 +555,10 @@ impl HlLiveManager {
                 };
                 let guard = apply_hard_guards(&judge, &bear, &guard_input);
 
-                let wants_switch = self.ai_committee_auto_execute
+                let same_models = requested_models == self.ai_committee_settings(config).models;
+                let wants_switch = started_for_auto_execution
+                    && same_models
+                    && self.ai_committee_auto_execute
                     && self.mode == HlExecutionMode::Live
                     && self.strategy_mode == HlStrategyMode::AiCommittee
                     && guard.final_verdict != "NO_GO"
@@ -581,6 +584,10 @@ impl HlLiveManager {
                     "自動切替 OFF のため提案＋記録のみ".to_string()
                 } else if self.mode != HlExecutionMode::Live {
                     "DRY_RUN 中のため提案＋記録のみ".to_string()
+                } else if !same_models {
+                    "モデル変更前の議論結果として記録。新しい設定は次回から適用".to_string()
+                } else if !started_for_auto_execution {
+                    "議論開始時の運用状態により提案と記録".to_string()
                 } else {
                     format!("現在稼働中の {} を継続", self.ai_committee_sub_plan)
                 };

@@ -454,6 +454,15 @@ impl HlLiveManager {
         if let Some(ae) = d.ai_committee_auto_execute {
             self.ai_committee_auto_execute = ae;
         }
+        self.ai_committee_settings_override = d
+            .ai_committee_settings_override
+            .and_then(|settings| match settings.validated() {
+                Ok(settings) => Some(settings),
+                Err(reason) => {
+                    warn!(%reason, "Invalid saved AI committee settings, using environment defaults");
+                    None
+                }
+            });
         if !d.ai_committee_sub_plan.trim().is_empty() {
             self.ai_committee_sub_plan = d.ai_committee_sub_plan;
         }
@@ -560,6 +569,7 @@ impl HlLiveManager {
             last_breaker_tripped: self.circuit_breaker_tripped,
             circuit_breaker_reason: self.circuit_breaker_reason.clone(),
             ai_committee_auto_execute: Some(self.ai_committee_auto_execute),
+            ai_committee_settings_override: self.ai_committee_settings_override.clone(),
             ai_committee_sub_plan: self.ai_committee_sub_plan.clone(),
             ai_committee_budget_scale: self.ai_committee_budget_scale,
             ai_committee_last_run_unix: self.ai_committee_last_run_unix,
@@ -1727,6 +1737,107 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
     }
 
+    #[tokio::test]
+    async fn ai_committee_settings_survive_restart_and_failed_updates() {
+        use std::time::{SystemTime, UNIX_EPOCH};
+
+        let unique = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
+        let dir = std::env::temp_dir().join(format!("hl_ai_settings_{}_{unique}", std::process::id()));
+        let mut config = HlBotConfig::from_env().unwrap();
+        config.live_state_path = dir.join("hl_state.json");
+        config.gemini_api_key = None;
+        config.database_url = None;
+        config.ai_committee_auto_execute = false;
+
+        let mut manager = HlLiveManager::initialize(Client::new(), &config).unwrap();
+        let markets = HashMap::new();
+        let mut settings = config.ai_committee_settings.clone();
+        settings.models.analyst = "  models/gemini-test-analyst  ".to_string();
+        settings.models.fallback = None;
+        settings.debate_interval_secs = 900;
+        let saved = manager
+            .handle_control_command(
+                &config,
+                &markets,
+                HlControlAction::UpdateAiCommittee {
+                    auto_execute: Some(true),
+                    settings: Some(settings),
+                    reset_settings: false,
+                },
+            )
+            .await
+            .unwrap()
+            .ai_committee;
+        assert!(saved.auto_execute && saved.settings_overridden);
+        assert_eq!(saved.models.analyst, "gemini-test-analyst");
+        assert_eq!(saved.models.fallback, None);
+        assert_eq!(saved.debate_interval_secs, 900);
+
+        let mut restored = HlLiveManager::initialize(Client::new(), &config).unwrap();
+        let after_restart = restored.build_telemetry(&config).ai_committee;
+        assert!(after_restart.auto_execute && after_restart.settings_overridden);
+        assert_eq!(after_restart.models, saved.models);
+        assert_eq!(after_restart.debate_interval_secs, 900);
+
+        let mut invalid = restored.ai_committee_settings(&config).clone();
+        invalid.debate_interval_secs = 299;
+        assert!(restored
+            .handle_control_command(
+                &config,
+                &markets,
+                HlControlAction::UpdateAiCommittee {
+                    auto_execute: Some(false),
+                    settings: Some(invalid),
+                    reset_settings: false,
+                },
+            )
+            .await
+            .is_err());
+
+        let mut unwritable = config.clone();
+        unwritable.live_state_path = config.live_state_path.join("state.json");
+        assert!(restored
+            .handle_control_command(
+                &unwritable,
+                &markets,
+                HlControlAction::UpdateAiCommittee {
+                    auto_execute: Some(false),
+                    settings: None,
+                    reset_settings: true,
+                },
+            )
+            .await
+            .is_err());
+        let after_failure = restored.build_telemetry(&config).ai_committee;
+        assert!(after_failure.auto_execute && after_failure.settings_overridden);
+        assert_eq!(after_failure.models, saved.models);
+        assert_eq!(after_failure.debate_interval_secs, 900);
+
+        let reset = restored
+            .handle_control_command(
+                &config,
+                &markets,
+                HlControlAction::UpdateAiCommittee {
+                    auto_execute: None,
+                    settings: None,
+                    reset_settings: true,
+                },
+            )
+            .await
+            .unwrap()
+            .ai_committee;
+        assert!(reset.auto_execute && !reset.settings_overridden);
+        assert_eq!(reset.models, config.ai_committee_settings.models);
+        assert_eq!(reset.debate_interval_secs, config.ai_committee_settings.debate_interval_secs);
+
+        let after_reset = HlLiveManager::initialize(Client::new(), &config).unwrap()
+            .build_telemetry(&config)
+            .ai_committee;
+        assert!(after_reset.auto_execute && !after_reset.settings_overridden);
+        fs::remove_file(&config.live_state_path).unwrap();
+        fs::remove_dir(dir).unwrap();
+    }
+
     #[test]
     fn builds_uniform_percentage_geometric_grid_levels() {
         let lo: f64 = 88.0;
@@ -1964,6 +2075,7 @@ mod tests {
             "auto_predict_unwind_order_px",
             "auto_predict_grid_half_pct",
             "ai_committee_auto_execute",
+            "ai_committee_settings_override",
             "ai_committee_sub_plan",
             "ai_committee_budget_scale",
             "ai_committee_last_run_unix",
@@ -2000,6 +2112,7 @@ mod tests {
         assert!(legacy.strategy_params.auto_predict_allow_directional_grid);
         assert!(!legacy.auto_best_config.allowed_strategies.is_empty());
         assert_eq!(legacy.ai_committee_sub_plan, "cash_wait");
+        assert_eq!(legacy.ai_committee_settings(&cfg), &cfg.ai_committee_settings);
         assert!((legacy.ai_committee_budget_scale - 1.0).abs() < 1e-9);
         assert_eq!(legacy.ai_committee_total_runs, 0);
 

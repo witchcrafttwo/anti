@@ -3,7 +3,10 @@ use std::{env, path::PathBuf, str::FromStr};
 use alloy::{primitives::Address, signers::local::PrivateKeySigner};
 use anyhow::{bail, Context, Result};
 
-use crate::ai_committee::AI_MAX_LEVERAGE;
+use crate::ai_committee::{
+    AiCommitteeModels, AiCommitteeSettings, AI_MAX_DEBATE_INTERVAL_SECS, AI_MAX_LEVERAGE,
+    AI_MIN_DEBATE_INTERVAL_SECS,
+};
 
 pub const MONITORED_HL_COINS: &[&str] = &["SOL", "ETH", "BTC", "DOGE", "XRP", "SUI", "HYPE"];
 pub const MN_UNIVERSE_COINS: &[&str] = &[
@@ -200,12 +203,7 @@ pub struct HlBotConfig {
     pub max_daily_orders: u32,
     pub gemini_api_key: Option<String>,
     pub gemini_timeout_secs: u64,
-    pub ai_model_analyst: String,
-    pub ai_model_bull: String,
-    pub ai_model_bear: String,
-    pub ai_model_judge: String,
-    pub ai_model_fallback: Option<String>,
-    pub ai_debate_interval_secs: u64,
+    pub ai_committee_settings: AiCommitteeSettings,
     pub ai_committee_auto_execute: bool,
     pub database_url: Option<String>,
     pub pg_equity_snapshot_secs: u64,
@@ -251,16 +249,20 @@ impl HlBotConfig {
             crate::ai_committee::GEMINI_DEFAULT_TIMEOUT_SECS,
         )?
         .clamp(10, 600);
-        let ai_model_analyst = env_or_default("AI_MODEL_ANALYST", "gemini-3.8-flash");
-        let ai_model_bull = env_or_default("AI_MODEL_BULL", "gemini-3.8-flash");
-        let ai_model_bear = env_or_default("AI_MODEL_BEAR", "gemini-3.8-flash");
-        let ai_model_judge = env_or_default("AI_MODEL_JUDGE", "gemini-4-hydrogen");
-        let ai_model_fallback = parse_optional_model_fallback_value(
-            env::var("AI_MODEL_FALLBACK").ok().as_deref(),
-            "gemini-3.8-flash",
-        );
-        let ai_debate_interval_secs =
-            parse_env("AI_DEBATE_INTERVAL_SECS", 14_400u64)?.clamp(300, 604_800);
+        let ai_committee_settings = AiCommitteeSettings {
+            models: AiCommitteeModels {
+                analyst: env_or_default("AI_MODEL_ANALYST", "gemini-3.8-flash"),
+                bull: env_or_default("AI_MODEL_BULL", "gemini-3.8-flash"),
+                bear: env_or_default("AI_MODEL_BEAR", "gemini-3.8-flash"),
+                judge: env_or_default("AI_MODEL_JUDGE", "gemini-4-hydrogen"),
+                fallback: parse_optional_model_fallback_value(
+                    env::var("AI_MODEL_FALLBACK").ok().as_deref(),
+                    "gemini-3.8-flash",
+                ),
+            },
+            debate_interval_secs: parse_env("AI_DEBATE_INTERVAL_SECS", 14_400u64)?
+                .clamp(AI_MIN_DEBATE_INTERVAL_SECS, AI_MAX_DEBATE_INTERVAL_SECS),
+        };
         let ai_committee_auto_execute = parse_env_bool("AI_COMMITTEE_AUTO_EXECUTE", false)?;
         let database_url = parse_optional_env_string("DATABASE_URL");
         let pg_equity_snapshot_secs =
@@ -287,12 +289,7 @@ impl HlBotConfig {
             max_daily_orders,
             gemini_api_key,
             gemini_timeout_secs,
-            ai_model_analyst,
-            ai_model_bull,
-            ai_model_bear,
-            ai_model_judge,
-            ai_model_fallback,
-            ai_debate_interval_secs,
+            ai_committee_settings,
             ai_committee_auto_execute,
             database_url,
             pg_equity_snapshot_secs,
@@ -405,11 +402,12 @@ mod tests {
         assert_eq!(HlStrategyMode::AiCommittee.id(), "ai_committee");
         let cfg = HlBotConfig::from_env().unwrap();
         assert_eq!(cfg.gemini_timeout_secs, 120);
-        assert_eq!(cfg.ai_model_analyst, "gemini-3.8-flash");
-        assert_eq!(cfg.ai_model_bull, "gemini-3.8-flash");
-        assert_eq!(cfg.ai_model_bear, "gemini-3.8-flash");
-        assert_eq!(cfg.ai_model_judge, "gemini-4-hydrogen");
-        assert_eq!(cfg.ai_model_fallback.as_deref(), Some("gemini-3.8-flash"));
+        let models = &cfg.ai_committee_settings.models;
+        assert_eq!(models.analyst, "gemini-3.8-flash");
+        assert_eq!(models.bull, "gemini-3.8-flash");
+        assert_eq!(models.bear, "gemini-3.8-flash");
+        assert_eq!(models.judge, "gemini-4-hydrogen");
+        assert_eq!(models.fallback.as_deref(), Some("gemini-3.8-flash"));
         assert_eq!(
             parse_optional_model_fallback_value(None, "gemini-3.8-flash").as_deref(),
             Some("gemini-3.8-flash")
@@ -431,7 +429,7 @@ mod tests {
                 .as_deref(),
             Some("gemini-2.5-flash")
         );
-        assert_eq!(cfg.ai_debate_interval_secs, 14_400);
+        assert_eq!(cfg.ai_committee_settings.debate_interval_secs, 14_400);
         assert!(!cfg.ai_committee_auto_execute);
         assert_eq!(cfg.pg_equity_snapshot_secs, 300);
         assert_eq!(cfg.pg_sim_snapshot_secs, 900);

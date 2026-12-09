@@ -69,7 +69,7 @@ async fn main() -> Result<()> {
         .build()
         .context("Failed to initialize HTTP client for Hyperliquid")?;
 
-    let mut live_mgr = HlLiveManager::initialize(http_client, &config)?;
+    let mut live_mgr = HlLiveManager::initialize(http_client.clone(), &config)?;
     let mut ai_result_rx = live_mgr.take_ai_result_rx();
     let (ws_event_tx, mut ws_event_rx) = mpsc::channel::<HlWsEvent>(64);
     let ws_handle = spawn_hyperliquid_ws(
@@ -95,7 +95,8 @@ async fn main() -> Result<()> {
     let (mode_tx, mut mode_rx) = mpsc::unbounded_channel::<HlModeCommand>();
 
     let _dashboard_handle = spawn_hl_dashboard_server(
-        config.dashboard_bind.clone(),
+        &config,
+        http_client,
         dash_tx.clone(),
         power_tx,
         mode_tx,

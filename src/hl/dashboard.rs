@@ -20,7 +20,8 @@ use tokio::sync::{mpsc, watch};
 use tracing::{error, info};
 
 use crate::{
-    config::HlExecutionMode,
+    ai_committee::{fetch_gemini_models, AiCommitteeSettings, GeminiEndpoint, GEMINI_API_BASE_URL},
+    config::{HlBotConfig, HlExecutionMode},
     live::{HlControlAction, HlDashboardSnapshot, HlModeCommand},
     simulator::HlSimLiveTarget,
     strategies::{AutoBestConfig, HlStrategyParams},
@@ -122,6 +123,9 @@ struct HlModeRequest {
     auto_best_config: Option<AutoBestConfig>,
     #[serde(default)]
     ai_committee_auto_execute: Option<bool>,
+    ai_committee_settings: Option<AiCommitteeSettings>,
+    #[serde(default)]
+    reset_ai_committee_settings: bool,
 }
 
 #[derive(Clone)]
@@ -131,6 +135,8 @@ struct HlDashboardState {
     power_tx: watch::Sender<bool>,
     mode_tx: mpsc::UnboundedSender<HlModeCommand>,
     operations: ControlOperations,
+    http: reqwest::Client,
+    gemini_api_key: Option<String>,
     pause_marker: PathBuf,
     started_at: Instant,
 }
@@ -159,14 +165,16 @@ fn persist_monitoring_enabled(marker: &Path, enabled: bool) -> std::io::Result<(
 }
 
 pub async fn spawn_hl_dashboard_server(
-    bind_addr: String,
+    config: &HlBotConfig,
+    http: reqwest::Client,
     dash_tx: watch::Sender<Arc<HlDashboardSnapshot>>,
     power_tx: watch::Sender<bool>,
     mode_tx: mpsc::UnboundedSender<HlModeCommand>,
     pause_marker: PathBuf,
     started_at: Instant,
 ) -> Result<tokio::task::JoinHandle<()>> {
-    let listener = tokio::net::TcpListener::bind(&bind_addr)
+    let bind_addr = &config.dashboard_bind;
+    let listener = tokio::net::TcpListener::bind(bind_addr)
         .await
         .with_context(|| format!("Failed to bind Hyperliquid bot dashboard on {bind_addr}"))?;
 
@@ -181,12 +189,15 @@ pub async fn spawn_hl_dashboard_server(
         power_tx,
         mode_tx,
         operations: ControlOperations::default(),
+        http,
+        gemini_api_key: config.gemini_api_key.clone(),
         pause_marker,
         started_at,
     };
 
     let app = Router::new()
         .route("/api/status", get(status_handler))
+        .route("/api/ai/models", get(gemini_models_handler))
         .route("/api/power", post(power_handler))
         .route("/api/mode", post(mode_handler))
         .route("/api/operations/{id}", get(operation_handler).post(submit_operation_handler))
@@ -205,6 +216,22 @@ pub async fn spawn_hl_dashboard_server(
 async fn status_handler(State(state): State<HlDashboardState>) -> impl IntoResponse {
     let snap = state.rx.borrow().clone();
     Json((*snap).clone())
+}
+
+async fn gemini_models_handler(State(state): State<HlDashboardState>) -> ControlResponse {
+    let Some(api_key) = state.gemini_api_key.as_deref() else {
+        return control_error(StatusCode::SERVICE_UNAVAILABLE, "Gemini API が未設定です。");
+    };
+    match fetch_gemini_models(GeminiEndpoint {
+        client: &state.http,
+        base_url: GEMINI_API_BASE_URL,
+        api_key,
+    })
+    .await
+    {
+        Ok(models) => (StatusCode::OK, Json(serde_json::json!({ "ok": true, "models": models }))),
+        Err(message) => control_error(StatusCode::BAD_GATEWAY, message),
+    }
 }
 
 async fn healthz_handler() -> &'static str {
@@ -391,6 +418,8 @@ async fn handle_mode(
             },
             "update_ai_committee" => HlControlAction::UpdateAiCommittee {
                 auto_execute: req.ai_committee_auto_execute,
+                settings: req.ai_committee_settings,
+                reset_settings: req.reset_ai_committee_settings,
             },
             "ai_committee_run_now" => HlControlAction::RunAiCommitteeNow,
             "sim_apply_to_live" => {

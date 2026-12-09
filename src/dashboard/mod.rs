@@ -32,7 +32,7 @@ pub use export::{
 };
 use proxy::{
     bot_power_all_proxy_handler, bot_power_proxy_handler, get_operation_proxy_handler,
-    hl_mode_proxy_handler, lp_mode_proxy_handler, lp_reset_proxy_handler,
+    hl_ai_models_proxy_handler, hl_mode_proxy_handler, lp_mode_proxy_handler, lp_reset_proxy_handler,
     submit_operation_proxy_handler, trade_mode_proxy_handler, trade_reset_proxy_handler,
 };
 
@@ -145,6 +145,7 @@ fn dashboard_router(app_state: DashboardAppState) -> Router {
         .route("/api/trade/{peer}/reset", post(trade_reset_proxy_handler))
         .route("/api/trade/{peer}/mode", post(trade_mode_proxy_handler))
         .route("/api/hl/{peer}/mode", post(hl_mode_proxy_handler))
+        .route("/api/hl/{peer}/ai/models", get(hl_ai_models_proxy_handler))
         .route(
             "/api/{kind}/{peer}/operations/{id}",
             get(get_operation_proxy_handler).post(submit_operation_proxy_handler),

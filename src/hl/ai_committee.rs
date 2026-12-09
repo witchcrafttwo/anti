@@ -1,4 +1,7 @@
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::{
+    collections::{BTreeMap, HashSet},
+    time::{Duration, SystemTime, UNIX_EPOCH},
+};
 
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -26,6 +29,8 @@ pub const GEMINI_DEFAULT_TIMEOUT_SECS: u64 = 120;
 pub const GEMINI_RETRY_DELAYS_MS: &[u64] = &[2_000, 5_000];
 pub const GEMINI_FALLBACK_RETRY_DELAYS_MS: &[u64] = &[2_000];
 pub const AI_TRANSIENT_RETRY_INTERVAL_SECS: u64 = 15 * 60;
+pub const AI_MIN_DEBATE_INTERVAL_SECS: u64 = 5 * 60;
+pub const AI_MAX_DEBATE_INTERVAL_SECS: u64 = 7 * 24 * 3600;
 pub const MAX_RECENT_LOCAL_OUTCOMES: usize = 200;
 pub const MAX_RECENT_RUN_BRIEFS: usize = 8;
 
@@ -38,6 +43,56 @@ pub struct AiCommitteeModels {
     pub judge: String,
     #[serde(default)]
     pub fallback: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct AiCommitteeSettings {
+    pub models: AiCommitteeModels,
+    pub debate_interval_secs: u64,
+}
+
+fn gemini_model_id(input: &str) -> Option<&str> {
+    let input = input.trim();
+    let id = input.strip_prefix("models/").unwrap_or(input);
+    (id.len() <= 128
+        && id.as_bytes().first().is_some_and(u8::is_ascii_alphanumeric)
+        && id
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.')))
+    .then_some(id)
+}
+
+impl AiCommitteeSettings {
+    pub fn validated(mut self) -> Result<Self, String> {
+        if !(AI_MIN_DEBATE_INTERVAL_SECS..=AI_MAX_DEBATE_INTERVAL_SECS)
+            .contains(&self.debate_interval_secs)
+        {
+            return Err("議論間隔は5分から7日までの範囲で指定してください。".to_string());
+        }
+        for (label, value) in [
+            ("現状分析", &mut self.models.analyst),
+            ("強気", &mut self.models.bull),
+            ("弱気", &mut self.models.bear),
+            ("裁定", &mut self.models.judge),
+        ] {
+            *value = gemini_model_id(value)
+                .ok_or_else(|| format!("{label}の Gemini モデル ID を確認してください。"))?
+                .to_string();
+        }
+        self.models.fallback = self
+            .models
+            .fallback
+            .as_deref()
+            .map(str::trim)
+            .filter(|model| !model.is_empty() && !model.eq_ignore_ascii_case("none"))
+            .map(|model| {
+                gemini_model_id(model)
+                    .map(str::to_owned)
+                    .ok_or_else(|| "代替の Gemini モデル ID を確認してください。".to_string())
+            })
+            .transpose()?;
+        Ok(self)
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -285,6 +340,7 @@ pub struct AiCommitteeTelemetry {
     pub budget_scale: f64,
     pub pending_switch_plan: Option<String>,
     pub debate_interval_secs: u64,
+    pub settings_overridden: bool,
     pub next_debate_in_secs: Option<u64>,
     pub last_run_unix: u64,
     pub total_runs: u64,
@@ -306,6 +362,8 @@ pub struct AiCommitteeTelemetry {
 #[derive(Debug, Clone)]
 pub struct AiCommitteeSuccessOutcome {
     pub run_unix: u64,
+    pub requested_models: AiCommitteeModels,
+    pub started_for_auto_execution: bool,
     pub models: AiCommitteeModels,
     pub fallback_notes: Vec<String>,
     pub input_summary_json: Value,
@@ -772,6 +830,96 @@ pub struct GeminiEndpoint<'a> {
     pub client: &'a reqwest::Client,
     pub base_url: &'a str,
     pub api_key: &'a str,
+}
+
+#[derive(Debug, Serialize)]
+pub struct GeminiModelOption {
+    pub id: String,
+    pub display_name: String,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct GeminiModelsPage {
+    #[serde(default)]
+    models: Vec<GeminiModelDescription>,
+    next_page_token: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct GeminiModelDescription {
+    name: String,
+    display_name: Option<String>,
+    #[serde(default)]
+    supported_generation_methods: Vec<String>,
+}
+
+pub async fn fetch_gemini_models(
+    endpoint: GeminiEndpoint<'_>,
+) -> Result<Vec<GeminiModelOption>, String> {
+    let result = tokio::time::timeout(Duration::from_secs(8), async {
+        let base = format!("{}/models", endpoint.base_url.trim_end_matches('/'));
+        let base = reqwest::Url::parse(&base)
+            .map_err(|_| "Gemini モデル一覧の接続先が無効です。".to_string())?;
+        let mut models = BTreeMap::new();
+        let mut tokens = HashSet::new();
+        let mut page_token: Option<String> = None;
+        loop {
+            let mut url = base.clone();
+            {
+                let mut query = url.query_pairs_mut();
+                query.append_pair("pageSize", "1000");
+                if let Some(token) = page_token.as_deref() {
+                    query.append_pair("pageToken", token);
+                }
+            }
+            let response = endpoint
+                .client
+                .get(url)
+                .header("x-goog-api-key", endpoint.api_key.trim())
+                .send()
+                .await
+                .map_err(|err| {
+                    let detail = format_reqwest_error_detail(&err, endpoint.api_key);
+                    format!("Gemini モデル一覧の通信エラー（{detail}）")
+                })?;
+            if !response.status().is_success() {
+                return Err(format!(
+                    "Gemini モデル一覧を取得できませんでした（HTTP {}）",
+                    response.status()
+                ));
+            }
+            let page: GeminiModelsPage = response
+                .json()
+                .await
+                .map_err(|_| "Gemini モデル一覧の応答を読み取れませんでした。".to_string())?;
+            for model in page.models {
+                if !model
+                    .supported_generation_methods
+                    .iter()
+                    .any(|method| method == "generateContent")
+                {
+                    continue;
+                }
+                if let Some(id) = gemini_model_id(&model.name) {
+                    models.insert(id.to_string(), model.display_name.unwrap_or_default());
+                }
+            }
+            let Some(next) = page.next_page_token.filter(|token| !token.is_empty()) else {
+                return Ok(models
+                    .into_iter()
+                    .map(|(id, display_name)| GeminiModelOption { id, display_name })
+                    .collect());
+            };
+            if !tokens.insert(next.clone()) {
+                return Err("Gemini モデル一覧のページを読み取れませんでした。".to_string());
+            }
+            page_token = Some(next);
+        }
+    })
+    .await;
+    result.map_err(|_| "Gemini モデル一覧の取得がタイムアウトしました。".to_string())?
 }
 
 #[derive(Clone, Copy)]
@@ -1402,6 +1550,55 @@ mod tests {
         io::{AsyncReadExt, AsyncWriteExt},
         net::TcpListener,
     };
+
+    #[tokio::test]
+    async fn model_catalog_follows_next_page_and_lists_generation_models() {
+        use axum::{
+            http::{HeaderMap, Uri},
+            routing::get,
+            Json, Router,
+        };
+
+        let router = Router::new().route(
+            "/models",
+            get(|headers: HeaderMap, uri: Uri| async move {
+                assert_eq!(headers["x-goog-api-key"], "catalog-test");
+                let page = match uri.query() {
+                    Some("pageSize=1000") => json!({
+                        "models": [
+                            { "name": "models/gemini-z", "supportedGenerationMethods": ["generateContent"] },
+                            { "name": "models/embedding", "supportedGenerationMethods": ["embedContent"] }
+                        ],
+                        "nextPageToken": "next+page"
+                    }),
+                    Some("pageSize=1000&pageToken=next%2Bpage") => json!({
+                        "models": [
+                            { "name": "models/gemini-z", "displayName": "Gemini Z", "supportedGenerationMethods": ["generateContent"] },
+                            { "name": "models/gemini-a", "displayName": "Gemini A", "supportedGenerationMethods": ["generateContent"] }
+                        ]
+                    }),
+                    query => panic!("Unexpected catalog query: {query:?}"),
+                };
+                Json(page)
+            }),
+        );
+        let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async { axum::serve(listener, router).await.unwrap() });
+        let models = fetch_gemini_models(GeminiEndpoint {
+            client: &reqwest::Client::new(),
+            base_url: &base,
+            api_key: "catalog-test",
+        })
+        .await
+        .unwrap();
+        server.abort();
+
+        assert_eq!(models.len(), 2);
+        assert_eq!(models[0].id, "gemini-a");
+        assert_eq!(models[1].id, "gemini-z");
+        assert_eq!(models[1].display_name, "Gemini Z");
+    }
 
     fn sample_judge(verdict: &str, plan: &str, conf: u8) -> JudgeOutput {
         JudgeOutput {

@@ -349,3 +349,19 @@ pub(super) async fn hl_mode_proxy_handler(
     )
     .await
 }
+
+pub(super) async fn hl_ai_models_proxy_handler(
+    State(state): State<DashboardAppState>,
+    AxumPath(peer_name): AxumPath<String>,
+) -> ControlResponse {
+    let Some(peer) = state
+        .hl_peers
+        .iter()
+        .find(|peer| peer.name.eq_ignore_ascii_case(&peer_name))
+    else {
+        return control_error(StatusCode::NOT_FOUND, format!("未知の Hyperliquid Bot: {peer_name}"));
+    };
+    let url = format!("{}/api/ai/models", peer.url.trim_end_matches('/'));
+    let request = state.http_client.get(url).timeout(Duration::from_secs(10));
+    proxy_bot_response(request, &peer.name).await
+}
