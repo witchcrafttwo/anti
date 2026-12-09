@@ -1267,9 +1267,10 @@ pub async fn run_four_stage_debate_with_delays(
     let ctx_val = serde_json::to_value(context).unwrap_or_else(|_| json!({}));
 
     // Stage 1: Analyst
-    let analyst_prompt = "You are a quantitative crypto market Analyst for Hyperliquid perpetuals. \
-Summarize objective technical indicators (1h/4h/24h/7d returns, ATR14, ER12/ER24, funding APR), news catalysts, and account drawdown concisely in Japanese/English JSON. \
-Return ONLY JSON with keys: {\"market_summary\": string, \"dominant_regime\": string, \"key_catalysts\": [string], \"favored_coins\": [string]}.";
+    let analyst_prompt = "あなたは Hyperliquid 無期限先物ポートフォリオの定量市場アナリスト (Analyst) です。\
+1h/4h/24h/7d 騰落率、ATR14、ER12/ER24、FR年率、ニュース要因、現在レジーム、口座ドローダウンを客観的に分析してください。\
+JSON キー名と symbol を除き、すべての文章・要約・項目は必ず自然な日本語で簡潔に記述してください（英語の文章は禁止）。\
+返すのは以下の JSON のみ: {\"market_summary\": string, \"dominant_regime\": string, \"key_catalysts\": [string], \"favored_coins\": [string]}";
     let (analyst, u1, used_analyst, note1) = call_gemini_stage_with_fallback::<AnalystOutput>(
         endpoint,
         GeminiStageRetry {
@@ -1295,12 +1296,16 @@ Return ONLY JSON with keys: {\"market_summary\": string, \"dominant_regime\": st
         "allowed_plans": AI_ALLOWED_PLANS,
         "monitored_coins": MONITORED_HL_COINS,
     });
-    let bull_prompt = "You are the Bull Strategist on a conservative Hyperliquid risk committee. \
-Identify the highest risk-adjusted edge among ONLY the allowed plans (`grid_std`, `grid_wide`, `grid_tight`, `directional_grid`, `bb_reversion`, `auto_predict`, `cash_wait`) and monitored coins (`SOL`, `ETH`, `BTC`, `DOGE`, `XRP`, `SUI`, `HYPE`). \
-Return ONLY JSON: {\"recommended_plan\": string, \"target_symbol\": string, \"thesis\": string, \"expected_edge\": string, \"catalysts\": [string]}.";
-    let bear_prompt = "You are the adversarial Bear Risk Officer on a Hyperliquid trading committee. \
-Scrutinize flash-crash risk, extreme funding squeeze, macro/news traps, whipsaw costs, and current drawdown. Rate severity strictly as LOW, MEDIUM, HIGH, or CRITICAL. \
-Return ONLY JSON: {\"severity\": \"LOW|MEDIUM|HIGH|CRITICAL\", \"major_risks\": [string], \"funding_and_news_concerns\": string, \"recommended_caution\": string}.";
+    let bull_prompt = "あなたは保守的な Hyperliquid リスク委員会の強気ストラテジスト (Bull) です。\
+アナリスト要約と市場データに基づき、許可されたプラン (`grid_std`, `grid_wide`, `grid_tight`, `directional_grid`, `bb_reversion`, `auto_predict`, `cash_wait`) \
+と監視銘柄 (`SOL`, `ETH`, `BTC`, `DOGE`, `XRP`, `SUI`, `HYPE`) の中からリスク調整後リターンが最も期待できる 1 案を提案してください。\
+recommended_plan と target_symbol の ID 以外は、thesis・expected_edge・catalysts すべて必ず自然な日本語で記述してください（英語の文章は禁止）。\
+返すのは以下の JSON のみ: {\"recommended_plan\": string, \"target_symbol\": string, \"thesis\": string, \"expected_edge\": string, \"catalysts\": [string]}";
+    let bear_prompt = "あなたは Hyperliquid 取引委員会の厳格なリスク監査官 (Bear) です。\
+急落リスク、極端な FR 踏み上げ、ニュースの罠、往復ビンタコスト、現在のドローダウンを容赦なく精査してください。\
+severity は厳密に LOW / MEDIUM / HIGH / CRITICAL のいずれか 1 つを選び、\
+それ以外の項目 (major_risks・funding_and_news_concerns・recommended_caution) は必ず自然な日本語で簡潔に記述してください（英語の文章は禁止）。\
+返すのは以下の JSON のみ: {\"severity\": \"LOW|MEDIUM|HIGH|CRITICAL\", \"major_risks\": [string], \"funding_and_news_concerns\": string, \"recommended_caution\": string}";
 
     let (bull_res, bear_res) = tokio::join!(
         call_gemini_stage_with_fallback::<BullOutput>(
@@ -1348,11 +1353,12 @@ Return ONLY JSON: {\"severity\": \"LOW|MEDIUM|HIGH|CRITICAL\", \"major_risks\": 
         "allowed_plans": AI_ALLOWED_PLANS,
         "monitored_coins": MONITORED_HL_COINS,
     });
-    let judge_prompt = "You are the Final Portfolio Judge enforcing strict risk discipline. \
-Capital preservation beats FOMO: if Bull's thesis has unmitigated Bear risks or weak asymmetric edge, choose `NO_GO` or `cash_wait` or `GO_SMALLER`. \
-`target_plan` MUST be one of `grid_std`, `grid_wide`, `grid_tight`, `directional_grid`, `bb_reversion`, `auto_predict`, `cash_wait`. \
-`verdict` MUST be `GO`, `GO_SMALLER`, or `NO_GO`. `confidence` MUST be integer 0..=100. All text fields MUST be substantive and non-empty. \
-Return ONLY JSON: {\"verdict\": string, \"target_plan\": string, \"target_symbol\": string, \"confidence\": integer, \"thesis\": string, \"invalidation\": string, \"counterparty_risk\": string, \"unpaid_risks\": [string]}.";
+    let judge_prompt = "あなたは厳格なリスク規律を守る最終投資委員会ジャッジ (Judge) です。\
+機会損失への焦りより元本防衛を最優先し、Bear のリスク指摘に対する十分な非対称エッジが無ければ `NO_GO`・`cash_wait`・`GO_SMALLER` を選んでください。\
+制約: target_plan は `grid_std`, `grid_wide`, `grid_tight`, `directional_grid`, `bb_reversion`, `auto_predict`, `cash_wait` のみ、\
+verdict は `GO` / `GO_SMALLER` / `NO_GO` のみ、confidence は 0〜100 の整数。\
+verdict・target_plan・target_symbol のコード値以外は、thesis・invalidation・counterparty_risk・unpaid_risks の全項目を必ず自然な日本語で中身のある文章として記述してください（空文字や英語の文章は禁止）。\
+返すのは以下の JSON のみ: {\"verdict\": string, \"target_plan\": string, \"target_symbol\": string, \"confidence\": integer, \"thesis\": string, \"invalidation\": string, \"counterparty_risk\": string, \"unpaid_risks\": [string]}";
 
     let (judge, u4, used_judge, note4) = call_gemini_stage_with_fallback::<JudgeOutput>(
         endpoint,
@@ -1913,7 +1919,9 @@ mod tests {
                         })
                         .to_string()
                     };
-                    let (code, body) = if req.contains("quantitative crypto market Analyst") {
+                    let (code, body) = if !req.contains("必ず自然な日本語") {
+                        (500, "prompt must require Japanese".to_string())
+                    } else if req.contains("市場アナリスト (Analyst)") {
                         (
                             200,
                             wrap(json!({
@@ -1923,25 +1931,25 @@ mod tests {
                                 "favored_coins": ["SOL"]
                             })),
                         )
-                    } else if req.contains("Bull Strategist") {
+                    } else if req.contains("強気ストラテジスト (Bull)") {
                         (
                             200,
                             wrap(json!({
                                 "recommended_plan": "grid_std",
                                 "target_symbol": "SOL",
-                                "thesis": "Stable range",
-                                "expected_edge": "Maker spread",
-                                "catalysts": ["ATR"]
+                                "thesis": "落ち着いたレンジ相場",
+                                "expected_edge": "Maker スプレッド収益",
+                                "catalysts": ["ATR安定"]
                             })),
                         )
-                    } else if req.contains("Bear Risk Officer") {
+                    } else if req.contains("リスク監査官 (Bear)") {
                         (
                             200,
                             wrap(json!({
                                 "severity": "LOW",
                                 "major_risks": [],
-                                "funding_and_news_concerns": "Calm",
-                                "recommended_caution": "Keep 2x"
+                                "funding_and_news_concerns": "特段の過熱なし",
+                                "recommended_caution": "レバレッジ 2x 以下を維持"
                             })),
                         )
                     } else if req.contains("models/gemini-4-hydrogen:generateContent") {
@@ -1951,7 +1959,7 @@ mod tests {
                             r#"{"error":{"code":503,"message":"Model overloaded","status":"UNAVAILABLE"}}"#.to_string(),
                         )
                     } else if req.contains("models/gemini-3.8-flash:generateContent")
-                        && req.contains("Final Portfolio Judge")
+                        && req.contains("最終投資委員会ジャッジ (Judge)")
                     {
                         jf.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                         (
@@ -1961,9 +1969,9 @@ mod tests {
                                 "target_plan": "grid_std",
                                 "target_symbol": "SOL",
                                 "confidence": 82,
-                                "thesis": "Fallback Judge approves range grid",
-                                "invalidation": "BTC -3%",
-                                "counterparty_risk": "Perp spread",
+                                "thesis": "代替モデル裁定: レンジ帯の標準グリッドが妥当",
+                                "invalidation": "BTC が 1 時間で 3% 超急落した場合",
+                                "counterparty_risk": "無期限先物の流動性・スプレッド拡大",
                                 "unpaid_risks": []
                             })),
                         )
