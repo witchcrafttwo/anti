@@ -1,5 +1,9 @@
 use super::*;
 
+pub const PAIR_MIN_ORDER_NOTIONAL_USD: f64 = 10.5;
+pub const PAIR_HEDGE_MISMATCH_TOLERANCE_PCT: f64 = 5.0;
+
+#[cfg(test)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PairEntryOutcome {
     BothFilled,
@@ -8,6 +12,7 @@ pub enum PairEntryOutcome {
     RollbackBtcOnly,
 }
 
+#[cfg(test)]
 pub fn classify_pair_entry_outcome(alt_filled: bool, btc_filled: bool) -> PairEntryOutcome {
     match (alt_filled, btc_filled) {
         (true, true) => PairEntryOutcome::BothFilled,
@@ -15,6 +20,111 @@ pub fn classify_pair_entry_outcome(alt_filled: bool, btc_filled: bool) -> PairEn
         (true, false) => PairEntryOutcome::RollbackAltOnly,
         (false, true) => PairEntryOutcome::RollbackBtcOnly,
     }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum PairHedgeAssessment {
+    NoneFilled,
+    Hedged {
+        alt_notional_usd: f64,
+        btc_notional_usd: f64,
+    },
+    UnwindAlt {
+        alt_notional_usd: f64,
+        reason: String,
+    },
+    UnwindBtc {
+        btc_notional_usd: f64,
+        reason: String,
+    },
+    Imbalanced {
+        alt_notional_usd: f64,
+        btc_notional_usd: f64,
+        excess_on_alt: bool,
+        excess_notional_usd: f64,
+    },
+}
+
+pub fn assess_pair_hedge_fills(
+    alt_notional_usd: f64,
+    btc_notional_usd: f64,
+    tolerance_pct: f64,
+    min_leg_notional_usd: f64,
+) -> PairHedgeAssessment {
+    let alt = if alt_notional_usd.is_finite() && alt_notional_usd > 1e-6 {
+        alt_notional_usd
+    } else {
+        0.0
+    };
+    let btc = if btc_notional_usd.is_finite() && btc_notional_usd > 1e-6 {
+        btc_notional_usd
+    } else {
+        0.0
+    };
+    if alt <= 0.0 && btc <= 0.0 {
+        return PairHedgeAssessment::NoneFilled;
+    }
+    if alt > 0.0 && btc <= 0.0 {
+        return PairHedgeAssessment::UnwindAlt {
+            alt_notional_usd: alt,
+            reason: "BTC 側が約定しなかったため".to_string(),
+        };
+    }
+    if btc > 0.0 && alt <= 0.0 {
+        return PairHedgeAssessment::UnwindBtc {
+            btc_notional_usd: btc,
+            reason: "ALT 側が約定しなかったため".to_string(),
+        };
+    }
+    let max_n = alt.max(btc);
+    let min_n = alt.min(btc);
+    let diff = (alt - btc).abs();
+    let mismatch_pct = (diff / max_n) * 100.0;
+    if min_n >= min_leg_notional_usd && mismatch_pct <= tolerance_pct {
+        PairHedgeAssessment::Hedged {
+            alt_notional_usd: alt,
+            btc_notional_usd: btc,
+        }
+    } else {
+        PairHedgeAssessment::Imbalanced {
+            alt_notional_usd: alt,
+            btc_notional_usd: btc,
+            excess_on_alt: alt > btc,
+            excess_notional_usd: diff,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+pub struct IocOrderFill {
+    pub filled_sz: f64,
+    pub avg_px: f64,
+}
+
+impl IocOrderFill {
+    pub fn filled_notional_usd(self) -> f64 {
+        if self.filled_sz > 0.0 && self.avg_px > 0.0 {
+            self.filled_sz * self.avg_px
+        } else {
+            0.0
+        }
+    }
+}
+
+fn generate_hl_cloid(nonce_seed: u64, asset: u32, size: f64) -> String {
+    let ts_nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let raw = format!("{nonce_seed}:{ts_nanos}:{asset}:{size:.8}");
+    let digest = keccak256(raw.as_bytes());
+    let mut out = String::with_capacity(34);
+    out.push_str("0x");
+    for b in &digest.as_slice()[..16] {
+        use std::fmt::Write as _;
+        let _ = write!(out, "{b:02x}");
+    }
+    out
 }
 
 impl HlLiveManager {
@@ -724,6 +834,19 @@ impl HlLiveManager {
         is_long: bool,
         notional_usd: f64,
     ) -> Result<bool> {
+        let fill = self
+            .place_macro_ioc_order_detailed(signer, mkt, is_long, notional_usd)
+            .await?;
+        Ok(fill.filled_sz > 0.0)
+    }
+
+    pub(super) async fn place_macro_ioc_order_detailed(
+        &self,
+        signer: &PrivateKeySigner,
+        mkt: &HlAssetMarket,
+        is_long: bool,
+        notional_usd: f64,
+    ) -> Result<IocOrderFill> {
         if !mkt.mark_px.is_finite()
             || mkt.mark_px <= 0.0
             || !notional_usd.is_finite()
@@ -735,12 +858,12 @@ impl HlLiveManager {
                 notional_usd,
                 "Aborted IOC entry order due to non-positive mark price or notional"
             );
-            return Ok(false);
+            return Ok(IocOrderFill::default());
         }
         let sz_str = format_hl_size(notional_usd / mkt.mark_px, mkt.sz_decimals);
         let req_sz = sz_str.parse::<f64>().unwrap_or(0.0);
         if sz_str == "0" || req_sz <= 0.0 {
-            return Ok(false);
+            return Ok(IocOrderFill::default());
         }
         let exec_px = if is_long {
             mkt.mark_px * 1.006
@@ -756,7 +879,7 @@ impl HlLiveManager {
             tif: "Ioc",
         };
         match self.client.place_order(signer, &wire).await? {
-            HlOrderResult::Filled { total_sz, .. } => {
+            HlOrderResult::Filled { total_sz, avg_px } => {
                 if total_sz > 0.0 && !is_ioc_fill_complete(total_sz, req_sz, 0.95) {
                     warn!(
                         coin = %mkt.coin,
@@ -765,7 +888,11 @@ impl HlLiveManager {
                         "IOC entry order partially filled below 95%"
                     );
                 }
-                Ok(total_sz > 0.0)
+                let eff_px = if avg_px > 0.0 { avg_px } else { mkt.mark_px };
+                Ok(IocOrderFill {
+                    filled_sz: total_sz.max(0.0),
+                    avg_px: eff_px,
+                })
             }
             HlOrderResult::Resting { oid } => {
                 warn!(
@@ -776,7 +903,56 @@ impl HlLiveManager {
                 if let Err(err) = self.client.cancel_order(signer, mkt.asset_index, oid).await {
                     warn!(coin = %mkt.coin, oid, error = %err, "Failed cancelling unexpected Resting order from IOC entry");
                 }
-                Ok(false)
+                Ok(IocOrderFill::default())
+            }
+        }
+    }
+
+    pub(super) async fn place_reduce_only_ioc_size_detailed(
+        &self,
+        signer: &PrivateKeySigner,
+        mkt: &HlAssetMarket,
+        is_buy: bool,
+        size: f64,
+    ) -> Result<IocOrderFill> {
+        if !mkt.mark_px.is_finite()
+            || mkt.mark_px <= 0.0
+            || !size.is_finite()
+            || size <= 0.0
+        {
+            return Ok(IocOrderFill::default());
+        }
+        let sz_str = format_hl_size(size, mkt.sz_decimals);
+        let req_sz = sz_str.parse::<f64>().unwrap_or(0.0);
+        if sz_str == "0" || req_sz <= 0.0 {
+            return Ok(IocOrderFill::default());
+        }
+        let close_px = if is_buy {
+            mkt.mark_px * 1.015
+        } else {
+            mkt.mark_px * 0.985
+        };
+        let wire = HlOrderWire {
+            asset: mkt.asset_index,
+            is_buy,
+            price: format_hl_price(close_px, mkt.sz_decimals),
+            size: sz_str,
+            reduce_only: true,
+            tif: "Ioc",
+        };
+        match self.client.place_order(signer, &wire).await? {
+            HlOrderResult::Filled { total_sz, avg_px } => {
+                let eff_px = if avg_px > 0.0 { avg_px } else { mkt.mark_px };
+                Ok(IocOrderFill {
+                    filled_sz: total_sz.max(0.0),
+                    avg_px: eff_px,
+                })
+            }
+            HlOrderResult::Resting { oid } => {
+                if let Err(err) = self.client.cancel_order(signer, mkt.asset_index, oid).await {
+                    warn!(coin = %mkt.coin, oid, error = %err, "Failed cancelling unexpected Resting reduce-only IOC");
+                }
+                Ok(IocOrderFill::default())
             }
         }
     }
@@ -846,6 +1022,19 @@ impl HlLiveManager {
         size: f64,
         slippage_pct: f64,
     ) -> Result<(bool, f64, f64)> {
+        self.execute_spot_order_ioc_with_cloid(signer, spot_mkt, is_buy, size, slippage_pct, None)
+            .await
+    }
+
+    pub(super) async fn execute_spot_order_ioc_with_cloid(
+        &self,
+        signer: &PrivateKeySigner,
+        spot_mkt: &HlSpotMarket,
+        is_buy: bool,
+        size: f64,
+        slippage_pct: f64,
+        cloid: Option<&str>,
+    ) -> Result<(bool, f64, f64)> {
         if !spot_mkt.mark_px.is_finite() || spot_mkt.mark_px <= 0.0 || !size.is_finite() || size <= 0.0 {
             return Ok((false, 0.0, 0.0));
         }
@@ -871,7 +1060,11 @@ impl HlLiveManager {
             reduce_only: false, // Spot MUST NEVER set reduce_only=true
             tif: "Ioc",
         };
-        match self.client.place_order(signer, &wire).await? {
+        match self
+            .client
+            .place_order_with_cloid(signer, &wire, cloid)
+            .await?
+        {
             HlOrderResult::Filled { total_sz, avg_px } => {
                 let complete = total_sz > 0.0 && is_ioc_fill_complete(total_sz, req_sz, 0.95);
                 let fill_px = if avg_px > 0.0 { avg_px } else { ref_px };
@@ -892,54 +1085,305 @@ impl HlLiveManager {
         }
     }
 
+    fn current_spot_total_for(&self, base_token: &str, base_token_index: u64) -> f64 {
+        self.last_account
+            .spot_balances
+            .iter()
+            .find(|b| {
+                b.coin.eq_ignore_ascii_case(base_token) || b.token == base_token_index
+            })
+            .map(|b| b.total.max(0.0))
+            .unwrap_or(0.0)
+    }
+
+    fn current_spot_avail_for(&self, base_token: &str, base_token_index: u64) -> f64 {
+        self.last_account
+            .spot_balances
+            .iter()
+            .find(|b| {
+                b.coin.eq_ignore_ascii_case(base_token) || b.token == base_token_index
+            })
+            .map(|b| (b.total - b.hold).max(0.0))
+            .unwrap_or(0.0)
+    }
+
+    fn apply_spot_unwind_fill_decrement(&mut self, sold_sz: f64, min_step: f64) {
+        if sold_sz.is_finite() && sold_sz > 0.0 {
+            let next = (self.cash_carry_spot_qty - sold_sz).max(0.0);
+            self.cash_carry_spot_qty = if next < min_step * 0.5 { 0.0 } else { next };
+            self.daily_orders_placed += 1;
+            self.live_fills_count += 1;
+        }
+    }
+
+    pub(super) async fn reconcile_pending_cash_carry_spot_unwind(
+        &mut self,
+        signer: &PrivateKeySigner,
+    ) -> Result<(bool, f64)> {
+        let Some(pending) = self.pending_cash_carry_spot_unwind.clone() else {
+            return Ok((true, 0.0));
+        };
+        let Some(user) = self.account_address else {
+            return Ok((false, 0.0));
+        };
+        let min_step = self
+            .spot_markets
+            .get(&pending.coin)
+            .map(|m| 1.0 / 10_f64.powi(m.sz_decimals as i32))
+            .unwrap_or(1e-6);
+
+        let status_res = self
+            .client
+            .fetch_order_status_by_cloid(user, &pending.cloid)
+            .await;
+
+        match status_res {
+            Ok(HlOrderStatusInfo::Found {
+                oid,
+                status,
+                filled_sz,
+                ..
+            }) => {
+                let mut eff_status = status;
+                let mut eff_filled_sz = filled_sz;
+                if eff_status.eq_ignore_ascii_case("open") {
+                    if let Some(spot_mkt) = self.spot_markets.get(&pending.coin) {
+                        let _ = self
+                            .client
+                            .cancel_order(signer, spot_mkt.asset_id, oid)
+                            .await;
+                    }
+                    tokio::time::sleep(self.retry_delay).await;
+                    match self
+                        .client
+                        .fetch_order_status_by_cloid(user, &pending.cloid)
+                        .await
+                    {
+                        Ok(HlOrderStatusInfo::Found {
+                            status: s2,
+                            filled_sz: f2,
+                            ..
+                        }) if !s2.eq_ignore_ascii_case("open") => {
+                            eff_status = s2;
+                            eff_filled_sz = f2;
+                        }
+                        _ => {
+                            return Ok((false, 0.0));
+                        }
+                    }
+                }
+
+                let fills_sz: f64 = self
+                    .client
+                    .fetch_user_fills(user)
+                    .await
+                    .unwrap_or_default()
+                    .iter()
+                    .filter(|f| {
+                        f.oid == oid || f.cloid.as_deref() == Some(pending.cloid.as_str())
+                    })
+                    .map(|f| f.sz.max(0.0))
+                    .sum();
+                let actual_sold = eff_filled_sz
+                    .max(fills_sz)
+                    .min(pending.requested_sz)
+                    .max(0.0);
+                self.apply_spot_unwind_fill_decrement(actual_sold, min_step);
+                self.pending_cash_carry_spot_unwind = None;
+                let _ = self.sync_account_logged("cash_carry_spot_reconcile").await;
+                let state_path = self.live_state_path.clone();
+                self.save_live_state_logged(&state_path, "cash_carry_spot_reconcile");
+                tracing::info!(
+                    coin = %pending.coin,
+                    cloid = %pending.cloid,
+                    status = %eff_status,
+                    actual_sold,
+                    remaining_spot_qty = self.cash_carry_spot_qty,
+                    "Reconciled lost Cash & Carry spot unwind order via orderStatus"
+                );
+                Ok((true, actual_sold))
+            }
+            Ok(HlOrderStatusInfo::Unknown) => {
+                let fills = match self.client.fetch_user_fills(user).await {
+                    Ok(f) => f,
+                    Err(_) => return Ok((false, 0.0)),
+                };
+                if !self
+                    .sync_account_logged("cash_carry_spot_reconcile_unknown")
+                    .await
+                {
+                    return Ok((false, 0.0));
+                }
+                if self.last_open_orders.iter().any(|o| {
+                    o.side == "A"
+                        && (o.coin.eq_ignore_ascii_case(&pending.pair_name)
+                            || o.coin.eq_ignore_ascii_case(&pending.base_token))
+                }) {
+                    return Ok((false, 0.0));
+                }
+
+                let fills_sz: f64 = fills
+                    .iter()
+                    .filter(|f| {
+                        f.cloid.as_deref() == Some(pending.cloid.as_str())
+                            || ((f.coin.eq_ignore_ascii_case(&pending.pair_name)
+                                || f.coin.eq_ignore_ascii_case(&pending.base_token))
+                                && f.side == "A"
+                                && f.tid.is_none_or(|t| {
+                                    pending.pre_last_fill_tid.is_none_or(|prev| t > prev)
+                                })
+                                && (f.time_ms == 0
+                                    || f.time_ms.saturating_add(2_000) >= pending.sent_at_ms))
+                    })
+                    .map(|f| f.sz.max(0.0))
+                    .sum();
+                let cur_total = self
+                    .current_spot_total_for(&pending.base_token, pending.base_token_index);
+                let bal_drop = (pending.pre_spot_total - cur_total).max(0.0);
+                let actual_sold = fills_sz
+                    .max(bal_drop)
+                    .min(pending.requested_sz)
+                    .max(0.0);
+                self.apply_spot_unwind_fill_decrement(actual_sold, min_step);
+                self.pending_cash_carry_spot_unwind = None;
+                let state_path = self.live_state_path.clone();
+                self.save_live_state_logged(&state_path, "cash_carry_spot_reconcile_unknown");
+                Ok((true, actual_sold))
+            }
+            Err(err) => {
+                warn!(
+                    coin = %pending.coin,
+                    cloid = %pending.cloid,
+                    error = %err,
+                    "Failed querying orderStatus for pending Spot unwind; keeping pending state to avoid overselling"
+                );
+                Ok((false, 0.0))
+            }
+        }
+    }
+
     pub(super) async fn close_cash_carry_spot_leg_ioc(
         &mut self,
         signer: &PrivateKeySigner,
         slippage_pct: f64,
     ) -> Result<(bool, f64, f64)> {
+        if self.pending_cash_carry_spot_unwind.is_some() {
+            let (reconciled, sold_prev) =
+                self.reconcile_pending_cash_carry_spot_unwind(signer).await?;
+            if !reconciled {
+                return Ok((false, 0.0, 0.0));
+            }
+            if self.cash_carry_spot_qty <= 1e-8 {
+                let mark_px = self
+                    .cash_carry_coin
+                    .as_ref()
+                    .and_then(|c| self.spot_markets.get(c))
+                    .map(|m| m.mark_px)
+                    .unwrap_or(0.0);
+                return Ok((true, sold_prev, mark_px));
+            }
+        }
+
         let Some(coin) = self.cash_carry_coin.clone() else {
             return Ok((true, 0.0, 0.0));
         };
-        if self.cash_carry_spot_qty <= 1e-8 {
-            return Ok((true, 0.0, 0.0));
-        }
         let Some(spot_mkt) = self.spot_markets.get(&coin).cloned() else {
             return Err(anyhow!("{coin} の Spot 市場情報が無く現物売却できません"));
         };
-        let avail_bal = self
-            .last_account
-            .spot_balances
-            .iter()
-            .find(|b| {
-                b.coin.eq_ignore_ascii_case(&spot_mkt.base_token)
-                    || b.token == spot_mkt.base_token_index
-            })
-            .map(|b| (b.total - b.hold).max(0.0))
-            .unwrap_or(0.0);
-        // Never sell unrelated Spot holdings; clamp strictly to tracked Cash & Carry leg
-        let sell_qty = self.cash_carry_spot_qty.min(avail_bal);
         let min_step = 1.0 / 10_f64.powi(spot_mkt.sz_decimals as i32);
-        if sell_qty < min_step {
+        if self.cash_carry_spot_qty < min_step {
+            self.cash_carry_spot_qty = 0.0;
+            let state_path = self.live_state_path.clone();
+            self.save_live_state_logged(&state_path, "cash_carry_spot_dust");
+            return Ok((true, 0.0, spot_mkt.mark_px));
+        }
+
+        let avail_bal =
+            self.current_spot_avail_for(&spot_mkt.base_token, spot_mkt.base_token_index);
+        let pre_spot_total =
+            self.current_spot_total_for(&spot_mkt.base_token, spot_mkt.base_token_index);
+        // Never sell unrelated/manual Spot holdings; clamp strictly to tracked Cash & Carry leg
+        let sell_qty = self.cash_carry_spot_qty.min(avail_bal);
+        let req_str = format_hl_size(sell_qty, spot_mkt.sz_decimals);
+        let req_sz = req_str.parse::<f64>().unwrap_or(0.0);
+        if req_sz < min_step || sell_qty < min_step {
             if avail_bal < min_step {
                 self.cash_carry_spot_qty = 0.0;
+                let state_path = self.live_state_path.clone();
+                self.save_live_state_logged(&state_path, "cash_carry_spot_empty");
                 return Ok((true, 0.0, spot_mkt.mark_px));
             }
             return Ok((false, 0.0, 0.0));
         }
-        let mut res = self
-            .execute_spot_order_ioc(signer, &spot_mkt, false, sell_qty, slippage_pct)
-            .await;
-        if res.is_err() {
-            tokio::time::sleep(Duration::from_millis(250)).await;
-            res = self
-                .execute_spot_order_ioc(signer, &spot_mkt, false, sell_qty, slippage_pct)
-                .await;
+
+        let pre_last_fill_tid = match self.account_address {
+            Some(user) => self
+                .client
+                .fetch_user_fills(user)
+                .await
+                .ok()
+                .and_then(|fs| fs.iter().filter_map(|f| f.tid).max()),
+            None => None,
+        };
+        let cloid = generate_hl_cloid(self.client.next_nonce_ms(), spot_mkt.asset_id, req_sz);
+        let sent_at_ms = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_millis() as u64)
+            .unwrap_or(0);
+
+        self.pending_cash_carry_spot_unwind = Some(PendingSpotUnwindOrder {
+            coin: coin.clone(),
+            pair_name: spot_mkt.pair_name.clone(),
+            base_token: spot_mkt.base_token.clone(),
+            base_token_index: spot_mkt.base_token_index,
+            cloid: cloid.clone(),
+            requested_sz: req_sz,
+            sent_at_ms,
+            pre_spot_total,
+            pre_last_fill_tid,
+        });
+        let state_path = self.live_state_path.clone();
+        self.save_live_state_logged(&state_path, "cash_carry_spot_pre_send");
+
+        match self
+            .execute_spot_order_ioc_with_cloid(
+                signer,
+                &spot_mkt,
+                false,
+                req_sz,
+                slippage_pct,
+                Some(&cloid),
+            )
+            .await
+        {
+            Ok((_complete, filled_sz, avg_px)) => {
+                self.pending_cash_carry_spot_unwind = None;
+                self.apply_spot_unwind_fill_decrement(filled_sz, min_step);
+                self.save_live_state_logged(&state_path, "cash_carry_spot_post_send");
+                Ok((self.cash_carry_spot_qty < min_step, filled_sz, avg_px))
+            }
+            Err(err) => {
+                warn!(
+                    coin = %coin,
+                    cloid = %cloid,
+                    requested_sz = req_sz,
+                    error = %err,
+                    "Spot unwind IOC order lost response; reconciling via orderStatus/userFills before any retry"
+                );
+                tokio::time::sleep(self.retry_delay).await;
+                let (reconciled, reconciled_sold) =
+                    self.reconcile_pending_cash_carry_spot_unwind(signer).await?;
+                if reconciled {
+                    Ok((
+                        self.cash_carry_spot_qty < min_step,
+                        reconciled_sold,
+                        spot_mkt.mark_px,
+                    ))
+                } else {
+                    Err(err)
+                }
+            }
         }
-        let (complete, filled_sz, avg_px) = res?;
-        if filled_sz > 0.0 {
-            self.cash_carry_spot_qty = (self.cash_carry_spot_qty - filled_sz).max(0.0);
-        }
-        Ok((complete || self.cash_carry_spot_qty < min_step, filled_sz, avg_px))
     }
 
     pub(super) async fn cancel_all_open_orders(&mut self, markets: &HashMap<String, HlAssetMarket>) -> Result<usize> {
@@ -1106,9 +1550,14 @@ impl HlLiveManager {
             }
         }
         // Also close tracked Cash & Carry Spot leg (never touching unrelated Spot holdings)
-        if self.cash_carry_spot_qty > 1e-8 && self.cash_carry_coin.is_some() {
+        if (self.cash_carry_spot_qty > 1e-8 || self.pending_cash_carry_spot_unwind.is_some())
+            && self.cash_carry_coin.is_some()
+        {
             match self.close_cash_carry_spot_leg_ioc(&signer, 0.03).await {
-                Ok((true, filled_sz, _)) => {
+                Ok((true, filled_sz, _))
+                    if self.cash_carry_spot_qty <= 1e-8
+                        && self.pending_cash_carry_spot_unwind.is_none() =>
+                {
                     if filled_sz > 0.0 {
                         closed += 1;
                     }
@@ -1120,15 +1569,21 @@ impl HlLiveManager {
                     self.cash_carry_entry_unix = 0;
                     self.cash_carry_low_fr_since_unix = None;
                 }
-                Ok((false, _, _)) => {
-                    errors.push("Cash & Carry Spot leg IOC close incomplete".to_string());
+                Ok((_, filled_sz, _)) => {
+                    if filled_sz > 0.0 {
+                        closed += 1;
+                    }
+                    errors.push(format!(
+                        "Cash & Carry Spot leg IOC close incomplete (remaining={:.4})",
+                        self.cash_carry_spot_qty
+                    ));
                 }
                 Err(err) => {
                     errors.push(format!("Cash & Carry Spot close: {err:#}"));
                 }
             }
         }
-        tokio::time::sleep(Duration::from_millis(250)).await;
+        tokio::time::sleep(self.retry_delay).await;
         if !self.sync_account_logged("close_all_post_verify").await {
             errors.push("post-close sync_account verification failed".to_string());
         } else {
@@ -1139,7 +1594,9 @@ impl HlLiveManager {
                 .filter(|p| p.szi.abs() > 1e-8)
                 .map(|p| format!("{}({:+.4})", p.coin, p.szi))
                 .collect();
-            if !residual.is_empty() {
+            if residual.is_empty() {
+                self.pair_trade_pending_reconcile = None;
+            } else {
                 errors.push(format!(
                     "residual open positions remain: {}",
                     residual.join(", ")
@@ -1208,7 +1665,7 @@ impl HlLiveManager {
             return Ok(false);
         }
         for attempt in 1..=3 {
-            tokio::time::sleep(Duration::from_millis(250)).await;
+            tokio::time::sleep(self.retry_delay).await;
             let synced = self.sync_account_logged("pair_single_leg_rollback").await;
             let open_pos = self
                 .last_account
@@ -1219,7 +1676,7 @@ impl HlLiveManager {
             if let Some(pos) = open_pos {
                 match self.close_single_position_ioc(signer, leg_mkt, &pos).await {
                     Ok(true) => {
-                        tokio::time::sleep(Duration::from_millis(200)).await;
+                        tokio::time::sleep(self.retry_delay).await;
                         if self
                             .sync_account_logged("pair_single_leg_rollback_confirm")
                             .await

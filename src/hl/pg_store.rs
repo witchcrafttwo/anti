@@ -942,6 +942,7 @@ mod tests {
             oid: 100,
             tid: Some(999_888),
             hash: Some("0xabc".to_string()),
+            cloid: None,
             time_ms: 1_700_000_000_000,
             side: "B".to_string(),
             dir: "Open Long".to_string(),

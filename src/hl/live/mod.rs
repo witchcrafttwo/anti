@@ -6,7 +6,10 @@ use std::{
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
-use alloy::{primitives::Address, signers::local::PrivateKeySigner};
+use alloy::{
+    primitives::{keccak256, Address},
+    signers::local::PrivateKeySigner,
+};
 use anyhow::{anyhow, Context, Result};
 use reqwest::Client;
 use serde::{Deserialize, Serialize};
@@ -21,8 +24,8 @@ use crate::{
     },
     client::{
         format_hl_price, format_hl_size, format_hl_spot_price, HlAccountState, HlAssetMarket,
-        HlCandle, HlOpenOrder, HlOrderResult, HlOrderWire, HlPosition, HlSpotBalance,
-        HlSpotMarket, HyperliquidClient,
+        HlCandle, HlOpenOrder, HlOrderResult, HlOrderStatusInfo, HlOrderWire, HlPosition,
+        HlSpotBalance, HlSpotMarket, HyperliquidClient,
     },
     config::{
         normalize_hl_preset_id, HlBotConfig, HlExecutionMode, HlStrategyMode,
@@ -30,7 +33,7 @@ use crate::{
         MAX_HL_MACRO_TREND_LEVERAGE, MAX_HL_MN_LEVERAGE, MN_UNIVERSE_COINS, MONITORED_HL_COINS,
     },
     pg_store::{PgStoreHandle, PgSwitchEventRecord, PgWriteEvent},
-    simulator::{AiCommitteeSimSignal, HlPaperSimulator, HlSimConfig, HlSimSnapshot},
+    simulator::{AiCommitteeSimSignal, HlPaperSimulator, HlSimConfig, HlSimLiveTarget, HlSimSnapshot},
     strategies::{
         auto_predict_effective_leverage, check_bb_reversion_exit_with_params,
         check_cash_carry_exit_with_params, check_dip_buyer_exit_with_params,
@@ -45,7 +48,7 @@ use crate::{
         evaluate_market_regime_with_opts, evaluate_pair_spread_with_params,
         evaluate_portfolio_readiness, AutoRegimeDecisionInput,
         DEFAULT_AUTO_REGIME_MAX_DAILY_SWITCHES,
-        evaluate_wick_catcher_with_params, funding_short_entry_allowed, map_sim_strategy_to_live,
+        evaluate_wick_catcher_with_params, funding_short_entry_allowed,
         mm_preset_spec,
         mn_preset_spec, needs_requote, resolve_calm_grid_atr_spec, resolve_pair_alt_coin,
         validate_hl_mm_order_size,
@@ -71,6 +74,10 @@ mod orders;
 mod persistence;
 mod risk;
 
+#[allow(unused_imports)]
+pub use orders::{assess_pair_hedge_fills, PairHedgeAssessment};
+#[cfg(test)]
+#[allow(unused_imports)]
 pub use orders::{classify_pair_entry_outcome, PairEntryOutcome};
 use persistence::{current_utc_day, derive_sim_state_path};
 #[allow(unused_imports)]
@@ -115,6 +122,60 @@ pub(super) struct AiCommitteePendingSwitch {
     pub target_symbol: String,
     pub budget_scale: f64,
     pub reason: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
+pub(super) struct PendingSpotUnwindOrder {
+    pub coin: String,
+    pub pair_name: String,
+    pub base_token: String,
+    pub base_token_index: u64,
+    pub cloid: String,
+    pub requested_sz: f64,
+    pub sent_at_ms: u64,
+    pub pre_spot_total: f64,
+    pub pre_last_fill_tid: Option<u64>,
+}
+
+impl Default for PendingSpotUnwindOrder {
+    fn default() -> Self {
+        Self {
+            coin: String::new(),
+            pair_name: String::new(),
+            base_token: String::new(),
+            base_token_index: 0,
+            cloid: String::new(),
+            requested_sz: 0.0,
+            sent_at_ms: 0,
+            pre_spot_total: 0.0,
+            pre_last_fill_tid: None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
+pub(super) struct PairTradePendingReconcile {
+    pub alt_coin: String,
+    pub is_long_alt: bool,
+    pub target_alt_notional_usd: f64,
+    pub actual_alt_notional_usd: f64,
+    pub actual_btc_notional_usd: f64,
+    pub reason: String,
+}
+
+impl Default for PairTradePendingReconcile {
+    fn default() -> Self {
+        Self {
+            alt_coin: String::new(),
+            is_long_alt: true,
+            target_alt_notional_usd: 0.0,
+            actual_alt_notional_usd: 0.0,
+            actual_btc_notional_usd: 0.0,
+            reason: String::new(),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -260,6 +321,10 @@ struct HlLiveDiskState {
     cash_carry_entry_unix: u64,
     #[serde(default)]
     cash_carry_low_fr_since_unix: Option<u64>,
+    #[serde(default)]
+    pending_cash_carry_spot_unwind: Option<PendingSpotUnwindOrder>,
+    #[serde(default)]
+    pair_trade_pending_reconcile: Option<PairTradePendingReconcile>,
     #[serde(default)]
     ai_committee_auto_execute: Option<bool>,
     #[serde(default)]
@@ -539,6 +604,8 @@ pub enum HlControlAction {
         lane_id: String,
         budget_usd: Option<f64>,
         ai_committee_auto_execute: Option<bool>,
+        expected_live_target: Option<HlSimLiveTarget>,
+        expected_current_mode: Option<String>,
     },
 }
 
@@ -723,6 +790,10 @@ pub struct HlLiveManager {
     last_pg_fills_poll_at: Instant,
     seen_fill_keys: HashSet<String>,
     last_fear_greed_value: Option<i32>,
+    live_state_path: PathBuf,
+    retry_delay: Duration,
+    pending_cash_carry_spot_unwind: Option<PendingSpotUnwindOrder>,
+    pair_trade_pending_reconcile: Option<PairTradePendingReconcile>,
 }
 
 impl HlLiveManager {
@@ -931,6 +1002,10 @@ impl HlLiveManager {
             last_pg_fills_poll_at: Instant::now() - Duration::from_secs(120),
             seen_fill_keys: HashSet::new(),
             last_fear_greed_value: None,
+            live_state_path: config.live_state_path.clone(),
+            retry_delay: Duration::from_millis(250),
+            pending_cash_carry_spot_unwind: None,
+            pair_trade_pending_reconcile: None,
         };
 
         if let Err(err) = mgr.load_from_disk(&config.live_state_path) {
@@ -1044,6 +1119,12 @@ impl HlLiveManager {
         }));
     }
 
+    #[cfg(test)]
+    pub(super) fn configure_test_transport(&mut self, client: HyperliquidClient, retry_delay: Duration) {
+        self.client = client;
+        self.retry_delay = retry_delay;
+    }
+
     pub fn client(&self) -> &HyperliquidClient {
         &self.client
     }
@@ -1125,6 +1206,14 @@ impl HlLiveManager {
         self.simulator.build_snapshot(unix_now_secs(), markets)
     }
 
+    fn dashboard_mode(&self) -> &'static str {
+        if self.circuit_breaker_tripped {
+            "CIRCUIT_BREAKER"
+        } else {
+            self.mode.label()
+        }
+    }
+
     pub fn build_telemetry(&self, config: &HlBotConfig) -> HlLiveTelemetry {
         let preset_name = match self.strategy_mode {
             HlStrategyMode::DynamicMm => mm_preset_spec(&self.preset_id).label,
@@ -1197,11 +1286,7 @@ impl HlLiveManager {
         };
 
         HlLiveTelemetry {
-            mode: if self.circuit_breaker_tripped {
-                "CIRCUIT_BREAKER".to_string()
-            } else {
-                self.mode.label().to_string()
-            },
+            mode: self.dashboard_mode().to_string(),
             can_go_live: self.signer.is_some(),
             account_address: self.account_address.map(|a| format!("{a:#x}")),
             strategy_mode: self.strategy_mode.id().to_string(),
@@ -2008,6 +2093,7 @@ impl HlLiveManager {
                             self.cash_carry_perp_entry_px = 0.0;
                             self.cash_carry_entry_unix = 0;
                             self.cash_carry_low_fr_since_unix = None;
+                            self.pending_cash_carry_spot_unwind = None;
                             self.trend_last_exit_unix = now_unix;
                             self.last_status_message = Some(format!(
                                 "[手動利益確定完了] {closed}件決済 (目安 {:+.2}$) → 冷却後に次回FR機会待機 (LIVE継続)",
@@ -2023,6 +2109,7 @@ impl HlLiveManager {
                             self.trend_last_exit_unix = now_unix;
                             self.trend_peak_px = 0.0;
                             self.strategy_entry_unix = 0;
+                            self.pair_trade_pending_reconcile = None;
                             self.last_status_message = Some(format!(
                                 "[手動利益確定完了] {closed}件決済 (目安 {:+.2}$) → 冷却後に次回チャンス待機 (LIVE継続)",
                                 upnl_before
@@ -2165,18 +2252,25 @@ impl HlLiveManager {
                 lane_id,
                 budget_usd,
                 ai_committee_auto_execute,
+                expected_live_target,
+                expected_current_mode,
             } => {
+                if expected_current_mode.is_some_and(|mode| mode != self.dashboard_mode()) {
+                    return Err("本番モードが変わりました。最新の状態を確認してから再度実行してください。".to_string());
+                }
                 let spec = self
                     .simulator
                     .get_lane_spec(&lane_id)
                     .ok_or_else(|| format!("指定された仮想レーン ({lane_id}) が見つかりません"))?;
-                let (live_mode, live_preset, live_sym) =
-                    map_sim_strategy_to_live(&spec.strategy, &spec.symbol);
+                let target = spec.live_target();
+                if expected_live_target.is_some_and(|expected| expected != target) {
+                    return Err("仮想レーンの設定が変わりました。設定を確認してから再度実行してください。".to_string());
+                }
                 let req = LiveSwitchRequest {
                     note: format!("シミュレーター実弾適用: {}", spec.display_name()),
-                    strategy_mode: live_mode.to_string(),
-                    preset_id: Some(live_preset.to_string()),
-                    symbol: Some(live_sym),
+                    strategy_mode: target.strategy_mode,
+                    preset_id: Some(target.preset_id),
+                    symbol: Some(target.symbol),
                     leverage: Some(spec.leverage),
                     budget_usd: Some(budget_usd.unwrap_or(spec.capital_usd)),
                     ai_committee_auto_execute,
@@ -2512,6 +2606,8 @@ impl HlLiveManager {
         self.cash_carry_perp_entry_px = 0.0;
         self.cash_carry_entry_unix = 0;
         self.cash_carry_low_fr_since_unix = None;
+        self.pending_cash_carry_spot_unwind = None;
+        self.pair_trade_pending_reconcile = None;
         self.ai_committee_pending_switch = None;
         self.ai_committee_sub_plan = "cash_wait".to_string();
         self.ai_committee_budget_scale = 1.0;
@@ -2557,19 +2653,7 @@ impl HlLiveManager {
                 MAX_HL_LEVERAGE
             ));
         }
-        let mode_max_lev = match next_mode {
-            HlStrategyMode::MarketNeutral | HlStrategyMode::ShortTermReversal => MAX_HL_MN_LEVERAGE,
-            HlStrategyMode::MacroTrend
-            | HlStrategyMode::WickCatcher
-            | HlStrategyMode::DipBuyer
-            | HlStrategyMode::BbReversion
-            | HlStrategyMode::PairTrade
-            | HlStrategyMode::AutoPredict => MAX_HL_MACRO_TREND_LEVERAGE,
-            HlStrategyMode::CashCarry => MAX_HL_CASH_CARRY_LEVERAGE,
-            HlStrategyMode::AiCommittee | HlStrategyMode::Funding => AI_MAX_LEVERAGE,
-            _ => MAX_HL_LEVERAGE,
-        };
-        let safe_lev = raw_lev.clamp(1, mode_max_lev);
+        let safe_lev = raw_lev.clamp(1, next_mode.live_leverage_limit());
         let next_symbol = if let Some(ref sym) = req.symbol {
             let s = sym.trim().to_ascii_uppercase();
             if MONITORED_HL_COINS.contains(&s.as_str()) {

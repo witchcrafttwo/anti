@@ -14,7 +14,7 @@ use serde_json::Value;
 use tracing::warn;
 
 const BITBANK_PRIVATE_BASE: &str = "https://api.bitbank.cc";
-const BITBANK_PUBLIC_CLOCK_URL: &str = "https://public.bitbank.cc/btc_jpy/ticker";
+const BITBANK_PUBLIC_BASE: &str = "https://public.bitbank.cc";
 const ACCESS_TIME_WINDOW_MS: &str = "15000";
 /// Keep ACCESS-REQUEST-TIME slightly behind bitbank server time so we never trigger 20034 (future timestamp)
 /// while staying comfortably inside the 15,000 ms ACCESS-TIME-WINDOW.
@@ -141,6 +141,28 @@ pub fn hmac_sha256_hex(key: &[u8], msg: &[u8]) -> String {
     hex
 }
 
+#[derive(Debug, Clone)]
+pub struct BitbankApiError {
+    pub code: i64,
+    pub hint: &'static str,
+}
+
+impl std::fmt::Display for BitbankApiError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "bitbank error code {}: {}", self.code, self.hint)
+    }
+}
+
+impl std::error::Error for BitbankApiError {}
+
+/// Returns `Some(code)` only when bitbank explicitly rejected the request prior to creating/executing an order.
+/// Network errors, 5xx errors, timeouts, and 50009/50010 return `None` so callers reconcile exchange state first.
+pub fn is_definite_rejection_error(err: &anyhow::Error) -> Option<i64> {
+    err.downcast_ref::<BitbankApiError>()
+        .map(|e| e.code)
+        .filter(|&code| matches!(code, 40001..=40099 | 60001..=60020 | 70009))
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AssetBalance {
     pub asset: String,
@@ -161,6 +183,22 @@ pub struct BitbankOrder {
     pub executed_amount: f64,
     pub remaining_amount: f64,
     pub average_price: f64,
+    #[serde(default)]
+    pub ordered_at_ms: u64,
+}
+
+#[allow(dead_code)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BitbankTrade {
+    pub trade_id: u64,
+    pub pair: String,
+    pub order_id: u64,
+    pub side: String,
+    pub order_type: String,
+    pub amount: f64,
+    pub price: f64,
+    pub maker_taker: String,
+    pub executed_at_ms: u64,
 }
 
 #[derive(Clone)]
@@ -168,6 +206,8 @@ pub struct BitbankPrivateClient {
     http: Client,
     api_key: String,
     api_secret: String,
+    private_base_url: String,
+    public_base_url: String,
     clock_offset_ms: Arc<AtomicI64>,
     last_req_time_ms: Arc<AtomicU64>,
 }
@@ -178,7 +218,28 @@ impl BitbankPrivateClient {
             http,
             api_key,
             api_secret,
+            private_base_url: BITBANK_PRIVATE_BASE.to_string(),
+            public_base_url: BITBANK_PUBLIC_BASE.to_string(),
             clock_offset_ms: Arc::new(AtomicI64::new(-CLOCK_SAFETY_LAG_MS)),
+            last_req_time_ms: Arc::new(AtomicU64::new(0)),
+        }
+    }
+
+    #[cfg(test)]
+    pub fn with_base_urls(
+        http: Client,
+        api_key: String,
+        api_secret: String,
+        private_base_url: String,
+        public_base_url: String,
+    ) -> Self {
+        Self {
+            http,
+            api_key,
+            api_secret,
+            private_base_url,
+            public_base_url,
+            clock_offset_ms: Arc::new(AtomicI64::new(0)),
             last_req_time_ms: Arc::new(AtomicU64::new(0)),
         }
     }
@@ -225,7 +286,11 @@ impl BitbankPrivateClient {
     }
 
     async fn sync_clock_from_public_ticker(&self) {
-        if let Ok(resp) = self.http.get(BITBANK_PUBLIC_CLOCK_URL).send().await {
+        let clock_url = format!(
+            "{}/btc_jpy/ticker",
+            self.public_base_url.trim_end_matches('/')
+        );
+        if let Ok(resp) = self.http.get(&clock_url).send().await {
             let date_header_ms = resp
                 .headers()
                 .get("date")
@@ -244,7 +309,11 @@ impl BitbankPrivateClient {
     }
 
     async fn signed_get(&self, path_and_query: &str) -> Result<Value> {
-        let url = format!("{BITBANK_PRIVATE_BASE}{path_and_query}");
+        let url = format!(
+            "{}{}",
+            self.private_base_url.trim_end_matches('/'),
+            path_and_query
+        );
         for attempt in 0..2 {
             let req_time = self.adjusted_now_ms().to_string();
             let message = Self::sign_get_message(&req_time, ACCESS_TIME_WINDOW_MS, path_and_query);
@@ -261,16 +330,21 @@ impl BitbankPrivateClient {
                 .await
                 .with_context(|| format!("bitbank GET {path_and_query} failed"))?;
 
+            let status = resp.status();
             let date_ms = resp
                 .headers()
                 .get("date")
                 .and_then(|v| v.to_str().ok())
                 .and_then(parse_http_date_ms);
 
-            let val: Value = resp
-                .json()
+            let raw = resp
+                .text()
                 .await
-                .with_context(|| format!("bitbank GET {path_and_query} invalid JSON"))?;
+                .with_context(|| format!("bitbank GET {path_and_query} read failed"))?;
+            let val: Value = serde_json::from_str(&raw).map_err(|err| {
+                let preview: String = raw.chars().take(200).collect();
+                anyhow!("bitbank GET {path_and_query} HTTP {status} invalid JSON: {err} ({preview})")
+            })?;
 
             if let Some(code) = bitbank_error_code(&val) {
                 if matches!(code, 20034 | 20035) && attempt == 0 {
@@ -287,6 +361,9 @@ impl BitbankPrivateClient {
                     );
                     continue;
                 }
+            } else if !status.is_success() {
+                let preview: String = raw.chars().take(200).collect();
+                return Err(anyhow!("bitbank GET {path_and_query} HTTP {status}: {preview}"));
             } else if let Some(ms) = date_ms {
                 self.update_clock_offset_from_server_ms(ms, false);
             }
@@ -297,7 +374,7 @@ impl BitbankPrivateClient {
     }
 
     async fn signed_post(&self, path: &str, raw_body: String) -> Result<Value> {
-        let url = format!("{BITBANK_PRIVATE_BASE}{path}");
+        let url = format!("{}{}", self.private_base_url.trim_end_matches('/'), path);
         for attempt in 0..2 {
             let req_time = self.adjusted_now_ms().to_string();
             let message = Self::sign_post_message(&req_time, ACCESS_TIME_WINDOW_MS, &raw_body);
@@ -316,16 +393,21 @@ impl BitbankPrivateClient {
                 .await
                 .with_context(|| format!("bitbank POST {path} failed"))?;
 
+            let status = resp.status();
             let date_ms = resp
                 .headers()
                 .get("date")
                 .and_then(|v| v.to_str().ok())
                 .and_then(parse_http_date_ms);
 
-            let val: Value = resp
-                .json()
+            let raw = resp
+                .text()
                 .await
-                .with_context(|| format!("bitbank POST {path} invalid JSON"))?;
+                .with_context(|| format!("bitbank POST {path} read failed"))?;
+            let val: Value = serde_json::from_str(&raw).map_err(|err| {
+                let preview: String = raw.chars().take(200).collect();
+                anyhow!("bitbank POST {path} HTTP {status} invalid JSON: {err} ({preview})")
+            })?;
 
             if let Some(code) = bitbank_error_code(&val) {
                 if matches!(code, 20034 | 20035) && attempt == 0 {
@@ -342,6 +424,9 @@ impl BitbankPrivateClient {
                     );
                     continue;
                 }
+            } else if !status.is_success() {
+                let preview: String = raw.chars().take(200).collect();
+                return Err(anyhow!("bitbank POST {path} HTTP {status}: {preview}"));
             } else if let Some(ms) = date_ms {
                 self.update_clock_offset_from_server_ms(ms, false);
             }
@@ -369,6 +454,23 @@ impl BitbankPrivateClient {
             .get("data")
             .ok_or_else(|| anyhow!("bitbank order response missing data"))?;
         parse_single_order_json(data)
+    }
+
+    pub async fn fetch_trade_history(
+        &self,
+        pair: &str,
+        since_ms: Option<u64>,
+        count: Option<u32>,
+    ) -> Result<Vec<BitbankTrade>> {
+        let mut path = format!("/v1/user/spot/trade_history?pair={pair}");
+        if let Some(c) = count {
+            path.push_str(&format!("&count={c}"));
+        }
+        if let Some(s) = since_ms {
+            path.push_str(&format!("&since={s}"));
+        }
+        let val = self.signed_get(&path).await?;
+        parse_trades_array_json(&val)
     }
 
     pub async fn place_limit_order(
@@ -427,14 +529,16 @@ impl BitbankPrivateClient {
         parse_single_order_json(data)
     }
 
-    pub async fn cancel_order(&self, pair: &str, order_id: u64) -> Result<()> {
+    pub async fn cancel_order(&self, pair: &str, order_id: u64) -> Result<Option<BitbankOrder>> {
         let body = serde_json::json!({
             "pair": pair,
             "order_id": order_id,
         })
         .to_string();
-        let _ = self.signed_post("/v1/user/spot/cancel_order", body).await?;
-        Ok(())
+        let val = self.signed_post("/v1/user/spot/cancel_order", body).await?;
+        Ok(val
+            .get("data")
+            .and_then(|data| parse_single_order_json(data).ok()))
     }
 }
 
@@ -464,7 +568,7 @@ fn check_bitbank_success(val: Value) -> Result<Value> {
         50026 | 50027 => "注文は既に約定済みまたはキャンセル済みです",
         _ => "bitbank API エラー",
     };
-    Err(anyhow!("bitbank error code {code}: {hint}"))
+    Err(anyhow::Error::new(BitbankApiError { code, hint }))
 }
 
 pub fn parse_assets_json(val: &Value) -> Result<HashMap<String, AssetBalance>> {
@@ -540,7 +644,56 @@ pub fn parse_single_order_json(v: &Value) -> Result<BitbankOrder> {
         executed_amount: parse_num(v.get("executed_amount")),
         remaining_amount: parse_num(v.get("remaining_amount")),
         average_price: parse_num(v.get("average_price")),
+        ordered_at_ms: parse_u64_field(v.get("ordered_at")).unwrap_or(0),
     })
+}
+
+pub fn parse_trades_array_json(val: &Value) -> Result<Vec<BitbankTrade>> {
+    let arr = val
+        .pointer("/data/trades")
+        .and_then(|v| v.as_array())
+        .ok_or_else(|| anyhow!("bitbank trade_history response missing data.trades array"))?;
+    let mut out = Vec::with_capacity(arr.len());
+    for item in arr {
+        let Some(trade_id) = parse_u64_field(item.get("trade_id")) else {
+            continue;
+        };
+        let Some(order_id) = parse_u64_field(item.get("order_id")) else {
+            continue;
+        };
+        out.push(BitbankTrade {
+            trade_id,
+            pair: item
+                .get("pair")
+                .and_then(|x| x.as_str())
+                .unwrap_or_default()
+                .to_ascii_lowercase(),
+            order_id,
+            side: item
+                .get("side")
+                .and_then(|x| x.as_str())
+                .unwrap_or_default()
+                .to_ascii_lowercase(),
+            order_type: item
+                .get("type")
+                .and_then(|x| x.as_str())
+                .unwrap_or_default()
+                .to_ascii_lowercase(),
+            amount: parse_num(item.get("amount")),
+            price: parse_num(item.get("price")),
+            maker_taker: item
+                .get("maker_taker")
+                .and_then(|x| x.as_str())
+                .unwrap_or_default()
+                .to_ascii_lowercase(),
+            executed_at_ms: parse_u64_field(item.get("executed_at")).unwrap_or(0),
+        });
+    }
+    Ok(out)
+}
+
+fn parse_u64_field(val: Option<&Value>) -> Option<u64> {
+    val.and_then(|x| x.as_u64().or_else(|| x.as_str().and_then(|s| s.parse().ok())))
 }
 
 pub fn format_bitbank_amount(amount: f64) -> String {

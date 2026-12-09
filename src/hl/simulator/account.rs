@@ -2,8 +2,11 @@ use serde::{Deserialize, Serialize};
 
 use crate::{
     ai_committee::AI_MAX_LEVERAGE,
-    config::{MAX_HL_CASH_CARRY_LEVERAGE, MAX_HL_MACRO_TREND_LEVERAGE, MAX_HL_MN_LEVERAGE},
-    strategies::resolve_pair_alt_coin,
+    config::{
+        normalize_hl_preset_id, HlStrategyMode, MAX_HL_CASH_CARRY_LEVERAGE,
+        MAX_HL_MACRO_TREND_LEVERAGE, MAX_HL_MN_LEVERAGE,
+    },
+    strategies::{map_sim_strategy_to_live, resolve_pair_alt_coin},
 };
 
 pub(super) const SIM_MAKER_FEE: f64 = 0.00015; // 0.015% Hyperliquid base maker
@@ -179,7 +182,26 @@ pub struct SimLaneSpec {
     pub started_at_unix: u64,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HlSimLiveTarget {
+    pub strategy_mode: String,
+    pub preset_id: String,
+    pub symbol: String,
+    pub leverage: u32,
+}
+
 impl SimLaneSpec {
+    pub fn live_target(&self) -> HlSimLiveTarget {
+        let (strategy, preset, symbol) = map_sim_strategy_to_live(&self.strategy, &self.symbol);
+        let strategy = HlStrategyMode::from_str_loose(strategy);
+        HlSimLiveTarget {
+            strategy_mode: strategy.id().to_string(),
+            preset_id: normalize_hl_preset_id(preset, strategy),
+            symbol,
+            leverage: self.leverage.clamp(1, strategy.live_leverage_limit()),
+        }
+    }
+
     pub fn display_name(&self) -> String {
         if let Some(lbl) = self.custom_name.as_deref() {
             let trimmed = lbl.trim();

@@ -10,10 +10,10 @@ use alloy::{
     network::{EthereumWallet, NetworkTransactionBuilder, TransactionBuilder},
     primitives::{
         aliases::{I24, U160, U24},
-        Address, Bytes, U256,
+        keccak256, Address, Bytes, B256, U256,
     },
     providers::{DynProvider, Provider},
-    rpc::types::TransactionRequest,
+    rpc::types::{TransactionReceipt, TransactionRequest},
     signers::local::PrivateKeySigner,
     sol_types::SolCall,
 };
@@ -61,6 +61,8 @@ pub struct LpLiveTelemetry {
     pub position_value_usd: f64,
     pub position_in_range: bool,
     pub position_out_of_range_secs: u64,
+    #[serde(default)]
+    pub position_awaiting_initial_range_entry: bool,
     pub uncollected_fee0: f64,
     pub uncollected_fee1: f64,
     pub uncollected_fees_usd: f64,
@@ -122,6 +124,7 @@ impl LpLiveTelemetry {
             position_value_usd: 0.0,
             position_in_range: false,
             position_out_of_range_secs: 0,
+            position_awaiting_initial_range_entry: false,
             uncollected_fee0: 0.0,
             uncollected_fee1: 0.0,
             uncollected_fees_usd: 0.0,
@@ -137,6 +140,156 @@ impl LpLiveTelemetry {
             circuit_breaker_reason: None,
             last_tx_hash: None,
             last_status_message: None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PendingRebalanceState {
+    pub pool_id: String,
+    #[serde(default)]
+    pub token0: String,
+    #[serde(default)]
+    pub token1: String,
+    #[serde(default)]
+    pub fee_tier_ppm: u32,
+    #[serde(default)]
+    pub closed_token_id: Option<u64>,
+    #[serde(default)]
+    pub pre_existing_pool_token_ids: Vec<u64>,
+    #[serde(default)]
+    pub single_sided_above: Option<bool>,
+    #[serde(default)]
+    pub expected_tick_lower: Option<i32>,
+    #[serde(default)]
+    pub expected_tick_upper: Option<i32>,
+    #[serde(default)]
+    pub mint_tx_hash: Option<String>,
+    #[serde(default)]
+    pub mint_nonce: Option<u64>,
+    #[serde(default)]
+    pub started_at_unix: u64,
+}
+
+impl PendingRebalanceState {
+    fn from_pool_spec(
+        spec: &LpPoolSpec,
+        closed_token_id: Option<u64>,
+        pre_existing_pool_token_ids: Vec<u64>,
+        single_sided_above: Option<bool>,
+        started_at_unix: u64,
+    ) -> Self {
+        Self {
+            pool_id: spec.id.to_string(),
+            token0: format!("{:#x}", spec.token0),
+            token1: format!("{:#x}", spec.token1),
+            fee_tier_ppm: spec.fee_tier_ppm,
+            closed_token_id,
+            pre_existing_pool_token_ids,
+            single_sided_above,
+            expected_tick_lower: None,
+            expected_tick_upper: None,
+            mint_tx_hash: None,
+            mint_nonce: None,
+            started_at_unix,
+        }
+    }
+
+    fn from_legacy(
+        pool_id: String,
+        single_sided_above: Option<bool>,
+        config: &LpBotConfig,
+    ) -> Self {
+        if let Some(spec) = config.pools.iter().find(|p| p.id == pool_id) {
+            Self::from_pool_spec(spec, None, Vec::new(), single_sided_above, 0)
+        } else {
+            Self {
+                pool_id,
+                token0: String::new(),
+                token1: String::new(),
+                fee_tier_ppm: 0,
+                closed_token_id: None,
+                pre_existing_pool_token_ids: Vec::new(),
+                single_sided_above,
+                expected_tick_lower: None,
+                expected_tick_upper: None,
+                mint_tx_hash: None,
+                mint_nonce: None,
+                started_at_unix: 0,
+            }
+        }
+    }
+
+    fn matches_new_position(&self, pos: &OnchainPositionInfo, config: &LpBotConfig) -> bool {
+        if pos.pool_id != self.pool_id {
+            return false;
+        }
+        if self.closed_token_id == Some(pos.token_id) {
+            return false;
+        }
+        if self.pre_existing_pool_token_ids.contains(&pos.token_id) {
+            return false;
+        }
+        if !self.token0.is_empty() && !self.token1.is_empty() {
+            let Some(spec) = config.pools.iter().find(|p| p.id == pos.pool_id) else {
+                return false;
+            };
+            if !format!("{:#x}", spec.token0).eq_ignore_ascii_case(&self.token0)
+                || !format!("{:#x}", spec.token1).eq_ignore_ascii_case(&self.token1)
+                || spec.fee_tier_ppm != self.fee_tier_ppm
+            {
+                return false;
+            }
+        }
+        true
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum InitialRangeSide {
+    BelowRange,
+    AboveRange,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct InitialRangeEntryWait {
+    pub token_id: u64,
+    pub pool_id: String,
+    pub tick_lower: i32,
+    pub tick_upper: i32,
+    pub initial_side: InitialRangeSide,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RangeMonitorDecision {
+    InRange { cleared_initial_wait: bool },
+    AwaitingInitialRangeEntry,
+    OutOfRangeNormal { cleared_initial_wait: bool },
+}
+
+fn evaluate_lp_range_monitor(
+    pos: &OnchainPositionInfo,
+    current_tick: i32,
+    wait: Option<&InitialRangeEntryWait>,
+) -> RangeMonitorDecision {
+    if current_tick >= pos.tick_lower && current_tick < pos.tick_upper {
+        return RangeMonitorDecision::InRange {
+            cleared_initial_wait: wait.is_some(),
+        };
+    }
+    let current_side = if current_tick < pos.tick_lower {
+        InitialRangeSide::BelowRange
+    } else {
+        InitialRangeSide::AboveRange
+    };
+    if wait.is_some_and(|w| {
+        w.token_id == pos.token_id && w.pool_id == pos.pool_id && w.initial_side == current_side
+    }) {
+        RangeMonitorDecision::AwaitingInitialRangeEntry
+    } else {
+        RangeMonitorDecision::OutOfRangeNormal {
+            cleared_initial_wait: wait.is_some(),
         }
     }
 }
@@ -159,6 +312,10 @@ struct LpLiveDiskState {
     pending_rebalance_pool_id: Option<String>,
     #[serde(default)]
     pending_rebalance_single_sided: Option<bool>,
+    #[serde(default)]
+    pending_rebalance: Option<PendingRebalanceState>,
+    #[serde(default)]
+    awaiting_initial_range_entry: Option<InitialRangeEntryWait>,
     #[serde(default)]
     circuit_breaker_tripped: bool,
     #[serde(default)]
@@ -227,10 +384,13 @@ pub struct LpLiveManager {
     last_status_message: Option<String>,
     last_sync_at: Instant,
     cached_balances: Option<WalletRawBalances>,
+    cached_positions: Vec<OnchainPositionInfo>,
     cached_position: Option<OnchainPositionInfo>,
-    pending_rebalance_pool_id: Option<String>,
-    pending_rebalance_single_sided: Option<bool>,
+    pending_rebalance: Option<PendingRebalanceState>,
+    awaiting_initial_range_entry: Option<InitialRangeEntryWait>,
     last_sent_nonce: Option<u64>,
+    receipt_poll_attempts: usize,
+    receipt_poll_interval: Duration,
 }
 
 impl LpLiveManager {
@@ -268,10 +428,13 @@ impl LpLiveManager {
             last_status_message: None,
             last_sync_at: Instant::now() - Duration::from_secs(120),
             cached_balances: None,
+            cached_positions: Vec::new(),
             cached_position: None,
-            pending_rebalance_pool_id: None,
-            pending_rebalance_single_sided: None,
+            pending_rebalance: None,
+            awaiting_initial_range_entry: None,
             last_sent_nonce: None,
+            receipt_poll_attempts: 30,
+            receipt_poll_interval: Duration::from_millis(1500),
         };
 
         let _ = mgr.load_from_disk(&config.live_state_path, config);
@@ -280,6 +443,11 @@ impl LpLiveManager {
             mgr.last_status_message = Some(
                 "未設定: .env.lp.base に LP_PRIVATE_KEY を設定するとワンボタンで Base 本番 LP 運用ができます".to_string(),
             );
+        } else if let Some(ref pending) = mgr.pending_rebalance {
+            mgr.last_status_message = Some(format!(
+                "リバランス復旧待ち ({}): 新規 NFT の作成/TX 照会を継続します",
+                pending.pool_id
+            ));
         } else {
             mgr.last_status_message = Some(match mgr.mode {
                 LpExecutionMode::Live => "本番 LP 自動管理 (LIVE) 有効".to_string(),
@@ -367,13 +535,22 @@ impl LpLiveManager {
                 t.position_price_upper = Some(pu);
                 t.position_in_range =
                     pool_sim.current_tick >= pos.tick_lower && pool_sim.current_tick < pos.tick_upper;
-                t.position_out_of_range_secs = if t.position_in_range {
-                    0
-                } else {
-                    self.out_of_range_since_unix
-                        .map(|ts| unix_now_secs().saturating_sub(ts))
-                        .unwrap_or(0)
-                };
+                t.position_awaiting_initial_range_entry = matches!(
+                    evaluate_lp_range_monitor(
+                        pos,
+                        pool_sim.current_tick,
+                        self.awaiting_initial_range_entry.as_ref(),
+                    ),
+                    RangeMonitorDecision::AwaitingInitialRangeEntry
+                );
+                t.position_out_of_range_secs =
+                    if t.position_in_range || t.position_awaiting_initial_range_entry {
+                        0
+                    } else {
+                        self.out_of_range_since_unix
+                            .map(|ts| unix_now_secs().saturating_sub(ts))
+                            .unwrap_or(0)
+                    };
 
                 let (amt0, amt1) = calc_position_amounts(
                     pos.liquidity as f64,
@@ -426,6 +603,14 @@ impl LpLiveManager {
                 preset_index,
             } => {
                 if let Some(pid) = pool_id {
+                    if let Some(ref pending) = self.pending_rebalance {
+                        if pid != pending.pool_id {
+                            return Err(format!(
+                                "プール {} のリバランス復旧完了前にプールを {} へ切り替えられません",
+                                pending.pool_id, pid
+                            ));
+                        }
+                    }
                     if config.pools.iter().any(|p| p.id == pid) {
                         self.selected_pool_id = pid;
                     } else {
@@ -447,8 +632,8 @@ impl LpLiveManager {
                 self.circuit_breaker_tripped = false;
                 self.circuit_breaker_reason = None;
                 self.consecutive_failures = 0;
-                self.pending_rebalance_pool_id = None;
-                self.pending_rebalance_single_sided = None;
+                self.pending_rebalance = None;
+                self.awaiting_initial_range_entry = None;
                 self.last_sent_nonce = None;
                 self.last_status_message =
                     Some("サーキットブレーカーを手動解除しました（DRY_RUN待機中）".to_string());
@@ -502,6 +687,9 @@ impl LpLiveManager {
                         self.circuit_breaker_reason.as_deref().unwrap_or("上限到達")
                     ));
                 }
+                if let Some(pool_id) = self.pending_rebalance.as_ref().map(|p| p.pool_id.clone()) {
+                    self.selected_pool_id = pool_id;
+                }
                 self.sync_wallet_and_positions(provider, config, sim)
                     .await
                     .map_err(|e| format!("本番前残高確認エラー: {e:#}"))?;
@@ -516,6 +704,19 @@ impl LpLiveManager {
                         "Base ガス用 ETH 残高不足 ({:.5} ETH < 最低維持 {:.5} ETH)",
                         eth_bal, config.min_eth_gas_reserve
                     ));
+                }
+
+                if self.pending_rebalance.is_some() {
+                    self.mode = LpExecutionMode::Live;
+                    self.recover_pending_rebalance(provider, config, sim, unix_now_secs())
+                        .await
+                        .map_err(|e| {
+                            self.mode = LpExecutionMode::DryRun;
+                            let _ = self.save_to_disk(&config.live_state_path);
+                            format!("中断中リバランスの復旧に失敗しました: {e:#}")
+                        })?;
+                    let _ = self.save_to_disk(&config.live_state_path);
+                    return Ok(self.build_telemetry(config, sim));
                 }
 
                 let tel = self.build_telemetry(config, sim);
@@ -537,8 +738,7 @@ impl LpLiveManager {
                         self.mode = LpExecutionMode::DryRun;
                         return Err(format!("初回 LP 作成に失敗しました: {err:#}"));
                     }
-                    self.pending_rebalance_pool_id = None;
-                    self.pending_rebalance_single_sided = None;
+                    self.pending_rebalance = None;
                 } else {
                     self.last_status_message = Some(format!(
                         "本番 LP 自動監視 ON（稼働中 NFT #{} のレンジ外監視を再開しました）",
@@ -580,8 +780,8 @@ impl LpLiveManager {
                     .await
                     .map_err(|e| format!("全額撤退 (Close LP) エラー: {e:#}"))?;
                 self.out_of_range_since_unix = None;
-                self.pending_rebalance_pool_id = None;
-                self.pending_rebalance_single_sided = None;
+                self.pending_rebalance = None;
+                self.awaiting_initial_range_entry = None;
                 let _ = self.sync_wallet_and_positions(provider, config, sim).await;
                 self.last_status_message = Some(format!(
                     "NFT #{} の流動性を全額回収し DRY_RUN（停止）へ戻しました",
@@ -598,6 +798,16 @@ impl LpLiveManager {
         provider: &DynProvider,
         config: &LpBotConfig,
         sim: &LpState,
+    ) {
+        self.on_tick_at(provider, config, sim, unix_now_secs()).await;
+    }
+
+    pub(crate) async fn on_tick_at(
+        &mut self,
+        provider: &DynProvider,
+        config: &LpBotConfig,
+        sim: &LpState,
+        now_unix: u64,
     ) {
         if self.signer.is_none() {
             return;
@@ -633,76 +843,19 @@ impl LpLiveManager {
             return;
         }
 
-        let pos = match self.cached_position.clone() {
-            Some(pos) => {
-                if self.pending_rebalance_pool_id.is_some() {
-                    self.pending_rebalance_pool_id = None;
-                    self.pending_rebalance_single_sided = None;
-                    let _ = self.save_to_disk(&config.live_state_path);
-                }
-                pos
-            }
-            None => {
-                if let Some(pending_pool) = self.pending_rebalance_pool_id.clone() {
-                    if self.daily_rebalances >= config.max_daily_rebalances {
-                        self.trip_breaker(
-                            config,
-                            format!(
-                                "日次リバランス回数上限に到達 ({} / {}回)",
-                                self.daily_rebalances, config.max_daily_rebalances
-                            ),
-                        );
-                        return;
-                    }
-                    self.selected_pool_id = pending_pool.clone();
-                    let single_sided = self.pending_rebalance_single_sided;
-                    warn!(
-                        pool = %pending_pool,
-                        ?single_sided,
-                        "Retrying incomplete rebalance mint after previous close_position"
-                    );
-                    match self
-                        .mint_position_inner(provider, config, sim, single_sided)
-                        .await
-                    {
-                        Ok(()) => {
-                            self.pending_rebalance_pool_id = None;
-                            self.pending_rebalance_single_sided = None;
-                            self.consecutive_failures = 0;
-                            self.daily_rebalances += 1;
-                            self.live_rebalances += 1;
-                            self.out_of_range_since_unix = None;
-                            let _ = self.save_to_disk(&config.live_state_path);
-                        }
-                        Err(err) => {
-                            self.consecutive_failures += 1;
-                            error!(
-                                error = %err,
-                                pool = %pending_pool,
-                                consecutive_failures = self.consecutive_failures,
-                                "Incomplete rebalance mint retry failed"
-                            );
-                            self.last_status_message = Some(format!(
-                                "再構築リトライ失敗 ({}回目): {err:#}",
-                                self.consecutive_failures
-                            ));
-                            if self.consecutive_failures >= 3 {
-                                self.trip_breaker(
-                                    config,
-                                    format!(
-                                        "連続実行失敗 ({}回) により安全停止",
-                                        self.consecutive_failures
-                                    ),
-                                );
-                            } else {
-                                let _ = self.save_to_disk(&config.live_state_path);
-                            }
-                        }
-                    }
-                }
-                return;
-            }
+        if self.pending_rebalance.is_some() {
+            let _ = self
+                .recover_pending_rebalance(provider, config, sim, now_unix)
+                .await;
+            return;
+        }
+
+        let Some(pos) = self.cached_position.clone() else {
+            return;
         };
+        if pos.pool_id != self.selected_pool_id {
+            return;
+        }
 
         let Some(spec) = config.pools.iter().find(|p| p.id == pos.pool_id) else {
             return;
@@ -711,49 +864,81 @@ impl LpLiveManager {
             return;
         };
 
-        let in_range =
-            pool_sim.current_tick >= pos.tick_lower && pool_sim.current_tick < pos.tick_upper;
-        let now_unix = unix_now_secs();
-        if in_range {
-            if self.out_of_range_since_unix.is_some() {
-                self.out_of_range_since_unix = None;
-                let _ = self.save_to_disk(&config.live_state_path);
+        match evaluate_lp_range_monitor(
+            &pos,
+            pool_sim.current_tick,
+            self.awaiting_initial_range_entry.as_ref(),
+        ) {
+            RangeMonitorDecision::AwaitingInitialRangeEntry => {
+                if self.out_of_range_since_unix.is_some() {
+                    self.out_of_range_since_unix = None;
+                    let _ = self.save_to_disk(&config.live_state_path);
+                }
+                return;
             }
-            // In-range atomic auto-compound (collect + increaseLiquidity in 1 multicall TX)
-            let (p0_usd, p1_usd) = pool_token_usd_prices_for_spec(
-                spec,
-                pool_sim.sqrt_p_raw,
-                sim.eth_price_usd,
-                sim.btc_price_usd,
-            );
-            let fee0 = raw_to_f64(U256::from(pos.tokens_owed0), spec.token0_decimals);
-            let fee1 = raw_to_f64(U256::from(pos.tokens_owed1), spec.token1_decimals);
-            let fees_usd = fee0 * p0_usd + fee1 * p1_usd;
-            let est_gas_usd = (((sim.latest_base_fee_wei as f64
-                + config.priority_fee_gwei.max(0.001) * 1e9)
-                * 250_000.0)
-                / 1e18)
-                * sim.eth_price_usd.max(1500.0);
-            if should_auto_compound(
-                fees_usd,
-                est_gas_usd,
-                now_unix.saturating_sub(self.last_compound_unix),
-            ) {
-                match self
-                    .compound_position_fees(provider, config, sim, &pos, spec, fees_usd)
-                    .await
-                {
-                    Ok(()) => {
-                        self.last_compound_unix = now_unix;
-                        self.consecutive_failures = 0;
-                        let _ = self.save_to_disk(&config.live_state_path);
-                    }
-                    Err(err) => {
-                        warn!(error = %err, token_id = pos.token_id, "In-range LP auto-compound skipped");
+            RangeMonitorDecision::InRange {
+                cleared_initial_wait,
+            } => {
+                let mut state_changed = false;
+                if cleared_initial_wait {
+                    self.awaiting_initial_range_entry = None;
+                    self.last_status_message = Some(format!(
+                        "[本番 LP 稼働中] {} NFT #{} が初回レンジ進入を完了し通常監視へ移行しました",
+                        spec.label, pos.token_id
+                    ));
+                    state_changed = true;
+                }
+                if self.out_of_range_since_unix.is_some() {
+                    self.out_of_range_since_unix = None;
+                    state_changed = true;
+                }
+                if state_changed {
+                    let _ = self.save_to_disk(&config.live_state_path);
+                }
+                // In-range atomic auto-compound (collect + increaseLiquidity in 1 multicall TX)
+                let (p0_usd, p1_usd) = pool_token_usd_prices_for_spec(
+                    spec,
+                    pool_sim.sqrt_p_raw,
+                    sim.eth_price_usd,
+                    sim.btc_price_usd,
+                );
+                let fee0 = raw_to_f64(U256::from(pos.tokens_owed0), spec.token0_decimals);
+                let fee1 = raw_to_f64(U256::from(pos.tokens_owed1), spec.token1_decimals);
+                let fees_usd = fee0 * p0_usd + fee1 * p1_usd;
+                let est_gas_usd = (((sim.latest_base_fee_wei as f64
+                    + config.priority_fee_gwei.max(0.001) * 1e9)
+                    * 250_000.0)
+                    / 1e18)
+                    * sim.eth_price_usd.max(1500.0);
+                if should_auto_compound(
+                    fees_usd,
+                    est_gas_usd,
+                    now_unix.saturating_sub(self.last_compound_unix),
+                ) {
+                    match self
+                        .compound_position_fees(provider, config, sim, &pos, spec, fees_usd)
+                        .await
+                    {
+                        Ok(()) => {
+                            self.last_compound_unix = now_unix;
+                            self.consecutive_failures = 0;
+                            let _ = self.save_to_disk(&config.live_state_path);
+                        }
+                        Err(err) => {
+                            warn!(error = %err, token_id = pos.token_id, "In-range LP auto-compound skipped");
+                        }
                     }
                 }
+                return;
             }
-            return;
+            RangeMonitorDecision::OutOfRangeNormal {
+                cleared_initial_wait,
+            } => {
+                if cleared_initial_wait {
+                    self.awaiting_initial_range_entry = None;
+                    let _ = self.save_to_disk(&config.live_state_path);
+                }
+            }
         }
 
         let out_since = match self.out_of_range_since_unix {
@@ -796,7 +981,10 @@ impl LpLiveManager {
             "Executing live Base Uniswap v3 LP auto-rebalance"
         );
 
-        match self.execute_live_rebalance(provider, config, sim, &pos).await {
+        match self
+            .execute_live_rebalance(provider, config, sim, &pos, now_unix)
+            .await
+        {
             Ok(()) => {
                 self.consecutive_failures = 0;
                 self.daily_rebalances += 1;
@@ -820,8 +1008,330 @@ impl LpLiveManager {
                         config,
                         format!("連続実行失敗 ({}回) により安全停止", self.consecutive_failures),
                     );
+                } else {
+                    let _ = self.save_to_disk(&config.live_state_path);
                 }
             }
+        }
+    }
+
+    async fn finalize_recovered_rebalance(
+        &mut self,
+        provider: &DynProvider,
+        config: &LpBotConfig,
+        sim: &LpState,
+        pending: &PendingRebalanceState,
+        new_pos: OnchainPositionInfo,
+        query_receipt_for_gas: bool,
+    ) -> Result<()> {
+        if query_receipt_for_gas {
+            if let Some(ref tx_hash_str) = pending.mint_tx_hash {
+                if let Ok(tx_hash) = B256::from_str(tx_hash_str.trim()) {
+                    if let Ok(Some(receipt)) = provider.get_transaction_receipt(tx_hash).await {
+                        if receipt.status() {
+                            self.record_gas_cost(&receipt, sim);
+                            self.live_mints += 1;
+                            self.last_tx_hash = Some(tx_hash_str.clone());
+                        }
+                    }
+                }
+            }
+        }
+        let current_tick = sim
+            .pools
+            .get(&new_pos.pool_id)
+            .map(|p| p.current_tick)
+            .unwrap_or(new_pos.tick_lower);
+        self.cached_position = Some(new_pos.clone());
+        self.apply_post_mint_range_wait(
+            Some(&new_pos),
+            pending.single_sided_above,
+            current_tick,
+        );
+        self.pending_rebalance = None;
+        self.consecutive_failures = 0;
+        self.daily_rebalances += 1;
+        self.live_rebalances += 1;
+        self.out_of_range_since_unix = None;
+        self.last_status_message = Some(format!(
+            "[リバランス復旧完了] {} の新規 NFT #{} を確認しました{}",
+            pending.pool_id,
+            new_pos.token_id,
+            if self.awaiting_initial_range_entry.is_some() {
+                " (初回レンジ進入待ち)"
+            } else {
+                ""
+            }
+        ));
+        let _ = self.save_to_disk(&config.live_state_path);
+        Ok(())
+    }
+
+    async fn recover_pending_rebalance(
+        &mut self,
+        provider: &DynProvider,
+        config: &LpBotConfig,
+        sim: &LpState,
+        now_unix: u64,
+    ) -> Result<()> {
+        let Some(pending) = self.pending_rebalance.clone() else {
+            return Ok(());
+        };
+        self.selected_pool_id = pending.pool_id.clone();
+
+        // Step A: Target pool's newly created NFT is already visible on-chain (unrelated pool NFTs excluded)
+        if let Some(new_pos) = self
+            .cached_positions
+            .iter()
+            .rfind(|p| pending.matches_new_position(p, config))
+            .cloned()
+        {
+            return self
+                .finalize_recovered_rebalance(provider, config, sim, &pending, new_pos, true)
+                .await;
+        }
+
+        // Step B: If a mint TX was previously broadcast, reconcile its receipt / mempool state before minting again
+        if let Some(ref tx_hash_str) = pending.mint_tx_hash {
+            if let Ok(tx_hash) = B256::from_str(tx_hash_str.trim()) {
+                match provider.get_transaction_receipt(tx_hash).await {
+                    Ok(Some(receipt)) => {
+                        if receipt.status() {
+                            self.sync_wallet_and_positions(provider, config, sim).await?;
+                            let wallet_addr = self
+                                .signer
+                                .as_ref()
+                                .ok_or_else(|| anyhow!("No signer configured"))?
+                                .address();
+                            let minted_id = extract_minted_token_id_from_receipt(
+                                &receipt,
+                                config.npm_address,
+                                wallet_addr,
+                            );
+                            let maybe_pos = minted_id
+                                .and_then(|id| {
+                                    self.cached_positions
+                                        .iter()
+                                        .find(|p| {
+                                            p.token_id == id
+                                                && p.pool_id == pending.pool_id
+                                                && pending.closed_token_id != Some(p.token_id)
+                                        })
+                                        .cloned()
+                                })
+                                .or_else(|| {
+                                    self.cached_positions
+                                        .iter()
+                                        .rfind(|p| pending.matches_new_position(p, config))
+                                        .cloned()
+                                });
+                            if let Some(new_pos) = maybe_pos {
+                                self.record_gas_cost(&receipt, sim);
+                                self.live_mints += 1;
+                                self.last_tx_hash = Some(tx_hash_str.clone());
+                                return self
+                                    .finalize_recovered_rebalance(
+                                        provider, config, sim, &pending, new_pos, false,
+                                    )
+                                    .await;
+                            }
+                            self.last_status_message = Some(format!(
+                                "リバランス作成TX ({tx_hash_str}) は確定済みのため NFT 反映を待機中（二重作成防止）"
+                            ));
+                            let _ = self.save_to_disk(&config.live_state_path);
+                            return Ok(());
+                        } else {
+                            warn!(
+                                pool = %pending.pool_id,
+                                tx_hash = %tx_hash_str,
+                                "Pending rebalance mint TX reverted on-chain; clearing stale tx hash for retry"
+                            );
+                            self.record_gas_cost(&receipt, sim);
+                            if let Some(ref mut cur) = self.pending_rebalance {
+                                cur.mint_tx_hash = None;
+                                cur.mint_nonce = None;
+                            }
+                            let _ = self.save_to_disk(&config.live_state_path);
+                        }
+                    }
+                    Ok(None) => {
+                        let in_mempool = matches!(
+                            provider.get_transaction_by_hash(tx_hash).await,
+                            Ok(Some(_))
+                        );
+                        if in_mempool {
+                            self.last_status_message = Some(format!(
+                                "リバランス作成TX ({tx_hash_str}) のブロック確定待ち中（二重作成防止）"
+                            ));
+                            let _ = self.save_to_disk(&config.live_state_path);
+                            return Ok(());
+                        }
+                        let wallet_addr = self
+                            .signer
+                            .as_ref()
+                            .ok_or_else(|| anyhow!("No signer configured"))?
+                            .address();
+                        let latest_nonce = provider
+                            .get_transaction_count(wallet_addr)
+                            .latest()
+                            .await
+                            .ok();
+                        let nonce_superseded = pending
+                            .mint_nonce
+                            .zip(latest_nonce)
+                            .is_some_and(|(mint_n, chain_n)| chain_n > mint_n);
+                        if nonce_superseded {
+                            self.sync_wallet_and_positions(provider, config, sim).await?;
+                            if let Some(new_pos) = self
+                                .cached_positions
+                                .iter()
+                                .rfind(|p| pending.matches_new_position(p, config))
+                                .cloned()
+                            {
+                                return self
+                                    .finalize_recovered_rebalance(
+                                        provider, config, sim, &pending, new_pos, true,
+                                    )
+                                    .await;
+                            }
+                            warn!(
+                                pool = %pending.pool_id,
+                                tx_hash = %tx_hash_str,
+                                "Pending mint nonce superseded without target NFT; clearing mint_tx_hash for retry"
+                            );
+                            if let Some(ref mut cur) = self.pending_rebalance {
+                                cur.mint_tx_hash = None;
+                                cur.mint_nonce = None;
+                            }
+                            let _ = self.save_to_disk(&config.live_state_path);
+                        } else {
+                            self.last_status_message = Some(format!(
+                                "リバランス作成TX ({tx_hash_str}) の状況未確認のため待機中（二重作成防止）"
+                            ));
+                            let _ = self.save_to_disk(&config.live_state_path);
+                            return Ok(());
+                        }
+                    }
+                    Err(err) => {
+                        warn!(
+                            pool = %pending.pool_id,
+                            tx_hash = %tx_hash_str,
+                            error = %err,
+                            "Failed querying pending mint TX receipt; holding recovery"
+                        );
+                        self.last_status_message = Some(format!(
+                            "リバランス作成TX ({tx_hash_str}) 照会エラーのため待機中（二重作成防止）"
+                        ));
+                        let _ = self.save_to_disk(&config.live_state_path);
+                        return Ok(());
+                    }
+                }
+            } else if let Some(ref mut cur) = self.pending_rebalance {
+                cur.mint_tx_hash = None;
+                cur.mint_nonce = None;
+            }
+        }
+
+        // Step C: No unknown/pending mint TX -> execute fresh mint for target pool
+        if self.daily_rebalances >= config.max_daily_rebalances {
+            self.trip_breaker(
+                config,
+                format!(
+                    "日次リバランス回数上限に到達 ({} / {}回)",
+                    self.daily_rebalances, config.max_daily_rebalances
+                ),
+            );
+            return Err(anyhow!(
+                "日次リバランス回数上限に到達 ({} / {}回)",
+                self.daily_rebalances,
+                config.max_daily_rebalances
+            ));
+        }
+
+        let single_sided = self
+            .pending_rebalance
+            .as_ref()
+            .and_then(|p| p.single_sided_above);
+        warn!(
+            pool = %pending.pool_id,
+            closed_token_id = ?pending.closed_token_id,
+            ?single_sided,
+            "Retrying incomplete rebalance mint after previous close_position"
+        );
+        match self
+            .mint_position_inner(provider, config, sim, single_sided, now_unix)
+            .await
+        {
+            Ok(()) => {
+                self.pending_rebalance = None;
+                self.consecutive_failures = 0;
+                self.daily_rebalances += 1;
+                self.live_rebalances += 1;
+                self.out_of_range_since_unix = None;
+                let _ = self.save_to_disk(&config.live_state_path);
+                Ok(())
+            }
+            Err(err) => {
+                self.consecutive_failures += 1;
+                error!(
+                    error = %err,
+                    pool = %pending.pool_id,
+                    consecutive_failures = self.consecutive_failures,
+                    "Incomplete rebalance mint retry failed"
+                );
+                self.last_status_message = Some(format!(
+                    "再構築リトライ失敗 ({}回目): {err:#}",
+                    self.consecutive_failures
+                ));
+                if self.consecutive_failures >= 3 {
+                    self.trip_breaker(
+                        config,
+                        format!(
+                            "連続実行失敗 ({}回) により安全停止",
+                            self.consecutive_failures
+                        ),
+                    );
+                } else {
+                    let _ = self.save_to_disk(&config.live_state_path);
+                }
+                Err(err)
+            }
+        }
+    }
+
+    fn apply_post_mint_range_wait(
+        &mut self,
+        minted_pos: Option<&OnchainPositionInfo>,
+        single_sided_above: Option<bool>,
+        current_tick: i32,
+    ) {
+        self.out_of_range_since_unix = None;
+        let Some(place_above) = single_sided_above else {
+            self.awaiting_initial_range_entry = None;
+            return;
+        };
+        let Some(pos) = minted_pos else {
+            self.awaiting_initial_range_entry = None;
+            return;
+        };
+        let already_in_range = current_tick >= pos.tick_lower && current_tick < pos.tick_upper;
+        let crossed_to_opposite = (place_above && current_tick >= pos.tick_upper)
+            || (!place_above && current_tick < pos.tick_lower);
+        if already_in_range || crossed_to_opposite {
+            self.awaiting_initial_range_entry = None;
+        } else {
+            let initial_side = if place_above {
+                InitialRangeSide::BelowRange
+            } else {
+                InitialRangeSide::AboveRange
+            };
+            self.awaiting_initial_range_entry = Some(InitialRangeEntryWait {
+                token_id: pos.token_id,
+                pool_id: pos.pool_id.clone(),
+                tick_lower: pos.tick_lower,
+                tick_upper: pos.tick_upper,
+                initial_side,
+            });
         }
     }
 
@@ -927,14 +1437,22 @@ impl LpLiveManager {
             });
         }
 
-        // Prefer active position in the currently selected pool, otherwise latest token_id
-        found.sort_by_key(|p| {
-            (
-                p.pool_id == self.selected_pool_id,
-                p.token_id,
-            )
-        });
-        self.cached_position = found.pop();
+        found.sort_by_key(|p| p.token_id);
+        self.cached_positions = found;
+
+        // Strictly scope active position to recovery target pool (excluding pre-existing/closed NFTs)
+        // or to currently selected pool. Never fall back to an unrelated pool's NFT.
+        self.cached_position = if let Some(ref pending) = self.pending_rebalance {
+            self.cached_positions
+                .iter()
+                .rfind(|p| pending.matches_new_position(p, config))
+                .cloned()
+        } else {
+            self.cached_positions
+                .iter()
+                .rfind(|p| p.pool_id == self.selected_pool_id)
+                .cloned()
+        };
         self.last_sync_at = Instant::now();
         Ok(())
     }
@@ -945,7 +1463,14 @@ impl LpLiveManager {
         config: &LpBotConfig,
         sim: &LpState,
         pos: &OnchainPositionInfo,
+        now_unix: u64,
     ) -> Result<()> {
+        let spec = config
+            .pools
+            .iter()
+            .find(|p| p.id == pos.pool_id)
+            .cloned()
+            .ok_or_else(|| anyhow!("Unknown pool {} for rebalance", pos.pool_id))?;
         let current_tick = sim
             .pools
             .get(&pos.pool_id)
@@ -953,28 +1478,39 @@ impl LpLiveManager {
             .ok_or_else(|| anyhow!("Pool {} state unavailable for rebalance", pos.pool_id))?;
         let broke_below = current_tick < pos.tick_lower;
         let broke_above = current_tick >= pos.tick_upper;
+        let pre_existing_pool_token_ids: Vec<u64> = self
+            .cached_positions
+            .iter()
+            .filter(|p| p.pool_id == pos.pool_id && p.token_id != pos.token_id)
+            .map(|p| p.token_id)
+            .collect();
 
         // 1. Atomically close old LP NFT in 1 multicall TX (decreaseLiquidity + collect + burn)
         self.close_position(provider, config, sim, pos).await?;
-        self.pending_rebalance_pool_id = Some(pos.pool_id.clone());
-        self.pending_rebalance_single_sided = None;
+        self.awaiting_initial_range_entry = None;
+        self.pending_rebalance = Some(PendingRebalanceState::from_pool_spec(
+            &spec,
+            Some(pos.token_id),
+            pre_existing_pool_token_ids,
+            None,
+            now_unix,
+        ));
         let _ = self.save_to_disk(&config.live_state_path);
         self.sync_wallet_and_positions(provider, config, sim).await?;
         self.selected_pool_id = pos.pool_id.clone();
 
         // 2. Prefer zero-swap single-sided reposition to avoid swap fees & bottom-selling IL realization
-        let single_sided_dir = if let (Some(spec), Some(bal), Some(pool_sim)) = (
-            config.pools.iter().find(|p| p.id == self.selected_pool_id),
+        let single_sided_dir = if let (Some(bal), Some(pool_sim)) = (
             self.cached_balances.as_ref(),
             sim.pools.get(&self.selected_pool_id),
         ) {
             let (p0_usd, p1_usd) = pool_token_usd_prices_for_spec(
-                spec,
+                &spec,
                 pool_sim.sqrt_p_raw,
                 sim.eth_price_usd,
                 sim.btc_price_usd,
             );
-            let (avail0, avail1) = pool_token_amounts(spec, bal);
+            let (avail0, avail1) = pool_token_amounts(&spec, bal);
             if broke_below && avail0 * p0_usd >= 5.0 {
                 // Holding ~100% token0 after downward breakout -> place range strictly ABOVE current price (0 swap)
                 Some(true)
@@ -988,13 +1524,14 @@ impl LpLiveManager {
             None
         };
 
-        self.pending_rebalance_single_sided = single_sided_dir;
+        if let Some(ref mut pending) = self.pending_rebalance {
+            pending.single_sided_above = single_sided_dir;
+        }
         let _ = self.save_to_disk(&config.live_state_path);
 
-        self.mint_position_inner(provider, config, sim, single_sided_dir)
+        self.mint_position_inner(provider, config, sim, single_sided_dir, now_unix)
             .await?;
-        self.pending_rebalance_pool_id = None;
-        self.pending_rebalance_single_sided = None;
+        self.pending_rebalance = None;
         Ok(())
     }
 
@@ -1098,6 +1635,7 @@ impl LpLiveManager {
             .context("Atomic multicall close (decreaseLiquidity + collect + burn) failed")?;
 
         self.cached_position = None;
+        self.cached_positions.retain(|p| p.token_id != pos.token_id);
         self.last_tx_hash = Some(tx_hash);
         Ok(())
     }
@@ -1249,7 +1787,8 @@ impl LpLiveManager {
         config: &LpBotConfig,
         sim: &LpState,
     ) -> Result<()> {
-        self.mint_position_inner(provider, config, sim, None).await
+        self.mint_position_inner(provider, config, sim, None, unix_now_secs())
+            .await
     }
 
     async fn mint_position_inner(
@@ -1258,6 +1797,7 @@ impl LpLiveManager {
         config: &LpBotConfig,
         sim: &LpState,
         single_sided_above: Option<bool>,
+        now_unix: u64,
     ) -> Result<()> {
         let signer = self
             .signer
@@ -1300,6 +1840,16 @@ impl LpLiveManager {
         };
         let sqrt_pa = tick_to_sqrt_price_raw(tick_lower);
         let sqrt_pb = tick_to_sqrt_price_raw(tick_upper);
+        let minted_pool_id = spec.id.to_string();
+        let minted_pool_label = spec.label.to_string();
+        let minted_preset_name = preset.name.to_string();
+        let minted_current_tick = pool_sim.current_tick;
+
+        if let Some(ref mut pending) = self.pending_rebalance {
+            pending.expected_tick_lower = Some(tick_lower);
+            pending.expected_tick_upper = Some(tick_upper);
+            let _ = self.save_to_disk(&config.live_state_path);
+        }
 
         // 1. If centered mint uses WETH and excess native ETH above gas reserve is available, wrap needed amount
         if single_sided_above.is_none() {
@@ -1466,12 +2016,12 @@ impl LpLiveManager {
                 amount0Min: min0,
                 amount1Min: min1,
                 recipient: wallet_addr,
-                deadline: U256::from(unix_now_secs() + 600),
+                deadline: U256::from(unix_now_secs().max(now_unix) + 600),
             },
         };
 
-        let tx_hash = self
-            .send_tx(
+        let (tx_hash, tx_hash_str, nonce, raw_bytes) = self
+            .prepare_and_sign_tx(
                 provider,
                 &signer,
                 config.chain_id,
@@ -1484,22 +2034,86 @@ impl LpLiveManager {
             .await
             .context("NonfungiblePositionManager::mint failed")?;
 
+        if let Some(ref mut pending) = self.pending_rebalance {
+            pending.mint_tx_hash = Some(tx_hash_str.clone());
+            pending.mint_nonce = Some(nonce);
+            self.last_tx_hash = Some(tx_hash_str.clone());
+            let _ = self.save_to_disk(&config.live_state_path);
+        }
+
+        if let Err(err) = self.broadcast_signed_tx(provider, &raw_bytes, nonce).await {
+            if is_definite_rpc_tx_rejection(&err) {
+                if let Some(ref mut pending) = self.pending_rebalance {
+                    pending.mint_tx_hash = None;
+                    pending.mint_nonce = None;
+                    let _ = self.save_to_disk(&config.live_state_path);
+                }
+            }
+            return Err(err).context("NonfungiblePositionManager::mint failed");
+        }
+
+        let receipt = match self
+            .wait_for_tx_receipt_raw(provider, tx_hash, &tx_hash_str, sim)
+            .await
+        {
+            Ok(r) => r,
+            Err(err) => {
+                // Receipt timed out / RPC unavailable: keep mint_tx_hash & mint_nonce persisted so
+                // recovery reconciles the in-flight TX instead of sending a duplicate mint.
+                return Err(err).context("NonfungiblePositionManager::mint failed");
+            }
+        };
+
+        if !receipt.status() {
+            if let Some(ref mut pending) = self.pending_rebalance {
+                pending.mint_tx_hash = None;
+                pending.mint_nonce = None;
+                let _ = self.save_to_disk(&config.live_state_path);
+            }
+            return Err(anyhow!(
+                "NonfungiblePositionManager::mint TX {tx_hash_str} がオンチェーンでリバートしました"
+            ));
+        }
+
+        let minted_token_id =
+            extract_minted_token_id_from_receipt(&receipt, config.npm_address, wallet_addr);
+
         self.live_mints += 1;
-        self.last_tx_hash = Some(tx_hash.clone());
+        self.last_tx_hash = Some(tx_hash_str.clone());
         self.sync_wallet_and_positions(provider, config, sim).await?;
-        let nft_str = self
-            .cached_position
+
+        let minted_pos = minted_token_id
+            .and_then(|id| {
+                self.cached_positions
+                    .iter()
+                    .find(|p| p.token_id == id && p.pool_id == minted_pool_id)
+                    .cloned()
+            })
+            .or_else(|| self.cached_position.clone());
+        if let Some(ref pos) = minted_pos {
+            self.cached_position = Some(pos.clone());
+        }
+
+        self.apply_post_mint_range_wait(
+            minted_pos.as_ref(),
+            single_sided_above,
+            minted_current_tick,
+        );
+        let _ = self.save_to_disk(&config.live_state_path);
+
+        let nft_str = minted_pos
             .as_ref()
             .map(|p| format!("NFT #{}", p.token_id))
             .unwrap_or_else(|| "新規NFT".to_string());
-        let mode_note = match single_sided_above {
-            Some(true) => "片側リバランス(スワップ0・上側配置)",
-            Some(false) => "片側リバランス(スワップ0・下側配置)",
-            None => "中心レンジ作成",
+        let mode_note = match (single_sided_above, self.awaiting_initial_range_entry.is_some()) {
+            (Some(true), true) => "片側リバランス(スワップ0・上側配置・初回レンジ進入待ち)",
+            (Some(true), false) => "片側リバランス(スワップ0・上側配置)",
+            (Some(false), true) => "片側リバランス(スワップ0・下側配置・初回レンジ進入待ち)",
+            (Some(false), false) => "片側リバランス(スワップ0・下側配置)",
+            (None, _) => "中心レンジ作成",
         };
         self.last_status_message = Some(format!(
-            "[本番 LP 稼働中] {} {} {mode_note} ({nft_str}, TX: {tx_hash})",
-            spec.label, preset.name
+            "[本番 LP 稼働中] {minted_pool_label} {minted_preset_name} {mode_note} ({nft_str}, TX: {tx_hash_str})"
         ));
         Ok(())
     }
@@ -1605,8 +2219,8 @@ impl LpLiveManager {
     }
 
     #[allow(clippy::too_many_arguments)]
-    async fn send_tx(
-        &mut self,
+    async fn prepare_and_sign_tx(
+        &self,
         read_provider: &DynProvider,
         signer: &PrivateKeySigner,
         chain_id: u64,
@@ -1615,7 +2229,7 @@ impl LpLiveManager {
         value: U256,
         sim: &LpState,
         priority_fee_gwei: f64,
-    ) -> Result<String> {
+    ) -> Result<(B256, String, u64, Vec<u8>)> {
         let from = signer.address();
         let preflight = TransactionRequest::default()
             .from(from)
@@ -1677,23 +2291,48 @@ impl LpLiveManager {
             use alloy::eips::eip2718::Encodable2718;
             envelope.encoded_2718()
         };
+        let tx_hash = keccak256(&raw_bytes);
+        let tx_hash_str = format!("{tx_hash:#x}");
+        Ok((tx_hash, tx_hash_str, nonce, raw_bytes))
+    }
 
+    async fn broadcast_signed_tx(
+        &mut self,
+        read_provider: &DynProvider,
+        raw_bytes: &[u8],
+        nonce: u64,
+    ) -> Result<B256> {
         let pending = read_provider
-            .send_raw_transaction(&raw_bytes)
+            .send_raw_transaction(raw_bytes)
             .await
             .context("Failed to broadcast signed LP transaction")?;
         self.last_sent_nonce = Some(nonce);
-        let tx_hash = *pending.tx_hash();
-        let tx_hash_str = format!("{tx_hash:#x}");
+        Ok(*pending.tx_hash())
+    }
 
-        // Poll receipt up to 45s
+    fn record_gas_cost(&mut self, receipt: &TransactionReceipt, sim: &LpState) {
+        let gas_usd = ((receipt.gas_used as f64) * (receipt.effective_gas_price as f64) / 1e18)
+            * sim.eth_price_usd.max(1500.0);
+        self.daily_gas_spent_usd += gas_usd.max(0.0);
+    }
+
+    async fn wait_for_tx_receipt_raw(
+        &mut self,
+        read_provider: &DynProvider,
+        tx_hash: B256,
+        tx_hash_str: &str,
+        sim: &LpState,
+    ) -> Result<TransactionReceipt> {
         let mut receipt = None;
-        for _ in 0..30 {
+        let attempts = self.receipt_poll_attempts.max(1);
+        for idx in 0..attempts {
             if let Ok(Some(r)) = read_provider.get_transaction_receipt(tx_hash).await {
                 receipt = Some(r);
                 break;
             }
-            tokio::time::sleep(Duration::from_millis(1500)).await;
+            if idx + 1 < attempts && !self.receipt_poll_interval.is_zero() {
+                tokio::time::sleep(self.receipt_poll_interval).await;
+            }
         }
 
         let Some(r) = receipt else {
@@ -1703,15 +2342,61 @@ impl LpLiveManager {
             ));
         };
 
-        let gas_usd = ((r.gas_used as f64) * (r.effective_gas_price as f64) / 1e18)
-            * sim.eth_price_usd.max(1500.0);
-        self.daily_gas_spent_usd += gas_usd.max(0.0);
+        self.record_gas_cost(&r, sim);
+        Ok(r)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn send_tx(
+        &mut self,
+        read_provider: &DynProvider,
+        signer: &PrivateKeySigner,
+        chain_id: u64,
+        to: Address,
+        calldata: Vec<u8>,
+        value: U256,
+        sim: &LpState,
+        priority_fee_gwei: f64,
+    ) -> Result<String> {
+        let (tx_hash, tx_hash_str, nonce, raw_bytes) = self
+            .prepare_and_sign_tx(
+                read_provider,
+                signer,
+                chain_id,
+                to,
+                calldata,
+                value,
+                sim,
+                priority_fee_gwei,
+            )
+            .await?;
+        let broadcast_hash = self
+            .broadcast_signed_tx(read_provider, &raw_bytes, nonce)
+            .await?;
+        let effective_hash = if broadcast_hash != B256::ZERO {
+            broadcast_hash
+        } else {
+            tx_hash
+        };
+        let effective_hash_str = format!("{effective_hash:#x}");
+        let r = self
+            .wait_for_tx_receipt_raw(
+                read_provider,
+                effective_hash,
+                if effective_hash == tx_hash {
+                    &tx_hash_str
+                } else {
+                    &effective_hash_str
+                },
+                sim,
+            )
+            .await?;
 
         if !r.status() {
-            return Err(anyhow!("TX {tx_hash_str} がオンチェーンでリバートしました"));
+            return Err(anyhow!("TX {effective_hash_str} がオンチェーンでリバートしました"));
         }
 
-        Ok(tx_hash_str)
+        Ok(effective_hash_str)
     }
 
     fn trip_breaker(&mut self, config: &LpBotConfig, reason: String) {
@@ -1754,8 +2439,11 @@ impl LpLiveManager {
         self.out_of_range_since_unix = d.out_of_range_since_unix;
         self.last_compound_unix = d.last_compound_unix;
         self.last_tx_hash = d.last_tx_hash;
-        self.pending_rebalance_pool_id = d.pending_rebalance_pool_id;
-        self.pending_rebalance_single_sided = d.pending_rebalance_single_sided;
+        self.pending_rebalance = d.pending_rebalance.or_else(|| {
+            d.pending_rebalance_pool_id
+                .map(|pid| PendingRebalanceState::from_legacy(pid, d.pending_rebalance_single_sided, config))
+        });
+        self.awaiting_initial_range_entry = d.awaiting_initial_range_entry;
         self.circuit_breaker_tripped = d.circuit_breaker_tripped;
         self.circuit_breaker_reason = d.circuit_breaker_reason;
         if self.circuit_breaker_tripped {
@@ -1782,8 +2470,13 @@ impl LpLiveManager {
             out_of_range_since_unix: self.out_of_range_since_unix,
             last_compound_unix: self.last_compound_unix,
             last_tx_hash: self.last_tx_hash.clone(),
-            pending_rebalance_pool_id: self.pending_rebalance_pool_id.clone(),
-            pending_rebalance_single_sided: self.pending_rebalance_single_sided,
+            pending_rebalance_pool_id: self.pending_rebalance.as_ref().map(|p| p.pool_id.clone()),
+            pending_rebalance_single_sided: self
+                .pending_rebalance
+                .as_ref()
+                .and_then(|p| p.single_sided_above),
+            pending_rebalance: self.pending_rebalance.clone(),
+            awaiting_initial_range_entry: self.awaiting_initial_range_entry.clone(),
             circuit_breaker_tripped: self.circuit_breaker_tripped,
             circuit_breaker_reason: self.circuit_breaker_reason.clone(),
         };
@@ -1802,6 +2495,53 @@ impl LpLiveManager {
         }
         Ok(())
     }
+
+    #[cfg(test)]
+    pub(crate) fn set_receipt_poll_config(&mut self, attempts: usize, interval: Duration) {
+        self.receipt_poll_attempts = attempts.max(1);
+        self.receipt_poll_interval = interval;
+    }
+
+    #[cfg(test)]
+    pub(crate) fn force_next_sync(&mut self) {
+        self.last_sync_at = Instant::now() - Duration::from_secs(120);
+    }
+}
+
+fn is_definite_rpc_tx_rejection(err: &anyhow::Error) -> bool {
+    let msg = format!("{err:#}").to_ascii_lowercase();
+    msg.contains("insufficient funds")
+        || msg.contains("intrinsic gas too low")
+        || msg.contains("max fee per gas less than block base fee")
+        || msg.contains("oversized data")
+        || msg.contains("transaction type not supported")
+}
+
+fn extract_minted_token_id_from_receipt(
+    receipt: &TransactionReceipt,
+    npm_address: Address,
+    recipient: Address,
+) -> Option<u64> {
+    let transfer_topic = keccak256("Transfer(address,address,uint256)".as_bytes());
+    let zero_topic = B256::ZERO;
+    let recipient_topic = B256::left_padding_from(recipient.as_slice());
+    for log in receipt.inner.logs() {
+        if log.address() != npm_address {
+            continue;
+        }
+        let topics = log.topics();
+        if topics.len() == 4
+            && topics[0] == transfer_topic
+            && topics[1] == zero_topic
+            && topics[2] == recipient_topic
+        {
+            let token_u256 = U256::from_be_bytes(topics[3].0);
+            if let Ok(id) = u64::try_from(token_u256) {
+                return Some(id);
+            }
+        }
+    }
+    None
 }
 
 fn current_utc_day() -> u64 {
@@ -2194,8 +2934,28 @@ mod tests {
 
         let mut mgr = LpLiveManager::initialize(&cfg).unwrap();
         mgr.out_of_range_since_unix = Some(1_795_000_000);
-        mgr.pending_rebalance_pool_id = Some("base_weth_usdc_500".to_string());
-        mgr.pending_rebalance_single_sided = Some(true);
+        let pool_spec = cfg.pools.iter().find(|p| p.id == "weth-usdc-500").unwrap();
+        let mut pending = PendingRebalanceState::from_pool_spec(
+            pool_spec,
+            Some(100),
+            vec![99],
+            Some(true),
+            1_795_000_100,
+        );
+        pending.expected_tick_lower = Some(-200_000);
+        pending.expected_tick_upper = Some(-199_200);
+        pending.mint_tx_hash = Some(
+            "0x1111111111111111111111111111111111111111111111111111111111111111".to_string(),
+        );
+        pending.mint_nonce = Some(7);
+        mgr.pending_rebalance = Some(pending.clone());
+        mgr.awaiting_initial_range_entry = Some(InitialRangeEntryWait {
+            token_id: 101,
+            pool_id: "weth-usdc-500".to_string(),
+            tick_lower: -200_000,
+            tick_upper: -199_200,
+            initial_side: InitialRangeSide::BelowRange,
+        });
         mgr.circuit_breaker_tripped = true;
         mgr.circuit_breaker_reason = Some("test".to_string());
         mgr.save_to_disk(&state_path).unwrap();
@@ -2204,21 +2964,58 @@ mod tests {
         loaded.mode = LpExecutionMode::Live;
         assert!(loaded.load_from_disk(&state_path, &cfg).unwrap());
         assert_eq!(loaded.out_of_range_since_unix, Some(1_795_000_000));
+        assert_eq!(loaded.pending_rebalance, Some(pending));
         assert_eq!(
-            loaded.pending_rebalance_pool_id.as_deref(),
-            Some("base_weth_usdc_500")
+            loaded.awaiting_initial_range_entry,
+            Some(InitialRangeEntryWait {
+                token_id: 101,
+                pool_id: "weth-usdc-500".to_string(),
+                tick_lower: -200_000,
+                tick_upper: -199_200,
+                initial_side: InitialRangeSide::BelowRange,
+            })
         );
-        assert_eq!(loaded.pending_rebalance_single_sided, Some(true));
         assert!(loaded.circuit_breaker_tripped);
         assert_eq!(loaded.circuit_breaker_reason.as_deref(), Some("test"));
         assert_eq!(loaded.mode, LpExecutionMode::DryRun);
 
-        // Legacy JSON without new fields still deserializes cleanly via #[serde(default)]
+        // Legacy pending_rebalance_pool_id migrates automatically into PendingRebalanceState
+        let legacy_pending_path = tmp_dir.join("legacy_pending.json");
+        fs::write(
+            &legacy_pending_path,
+            r#"{
+  "selected_pool_id": "weth-usdc-500",
+  "selected_preset_index": 1,
+  "live_mints": 1,
+  "live_rebalances": 2,
+  "live_collects": 0,
+  "utc_day": 0,
+  "daily_rebalances": 0,
+  "daily_gas_spent_usd": 0.0,
+  "out_of_range_since_unix": null,
+  "last_tx_hash": null,
+  "pending_rebalance_pool_id": "weth-usdc-500",
+  "pending_rebalance_single_sided": true
+}"#,
+        )
+        .unwrap();
+        let mut legacy_pending = LpLiveManager::initialize(&cfg).unwrap();
+        assert!(legacy_pending
+            .load_from_disk(&legacy_pending_path, &cfg)
+            .unwrap());
+        let migrated = legacy_pending
+            .pending_rebalance
+            .expect("legacy pending_rebalance_pool_id should migrate");
+        assert_eq!(migrated.pool_id, "weth-usdc-500");
+        assert_eq!(migrated.single_sided_above, Some(true));
+        assert_eq!(migrated.fee_tier_ppm, 500);
+
+        // Legacy JSON without any new fields still deserializes cleanly via #[serde(default)]
         let legacy_path = tmp_dir.join("legacy.json");
         fs::write(
             &legacy_path,
             r#"{
-  "selected_pool_id": "base_weth_usdc_500",
+  "selected_pool_id": "weth-usdc-500",
   "selected_preset_index": 1,
   "live_mints": 1,
   "live_rebalances": 2,
@@ -2233,10 +3030,973 @@ mod tests {
         .unwrap();
         let mut legacy = LpLiveManager::initialize(&cfg).unwrap();
         assert!(legacy.load_from_disk(&legacy_path, &cfg).unwrap());
-        assert!(legacy.pending_rebalance_pool_id.is_none());
-        assert!(legacy.pending_rebalance_single_sided.is_none());
+        assert!(legacy.pending_rebalance.is_none());
+        assert!(legacy.awaiting_initial_range_entry.is_none());
         assert!(!legacy.circuit_breaker_tripped);
 
+        let _ = fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[derive(Debug, Clone)]
+    struct MockNftPosition {
+        token0: Address,
+        token1: Address,
+        fee: u32,
+        tick_lower: i32,
+        tick_upper: i32,
+        liquidity: u128,
+    }
+
+    #[derive(Clone)]
+    struct DeferredMintTx {
+        tx_hash: B256,
+        nonce: u64,
+        params: INonfungiblePositionManager::MintParams,
+    }
+
+    struct MockLpRpcState {
+        wallet: Address,
+        npm_address: Address,
+        chain_id: u64,
+        confirmed_nonce: u64,
+        next_token_id: u64,
+        eth_balance_wei: U256,
+        erc20_balances: std::collections::HashMap<Address, U256>,
+        pool_ticks: std::collections::HashMap<Address, i32>,
+        positions: std::collections::BTreeMap<u64, MockNftPosition>,
+        receipts: std::collections::HashMap<String, serde_json::Value>,
+        txs: std::collections::HashMap<String, serde_json::Value>,
+        deferred_mints: Vec<DeferredMintTx>,
+        burned_token_ids: Vec<u64>,
+        minted_token_ids: Vec<u64>,
+        mint_broadcast_count: usize,
+        fail_mint_estimate_gas: bool,
+        defer_mint_confirmation: bool,
+        hide_mempool_tx: bool,
+    }
+
+    impl MockLpRpcState {
+        fn new(wallet: Address, npm_address: Address) -> Self {
+            let mut erc20_balances = std::collections::HashMap::new();
+            erc20_balances.insert(crate::config::BASE_WETH, U256::from(50_000_000_000_000_000u64)); // 0.05 WETH
+            erc20_balances.insert(crate::config::BASE_USDC, U256::ZERO);
+            erc20_balances.insert(crate::config::BASE_CBBTC, U256::ZERO);
+            erc20_balances.insert(crate::config::BASE_AERO, U256::ZERO);
+            erc20_balances.insert(crate::config::BASE_VIRTUAL, U256::ZERO);
+            Self {
+                wallet,
+                npm_address,
+                chain_id: 8453,
+                confirmed_nonce: 5,
+                next_token_id: 101,
+                eth_balance_wei: U256::from(700_000_000_000_000u64), // 0.0007 ETH
+                erc20_balances,
+                pool_ticks: std::collections::HashMap::new(),
+                positions: std::collections::BTreeMap::new(),
+                receipts: std::collections::HashMap::new(),
+                txs: std::collections::HashMap::new(),
+                deferred_mints: Vec::new(),
+                burned_token_ids: Vec::new(),
+                minted_token_ids: Vec::new(),
+                mint_broadcast_count: 0,
+                fail_mint_estimate_gas: false,
+                defer_mint_confirmation: false,
+                hide_mempool_tx: false,
+            }
+        }
+
+        fn pending_nonce(&self) -> u64 {
+            self.confirmed_nonce + (self.deferred_mints.len() as u64)
+        }
+
+        fn build_tx_json(&self, tx_hash: B256, nonce: u64, to: Address, calldata: &[u8]) -> serde_json::Value {
+            serde_json::json!({
+                "hash": format!("{tx_hash:#x}"),
+                "nonce": format!("{nonce:#x}"),
+                "blockHash": null,
+                "blockNumber": null,
+                "transactionIndex": null,
+                "from": format!("{:#x}", self.wallet),
+                "to": format!("{to:#x}"),
+                "value": "0x0",
+                "gas": "0x493e0",
+                "gasPrice": "0x3b9aca00",
+                "maxFeePerGas": "0x77359400",
+                "maxPriorityFeePerGas": "0x3b9aca00",
+                "input": format!("0x{}", hex_encode(calldata)),
+                "chainId": format!("{:#x}", self.chain_id),
+                "accessList": [],
+                "type": "0x2",
+                "yParity": "0x0",
+                "v": "0x0",
+                "r": "0x1",
+                "s": "0x1"
+            })
+        }
+
+        fn build_receipt_json(
+            &self,
+            tx_hash: B256,
+            to: Address,
+            minted_token_id: Option<u64>,
+        ) -> serde_json::Value {
+            let block_hash =
+                "0x1111111111111111111111111111111111111111111111111111111111111111";
+            let tx_hash_hex = format!("{tx_hash:#x}");
+            let logs = if let Some(tid) = minted_token_id {
+                let transfer_topic = keccak256("Transfer(address,address,uint256)".as_bytes());
+                let recipient_topic = B256::left_padding_from(self.wallet.as_slice());
+                let token_topic = B256::from(U256::from(tid).to_be_bytes::<32>());
+                vec![serde_json::json!({
+                    "address": format!("{:#x}", self.npm_address),
+                    "topics": [
+                        format!("{transfer_topic:#x}"),
+                        format!("{:#x}", B256::ZERO),
+                        format!("{recipient_topic:#x}"),
+                        format!("{token_topic:#x}"),
+                    ],
+                    "data": "0x",
+                    "blockHash": block_hash,
+                    "blockNumber": "0x3e8",
+                    "transactionHash": tx_hash_hex,
+                    "transactionIndex": "0x0",
+                    "logIndex": "0x0",
+                    "removed": false
+                })]
+            } else {
+                Vec::new()
+            };
+            serde_json::json!({
+                "transactionHash": tx_hash_hex,
+                "transactionIndex": "0x0",
+                "blockHash": block_hash,
+                "blockNumber": "0x3e8",
+                "from": format!("{:#x}", self.wallet),
+                "to": format!("{to:#x}"),
+                "cumulativeGasUsed": "0x5208",
+                "gasUsed": "0x5208",
+                "effectiveGasPrice": "0x3b9aca00",
+                "contractAddress": null,
+                "logs": logs,
+                "logsBloom": format!("0x{}", "0".repeat(512)),
+                "type": "0x2",
+                "status": "0x1"
+            })
+        }
+
+        fn apply_mint_params(
+            &mut self,
+            tx_hash: B256,
+            nonce: u64,
+            params: &INonfungiblePositionManager::MintParams,
+        ) -> u64 {
+            let token_id = self.next_token_id;
+            self.next_token_id += 1;
+            self.positions.insert(
+                token_id,
+                MockNftPosition {
+                    token0: params.token0,
+                    token1: params.token1,
+                    fee: params.fee.to::<u32>(),
+                    tick_lower: params.tickLower.as_i32(),
+                    tick_upper: params.tickUpper.as_i32(),
+                    liquidity: 1_000_000_000_000_u128,
+                },
+            );
+            self.minted_token_ids.push(token_id);
+            self.confirmed_nonce = self.confirmed_nonce.max(nonce + 1);
+            let hash_key = format!("{tx_hash:#x}").to_ascii_lowercase();
+            let rec = self.build_receipt_json(tx_hash, self.npm_address, Some(token_id));
+            self.receipts.insert(hash_key, rec);
+            token_id
+        }
+
+        fn mine_deferred_mints(&mut self) -> Vec<u64> {
+            let pending = std::mem::take(&mut self.deferred_mints);
+            let mut ids = Vec::with_capacity(pending.len());
+            for item in pending {
+                let id = self.apply_mint_params(item.tx_hash, item.nonce, &item.params);
+                ids.push(id);
+            }
+            self.defer_mint_confirmation = false;
+            self.hide_mempool_tx = false;
+            ids
+        }
+    }
+
+    fn hex_encode(bytes: &[u8]) -> String {
+        let mut out = String::with_capacity(bytes.len() * 2);
+        for b in bytes {
+            out.push_str(&format!("{b:02x}"));
+        }
+        out
+    }
+
+    fn hex_decode(hex_str: &str) -> Result<Vec<u8>> {
+        let s = hex_str.trim().trim_start_matches("0x").trim_start_matches("0X");
+        if !s.len().is_multiple_of(2) {
+            return Err(anyhow!("odd hex length"));
+        }
+        let mut out = Vec::with_capacity(s.len() / 2);
+        for i in (0..s.len()).step_by(2) {
+            let byte = u8::from_str_radix(&s[i..i + 2], 16)?;
+            out.push(byte);
+        }
+        Ok(out)
+    }
+
+    fn abi_word_u256(val: U256) -> [u8; 32] {
+        val.to_be_bytes::<32>()
+    }
+
+    fn abi_word_addr(addr: Address) -> [u8; 32] {
+        let mut word = [0u8; 32];
+        word[12..32].copy_from_slice(addr.as_slice());
+        word
+    }
+
+    fn abi_word_i24(tick: i32) -> [u8; 32] {
+        let fill = if tick < 0 { 0xff_u8 } else { 0x00_u8 };
+        let mut word = [fill; 32];
+        word[28..32].copy_from_slice(&tick.to_be_bytes());
+        word
+    }
+
+    fn rlp_next_item(buf: &[u8], pos: usize) -> Option<(&[u8], usize)> {
+        let b = *buf.get(pos)?;
+        if b < 0x80 {
+            Some((&buf[pos..pos + 1], pos + 1))
+        } else if b <= 0xb7 {
+            let len = (b - 0x80) as usize;
+            let start = pos + 1;
+            let end = start.checked_add(len)?;
+            Some((buf.get(start..end)?, end))
+        } else if b <= 0xbf {
+            let lb = (b - 0xb7) as usize;
+            let len_slice = buf.get(pos + 1..pos + 1 + lb)?;
+            let mut len = 0usize;
+            for &x in len_slice {
+                len = (len << 8) | (x as usize);
+            }
+            let start = pos + 1 + lb;
+            let end = start.checked_add(len)?;
+            Some((buf.get(start..end)?, end))
+        } else if b <= 0xf7 {
+            let len = (b - 0xc0) as usize;
+            let start = pos + 1;
+            let end = start.checked_add(len)?;
+            Some((buf.get(start..end)?, end))
+        } else {
+            let lb = (b - 0xf7) as usize;
+            let len_slice = buf.get(pos + 1..pos + 1 + lb)?;
+            let mut len = 0usize;
+            for &x in len_slice {
+                len = (len << 8) | (x as usize);
+            }
+            let start = pos + 1 + lb;
+            let end = start.checked_add(len)?;
+            Some((buf.get(start..end)?, end))
+        }
+    }
+
+    /// Minimal EIP-1559 raw transaction parser returning `(nonce, to, calldata)`.
+    fn decode_eip1559_raw_tx(raw: &[u8]) -> Option<(u64, Address, Vec<u8>)> {
+        if *raw.first()? != 0x02 {
+            return None;
+        }
+        let body = &raw[1..];
+        let b0 = *body.first()?;
+        let mut pos = if b0 >= 0xf8 {
+            1 + ((b0 - 0xf7) as usize)
+        } else if b0 >= 0xc0 {
+            1
+        } else {
+            return None;
+        };
+        let mut items: Vec<&[u8]> = Vec::with_capacity(8);
+        for _ in 0..8 {
+            let (slice, next) = rlp_next_item(body, pos)?;
+            items.push(slice);
+            pos = next;
+        }
+        let mut nonce = 0u64;
+        for &b in items[1] {
+            nonce = (nonce << 8) | (b as u64);
+        }
+        if items[5].len() != 20 {
+            return None;
+        }
+        let to = Address::from_slice(items[5]);
+        let calldata = items[7].to_vec();
+        Some((nonce, to, calldata))
+    }
+
+    fn contains_npm_mint(calldata: &[u8]) -> Option<INonfungiblePositionManager::MintParams> {
+        if calldata.len() >= 4 && calldata[..4] == INonfungiblePositionManager::mintCall::SELECTOR {
+            if let Ok(decoded) = INonfungiblePositionManager::mintCall::abi_decode(calldata) {
+                return Some(decoded.params);
+            }
+        }
+        if calldata.len() >= 4
+            && calldata[..4] == INonfungiblePositionManager::multicallCall::SELECTOR
+        {
+            if let Ok(mc) = INonfungiblePositionManager::multicallCall::abi_decode(calldata) {
+                for inner in &mc.data {
+                    if let Some(m) = contains_npm_mint(inner) {
+                        return Some(m);
+                    }
+                }
+            }
+        }
+        None
+    }
+
+    fn handle_single_rpc_call(
+        state: &mut MockLpRpcState,
+        req: &serde_json::Value,
+    ) -> serde_json::Value {
+        let id = req.get("id").cloned().unwrap_or(serde_json::Value::Null);
+        let method = req.get("method").and_then(|v| v.as_str()).unwrap_or("");
+        let params = req
+            .get("params")
+            .and_then(|v| v.as_array())
+            .cloned()
+            .unwrap_or_default();
+
+        let ok = |res: serde_json::Value| -> serde_json::Value {
+            serde_json::json!({ "jsonrpc": "2.0", "id": id, "result": res })
+        };
+        let err = |code: i64, msg: &str| -> serde_json::Value {
+            serde_json::json!({ "jsonrpc": "2.0", "id": id, "error": { "code": code, "message": msg } })
+        };
+
+        match method {
+            "eth_chainId" => ok(serde_json::json!(format!("{:#x}", state.chain_id))),
+            "eth_blockNumber" => ok(serde_json::json!("0x3e8")),
+            "eth_getBalance" => ok(serde_json::json!(format!("{:#x}", state.eth_balance_wei))),
+            "eth_getTransactionCount" => {
+                let tag = params.get(1).and_then(|v| v.as_str()).unwrap_or("latest");
+                let nonce = if tag == "pending" {
+                    state.pending_nonce()
+                } else {
+                    state.confirmed_nonce
+                };
+                ok(serde_json::json!(format!("{nonce:#x}")))
+            }
+            "eth_feeHistory" | "eth_maxPriorityFeePerGas" | "eth_getBlockByNumber" => {
+                err(-32601, "unsupported optional fee query in mock")
+            }
+            "eth_estimateGas" => {
+                let to_opt = params
+                    .first()
+                    .and_then(|o| o.get("to"))
+                    .and_then(|v| v.as_str())
+                    .and_then(|s| Address::from_str(s).ok());
+                let data_hex = params
+                    .first()
+                    .and_then(|o| o.get("data").or_else(|| o.get("input")))
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("0x");
+                let calldata = hex_decode(data_hex).unwrap_or_default();
+                if state.fail_mint_estimate_gas
+                    && to_opt == Some(state.npm_address)
+                    && contains_npm_mint(&calldata).is_some()
+                {
+                    return err(-32000, "mock mint estimate_gas reverted");
+                }
+                ok(serde_json::json!("0x493e0"))
+            }
+            "eth_call" => {
+                let to = params
+                    .first()
+                    .and_then(|o| o.get("to"))
+                    .and_then(|v| v.as_str())
+                    .and_then(|s| Address::from_str(s).ok())
+                    .unwrap_or(Address::ZERO);
+                let data_hex = params
+                    .first()
+                    .and_then(|o| o.get("data").or_else(|| o.get("input")))
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("0x");
+                let calldata = hex_decode(data_hex).unwrap_or_default();
+                if calldata.len() < 4 {
+                    return ok(serde_json::json!("0x"));
+                }
+                let sel: [u8; 4] = calldata[..4].try_into().unwrap();
+                let out_bytes: Vec<u8> = if to == state.npm_address
+                    && sel == INonfungiblePositionManager::balanceOfCall::SELECTOR
+                {
+                    abi_word_u256(U256::from(state.positions.len())).to_vec()
+                } else if sel == IERC20::balanceOfCall::SELECTOR {
+                    let bal = state
+                        .erc20_balances
+                        .get(&to)
+                        .copied()
+                        .unwrap_or(U256::ZERO);
+                    abi_word_u256(bal).to_vec()
+                } else if sel == IERC20::allowanceCall::SELECTOR {
+                    abi_word_u256(U256::MAX).to_vec()
+                } else if sel == IUniswapV3Pool::slot0Call::SELECTOR {
+                    let tick = state.pool_ticks.get(&to).copied().unwrap_or(0);
+                    let sqrt_p = tick_to_sqrt_price_raw(tick);
+                    let sqrt_x96 =
+                        U256::from((sqrt_p * 79_228_162_514_264_337_593_543_950_336.0) as u128);
+                    let mut out = Vec::with_capacity(7 * 32);
+                    out.extend_from_slice(&abi_word_u256(sqrt_x96));
+                    out.extend_from_slice(&abi_word_i24(tick));
+                    for _ in 0..4 {
+                        out.extend_from_slice(&[0u8; 32]);
+                    }
+                    out.extend_from_slice(&abi_word_u256(U256::from(1u64)));
+                    out
+                } else if to == state.npm_address
+                    && sel == INonfungiblePositionManager::tokenOfOwnerByIndexCall::SELECTOR
+                {
+                    let idx: usize = INonfungiblePositionManager::tokenOfOwnerByIndexCall::abi_decode(
+                        &calldata,
+                    )
+                    .ok()
+                    .and_then(|c| usize::try_from(c.index).ok())
+                    .unwrap_or(0);
+                    let tid = state
+                        .positions
+                        .keys()
+                        .nth(idx)
+                        .copied()
+                        .unwrap_or(0);
+                    abi_word_u256(U256::from(tid)).to_vec()
+                } else if to == state.npm_address
+                    && sel == INonfungiblePositionManager::positionsCall::SELECTOR
+                {
+                    let tid: u64 =
+                        INonfungiblePositionManager::positionsCall::abi_decode(&calldata)
+                            .ok()
+                            .and_then(|c| u64::try_from(c.tokenId).ok())
+                            .unwrap_or(0);
+                    let pos = state.positions.get(&tid);
+                    let mut out = Vec::with_capacity(12 * 32);
+                    out.extend_from_slice(&[0u8; 32]); // nonce
+                    out.extend_from_slice(&abi_word_addr(Address::ZERO)); // operator
+                    if let Some(p) = pos {
+                        out.extend_from_slice(&abi_word_addr(p.token0));
+                        out.extend_from_slice(&abi_word_addr(p.token1));
+                        out.extend_from_slice(&abi_word_u256(U256::from(p.fee)));
+                        out.extend_from_slice(&abi_word_i24(p.tick_lower));
+                        out.extend_from_slice(&abi_word_i24(p.tick_upper));
+                        out.extend_from_slice(&abi_word_u256(U256::from(p.liquidity)));
+                    } else {
+                        for _ in 0..6 {
+                            out.extend_from_slice(&[0u8; 32]);
+                        }
+                    }
+                    for _ in 0..4 {
+                        out.extend_from_slice(&[0u8; 32]);
+                    }
+                    out
+                } else if to == state.npm_address
+                    && sel == INonfungiblePositionManager::collectCall::SELECTOR
+                {
+                    vec![0u8; 64]
+                } else {
+                    Vec::new()
+                };
+                ok(serde_json::json!(format!("0x{}", hex_encode(&out_bytes))))
+            }
+            "eth_sendRawTransaction" => {
+                let raw_hex = params.first().and_then(|v| v.as_str()).unwrap_or("0x");
+                let raw_bytes = match hex_decode(raw_hex) {
+                    Ok(b) => b,
+                    Err(e) => return err(-32602, &format!("invalid raw tx hex: {e}")),
+                };
+                let tx_hash = keccak256(&raw_bytes);
+                let hash_key = format!("{tx_hash:#x}").to_ascii_lowercase();
+                let Some((nonce, to, calldata)) = decode_eip1559_raw_tx(&raw_bytes) else {
+                    return err(-32602, "failed decoding eip1559 raw tx");
+                };
+                let tx_json = state.build_tx_json(tx_hash, nonce, to, &calldata);
+                state.txs.insert(hash_key.clone(), tx_json);
+
+                if to == state.npm_address {
+                    if let Some(mint_params) = contains_npm_mint(&calldata) {
+                        state.mint_broadcast_count += 1;
+                        if state.defer_mint_confirmation {
+                            state.deferred_mints.push(DeferredMintTx {
+                                tx_hash,
+                                nonce,
+                                params: mint_params,
+                            });
+                            return ok(serde_json::json!(format!("{tx_hash:#x}")));
+                        }
+                        state.apply_mint_params(tx_hash, nonce, &mint_params);
+                        return ok(serde_json::json!(format!("{tx_hash:#x}")));
+                    }
+                    if calldata.len() >= 4
+                        && calldata[..4] == INonfungiblePositionManager::multicallCall::SELECTOR
+                    {
+                        if let Ok(mc) =
+                            INonfungiblePositionManager::multicallCall::abi_decode(&calldata)
+                        {
+                            for inner in &mc.data {
+                                if inner.len() >= 4
+                                    && inner[..4]
+                                        == INonfungiblePositionManager::burnCall::SELECTOR
+                                {
+                                    if let Ok(b) =
+                                        INonfungiblePositionManager::burnCall::abi_decode(inner)
+                                    {
+                                        if let Ok(tid) = u64::try_from(b.tokenId) {
+                                            state.positions.remove(&tid);
+                                            state.burned_token_ids.push(tid);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                state.confirmed_nonce = state.confirmed_nonce.max(nonce + 1);
+                let rec = state.build_receipt_json(tx_hash, to, None);
+                state.receipts.insert(hash_key, rec);
+                ok(serde_json::json!(format!("{tx_hash:#x}")))
+            }
+            "eth_getTransactionReceipt" => {
+                let h = params
+                    .first()
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .to_ascii_lowercase();
+                let res = state
+                    .receipts
+                    .get(&h)
+                    .cloned()
+                    .unwrap_or(serde_json::Value::Null);
+                ok(res)
+            }
+            "eth_getTransactionByHash" => {
+                if state.hide_mempool_tx {
+                    return ok(serde_json::Value::Null);
+                }
+                let h = params
+                    .first()
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .to_ascii_lowercase();
+                let res = state
+                    .txs
+                    .get(&h)
+                    .cloned()
+                    .unwrap_or(serde_json::Value::Null);
+                ok(res)
+            }
+            other => err(-32601, &format!("unsupported mock method {other}")),
+        }
+    }
+
+    async fn spawn_mock_lp_rpc_server(
+        state: std::sync::Arc<std::sync::Mutex<MockLpRpcState>>,
+    ) -> (String, tokio::task::JoinHandle<()>) {
+        async fn rpc_handler(
+            axum::extract::State(st): axum::extract::State<
+                std::sync::Arc<std::sync::Mutex<MockLpRpcState>>,
+            >,
+            axum::Json(payload): axum::Json<serde_json::Value>,
+        ) -> axum::Json<serde_json::Value> {
+            let mut guard = st.lock().unwrap();
+            if let Some(arr) = payload.as_array() {
+                let responses: Vec<serde_json::Value> = arr
+                    .iter()
+                    .map(|req| handle_single_rpc_call(&mut guard, req))
+                    .collect();
+                axum::Json(serde_json::Value::Array(responses))
+            } else {
+                axum::Json(handle_single_rpc_call(&mut guard, &payload))
+            }
+        }
+
+        let app = axum::Router::new()
+            .route("/", axum::routing::post(rpc_handler))
+            .with_state(state);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let handle = tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+        (format!("http://{addr}"), handle)
+    }
+
+    fn build_test_lp_config_and_sim(
+        state_path: std::path::PathBuf,
+        test_pk: &str,
+        pool_a_tick: i32,
+        pool_b_tick: i32,
+    ) -> (LpBotConfig, LpState) {
+        let mut cfg = LpBotConfig::from_env().unwrap();
+        cfg.private_key = Some(test_pk.to_string());
+        cfg.execution_mode = LpExecutionMode::Live;
+        cfg.live_pool_id = "weth-usdc-500".to_string();
+        cfg.live_preset_index = 1; // 標準 (±8%), rebalance_delay_secs = 1800
+        cfg.live_max_capital_usd = 50.0;
+        cfg.min_eth_gas_reserve = 0.0005;
+        cfg.live_state_path = state_path;
+
+        let mut pools = std::collections::HashMap::new();
+        for (pid, tick) in [
+            ("weth-usdc-500", pool_a_tick),
+            ("weth-cbbtc-500", pool_b_tick),
+        ] {
+            pools.insert(
+                pid.to_string(),
+                crate::simulator::PoolSimState {
+                    pool_id: pid.to_string(),
+                    current_tick: tick,
+                    sqrt_p_raw: tick_to_sqrt_price_raw(tick),
+                    pool_active_liquidity: 1_000_000_000_000.0,
+                    last_fg0_hex: "0x0".to_string(),
+                    last_fg1_hex: "0x0".to_string(),
+                    last_update_unix: 1_795_000_000,
+                    strategies: Vec::new(),
+                },
+            );
+        }
+        let sim = LpState {
+            latest_block_number: 1000,
+            latest_base_fee_wei: 1_000_000,
+            eth_price_usd: 2_000.0,
+            btc_price_usd: 90_000.0,
+            usd_jpy_rate: 150.0,
+            last_block_received_at: Instant::now(),
+            pools,
+            recent_rebalances: Vec::new(),
+            last_saved_at: Instant::now(),
+        };
+        (cfg, sim)
+    }
+
+    #[tokio::test]
+    async fn rebalance_recovery_ignores_other_pool_nft_across_restart_and_reconciles_unknown_mint_tx()
+    {
+        let test_pk = "0xac0974bec39a17e36ba4a6b4d238ff944bacb478cbed5efcae784d7bf4f2ff80";
+        let wallet = PrivateKeySigner::from_str(test_pk).unwrap().address();
+
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "lp_live_fix6_{}_{}",
+            std::process::id(),
+            unix_now_secs()
+        ));
+        let state_path = tmp_dir.join("lp_state.json");
+        let _ = fs::remove_dir_all(&tmp_dir);
+
+        // Pool A: weth-usdc-500 (tick broke below old #100 range [-198000, -196000])
+        // Pool B: weth-cbbtc-500 (unrelated existing NFT #200 already in wallet)
+        let tick_a = -200_311;
+        let tick_b = 34_000;
+        let (cfg, sim) = build_test_lp_config_and_sim(state_path.clone(), test_pk, tick_a, tick_b);
+        let pool_a = cfg.pools.iter().find(|p| p.id == "weth-usdc-500").unwrap();
+        let pool_b = cfg.pools.iter().find(|p| p.id == "weth-cbbtc-500").unwrap();
+
+        let mock_state = std::sync::Arc::new(std::sync::Mutex::new(MockLpRpcState::new(
+            wallet,
+            cfg.npm_address,
+        )));
+        {
+            let mut g = mock_state.lock().unwrap();
+            g.pool_ticks.insert(pool_a.pool_address, tick_a);
+            g.pool_ticks.insert(pool_b.pool_address, tick_b);
+            g.positions.insert(
+                100,
+                MockNftPosition {
+                    token0: pool_a.token0,
+                    token1: pool_a.token1,
+                    fee: pool_a.fee_tier_ppm,
+                    tick_lower: -198_000,
+                    tick_upper: -196_000,
+                    liquidity: 500_000_000_000,
+                },
+            );
+            g.positions.insert(
+                200,
+                MockNftPosition {
+                    token0: pool_b.token0,
+                    token1: pool_b.token1,
+                    fee: pool_b.fee_tier_ppm,
+                    tick_lower: 33_500,
+                    tick_upper: 34_500,
+                    liquidity: 800_000_000_000,
+                },
+            );
+            // Force Pool A mint failure after closing #100
+            g.fail_mint_estimate_gas = true;
+        }
+
+        let (rpc_url, server_handle) = spawn_mock_lp_rpc_server(mock_state.clone()).await;
+        let provider: DynProvider = alloy::providers::ProviderBuilder::new()
+            .connect_http(rpc_url.parse().unwrap())
+            .erased();
+
+        let t0 = 1_795_100_000u64;
+        let mut mgr = LpLiveManager::initialize(&cfg).unwrap();
+        mgr.set_receipt_poll_config(2, Duration::from_millis(10));
+        // Seed prior out-of-range detection past 1800s delay so this tick triggers rebalance
+        mgr.out_of_range_since_unix = Some(t0 - 2000);
+        mgr.on_tick_at(&provider, &cfg, &sim, t0).await;
+
+        {
+            let g = mock_state.lock().unwrap();
+            assert_eq!(g.burned_token_ids, vec![100], "Pool A #100 must be closed");
+            assert!(g.positions.contains_key(&200), "Pool B #200 must stay untouched");
+            assert_eq!(g.mint_broadcast_count, 0);
+        }
+        let pending = mgr
+            .pending_rebalance
+            .clone()
+            .expect("pending_rebalance for Pool A must be persisted after mint failure");
+        assert_eq!(pending.pool_id, "weth-usdc-500");
+        assert_eq!(pending.closed_token_id, Some(100));
+        assert!(pending.mint_tx_hash.is_none());
+
+        // Restart #1: Pool B #200 is STILL in the wallet; now Pool A mint broadcasts TX #1 but receipt times out
+        {
+            let mut g = mock_state.lock().unwrap();
+            g.fail_mint_estimate_gas = false;
+            g.defer_mint_confirmation = true;
+        }
+        let mut restarted1 = LpLiveManager::initialize(&cfg).unwrap();
+        restarted1.set_receipt_poll_config(2, Duration::from_millis(10));
+        assert_eq!(
+            restarted1
+                .pending_rebalance
+                .as_ref()
+                .map(|p| p.pool_id.as_str()),
+            Some("weth-usdc-500")
+        );
+        restarted1.on_tick_at(&provider, &cfg, &sim, t0 + 20).await;
+
+        // Pool B #200 MUST NOT clear Pool A's pending_rebalance or receive any close/collect TX
+        assert!(restarted1.pending_rebalance.is_some());
+        let saved_mint_hash = restarted1
+            .pending_rebalance
+            .as_ref()
+            .and_then(|p| p.mint_tx_hash.clone())
+            .expect("mint_tx_hash must be persisted before awaiting receipt");
+        assert!(restarted1.cached_position.is_none());
+        {
+            let g = mock_state.lock().unwrap();
+            assert_eq!(g.mint_broadcast_count, 1);
+            assert_eq!(g.burned_token_ids, vec![100]);
+            assert!(g.positions.contains_key(&200));
+        }
+
+        // Next tick while TX #1 is still in mempool / unknown outcome -> MUST NOT broadcast a 2nd mint
+        restarted1.force_next_sync();
+        restarted1.on_tick_at(&provider, &cfg, &sim, t0 + 35).await;
+        assert_eq!(mock_state.lock().unwrap().mint_broadcast_count, 1);
+
+        // Even if RPC temporarily omits TX from mempool (propagation lag, latest nonce not superseded) -> NO duplicate mint
+        {
+            let mut g = mock_state.lock().unwrap();
+            g.hide_mempool_tx = true;
+        }
+        restarted1.force_next_sync();
+        restarted1.on_tick_at(&provider, &cfg, &sim, t0 + 50).await;
+        assert_eq!(mock_state.lock().unwrap().mint_broadcast_count, 1);
+
+        // Restart #2 after TX #1 finally confirms on-chain and creates Pool A NFT #101
+        {
+            let mut g = mock_state.lock().unwrap();
+            let ids = g.mine_deferred_mints();
+            assert_eq!(ids, vec![101]);
+        }
+        let mut restarted2 = LpLiveManager::initialize(&cfg).unwrap();
+        restarted2.set_receipt_poll_config(2, Duration::from_millis(10));
+        assert_eq!(
+            restarted2
+                .pending_rebalance
+                .as_ref()
+                .and_then(|p| p.mint_tx_hash.as_deref()),
+            Some(saved_mint_hash.as_str())
+        );
+        restarted2.on_tick_at(&provider, &cfg, &sim, t0 + 65).await;
+
+        assert!(
+            restarted2.pending_rebalance.is_none(),
+            "recovery must finish once Pool A #101 is confirmed"
+        );
+        assert_eq!(
+            restarted2.cached_position.as_ref().map(|p| (p.pool_id.as_str(), p.token_id)),
+            Some(("weth-usdc-500", 101))
+        );
+        {
+            let g = mock_state.lock().unwrap();
+            assert_eq!(
+                g.mint_broadcast_count, 1,
+                "TX reconciliation must prevent duplicate mint broadcasts"
+            );
+            assert_eq!(g.minted_token_ids, vec![101]);
+            assert_eq!(g.burned_token_ids, vec![100]);
+            assert!(g.positions.contains_key(&200), "Pool B #200 must remain completely untouched");
+        }
+
+        server_handle.abort();
+        let _ = fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[tokio::test]
+    async fn single_sided_lp_waits_for_initial_range_entry_in_sideways_market_across_restart() {
+        let test_pk = "0xac0974bec39a17e36ba4a6b4d238ff944bacb478cbed5efcae784d7bf4f2ff80";
+        let wallet = PrivateKeySigner::from_str(test_pk).unwrap().address();
+
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "lp_live_fix7_{}_{}",
+            std::process::id(),
+            unix_now_secs()
+        ));
+        let state_path = tmp_dir.join("lp_state.json");
+        let _ = fs::remove_dir_all(&tmp_dir);
+
+        // Old NFT #100 was [-198000, -196000]; price broke below to -200311
+        let sideways_tick = -200_311;
+        let (cfg, mut sim) =
+            build_test_lp_config_and_sim(state_path.clone(), test_pk, sideways_tick, 34_000);
+        let pool_a = cfg.pools.iter().find(|p| p.id == "weth-usdc-500").unwrap();
+
+        let mock_state = std::sync::Arc::new(std::sync::Mutex::new(MockLpRpcState::new(
+            wallet,
+            cfg.npm_address,
+        )));
+        {
+            let mut g = mock_state.lock().unwrap();
+            g.pool_ticks.insert(pool_a.pool_address, sideways_tick);
+            g.positions.insert(
+                100,
+                MockNftPosition {
+                    token0: pool_a.token0,
+                    token1: pool_a.token1,
+                    fee: pool_a.fee_tier_ppm,
+                    tick_lower: -198_000,
+                    tick_upper: -196_000,
+                    liquidity: 500_000_000_000,
+                },
+            );
+        }
+
+        let (rpc_url, server_handle) = spawn_mock_lp_rpc_server(mock_state.clone()).await;
+        let provider: DynProvider = alloy::providers::ProviderBuilder::new()
+            .connect_http(rpc_url.parse().unwrap())
+            .erased();
+
+        let t0 = 1_795_200_000u64;
+        let mut mgr = LpLiveManager::initialize(&cfg).unwrap();
+        mgr.set_receipt_poll_config(2, Duration::from_millis(10));
+        mgr.out_of_range_since_unix = Some(t0 - 2000);
+        mgr.on_tick_at(&provider, &cfg, &sim, t0).await;
+
+        // First rebalance created single-sided NFT #101 strictly ABOVE current_tick (-200311 < lower)
+        let pos101 = mgr
+            .cached_position
+            .clone()
+            .expect("single-sided NFT #101 must be active");
+        assert_eq!(pos101.token_id, 101);
+        assert!(
+            sideways_tick < pos101.tick_lower,
+            "single-sided mint after drop must place range strictly above sideways_tick"
+        );
+        assert_eq!(
+            mgr.awaiting_initial_range_entry,
+            Some(InitialRangeEntryWait {
+                token_id: 101,
+                pool_id: "weth-usdc-500".to_string(),
+                tick_lower: pos101.tick_lower,
+                tick_upper: pos101.tick_upper,
+                initial_side: InitialRangeSide::BelowRange,
+            })
+        );
+        assert!(mgr.out_of_range_since_unix.is_none());
+        let tel_wait = mgr.build_telemetry(&cfg, &sim);
+        assert!(tel_wait.position_awaiting_initial_range_entry);
+        assert_eq!(tel_wait.position_out_of_range_secs, 0);
+
+        // Stay sideways for 1x rebalance delay (1800s) -> timer must NOT start and 0 burns/mints
+        mgr.force_next_sync();
+        mgr.on_tick_at(&provider, &cfg, &sim, t0 + 1_900).await;
+        assert!(mgr.out_of_range_since_unix.is_none());
+        {
+            let g = mock_state.lock().unwrap();
+            assert_eq!(g.burned_token_ids.len(), 1);
+            assert_eq!(g.minted_token_ids.len(), 1);
+        }
+
+        // Restart mid-sideways wait and advance well past 2x rebalance delay (> 3600s total)
+        let mut restarted = LpLiveManager::initialize(&cfg).unwrap();
+        restarted.set_receipt_poll_config(2, Duration::from_millis(10));
+        assert!(
+            restarted.awaiting_initial_range_entry.is_some(),
+            "awaiting_initial_range_entry must survive restart"
+        );
+        restarted.on_tick_at(&provider, &cfg, &sim, t0 + 4_000).await;
+        restarted.force_next_sync();
+        restarted.on_tick_at(&provider, &cfg, &sim, t0 + 4_200).await;
+
+        assert!(restarted.out_of_range_since_unix.is_none());
+        assert!(restarted.awaiting_initial_range_entry.is_some());
+        {
+            let g = mock_state.lock().unwrap();
+            assert_eq!(g.burned_token_ids, vec![100]);
+            assert_eq!(g.minted_token_ids, vec![101]);
+        }
+
+        // Price now moves INSIDE [pos101.tick_lower, pos101.tick_upper) -> transitions to normal monitoring
+        let in_range_tick = (pos101.tick_lower + pos101.tick_upper) / 2;
+        {
+            mock_state
+                .lock()
+                .unwrap()
+                .pool_ticks
+                .insert(pool_a.pool_address, in_range_tick);
+            let ps = sim.pools.get_mut("weth-usdc-500").unwrap();
+            ps.current_tick = in_range_tick;
+            ps.sqrt_p_raw = tick_to_sqrt_price_raw(in_range_tick);
+        }
+        restarted.force_next_sync();
+        restarted.on_tick_at(&provider, &cfg, &sim, t0 + 5_000).await;
+        assert!(
+            restarted.awaiting_initial_range_entry.is_none(),
+            "entering range must clear awaiting_initial_range_entry"
+        );
+        let tel_in = restarted.build_telemetry(&cfg, &sim);
+        assert!(tel_in.position_in_range);
+        assert!(!tel_in.position_awaiting_initial_range_entry);
+
+        // Price now leaves range again (even back to the lower side!) -> starts normal out-of-range timer
+        let exit_tick = pos101.tick_lower - 50;
+        {
+            mock_state
+                .lock()
+                .unwrap()
+                .pool_ticks
+                .insert(pool_a.pool_address, exit_tick);
+            let ps = sim.pools.get_mut("weth-usdc-500").unwrap();
+            ps.current_tick = exit_tick;
+            ps.sqrt_p_raw = tick_to_sqrt_price_raw(exit_tick);
+        }
+        restarted.force_next_sync();
+        restarted.on_tick_at(&provider, &cfg, &sim, t0 + 6_000).await;
+        assert_eq!(restarted.out_of_range_since_unix, Some(t0 + 6_000));
+        assert_eq!(mock_state.lock().unwrap().burned_token_ids, vec![100]);
+
+        // After normal delay (1800s) -> exactly 1 normal rebalance executes (#101 closed, #102 minted)
+        restarted.force_next_sync();
+        restarted.on_tick_at(&provider, &cfg, &sim, t0 + 7_800).await;
+        {
+            let g = mock_state.lock().unwrap();
+            assert_eq!(g.burned_token_ids, vec![100, 101]);
+            assert_eq!(g.minted_token_ids, vec![101, 102]);
+        }
+        assert_eq!(
+            restarted.cached_position.as_ref().map(|p| p.token_id),
+            Some(102)
+        );
+
+        server_handle.abort();
         let _ = fs::remove_dir_all(&tmp_dir);
     }
 }

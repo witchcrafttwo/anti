@@ -47,8 +47,16 @@ pub fn civil_from_unix(unix_secs: u64) -> (i32, u32, u32) {
 
 /// Fetches all JPY spot tickers from bitbank (`GET https://public.bitbank.cc/tickers_jpy`) in 1 HTTP call.
 pub async fn fetch_bitbank_tickers(client: &Client) -> Result<HashMap<String, TickerQuote>> {
+    fetch_bitbank_tickers_from_base(client, "https://public.bitbank.cc").await
+}
+
+pub async fn fetch_bitbank_tickers_from_base(
+    client: &Client,
+    base_url: &str,
+) -> Result<HashMap<String, TickerQuote>> {
+    let url = format!("{}/tickers_jpy", base_url.trim_end_matches('/'));
     let val: Value = client
-        .get("https://public.bitbank.cc/tickers_jpy")
+        .get(&url)
         .send()
         .await
         .context("bitbank /tickers_jpy request failed")?

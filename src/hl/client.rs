@@ -97,6 +97,7 @@ pub struct HlUserFill {
     pub oid: u64,
     pub tid: Option<u64>,
     pub hash: Option<String>,
+    pub cloid: Option<String>,
     pub time_ms: u64,
     pub side: String,
     pub dir: String,
@@ -143,9 +144,27 @@ pub struct HlSignature {
     pub v: u8,
 }
 
+#[derive(Debug, Clone)]
+pub enum HlOrderStatusInfo {
+    Unknown,
+    Found {
+        oid: u64,
+        status: String,
+        #[allow(dead_code)]
+        orig_sz: f64,
+        #[allow(dead_code)]
+        remaining_sz: f64,
+        filled_sz: f64,
+        #[allow(dead_code)]
+        avg_px: f64,
+    },
+}
+
 #[derive(Clone)]
 pub struct HyperliquidClient {
     http: Client,
+    info_url: String,
+    exchange_url: String,
     clock_offset_ms: Arc<AtomicI64>,
     last_nonce_ms: Arc<AtomicU64>,
     /// 0 = unknown, 1 = classic (disabled), 2 = unifiedAccount / portfolioMargin
@@ -157,6 +176,21 @@ impl HyperliquidClient {
     pub fn new(http: Client) -> Self {
         Self {
             http,
+            info_url: HL_INFO_URL.to_string(),
+            exchange_url: HL_EXCHANGE_URL.to_string(),
+            clock_offset_ms: Arc::new(AtomicI64::new(0)),
+            last_nonce_ms: Arc::new(AtomicU64::new(0)),
+            unified_mode_cache: Arc::new(AtomicU8::new(0)),
+            is_mainnet: true,
+        }
+    }
+
+    #[cfg(test)]
+    pub fn with_urls(http: Client, info_url: String, exchange_url: String) -> Self {
+        Self {
+            http,
+            info_url,
+            exchange_url,
             clock_offset_ms: Arc::new(AtomicI64::new(0)),
             last_nonce_ms: Arc::new(AtomicU64::new(0)),
             unified_mode_cache: Arc::new(AtomicU8::new(0)),
@@ -205,7 +239,7 @@ impl HyperliquidClient {
     pub async fn fetch_meta_and_ctxs(&self) -> Result<Vec<HlAssetMarket>> {
         let val: Value = self
             .http
-            .post(HL_INFO_URL)
+            .post(&self.info_url)
             .json(&json!({ "type": "metaAndAssetCtxs" }))
             .send()
             .await
@@ -279,7 +313,7 @@ impl HyperliquidClient {
     ) -> Result<(HashMap<String, HlSpotMarket>, HashMap<String, f64>)> {
         let val: Value = self
             .http
-            .post(HL_INFO_URL)
+            .post(&self.info_url)
             .json(&json!({ "type": "spotMetaAndAssetCtxs" }))
             .send()
             .await
@@ -300,7 +334,7 @@ impl HyperliquidClient {
         }
         let val: Value = self
             .http
-            .post(HL_INFO_URL)
+            .post(&self.info_url)
             .json(&json!({ "type": "userAbstraction", "user": user_str }))
             .send()
             .await
@@ -330,7 +364,7 @@ impl HyperliquidClient {
 
         let perp_fut = async {
             self.http
-                .post(HL_INFO_URL)
+                .post(&self.info_url)
                 .json(&json!({ "type": "clearinghouseState", "user": &user_str }))
                 .send()
                 .await
@@ -345,7 +379,7 @@ impl HyperliquidClient {
         let (val, spot_val_opt) = if is_unified {
             let spot_fut = async {
                 self.http
-                    .post(HL_INFO_URL)
+                    .post(&self.info_url)
                     .json(&json!({ "type": "spotClearinghouseState", "user": &user_str }))
                     .send()
                     .await
@@ -468,7 +502,7 @@ impl HyperliquidClient {
         let user_str = format!("{user:#x}");
         let val: Value = self
             .http
-            .post(HL_INFO_URL)
+            .post(&self.info_url)
             .json(&json!({ "type": "openOrders", "user": user_str }))
             .send()
             .await
@@ -509,7 +543,7 @@ impl HyperliquidClient {
         let user_str = format!("{user:#x}");
         let val: Value = self
             .http
-            .post(HL_INFO_URL)
+            .post(&self.info_url)
             .json(&json!({ "type": "userFills", "user": user_str }))
             .send()
             .await
@@ -522,12 +556,33 @@ impl HyperliquidClient {
         Ok(parse_user_fills_value(&val))
     }
 
+    pub async fn fetch_order_status_by_cloid(
+        &self,
+        user: Address,
+        cloid: &str,
+    ) -> Result<HlOrderStatusInfo> {
+        let user_str = format!("{user:#x}");
+        let val: Value = self
+            .http
+            .post(&self.info_url)
+            .json(&json!({ "type": "orderStatus", "user": user_str, "oid": cloid }))
+            .send()
+            .await
+            .context("Hyperliquid orderStatus request failed")?
+            .error_for_status()
+            .context("Hyperliquid orderStatus HTTP error")?
+            .json()
+            .await
+            .context("Hyperliquid orderStatus invalid JSON")?;
+        Ok(parse_order_status_value(&val))
+    }
+
     pub async fn fetch_candles_1h(&self, coin: &str, hours: u64) -> Result<Vec<HlCandle>> {
         let now_ms = unix_now_ms();
         let start_ms = now_ms.saturating_sub(hours.max(24) * 3_600_000);
         let val: Value = self
             .http
-            .post(HL_INFO_URL)
+            .post(&self.info_url)
             .json(&json!({
                 "type": "candleSnapshot",
                 "req": {
@@ -570,7 +625,7 @@ impl HyperliquidClient {
     pub async fn fetch_l2_best_bid_ask(&self, coin: &str) -> Result<(f64, f64)> {
         let val: Value = self
             .http
-            .post(HL_INFO_URL)
+            .post(&self.info_url)
             .json(&json!({
                 "type": "l2Book",
                 "coin": coin,
@@ -628,20 +683,33 @@ impl HyperliquidClient {
         signer: &PrivateKeySigner,
         order: &HlOrderWire,
     ) -> Result<HlOrderResult> {
+        self.place_order_with_cloid(signer, order, None).await
+    }
+
+    pub async fn place_order_with_cloid(
+        &self,
+        signer: &PrivateKeySigner,
+        order: &HlOrderWire,
+        cloid: Option<&str>,
+    ) -> Result<HlOrderResult> {
         let nonce = self.next_nonce_ms();
-        let mp = encode_msgpack_order(order);
+        let mp = encode_msgpack_order_with_cloid(order, cloid);
         let hash = compute_action_hash(&mp, nonce, None);
         let sig = sign_l1_action(signer, hash, self.is_mainnet)?;
+        let mut ord_json = json!({
+            "a": order.asset,
+            "b": order.is_buy,
+            "p": order.price,
+            "s": order.size,
+            "r": order.reduce_only,
+            "t": { "limit": { "tif": order.tif } }
+        });
+        if let (Some(c), Some(map)) = (cloid, ord_json.as_object_mut()) {
+            map.insert("c".to_string(), json!(c));
+        }
         let action = json!({
             "type": "order",
-            "orders": [{
-                "a": order.asset,
-                "b": order.is_buy,
-                "p": order.price,
-                "s": order.size,
-                "r": order.reduce_only,
-                "t": { "limit": { "tif": order.tif } }
-            }],
+            "orders": [ord_json],
             "grouping": "na",
         });
         let resp = self.post_exchange(action, nonce, sig).await?;
@@ -710,7 +778,7 @@ impl HyperliquidClient {
         });
         let resp = self
             .http
-            .post(HL_EXCHANGE_URL)
+            .post(&self.exchange_url)
             .json(&body)
             .send()
             .await
@@ -793,14 +861,19 @@ impl MpBuf {
     }
 }
 
+#[cfg(test)]
 pub fn encode_msgpack_order(order: &HlOrderWire) -> Vec<u8> {
+    encode_msgpack_order_with_cloid(order, None)
+}
+
+pub fn encode_msgpack_order_with_cloid(order: &HlOrderWire, cloid: Option<&str>) -> Vec<u8> {
     let mut mp = MpBuf::new();
     mp.write_map_len(3);
     mp.write_str("type");
     mp.write_str("order");
     mp.write_str("orders");
     mp.write_array_len(1);
-    mp.write_map_len(6);
+    mp.write_map_len(if cloid.is_some() { 7 } else { 6 });
     mp.write_str("a");
     mp.write_u64(order.asset as u64);
     mp.write_str("b");
@@ -817,6 +890,10 @@ pub fn encode_msgpack_order(order: &HlOrderWire) -> Vec<u8> {
     mp.write_map_len(1);
     mp.write_str("tif");
     mp.write_str(order.tif);
+    if let Some(c) = cloid {
+        mp.write_str("c");
+        mp.write_str(c);
+    }
     mp.write_str("grouping");
     mp.write_str("na");
     mp.into_bytes()
@@ -1299,6 +1376,10 @@ fn parse_user_fills_value(val: &Value) -> Vec<HlUserFill> {
                     .get("hash")
                     .and_then(|v| v.as_str())
                     .map(|s| s.to_string()),
+                cloid: item
+                    .get("cloid")
+                    .and_then(|v| v.as_str())
+                    .map(|s| s.to_string()),
                 time_ms: item.get("time").and_then(|v| v.as_u64()).unwrap_or(0),
                 side: item
                     .get("side")
@@ -1323,6 +1404,51 @@ fn parse_user_fills_value(val: &Value) -> Vec<HlUserFill> {
         }
     }
     out
+}
+
+pub fn parse_order_status_value(val: &Value) -> HlOrderStatusInfo {
+    let top_status = val.get("status").and_then(|v| v.as_str()).unwrap_or("");
+    if top_status != "order" {
+        return HlOrderStatusInfo::Unknown;
+    }
+    let Some(order_wrap) = val.get("order") else {
+        return HlOrderStatusInfo::Unknown;
+    };
+    let Some(inner) = order_wrap.get("order") else {
+        return HlOrderStatusInfo::Unknown;
+    };
+    let oid = inner.get("oid").and_then(|v| v.as_u64()).unwrap_or(0);
+    let status = order_wrap
+        .get("status")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .to_string();
+    let orig_sz = parse_f64(inner.get("origSz"));
+    let remaining_sz = parse_f64(inner.get("sz"));
+    let explicit_filled = parse_f64(inner.get("filledSz"));
+    let filled_sz = if explicit_filled > 0.0 {
+        explicit_filled
+    } else if orig_sz > 0.0 {
+        (orig_sz - remaining_sz).max(0.0)
+    } else {
+        0.0
+    };
+    let avg_px = {
+        let a = parse_f64(inner.get("avgPx"));
+        if a > 0.0 {
+            a
+        } else {
+            parse_f64(inner.get("limitPx"))
+        }
+    };
+    HlOrderStatusInfo::Found {
+        oid,
+        status,
+        orig_sz,
+        remaining_sz,
+        filled_sz,
+        avg_px,
+    }
 }
 
 #[cfg(test)]

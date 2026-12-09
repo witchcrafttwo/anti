@@ -24,7 +24,7 @@ mod lanes_directional;
 #[cfg(test)]
 mod tests;
 
-pub use account::{HlSimConfig, SimLaneSpec, SimStrategyKind, MAX_SIM_LANES};
+pub use account::{HlSimConfig, HlSimLiveTarget, SimLaneSpec, SimStrategyKind, MAX_SIM_LANES};
 pub use lanes_ai::AiCommitteeSimSignal;
 
 use account::SimSingleAssetAccount;
@@ -146,6 +146,7 @@ impl SimCustomLane {
                     id: self.spec.id.clone(),
                     name: name.clone(),
                     strategy: self.spec.strategy.clone(),
+                    live_target: self.spec.live_target(),
                     symbol: sym.clone(),
                     capital_usd: self.spec.capital_usd,
                     leverage: self.spec.leverage,
@@ -232,6 +233,7 @@ impl SimCustomLane {
                     id: self.spec.id.clone(),
                     name,
                     strategy: self.spec.strategy.clone(),
+                    live_target: self.spec.live_target(),
                     symbol: format!("{alt_coin}/BTC"),
                     capital_usd: self.spec.capital_usd,
                     leverage: self.spec.leverage,
@@ -293,6 +295,7 @@ impl SimCustomLane {
                     id: self.spec.id.clone(),
                     name,
                     strategy: self.spec.strategy.clone(),
+                    live_target: self.spec.live_target(),
                     symbol: "7銘柄".to_string(),
                     capital_usd: self.spec.capital_usd,
                     leverage: self.spec.leverage,
@@ -320,6 +323,7 @@ impl SimCustomLane {
                     id: self.spec.id.clone(),
                     name,
                     strategy: self.spec.strategy.clone(),
+                    live_target: self.spec.live_target(),
                     symbol: "7銘柄(AI)".to_string(),
                     capital_usd: self.spec.capital_usd,
                     leverage: self.spec.leverage,
@@ -376,6 +380,7 @@ impl SimCustomLane {
                     id: self.spec.id.clone(),
                     name,
                     strategy: self.spec.strategy.clone(),
+                    live_target: self.spec.live_target(),
                     symbol: "12銘柄".to_string(),
                     capital_usd: self.spec.capital_usd,
                     leverage: self.spec.leverage,
@@ -415,6 +420,7 @@ impl SimCustomLane {
                     id: self.spec.id.clone(),
                     name,
                     strategy: self.spec.strategy.clone(),
+                    live_target: self.spec.live_target(),
                     symbol: sym.clone(),
                     capital_usd: self.spec.capital_usd,
                     leverage: self.spec.leverage,
@@ -443,6 +449,7 @@ pub struct HlSimLaneTelemetry {
     pub id: String,
     pub name: String,
     pub strategy: String,
+    pub live_target: HlSimLiveTarget,
     pub symbol: String,
     pub capital_usd: f64,
     pub leverage: u32,

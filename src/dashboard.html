@@ -976,6 +976,45 @@
       line-height: 1.48;
       color: #cbd5e1;
     }
+    .control-results {
+      display: grid;
+      gap: 8px;
+      margin: 10px 0 0;
+      padding: 0;
+      list-style: none;
+    }
+    .control-result {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: baseline;
+      gap: 6px 12px;
+      padding: 8px 0;
+      border-top: 1px solid var(--border);
+    }
+    .control-result code {
+      color: var(--muted);
+      font-size: 0.75rem;
+      overflow-wrap: anywhere;
+    }
+    .control-dialog {
+      width: min(560px, calc(100% - 28px));
+      max-height: calc(100% - 28px);
+      padding: 20px;
+      border: 1px solid var(--border);
+      border-radius: 14px;
+      background: var(--surface);
+      color: var(--text);
+    }
+    .control-dialog::backdrop { background: rgba(4, 8, 17, 0.78); }
+    .control-dialog table { width: 100%; table-layout: fixed; margin: 12px 0; }
+    .control-dialog th, .control-dialog td {
+      padding: 8px;
+      text-align: left;
+      white-space: normal;
+      overflow-wrap: anywhere;
+    }
+    .control-dialog th:first-child { width: 24%; }
+    .control-dialog .exec-toolbar { justify-content: flex-end; margin-top: 16px; }
   </style>
 </head>
 <body>
@@ -984,7 +1023,7 @@
       <div class="title-group">
         <h1>Crypto Bot 統合管理ダッシュボード</h1>
         <span id="contextBadge" class="badge badge-chain">LOADING</span>
-        <span id="globalModeBadge" class="badge badge-dryrun">DRY-RUN 監視中</span>
+        <span id="globalModeBadge" class="badge badge-init">本番状態を確認中</span>
         <span id="healthBadge" class="badge badge-init"><span class="dot"></span><span id="healthText">確認中</span></span>
       </div>
       <div class="controls">
@@ -1014,13 +1053,35 @@
       <div id="bannerRightText" class="text-muted">-</div>
     </div>
 
+    <details id="controlHistoryPanel" class="section hidden">
+      <summary id="controlHistoryTitle">操作履歴</summary>
+      <ul id="controlHistoryResults" class="control-results" aria-live="polite"></ul>
+    </details>
+
+    <dialog id="hlPromoteDialog" class="control-dialog" aria-labelledby="hlPromoteTitle">
+      <form method="dialog">
+        <h2 id="hlPromoteTitle" class="section-title">ペーパー戦略を本番で開始</h2>
+        <table>
+          <thead>
+            <tr><th scope="col">設定</th><th scope="col">ペーパー</th><th scope="col">適用する本番設定</th></tr>
+          </thead>
+          <tbody id="hlPromoteRows"></tbody>
+        </table>
+        <p id="hlPromoteEffect" class="text-muted"></p>
+        <div class="exec-toolbar">
+          <button class="btn-ghost" value="cancel" autofocus>戻る</button>
+          <button class="btn-live" value="start">本番で開始</button>
+        </div>
+      </form>
+    </dialog>
+
     <!-- ========================================================= -->
     <!-- VIEW 1: 統合ホーム (HOME)                                 -->
     <!-- ========================================================= -->
     <div id="viewHome" class="hidden">
       <div class="grid-4">
         <div class="card">
-          <div class="card-label">稼働中 Bot 総数</div>
+          <div class="card-label">Bot の監視状況</div>
           <div class="card-value" id="homeActiveBots">-</div>
           <div class="card-sub" id="homeActiveBotsSub">LP / 現物 / 先物</div>
         </div>
@@ -1045,13 +1106,15 @@
         <div class="section-header" style="margin-bottom: 0;">
           <div>
             <h2 class="section-title">ネットワーク帯域節約コントロール（監視 ON / OFF・再起動後も記憶）</h2>
-            <div class="text-muted" style="font-size:0.78rem; margin-top:2px;">監視 OFF にした Bot は RPC / API 通信を完全停止します（管理画面からいつでも即再開）</div>
+            <div class="text-muted" style="font-size:0.78rem; margin-top:2px;">監視 OFF にすると Bot が状態の更新を止めます。取引所の未約定注文、建玉、LP ポジションは残ります。</div>
           </div>
           <div class="exec-toolbar">
-            <button class="btn-power-off" onclick="setAllBotsPower(false)">全 Bot 一括 監視OFF</button>
-            <button class="btn-power-on" onclick="setAllBotsPower(true)">全 Bot 一括 監視ON</button>
+            <button class="btn-power-off" data-bulk-power onclick="setGroupPower('all', false)">全 Bot 一括 監視OFF</button>
+            <button class="btn-power-on" data-bulk-power onclick="setGroupPower('all', true)">全 Bot 一括 監視ON</button>
           </div>
         </div>
+        <div id="bulkPowerSummary" class="card-sub" role="status"></div>
+        <ul id="bulkPowerResults" class="control-results"></ul>
       </div>
 
       <div class="section" id="discordNotifySection" style="padding: 14px 18px;">
@@ -1101,8 +1164,8 @@
         <div class="section-header">
           <h2 class="section-title">LP 自動管理 Bot（Base Uniswap v3・追証ゼロ / クリックで本番操作へ）</h2>
           <div class="exec-toolbar">
-            <button class="btn-power-off" onclick="setGroupPower('lp', false)">LP 監視OFF</button>
-            <button class="btn-power-on" onclick="setGroupPower('lp', true)">LP 監視ON</button>
+            <button class="btn-power-off" data-bulk-power onclick="setGroupPower('lp', false)">LP 監視OFF</button>
+            <button class="btn-power-on" data-bulk-power onclick="setGroupPower('lp', true)">LP 監視ON</button>
             <button class="btn-ghost" onclick="openLp(null)">LP 本番画面を開く →</button>
           </div>
         </div>
@@ -1113,8 +1176,8 @@
         <div class="section-header">
           <h2 class="section-title">現物グリッド Bot（bitbank・追証ゼロ / クリックで本番操作へ）</h2>
           <div class="exec-toolbar">
-            <button class="btn-power-off" onclick="setGroupPower('trade', false)">現物Bot 監視OFF</button>
-            <button class="btn-power-on" onclick="setGroupPower('trade', true)">現物Bot 監視ON</button>
+            <button class="btn-power-off" data-bulk-power onclick="setGroupPower('trade', false)">現物Bot 監視OFF</button>
+            <button class="btn-power-on" data-bulk-power onclick="setGroupPower('trade', true)">現物Bot 監視ON</button>
             <button class="btn-ghost" onclick="openTrade(null)">現物グリッド画面を開く →</button>
           </div>
         </div>
@@ -1125,8 +1188,8 @@
         <div class="section-header">
           <h2 class="section-title">Hyperliquid 先物 Bot（低レバ 1〜3倍グリッド &amp; FR 金利獲得 / クリックで本番操作へ）</h2>
           <div class="exec-toolbar">
-            <button class="btn-power-off" onclick="setGroupPower('hl', false)">先物Bot 監視OFF</button>
-            <button class="btn-power-on" onclick="setGroupPower('hl', true)">先物Bot 監視ON</button>
+            <button class="btn-power-off" data-bulk-power onclick="setGroupPower('hl', false)">先物Bot 監視OFF</button>
+            <button class="btn-power-on" data-bulk-power onclick="setGroupPower('hl', true)">先物Bot 監視ON</button>
             <button class="btn-ghost" onclick="openHl(null)">Hyperliquid 画面を開く →</button>
           </div>
         </div>
@@ -1297,10 +1360,10 @@ docker compose --profile trade up -d --build</div>
                 <option value="30000">上限 30,000円 (残高全額自動)</option>
                 <option value="50000">上限 50,000円 (残高全額自動)</option>
               </select>
-              <button id="tradeBtnDryRun" class="btn-ghost" onclick="setTradeMode('dry_run')">ドライラン (停止＆取消)</button>
+              <button id="tradeBtnDryRun" class="btn-ghost" onclick="setTradeMode('dry_run')">ドライラン (停止＆Bot注文取消)</button>
               <button id="tradeBtnVerify" class="btn-sim" onclick="tradeAction('verify')">API接続＆残高確認</button>
               <button id="tradeBtnLive" class="btn-live" onclick="setTradeMode('live')">本番グリッド開始 (LIVE)</button>
-              <button id="tradeBtnCancelAll" class="btn-stop" onclick="tradeAction('cancel_all')">全注文キャンセル</button>
+              <button id="tradeBtnCancelAll" class="btn-stop" onclick="tradeAction('cancel_all')">全注文キャンセル (手動含む)</button>
               <button id="tradeBtnResetBreaker" class="btn-stop hidden" onclick="tradeAction('reset_breaker')">ブレーカー解除</button>
             </div>
           </div>
@@ -2024,14 +2087,17 @@ docker compose --profile hl up -d --build</div>
 
     function statusClass(status) {
       if (status === "HEALTHY") return "badge-healthy";
-      if (status === "STALE") return "badge-stale";
-      if (status === "RECONNECTING") return "badge-reconnecting";
+      if (status === "STALE" || status === "OFFLINE") return "badge-stale";
+      if (status === "RECONNECTING" || status === "DEGRADED") return "badge-reconnecting";
       if (status === "PAUSED") return "badge-paused";
       return "badge-init";
     }
 
     function statusLabel(status) {
       if (status === "HEALTHY") return "正常稼働 (HEALTHY)";
+      if (status === "OFFLINE") return "全 Bot 未接続";
+      if (status === "DEGRADED") return "一部の Bot が未接続";
+      if (status === "UNCONFIGURED") return "接続先未設定";
       if (status === "STALE") return "異常: ブロック遅延 (STALE)";
       if (status === "RECONNECTING") return "再接続中 (RECONNECTING)";
       if (status === "PAUSED") return "監視 OFF (PAUSED)";
@@ -2146,15 +2212,47 @@ docker compose --profile hl up -d --build</div>
       const banner = document.getElementById("statusBanner");
       badge.className = "badge " + statusClass(status);
       text.textContent = statusLabel(status);
-      banner.className = status === "STALE" ? "status-banner alert-stale" : "status-banner";
+      banner.classList.toggle("alert-stale", ["STALE", "OFFLINE", "DEGRADED"].includes(status));
       document.getElementById("statusDetailText").textContent = detail || "-";
     }
 
-    function renderPortalNav(overview) {
-      const lpBots = overview.lp_bots || [];
-      const tradeBots = overview.trade_bots || [];
-      const hlBots = overview.hl_bots || [];
-      const totalBots = lpBots.length + tradeBots.length + hlBots.length;
+    const BOT_LABELS = { lp: "Base LP", trade: "bitbank 現物", hl: "Hyperliquid 先物" };
+
+    function overviewBotGroups(overview) {
+      return Object.entries(BOT_LABELS).map(([kind, label]) => ({
+        kind,
+        label,
+        connected: overview?.[`${kind}_bots`] || [],
+        inactive: overview?.[`inactive_${kind}_peers`] || [],
+      }));
+    }
+
+    function summarizeBotHealth(groups) {
+      const connected = groups.flatMap(group => group.connected);
+      const inactive = groups.flatMap(group => group.inactive);
+      const active = connected.filter(bot => bot.status !== "PAUSED");
+      const pausedCount = connected.length - active.length;
+      const total = connected.length + inactive.length;
+      let status = "INITIALIZING";
+      if (total === 0) status = "UNCONFIGURED";
+      else if (connected.length === 0) status = "OFFLINE";
+      else if (inactive.length > 0) status = "DEGRADED";
+      else if (active.length === 0) status = "PAUSED";
+      else if (active.some(bot => bot.status === "STALE")) status = "STALE";
+      else if (active.some(bot => bot.status === "RECONNECTING")) status = "RECONNECTING";
+      else if (active.every(bot => bot.status === "HEALTHY")) status = "HEALTHY";
+      return { connected, active, inactive, pausedCount, total, status };
+    }
+
+    function renderPortalNav(groups, totalBots) {
+      const [lpGroup, tradeGroup, hlGroup] = groups;
+      const withConnections = (group, summary) => {
+        if (!group.inactive.length) return summary;
+        return group.connected.length ? `${summary} / 未接続${group.inactive.length}体` : "未接続";
+      };
+      const lpBots = lpGroup.connected;
+      const tradeBots = tradeGroup.connected;
+      const hlBots = hlGroup.connected;
 
       const lpSummary = (() => {
         if (lpBots.length === 0) return "未起動";
@@ -2201,69 +2299,44 @@ docker compose --profile hl up -d --build</div>
         </button>
         <button class="portal-btn ${activePortal === "LP" ? "active" : ""}" onclick="selectPortal('LP')">
           <span>LP 自動管理 (UniV3)</span>
-          <span class="tab-count">${escapeHtml(lpSummary)}</span>
+          <span class="tab-count">${escapeHtml(withConnections(lpGroup, lpSummary))}</span>
         </button>
         <button class="portal-btn ${activePortal === "TRADE" ? "active" : ""}" onclick="selectPortal('TRADE')">
           <span>現物グリッド (bitbank)</span>
-          <span class="tab-count">${escapeHtml(tradeSummary)}</span>
+          <span class="tab-count">${escapeHtml(withConnections(tradeGroup, tradeSummary))}</span>
         </button>
         <button class="portal-btn ${activePortal === "HL" ? "active" : ""}" onclick="selectPortal('HL')">
           <span>先物レバ / FR (Hyperliquid)</span>
-          <span class="tab-count">${escapeHtml(hlSummary)}</span>
+          <span class="tab-count">${escapeHtml(withConnections(hlGroup, hlSummary))}</span>
         </button>
       `;
     }
 
-    function renderHomeView(overview) {
-      const lpBots = overview.lp_bots || [];
-      const tradeBots = overview.trade_bots || [];
-      const hlBots = overview.hl_bots || [];
+    function renderHomeView(overview, groups, health) {
+      const [lpGroup, tradeGroup, hlGroup] = groups;
+      const lpBots = lpGroup.connected;
+      const tradeBots = tradeGroup.connected;
+      const hlBots = hlGroup.connected;
+      const { active, inactive, pausedCount, total, status } = health;
+      const countDetail = `監視ON ${active.length}/${total}体 ｜ 監視OFF ${pausedCount}体 ｜ 未接続 ${inactive.length}体`;
 
-      const allBots = [...lpBots, ...tradeBots, ...hlBots];
-      const pausedCount = allBots.filter(b => b.status === "PAUSED").length;
-      const totalBots = allBots.length;
-      const activeCount = totalBots - pausedCount;
-      const activeStatuses = allBots.filter(b => b.status !== "PAUSED").map(b => b.status);
-      const overallStatus = activeStatuses.length === 0 && totalBots > 0
-        ? "PAUSED"
-        : activeStatuses.includes("STALE")
-          ? "STALE"
-          : activeStatuses.includes("RECONNECTING")
-            ? "RECONNECTING"
-            : activeStatuses.every(s => s === "HEALTHY")
-              ? "HEALTHY"
-              : "INITIALIZING";
-
-      const activeLp = lpBots.filter(b => b.status !== "PAUSED").length;
-      const activeTrade = tradeBots.filter(b => b.status !== "PAUSED").length;
-      const activeHl = hlBots.filter(b => b.status !== "PAUSED").length;
-
-      document.getElementById("contextBadge").textContent = `ALL-IN-ONE (${activeCount}/${totalBots} 稼働)`;
+      document.getElementById("contextBadge").textContent = `ALL-IN-ONE (${active.length}/${total} 監視ON)`;
       document.getElementById("uptimeText").textContent = fmtDuration(overview.hub_uptime_secs ?? 0);
-      setHealthHeader(
-        overallStatus,
-        `LP ${activeLp}/${lpBots.length} + 現物 ${activeTrade}/${tradeBots.length} + 先物 ${activeHl}/${hlBots.length}（監視OFF: ${pausedCount}体）`
-      );
+      setHealthHeader(status, inactive.length ? `${countDetail}（${inactive.join("、")}）` : countDetail);
       document.getElementById("bannerRightText").textContent =
-        "各カードの「監視 OFF / ON」および本番ボタンから運用を即時操作できます";
+        "本番の停止・注文取消・決済は各 Bot の操作画面から実行できます";
 
-      document.getElementById("homeActiveBots").textContent = `稼働 ${activeCount} / ${totalBots} 体`;
+      document.getElementById("homeActiveBots").textContent = `監視ON ${active.length} / ${total} 体`;
       document.getElementById("homeActiveBotsSub").textContent =
-        `LP ${activeLp}/${lpBots.length} | 現物 ${activeTrade}/${tradeBots.length} | 先物 ${activeHl}/${hlBots.length}`;
+        `監視OFF ${pausedCount}体 ｜ 未接続 ${inactive.length}体`;
 
-      const liveNames = [];
-      for (const b of lpBots) {
-        if (b.status !== "PAUSED" && b.live?.mode === "LIVE") liveNames.push("Base LP");
-      }
-      for (const b of tradeBots) {
-        if (b.status !== "PAUSED" && b.live?.mode === "LIVE") liveNames.push("bitbank 現物");
-      }
-      for (const b of hlBots) {
-        if (b.status !== "PAUSED" && b.live?.mode === "LIVE") liveNames.push("Hyperliquid 先物");
-      }
-      document.getElementById("homeLiveBots").textContent = `${liveNames.length} / ${totalBots} LIVE`;
+      const liveNames = groups.flatMap(group => group.connected
+        .filter(bot => bot.status !== "PAUSED" && bot.live?.mode === "LIVE")
+        .map(() => group.label));
+      document.getElementById("homeLiveBots").textContent = `${liveNames.length} / ${total} LIVE`;
+      const liveDetail = liveNames.length ? liveNames.join(" / ") : "確認できた本番稼働は0体";
       document.getElementById("homeLiveBotsSub").textContent =
-        liveNames.length > 0 ? `稼働中: ${liveNames.join(" / ")}` : "DRY_RUN 待機中（各画面から本番 ON 可）";
+        inactive.length ? `${liveDetail} ｜ 未接続 ${inactive.length}体は状態未確認` : liveDetail;
 
       const lpPrimary = lpBots[0] || null;
       const lpLive = lpPrimary?.live || {};
@@ -2271,10 +2344,10 @@ docker compose --profile hl up -d --build</div>
       const lpTotalUsd = Number(lpLive.wallet_total_usd || 0) + Number(lpLive.position_value_usd || 0);
       const lpModeLabel = lpPrimary
         ? (lpPrimary.status === "PAUSED" ? "監視OFF" : (lpLive.mode || "DRY_RUN"))
-        : "未起動";
+        : lpGroup.inactive.length ? "未接続" : "未設定";
       document.getElementById("homeLpBestValue").textContent = lpPrimary
         ? `${lpModeLabel} / ${fmtUsd(lpTotalUsd, 2)}`
-        : "未起動";
+        : lpModeLabel;
       document.getElementById("homeLpBestSub").textContent = lpPrimary
         ? (lpLive.active_token_id
           ? `NFT #${lpLive.active_token_id} (${fmtJpy(lpTotalUsd, lpRate, false)}) | 未回収 ${fmtUsd4(lpLive.uncollected_fees_usd || 0)}`
@@ -2285,12 +2358,12 @@ docker compose --profile hl up -d --build</div>
       const tradeLive = tradePrimary?.live || {};
       const tradeModeLabel = tradePrimary
         ? (tradePrimary.status === "PAUSED" ? "監視OFF" : (tradeLive.mode || "DRY_RUN"))
-        : "未起動";
+        : tradeGroup.inactive.length ? "未接続" : "未設定";
       const tradeRealized = Number(tradeLive.live_realized_pnl_jpy || 0);
       const tradeValEl = document.getElementById("homeTradeBestValue");
       tradeValEl.textContent = tradePrimary
         ? `${tradeModeLabel} / ${fmtYen(tradeRealized, true)}`
-        : "未起動";
+        : tradeModeLabel;
       tradeValEl.className = "card-value " + (tradeRealized >= 0 ? "text-green" : "text-red");
       document.getElementById("homeTradeBestSub").textContent = tradePrimary
         ? `買${Number(tradeLive.open_buy_orders || 0)}・売${Number(tradeLive.open_sell_orders || 0)}本 | 評価額 ${fmtYen(tradeLive.account_pair_equity_jpy || 0, false)} | 約定 ${Number(tradeLive.live_fills_count || 0)}回`
@@ -2303,8 +2376,8 @@ docker compose --profile hl up -d --build</div>
           homeLpEl.innerHTML = `
             <div class="chain-card lp-accent" onclick="openLp(null)">
               <div class="chain-card-top">
-                <strong>LP 自動管理: BASE UniV3 (未起動)</strong>
-                <span class="badge badge-init">OFFLINE</span>
+                <strong>LP 自動管理: BASE UniV3</strong>
+                <span class="badge ${lpGroup.inactive.length ? "badge-stale" : "badge-init"}">${lpModeLabel}</span>
               </div>
               <div class="text-muted" style="font-size:0.82rem;">
                 <span class="mono">.\\start-all.bat</span> で起動し、Base Uniswap v3 の本番 LP 自動レンジ運用を行います（クリックで操作画面へ）。
@@ -2357,8 +2430,8 @@ docker compose --profile hl up -d --build</div>
           homeTradeEl.innerHTML = `
             <div class="chain-card trade-accent" onclick="openTrade(null)">
               <div class="chain-card-top">
-                <strong>現物グリッド: BITBANK (未起動)</strong>
-                <span class="badge badge-init">OFFLINE</span>
+                <strong>現物グリッド: BITBANK</strong>
+                <span class="badge ${tradeGroup.inactive.length ? "badge-stale" : "badge-init"}">${tradeModeLabel}</span>
               </div>
               <div class="text-muted" style="font-size:0.82rem;">
                 <span class="mono">.\\start-all.bat</span> で起動し、bitbank 本番現物グリッド自動売買（追証ゼロ / 1,000円〜）を行います。
@@ -2375,13 +2448,16 @@ docker compose --profile hl up -d --build</div>
             const xrpPx = pairs.find(p => p.pair === "xrp_jpy")?.last_jpy || 0;
             const live = b.live || {};
             const liveMode = String(live.mode || "DRY_RUN");
+            const unconfCancels = Number(live.unconfirmed_cancel_count || 0);
             const modePill = isPaused
               ? `<span class="badge badge-paused">監視 OFF</span>`
               : liveMode === "LIVE"
                 ? `<span class="badge badge-live">LIVE 本番</span>`
                 : liveMode === "CIRCUIT_BREAKER"
                   ? `<span class="pill pill-rejected">BREAKER停止</span>`
-                  : `<span class="pill pill-unknown">DRY_RUN</span>`;
+                  : unconfCancels > 0
+                    ? `<span class="pill pill-rejected">新規発注停止・取消未確認${unconfCancels}件</span>`
+                    : `<span class="pill pill-unknown">DRY_RUN</span>`;
             const powerBtn = isPaused
               ? `<button class="btn-power-on btn-sm" onclick="event.stopPropagation(); setBotPower('trade', '${escapeHtml(b.name)}', true)">監視 ON</button>`
               : `<button class="btn-power-off btn-sm" onclick="event.stopPropagation(); setBotPower('trade', '${escapeHtml(b.name)}', false)">監視 OFF</button>`;
@@ -2412,8 +2488,8 @@ docker compose --profile hl up -d --build</div>
           homeHlEl.innerHTML = `
             <div class="chain-card hl-accent" onclick="openHl(null)">
               <div class="chain-card-top">
-                <strong>先物 Bot: HYPERLIQUID (未起動)</strong>
-                <span class="badge badge-init">OFFLINE</span>
+                <strong>先物 Bot: HYPERLIQUID</strong>
+                <span class="badge ${hlGroup.inactive.length ? "badge-stale" : "badge-init"}">${hlGroup.inactive.length ? "未接続" : "未設定"}</span>
               </div>
               <div class="text-muted" style="font-size:0.82rem;">
                 <span class="mono">.\\start-all.bat</span> で起動し、低レバ 1〜3倍グリッド &amp; FR 金利獲得ショートを管理画面から 1クリック ON/OFF できます。
@@ -2460,26 +2536,24 @@ docker compose --profile hl up -d --build</div>
       }
     }
 
-    function renderGlobalModeBadge(overview) {
+    function renderGlobalModeBadge(health) {
       const badge = document.getElementById("globalModeBadge");
       if (!badge) return;
-      const lpBots = overview.lp_bots || [];
-      const tradeBots = overview.trade_bots || [];
-      const hlBots = overview.hl_bots || [];
-      const liveCount =
-        lpBots.filter(b => b.status !== "PAUSED" && b.live && b.live.mode === "LIVE").length +
-        tradeBots.filter(b => b.status !== "PAUSED" && b.live && b.live.mode === "LIVE").length +
-        hlBots.filter(b => b.status !== "PAUSED" && b.live && b.live.mode === "LIVE").length;
-      const breakerCount =
-        lpBots.filter(b => b.live && b.live.circuit_breaker_tripped).length +
-        tradeBots.filter(b => b.live && b.live.circuit_breaker_tripped).length +
-        hlBots.filter(b => b.live && b.live.circuit_breaker_tripped).length;
+      const liveCount = health.active.filter(bot => bot.live?.mode === "LIVE").length;
+      const breakerCount = health.connected.filter(bot => bot.live?.circuit_breaker_tripped).length;
+      const unconfirmed = health.inactive.length ? ` / 未接続${health.inactive.length}体` : "";
       if (liveCount > 0) {
         badge.className = "badge badge-live";
-        badge.textContent = `LIVE 本番稼働中 (${liveCount}体)`;
+        badge.textContent = `LIVE 本番稼働中 (${liveCount}体)${unconfirmed}`;
       } else if (breakerCount > 0) {
         badge.className = "badge badge-stale";
-        badge.textContent = `BREAKER 停止中 (${breakerCount}体)`;
+        badge.textContent = `BREAKER 停止中 (${breakerCount}体)${unconfirmed}`;
+      } else if (unconfirmed || health.total === 0) {
+        badge.className = "badge badge-init";
+        badge.textContent = "本番状態 未確認";
+      } else if (health.active.length === 0) {
+        badge.className = "badge badge-paused";
+        badge.textContent = "全 Bot 監視 OFF";
       } else {
         badge.className = "badge badge-dryrun";
         badge.textContent = "DRY-RUN 監視中";
@@ -2504,27 +2578,88 @@ docker compose --profile hl up -d --build</div>
       }
     }
 
-    async function setGroupPower(kind, enabled, targets = null) {
+    function formatOrderCount(count) {
+      return Number.isFinite(count) ? `${count}件` : "件数不明";
+    }
+
+    function describeBotExposure(kind, live) {
+      if (!live) return "注文・建玉の状態未確認";
+      if (kind === "lp") {
+        return live.active_token_id ? `LP NFT #${live.active_token_id}` : "選択中プールの確認済み LP NFT 0件";
+      }
+      if (kind === "trade") {
+        const unconfirmed = live.unconfirmed_cancel_count > 0 ? `、取消未確認 ${live.unconfirmed_cancel_count}件` : "";
+        return `選択中ペアの未約定注文 ${formatOrderCount(live.active_order_ids_count)}${unconfirmed}、保有現物`;
+      }
+      const positions = Array.isArray(live.open_positions) ? live.open_positions.length : null;
+      const spot = live.cash_carry_spot_qty > 0 ? "、Cash & Carry の保有現物" : "";
+      return `未約定注文 ${formatOrderCount(live.active_open_orders_count)}、先物建玉 ${formatOrderCount(positions)}${spot}`;
+    }
+
+    let bulkPowerPending = false;
+
+    async function setGroupPower(kind, enabled) {
+      if (bulkPowerPending) return;
+      const groups = overviewBotGroups(latestOverview).filter(group => kind === "all" || group.kind === kind);
+      const targets = groups.flatMap(group => [
+        ...group.connected.map(bot => {
+          const state = bot.status === "PAUSED" ? "（監視OFF前の取得値）" : "";
+          return `${bot.name} — ${describeBotExposure(group.kind, bot.live)}${state}`;
+        }),
+        ...group.inactive.map(name => `${name} — 未接続・残存状態未確認`),
+      ]);
+      const summary = document.getElementById("bulkPowerSummary");
+      const results = document.getElementById("bulkPowerResults");
+      if (!targets.length) {
+        summary.textContent = "対象の Bot が設定されていません。";
+        results.replaceChildren();
+        return;
+      }
+      if (!enabled && !confirm([
+        `${targets.length}体の監視を OFF にしますか？`,
+        "既存の注文・建玉・LP は取引所やチェーンに残ります。未約定注文は監視OFF中も約定する可能性があります。",
+        "停止中に画面から取消・決済・解約するには監視を ON にしてください。",
+        "",
+        "直近の取得情報",
+        ...targets,
+      ].join("\n"))) return;
+
+      const setting = enabled ? "監視ON" : "監視OFF";
+      const buttons = document.querySelectorAll("[data-bulk-power]");
+      bulkPowerPending = true;
+      for (const button of buttons) button.disabled = true;
+      summary.textContent = `${setting}を設定中…`;
+      results.replaceChildren();
       try {
-        const payload = targets ? { enabled, targets } : { enabled };
         const res = await fetch(`/api/bot/${encodeURIComponent(kind)}/power-all`, {
           method: "POST",
           headers: { "Content-Type": "application/json" },
-          body: JSON.stringify(payload)
+          body: JSON.stringify({ enabled }),
+          signal: AbortSignal.timeout(8000),
         });
         const data = await res.json();
-        if (!res.ok || !data.ok) {
-          alert(`一括切替エラー: ${data.error || ("HTTP " + res.status)}`);
-        } else {
-          await fetchOverview(true);
+        if (!res.ok || !data.ok || !Array.isArray(data.results)) {
+          throw new Error(data.error || `HTTP ${res.status}`);
         }
+        const succeeded = data.results.filter(result => result.ok).length;
+        summary.textContent = `${setting}の設定結果　成功 ${succeeded} / ${data.results.length}体`;
+        results.innerHTML = data.results.map(result => {
+          const name = BOT_LABELS[result.kind] ? `${BOT_LABELS[result.kind]} (${result.peer})` : result.peer;
+          const uncertain = [502, 504].includes(result.http_status);
+          const outcome = result.ok ? `${setting}を設定` : uncertain ? "結果未確認" : "設定失敗";
+          const style = result.ok ? "badge-healthy" : uncertain ? "badge-reconnecting" : "badge-stale";
+          return `<li class="control-result"><strong>${escapeHtml(name)}</strong>
+            <span class="badge ${style}">${outcome}</span>
+            <span class="text-muted">${escapeHtml(result.error || "")}</span></li>`;
+        }).join("");
       } catch (err) {
-        alert(`通信エラー: ${err.message}`);
+        summary.textContent = `${setting}の結果を取得できません。各 Bot の状態を確認してください（${err.message}）。`;
+      } finally {
+        bulkPowerPending = false;
+        for (const button of buttons) button.disabled = false;
+        summary.scrollIntoView({ block: "nearest" });
+        await fetchOverview(true);
       }
-    }
-
-    async function setAllBotsPower(enabled) {
-      await setGroupPower("all", enabled);
     }
 
     let lpLiveConfigSynced = false;
@@ -2534,20 +2669,211 @@ docker compose --profile hl up -d --build</div>
     let hlInitialEqSynced = false;
     let hlPresetModeKey = "";
 
-    async function postLpModePayload(payload) {
-      if (!selectedLpTab) return null;
-      const res = await fetch(`/api/lp/${encodeURIComponent(selectedLpTab)}/mode`, {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify(payload)
-      });
-      const data = await res.json();
-      if (!res.ok || !data.ok) {
-        alert(`LP操作エラー: ${data.error || ("HTTP " + res.status)}`);
+    const CONTROL_HISTORY_KEY = "crypto-bot-dashboard:control-history";
+    const CONTROL_ACTION_LABELS = {
+      live: "本番運用開始",
+      dry_run: "本番運用停止",
+      cancel_all: "全注文取消",
+      collect_fees: "LP 手数料回収",
+      close_position: "LP 全額解約",
+      close_all: "全決済・全注文取消",
+      take_profit: "建玉決済",
+      switch_and_start_live: "本番戦略切替",
+      sim_apply_to_live: "ペーパー戦略を本番へ適用",
+      apply_auto_best_now: "本番に推薦戦略を適用",
+      reset_breaker: "ブレーカー解除",
+    };
+    const CONTROL_STATUS = {
+      submitting: ["受付確認中", "badge-init"],
+      processing: ["処理中", "badge-init"],
+      completed: ["処理完了", "badge-healthy"],
+      failed: ["失敗", "badge-stale"],
+      unknown: ["結果未確認", "badge-reconnecting"],
+    };
+    const controlPosts = new Set();
+    let pollingControlHistory = false;
+
+    function readControlHistory() {
+      try {
+        const entries = JSON.parse(localStorage.getItem(CONTROL_HISTORY_KEY) || "[]");
+        if (Array.isArray(entries)) {
+          return entries.filter(entry => entry && Object.hasOwn(BOT_LABELS, entry.kind)
+            && /^[\da-f]{32}$/.test(entry.id) && Object.hasOwn(CONTROL_STATUS, entry.status));
+        }
+      } catch (_) {
+        // Storage can be disabled by the browser.
+      }
+      return [];
+    }
+
+    let controlHistory = readControlHistory();
+
+    function awaitingControlResult(entry) {
+      return entry.status === "submitting" || entry.status === "processing";
+    }
+
+    function renderControlHistory() {
+      const panel = document.getElementById("controlHistoryPanel");
+      panel.classList.toggle("hidden", controlHistory.length === 0);
+      const pending = controlHistory.filter(awaitingControlResult).length;
+      document.getElementById("controlHistoryTitle").textContent =
+        pending ? `操作履歴（結果待ち ${pending}件）` : "操作履歴";
+      document.getElementById("controlHistoryResults").innerHTML = controlHistory.map(entry => {
+        const [label, style] = CONTROL_STATUS[entry.status];
+        return `<li class="control-result">
+          <strong>${escapeHtml(BOT_LABELS[entry.kind])} (${escapeHtml(entry.peer)})</strong>
+          <span>${escapeHtml(entry.label)}</span>
+          <span class="badge ${style}">${label}</span>
+          <code title="受付 ID">${entry.id}</code>
+          <span class="text-muted">${escapeHtml(entry.message || "")}</span>
+        </li>`;
+      }).join("");
+    }
+
+    function saveControlResult(entry, status, message = "") {
+      if (entry.status === status && entry.message === message) return;
+      Object.assign(entry, { status, message });
+      // Keep recent completed operations and all receipts still awaiting a result.
+      const entries = new Map(readControlHistory().map(item => [item.id, item]));
+      for (const item of controlHistory) {
+        if (!entries.has(item.id)) entries.set(item.id, item);
+      }
+      entries.set(entry.id, entry);
+      let completed = 0;
+      const saved = [...entries.values()].sort((a, b) => b.createdAt - a.createdAt)
+        .filter(item => awaitingControlResult(item) || ++completed <= 12);
+      try {
+        localStorage.setItem(CONTROL_HISTORY_KEY, JSON.stringify(saved));
+      } catch (_) {
+        // The current page can still poll its receipts.
+      }
+      const onPage = new Map(controlHistory.map(item => [item.id, item]));
+      controlHistory = saved.map(item => onPage.get(item.id) || item);
+      renderControlHistory();
+    }
+
+    function controlOperationUrl(entry) {
+      return `/api/${entry.kind}/${encodeURIComponent(entry.peer)}/operations/${entry.id}`;
+    }
+
+    function applyControlReceipt(entry, data) {
+      const receipt = data?.operation;
+      if (receipt?.id !== entry.id || !Object.hasOwn(CONTROL_STATUS, receipt.status)) return false;
+      const finished = awaitingControlResult(entry) && receipt.status !== "processing";
+      saveControlResult(entry, receipt.status, receipt.message || "");
+      if (finished) void fetchOverview(true);
+      return true;
+    }
+
+    async function pollControlResult(entry) {
+      try {
+        const res = await fetch(controlOperationUrl(entry), {
+          cache: "no-store",
+          signal: AbortSignal.timeout(7000),
+        });
+        if (res.ok && applyControlReceipt(entry, await res.json())) return;
+        if (res.status === 404) {
+          if (entry.status === "processing" || Date.now() - entry.createdAt >= 12000) {
+            saveControlResult(entry, "unknown", "Bot に受付記録がありません。注文・建玉・LP の状態を確認してください。");
+          }
+          return;
+        }
+      } catch (_) {
+        // Retain the receipt and try again when the bot is reachable.
+      }
+      saveControlResult(entry, entry.status, "結果を照会できません。再照会を続けています。");
+    }
+
+    async function refreshControlHistory() {
+      if (pollingControlHistory) return;
+      const pending = controlHistory.filter(entry => awaitingControlResult(entry) && !controlPosts.has(entry.id));
+      if (!pending.length) return;
+      pollingControlHistory = true;
+      try {
+        await Promise.all(pending.map(pollControlResult));
+      } finally {
+        pollingControlHistory = false;
+      }
+    }
+
+    async function submitControlOperation(kind, peer, action, payload) {
+      const key = ["live", "sim_apply_to_live", "switch_and_start_live", "apply_auto_best_now"].includes(action)
+        ? "start_live" : action;
+      const existing = [...controlHistory, ...readControlHistory()].find(entry =>
+        entry.kind === kind && entry.peer === peer && entry.key === key && awaitingControlResult(entry)
+      );
+      const panel = document.getElementById("controlHistoryPanel");
+      panel.open = true;
+      if (existing) {
+        if (!controlHistory.some(entry => entry.id === existing.id)) {
+          controlHistory.unshift(existing);
+          renderControlHistory();
+        }
+        panel.scrollIntoView({ block: "nearest" });
         return null;
       }
-      await fetchOverview(true);
-      return data;
+      const id = Array.from(crypto.getRandomValues(new Uint8Array(16)), byte => byte.toString(16).padStart(2, "0")).join("");
+      const entry = { id, kind, peer, key, label: CONTROL_ACTION_LABELS[action], createdAt: Date.now() };
+      controlPosts.add(id);
+      saveControlResult(entry, "submitting");
+      panel.scrollIntoView({ block: "nearest" });
+      try {
+        const res = await fetch(controlOperationUrl(entry), {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify(payload),
+          signal: AbortSignal.timeout(8000),
+        });
+        const data = await res.json();
+        if (res.ok && applyControlReceipt(entry, data)) return data;
+        if (res.status >= 400 && res.status < 500 && res.status !== 408) {
+          saveControlResult(entry, "failed", data.error || `HTTP ${res.status}`);
+          return null;
+        }
+      } catch (_) {
+        // A lost response may still have been accepted by the bot.
+      } finally {
+        controlPosts.delete(id);
+      }
+      saveControlResult(entry, "submitting", "受付の応答を確認できません。受付 ID で照会します。");
+      void refreshControlHistory();
+      return null;
+    }
+
+    async function postModePayload(kind, peer, payload, { skipRefresh = false } = {}) {
+      if (!peer) return null;
+      const action = payload.mode || payload.action;
+      if (Object.hasOwn(CONTROL_ACTION_LABELS, action)) {
+        return submitControlOperation(kind, peer, action, payload);
+      }
+      try {
+        const res = await fetch(`/api/${kind}/${encodeURIComponent(peer)}/mode`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify(payload),
+        });
+        const rawText = await res.text();
+        let data;
+        try {
+          data = rawText ? JSON.parse(rawText) : {};
+        } catch (_) {
+          data = { error: rawText };
+        }
+        if (!res.ok || !data.ok) {
+          alert(`${BOT_LABELS[kind]}の操作に失敗しました（${data.error || `HTTP ${res.status}`}）`);
+          return null;
+        }
+        return data;
+      } catch (err) {
+        alert(`${BOT_LABELS[kind]}との通信に失敗しました（${err.message}）`);
+        return null;
+      } finally {
+        if (!skipRefresh) await fetchOverview(true);
+      }
+    }
+
+    function postLpModePayload(payload) {
+      return postModePayload("lp", selectedLpTab, payload);
     }
 
     async function setLpConfig() {
@@ -2645,7 +2971,9 @@ docker compose --profile hl up -d --build</div>
         const unit = live.position_price_unit || "USD";
         const statusTag = live.position_in_range
           ? `<span class="text-green">レンジ内</span>`
-          : `<span class="text-orange">レンジ外 ${fmtDuration(live.position_out_of_range_secs)}</span>`;
+          : live.position_awaiting_initial_range_entry
+            ? `<span class="text-cyan">初回レンジ進入待ち</span>`
+            : `<span class="text-orange">レンジ外 ${fmtDuration(live.position_out_of_range_secs)}</span>`;
         nftValEl.innerHTML = `<a href="${escapeHtml(explorer)}/token/0x03a520b32C04BF3bEEf7BEb72E919cf822Ed34f1?a=${live.active_token_id}" target="_blank" rel="noopener noreferrer">#${live.active_token_id}</a> / ${fmtUsd(pv, 2)}`;
         nftSubEl.innerHTML = `${escapeHtml(live.position_pool_label || "")} | ${statusTag} | ${fmtLpPrice(live.position_price_lower, unit)}〜${fmtLpPrice(live.position_price_upper, unit)} (未回収 ${fmtUsd4(live.uncollected_fees_usd || 0)})`;
       } else {
@@ -2763,7 +3091,13 @@ docker compose --profile hl up -d --build</div>
       document.getElementById("lpUncollectedValue").innerHTML =
         `${escapeHtml(fmtUsd4(uncollectedUsd))} <span style="font-size:0.88rem;color:var(--text-muted);font-weight:500;">(${escapeHtml(fmtJpy(uncollectedUsd, jpyRate, false))})</span>`;
       document.getElementById("lpUncollectedSub").textContent = live.active_token_id
-        ? `NFT #${live.active_token_id} | ${live.position_in_range ? "レンジ内 (手数料発生中)" : `レンジ外 ${fmtDuration(live.position_out_of_range_secs)}`}`
+        ? `NFT #${live.active_token_id} | ${
+            live.position_in_range
+              ? "レンジ内 (手数料発生中)"
+              : live.position_awaiting_initial_range_entry
+                ? "初回レンジ進入待ち"
+                : `レンジ外 ${fmtDuration(live.position_out_of_range_secs)}`
+          }`
         : "LP NFT 未作成（「本番 LP 開始 (LIVE)」で自動構築）";
     }
 
@@ -2782,20 +3116,8 @@ docker compose --profile hl up -d --build</div>
       return Math.round(n).toLocaleString("en-US") + "円";
     }
 
-    async function postTradeModePayload(payload) {
-      if (!selectedTradeTab) return null;
-      const res = await fetch(`/api/trade/${encodeURIComponent(selectedTradeTab)}/mode`, {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify(payload)
-      });
-      const data = await res.json();
-      if (!res.ok || !data.ok) {
-        alert(`現物グリッド操作エラー: ${data.error || ("HTTP " + res.status)}`);
-        return null;
-      }
-      await fetchOverview(true);
-      return data;
+    function postTradeModePayload(payload) {
+      return postModePayload("trade", selectedTradeTab, payload);
     }
 
     async function setTradeConfig() {
@@ -2825,7 +3147,7 @@ docker compose --profile hl up -d --build</div>
 
     async function tradeAction(action) {
       if (action === "cancel_all") {
-        if (!confirm("選択中ペアの bitbank 未約定注文をすべてキャンセルし、DRY_RUN へ停止しますか？")) {
+        if (!confirm("選択中ペアの bitbank 未約定注文（手動注文を含む全注文）をすべてキャンセルし、DRY_RUN へ停止しますか？")) {
           return;
         }
       }
@@ -2846,15 +3168,25 @@ docker compose --profile hl up -d --build</div>
     function renderTradeLivePanel(data) {
       const live = data.live || {};
       const modeStr = String(live.mode || "DRY_RUN");
+      const unconfirmedCancelCount = Number(live.unconfirmed_cancel_count || 0);
+      const unconfirmedCancelIds = Array.isArray(live.unconfirmed_cancel_order_ids)
+        ? live.unconfirmed_cancel_order_ids
+        : [];
+      const pendingInitialAcq = Boolean(live.pending_initial_acquisition_active);
 
       const badge = document.getElementById("tradeLiveModeBadge");
       if (badge) {
-        badge.textContent = modeStr;
-        badge.className = modeStr === "LIVE"
-          ? "badge badge-live"
-          : modeStr === "CIRCUIT_BREAKER"
-            ? "pill pill-rejected"
-            : "pill pill-unknown";
+        if (unconfirmedCancelCount > 0 && modeStr !== "LIVE") {
+          badge.textContent = `新規発注停止・取消未確認${unconfirmedCancelCount}件`;
+          badge.className = "pill pill-rejected";
+        } else {
+          badge.textContent = modeStr;
+          badge.className = modeStr === "LIVE"
+            ? "badge badge-live"
+            : modeStr === "CIRCUIT_BREAKER"
+              ? "pill pill-rejected"
+              : "pill pill-unknown";
+        }
       }
 
       const pairSel = document.getElementById("tradeLivePairSelect");
@@ -2901,10 +3233,17 @@ docker compose --profile hl up -d --build</div>
         `${Number(live.daily_orders_placed || 0)} / ${Number(live.max_daily_orders || 60)}回`;
       document.getElementById("tradeLiveBreakerSub").textContent = live.circuit_breaker_tripped
         ? `停止: ${live.circuit_breaker_reason || "安全上限到達"}`
-        : `予算上限 ${fmtJpyPrice(live.budget_jpy)} | DD許容 -${Number(live.max_drawdown_pct || 15).toFixed(0)}% | 再配置 ${live.auto_recenter ? "ON" : "OFF"}`;
+        : unconfirmedCancelCount > 0
+          ? `新規発注停止・取消未確認${unconfirmedCancelCount}件${unconfirmedCancelIds.length ? ` (ID: ${unconfirmedCancelIds.join(", ")})` : ""}`
+          : pendingInitialAcq
+            ? `初期調達照合保留中（完了・確定まで新規追加発注を保留） | 予算上限 ${fmtJpyPrice(live.budget_jpy)}`
+            : `予算上限 ${fmtJpyPrice(live.budget_jpy)} | DD許容 -${Number(live.max_drawdown_pct || 15).toFixed(0)}% | 再配置 ${live.auto_recenter ? "ON" : "OFF"}`;
 
-      document.getElementById("tradeLiveDetailLine").textContent =
-        live.last_status_message || "DRY_RUN 待機中";
+      document.getElementById("tradeLiveDetailLine").textContent = unconfirmedCancelCount > 0
+        ? (live.last_status_message && String(live.last_status_message).includes("取消未確認")
+            ? live.last_status_message
+            : `新規発注停止・取消未確認${unconfirmedCancelCount}件`)
+        : (live.last_status_message || "DRY_RUN 待機中");
 
       const isLive = modeStr === "LIVE";
       if (pairSel) pairSel.disabled = isLive;
@@ -2915,9 +3254,9 @@ docker compose --profile hl up -d --build</div>
       const btnLive = document.getElementById("tradeBtnLive");
       const btnCan = document.getElementById("tradeBtnCancelAll");
       const btnRst = document.getElementById("tradeBtnResetBreaker");
-      if (btnDry) btnDry.disabled = (modeStr === "DRY_RUN");
+      if (btnDry) btnDry.disabled = (modeStr === "DRY_RUN" && unconfirmedCancelCount === 0);
       if (btnVer) btnVer.disabled = !live.can_go_live;
-      if (btnLive) btnLive.disabled = (!live.can_go_live || isLive);
+      if (btnLive) btnLive.disabled = (!live.can_go_live || isLive || unconfirmedCancelCount > 0 || pendingInitialAcq);
       if (btnCan) btnCan.disabled = !live.can_go_live;
       if (btnRst) btnRst.classList.toggle("hidden", !live.circuit_breaker_tripped);
     }
@@ -3013,33 +3352,8 @@ docker compose --profile hl up -d --build</div>
 
     let hlModeBusy = false;
 
-    async function postHlModePayload(payload, { skipRefresh = false } = {}) {
-      if (!selectedHlTab) return null;
-      try {
-        const res = await fetch(`/api/hl/${encodeURIComponent(selectedHlTab)}/mode`, {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify(payload)
-        });
-        const rawText = await res.text();
-        let data = {};
-        try {
-          data = rawText ? JSON.parse(rawText) : {};
-        } catch (_) {
-          data = { ok: false, error: rawText || ("HTTP " + res.status) };
-        }
-        if (!res.ok || !data.ok) {
-          alert(`Hyperliquid 操作エラー: ${data.error || ("HTTP " + res.status)}`);
-          if (!skipRefresh) await fetchOverview(true);
-          return null;
-        }
-        if (!skipRefresh) await fetchOverview(true);
-        return data;
-      } catch (err) {
-        alert(`Hyperliquid 通信エラー: ${err?.message || err}`);
-        if (!skipRefresh) await fetchOverview(true);
-        return null;
-      }
+    function postHlModePayload(payload, options) {
+      return postModePayload("hl", selectedHlTab, payload, options);
     }
 
     function syncHlPresetOptions(strategyMode, currentPreset) {
@@ -3966,8 +4280,43 @@ docker compose --profile hl up -d --build</div>
       await postHlModePayload({ action: "sim_remove_lane", sim_lane_id: laneId });
     }
 
+    function confirmHlPromotion(peer, lane, live, budget, budgetSource) {
+      const dialog = document.getElementById("hlPromoteDialog");
+      if (dialog.open) return Promise.resolve(false);
+      const target = lane.live_target;
+      const simStrategy = HL_SIM_PLAN_META.find(plan => plan.key === lane.strategy)?.label || lane.strategy;
+      const strategyOptions = document.getElementById("hlStrategySelect").options;
+      const liveStrategy = Array.from(strategyOptions).find(option => option.value === target.strategy_mode)?.textContent
+        || target.strategy_mode;
+      const rows = [
+        ["戦略", simStrategy, liveStrategy],
+        ["銘柄", lane.symbol, target.symbol, lane.symbol !== target.symbol],
+        ["設定レバレッジ", `${lane.leverage}x`, `${target.leverage}x`, lane.leverage !== target.leverage],
+        ["元本 / 証拠金上限", fmtUsd(lane.capital_usd), `${fmtUsd(budget)}（${budgetSource}）`, lane.capital_usd !== budget],
+        ["急変ガード", lane.shields_enabled ? "ON" : "OFF",
+          `急落 ${live.crash_shield_enabled ? "ON" : "OFF"} ／ 急騰 ${live.squeeze_shield_enabled ? "ON" : "OFF"}`],
+      ];
+      document.getElementById("hlPromoteTitle").textContent = `${lane.name} を本番で開始`;
+      document.getElementById("hlPromoteRows").innerHTML = rows.map(([label, paper, real, changed]) =>
+        `<tr><th scope="row">${escapeHtml(label)}</th><td>${escapeHtml(paper)}</td>
+          <td class="${changed ? "text-orange" : ""}">${escapeHtml(real)}</td></tr>`
+      ).join("") + `<tr><th scope="row">本番プリセット</th><td>—</td><td>${escapeHtml(target.preset_id)}</td></tr>`;
+      const transition = live.mode === "LIVE"
+        ? "切替時に既存の未約定注文を取り消し、先物建玉を決済します。Cash & Carry の戦略保有現物がある場合は売却対象になります。"
+        : "選んだ戦略で本番運用を開始します。戦略に応じて既存注文の取消や新規発注が行われます。";
+      document.getElementById("hlPromoteEffect").textContent =
+        `${peer}（${live.mode}）の直近の状態は ${describeBotExposure("hl", live)}です。${transition}`;
+      dialog.returnValue = "";
+      const confirmed = new Promise(resolve => {
+        dialog.addEventListener("close", () => resolve(dialog.returnValue === "start"), { once: true });
+      });
+      dialog.showModal();
+      return confirmed;
+    }
+
     async function applyHlSimLaneToLive(laneId) {
-      const hl = (latestOverview?.hl_bots || []).find(b => b.name === selectedHlTab);
+      const peer = selectedHlTab;
+      const hl = (latestOverview?.hl_bots || []).find(b => b.name === peer);
       const live = hl?.live || {};
       const lane = (hl?.sim?.lanes || []).find(l => l.id === laneId);
       if (!lane) return;
@@ -3979,20 +4328,23 @@ docker compose --profile hl up -d --build</div>
         alert("GEMINI_API_KEY が未設定のため 🧠 AI 議論・自動切替を本番開始できません。");
         return;
       }
-      const curBudget = Number(document.getElementById("hlBudgetSelect")?.value || lane.capital_usd || 50);
-      const liveNotice = String(live.mode || "") === "LIVE"
-        ? "\n⚠ 現在稼働中の LIVE 注文・建玉はいったん全決済/取消してから新しい戦略へ切り替えます。"
-        : "";
-      const capLevNote = lane.strategy === "ai_committee" ? "最大 2x ロック" : `${lane.leverage || 2}x`;
-      if (!confirm(`仮想シミュレーションの戦略で今すぐ本番 (LIVE) 運用を開始しますか？\nレーン: ${lane.name}\n対象: ${lane.symbol || "-"} / レバレッジ ${capLevNote} / 証拠金上限 $${curBudget}${liveNotice}`)) {
+      if (!lane.live_target || !live.mode) {
+        alert("本番適用の設定を取得できません。Bot の状態を更新してください。");
         return;
       }
+      const selectedBudget = document.getElementById("hlBudgetSelect")?.value;
+      const budget = Number(selectedBudget || lane.capital_usd);
+      const budgetSource = selectedBudget ? "本番の予算設定" : "ペーパーの元本";
+      if (!await confirmHlPromotion(peer, lane, live, budget, budgetSource)) return;
+
       hlModeBusy = true;
       try {
-        await postHlModePayload({
+        await postModePayload("hl", peer, {
           action: "sim_apply_to_live",
           sim_lane_id: laneId,
-          budget_usd: curBudget,
+          budget_usd: budget,
+          expected_live_target: lane.live_target,
+          expected_current_mode: live.mode,
         }, { skipRefresh: true });
       } finally {
         hlModeBusy = false;
@@ -5730,8 +6082,10 @@ docker compose --profile hl up -d --build</div>
       document.getElementById("lastUpdatedText").textContent =
         new Date().toLocaleTimeString("ja-JP", { hour12: false });
 
-      renderGlobalModeBadge(overview);
-      renderPortalNav(overview);
+      const groups = overviewBotGroups(overview);
+      const health = summarizeBotHealth(groups);
+      renderGlobalModeBadge(health);
+      renderPortalNav(groups, health.total);
 
       document.getElementById("viewHome").classList.toggle("hidden", activePortal !== "HOME");
       document.getElementById("viewLp").classList.toggle("hidden", activePortal !== "LP");
@@ -5739,7 +6093,7 @@ docker compose --profile hl up -d --build</div>
       document.getElementById("viewHl").classList.toggle("hidden", activePortal !== "HL");
 
       if (activePortal === "HOME") {
-        renderHomeView(overview);
+        renderHomeView(overview, groups, health);
       } else if (activePortal === "LP") {
         renderLpView(overview);
       } else if (activePortal === "TRADE") {
@@ -6007,6 +6361,10 @@ docker compose --profile hl up -d --build</div>
       }).join("");
     }
 
+    if (controlHistory.some(awaitingControlResult)) document.getElementById("controlHistoryPanel").open = true;
+    renderControlHistory();
+    refreshControlHistory();
+    setInterval(refreshControlHistory, 3000);
     fetchOverview(false);
     fetchDiscordStatus();
     fetchMarketNews(false);

@@ -31,9 +31,9 @@ pub use export::{
     build_summary_csv, csv_text, filename_stamp_jst, format_unix_ms_jst,
 };
 use proxy::{
-    bot_power_all_proxy_handler, bot_power_proxy_handler, hl_mode_proxy_handler,
-    lp_mode_proxy_handler, lp_reset_proxy_handler, trade_mode_proxy_handler,
-    trade_reset_proxy_handler,
+    bot_power_all_proxy_handler, bot_power_proxy_handler, get_operation_proxy_handler,
+    hl_mode_proxy_handler, lp_mode_proxy_handler, lp_reset_proxy_handler,
+    submit_operation_proxy_handler, trade_mode_proxy_handler, trade_reset_proxy_handler,
 };
 
 const DASHBOARD_HTML: &str = include_str!("../dashboard.html");
@@ -119,7 +119,18 @@ pub async fn spawn_dashboard_server(
         }
     });
 
-    let app = Router::new()
+    let app = dashboard_router(app_state);
+    let handle = tokio::spawn(async move {
+        if let Err(err) = axum::serve(listener, app).await {
+            error!(error = %err, "Web dashboard hub stopped unexpectedly");
+        }
+    });
+
+    Ok(handle)
+}
+
+fn dashboard_router(app_state: DashboardAppState) -> Router {
+    Router::new()
         .route("/", get(index_handler))
         .route("/api/overview", get(overview_handler))
         .route("/api/news", get(news_handler))
@@ -134,21 +145,17 @@ pub async fn spawn_dashboard_server(
         .route("/api/trade/{peer}/reset", post(trade_reset_proxy_handler))
         .route("/api/trade/{peer}/mode", post(trade_mode_proxy_handler))
         .route("/api/hl/{peer}/mode", post(hl_mode_proxy_handler))
+        .route(
+            "/api/{kind}/{peer}/operations/{id}",
+            get(get_operation_proxy_handler).post(submit_operation_proxy_handler),
+        )
         .route("/api/export/all.xlsx", get(export_all_xlsx_handler))
         .route("/api/export/hl-fills.csv", get(export_hl_fills_csv_handler))
         .route("/api/export/hl-equity.csv", get(export_hl_equity_csv_handler))
         .route("/api/export/hl-simulator.csv", get(export_hl_simulator_csv_handler))
         .route("/api/export/summary.csv", get(export_summary_csv_handler))
         .route("/healthz", get(healthz_handler))
-        .with_state(app_state);
-
-    let handle = tokio::spawn(async move {
-        if let Err(err) = axum::serve(listener, app).await {
-            error!(error = %err, "Web dashboard hub stopped unexpectedly");
-        }
-    });
-
-    Ok(handle)
+        .with_state(app_state)
 }
 
 async fn index_handler() -> Html<&'static str> {
@@ -315,6 +322,71 @@ pub fn build_overview_snapshot(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn dashboard_proxies_control_receipts_and_exposes_partial_power_results() {
+        use axum::extract::Path;
+        use serde_json::{json, Value};
+        use tokio::net::TcpListener;
+
+        let peer_listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let peer_url = format!("http://{}", peer_listener.local_addr().unwrap());
+        let peer_router = Router::new()
+            .route(
+                "/api/operations/{id}",
+                post(|Path(id): Path<String>, Json(body): Json<Value>| async move {
+                    assert_eq!(body["action"], "close_position");
+                    (
+                        StatusCode::ACCEPTED,
+                        Json(json!({ "ok": true, "operation": { "id": id, "status": "processing" } })),
+                    )
+                })
+                .get(|Path(id): Path<String>| async move {
+                    Json(json!({ "ok": true, "operation": { "id": id, "status": "completed" } }))
+                }),
+            )
+            .route("/api/power", post(|| async { Json(json!({ "ok": true, "status": "PAUSED" })) }))
+            .route("/fail/api/power", post(|| async {
+                (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "ok": false, "error": "save failed" })))
+            }));
+        let peer = tokio::spawn(async { axum::serve(peer_listener, peer_router).await.unwrap() });
+
+        let client = reqwest::Client::builder().timeout(Duration::from_secs(3)).build().unwrap();
+        let hub_router = dashboard_router(DashboardAppState {
+            started_at: Instant::now(),
+            lp_peers: vec![DashboardPeer { name: "base".to_string(), url: peer_url.clone() }],
+            trade_peers: vec![DashboardPeer { name: "spot".to_string(), url: format!("{peer_url}/fail") }],
+            hl_peers: vec![],
+            http_client: client.clone(),
+            discord: DiscordNotifier::initialize(None).unwrap(),
+            news: NewsAggregator::new(),
+        });
+        let hub_listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let hub_url = format!("http://{}", hub_listener.local_addr().unwrap());
+        let hub = tokio::spawn(async { axum::serve(hub_listener, hub_router).await.unwrap() });
+
+        let id = "0123456789abcdef0123456789abcdef";
+        let url = format!("{hub_url}/api/lp/base/operations/{id}");
+        let post = client.post(&url).json(&json!({ "action": "close_position" })).send().await.unwrap();
+        assert_eq!(post.status(), StatusCode::ACCEPTED);
+        assert_eq!(post.json::<Value>().await.unwrap()["operation"]["status"], "processing");
+        let receipt: Value = client.get(&url).send().await.unwrap().json().await.unwrap();
+        assert_eq!(receipt["operation"]["id"], id);
+        assert_eq!(receipt["operation"]["status"], "completed");
+
+        let power: Value = client
+            .post(format!("{hub_url}/api/bot/all/power-all"))
+            .json(&json!({ "enabled": false }))
+            .send().await.unwrap().json().await.unwrap();
+        assert_eq!(power["results"][0]["kind"], "lp");
+        assert_eq!(power["results"][0]["ok"], true);
+        assert_eq!(power["results"][1]["peer"], "spot");
+        assert_eq!(power["results"][1]["ok"], false);
+        assert_eq!(power["results"][1]["error"], "save failed");
+
+        hub.abort();
+        peer.abort();
+    }
 
     #[test]
     fn merges_hub_overview_snapshot_for_lp_trade_and_hl() {

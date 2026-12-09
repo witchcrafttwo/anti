@@ -1,25 +1,28 @@
 use std::{
     fs,
+    io::ErrorKind,
     path::{Path, PathBuf},
     sync::Arc,
-    time::Instant,
+    time::{Duration, Instant},
 };
 
 use anyhow::{Context, Result};
 use axum::{
-    extract::State,
+    extract::{Path as AxumPath, State},
     http::StatusCode,
     response::IntoResponse,
     routing::{get, post},
     Json, Router,
 };
+use crypto_trading_suite::control_operations::{control_error, ControlOperations, ControlResponse};
 use serde::Deserialize;
-use tokio::sync::{mpsc, oneshot, watch};
-use tracing::{error, info, warn};
+use tokio::sync::{mpsc, watch};
+use tracing::{error, info};
 
 use crate::{
     config::HlExecutionMode,
     live::{HlControlAction, HlDashboardSnapshot, HlModeCommand},
+    simulator::HlSimLiveTarget,
     strategies::{AutoBestConfig, HlStrategyParams},
 };
 
@@ -57,6 +60,8 @@ struct HlModeRequest {
     sim_mn_leverage: Option<u32>,
     #[serde(default)]
     sim_lane_id: Option<String>,
+    expected_live_target: Option<HlSimLiveTarget>,
+    expected_current_mode: Option<String>,
     #[serde(default)]
     sim_strategy: Option<String>,
     #[serde(default)]
@@ -125,6 +130,7 @@ struct HlDashboardState {
     dash_tx: watch::Sender<Arc<HlDashboardSnapshot>>,
     power_tx: watch::Sender<bool>,
     mode_tx: mpsc::UnboundedSender<HlModeCommand>,
+    operations: ControlOperations,
     pause_marker: PathBuf,
     started_at: Instant,
 }
@@ -137,17 +143,19 @@ pub fn load_initial_monitoring_enabled(marker: &Path) -> bool {
     !marker.exists()
 }
 
-fn persist_monitoring_enabled(marker: &Path, enabled: bool) {
+fn persist_monitoring_enabled(marker: &Path, enabled: bool) -> std::io::Result<()> {
     if enabled {
-        let _ = fs::remove_file(marker);
-    } else {
-        if let Some(parent) = marker.parent() {
-            let _ = fs::create_dir_all(parent);
-        }
-        if let Err(err) = fs::write(marker, "paused\n") {
-            warn!(error = %err, path = %marker.display(), "Failed writing HL pause marker");
+        return match fs::remove_file(marker) {
+            Err(err) if err.kind() == ErrorKind::NotFound => Ok(()),
+            result => result,
+        };
+    }
+    if let Some(parent) = marker.parent() {
+        if !parent.as_os_str().is_empty() {
+            fs::create_dir_all(parent)?;
         }
     }
+    fs::write(marker, "paused\n")
 }
 
 pub async fn spawn_hl_dashboard_server(
@@ -172,6 +180,7 @@ pub async fn spawn_hl_dashboard_server(
         dash_tx,
         power_tx,
         mode_tx,
+        operations: ControlOperations::default(),
         pause_marker,
         started_at,
     };
@@ -180,6 +189,7 @@ pub async fn spawn_hl_dashboard_server(
         .route("/api/status", get(status_handler))
         .route("/api/power", post(power_handler))
         .route("/api/mode", post(mode_handler))
+        .route("/api/operations/{id}", get(operation_handler).post(submit_operation_handler))
         .route("/healthz", get(healthz_handler))
         .with_state(state);
 
@@ -205,8 +215,13 @@ async fn power_handler(
     State(state): State<HlDashboardState>,
     Json(req): Json<PowerRequest>,
 ) -> impl IntoResponse {
-    persist_monitoring_enabled(&state.pause_marker, req.enabled);
-    let _ = state.power_tx.send(req.enabled);
+    if let Err(err) = persist_monitoring_enabled(&state.pause_marker, req.enabled) {
+        return control_error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            format!("監視状態の保存に失敗しました: {err}"),
+        );
+    }
+    state.power_tx.send_replace(req.enabled);
 
     let mut snap = (*state.dash_tx.borrow()).as_ref().clone();
     snap.uptime_secs = state.started_at.elapsed().as_secs();
@@ -235,7 +250,30 @@ async fn power_handler(
 async fn mode_handler(
     State(state): State<HlDashboardState>,
     Json(req): Json<HlModeRequest>,
-) -> impl IntoResponse {
+) -> ControlResponse {
+    handle_mode(&state, req, None).await
+}
+
+async fn submit_operation_handler(
+    State(state): State<HlDashboardState>,
+    AxumPath(id): AxumPath<String>,
+    Json(req): Json<HlModeRequest>,
+) -> ControlResponse {
+    handle_mode(&state, req, Some(id)).await
+}
+
+async fn operation_handler(
+    State(state): State<HlDashboardState>,
+    AxumPath(id): AxumPath<String>,
+) -> ControlResponse {
+    state.operations.get(&id)
+}
+
+async fn handle_mode(
+    state: &HlDashboardState,
+    req: HlModeRequest,
+    operation_id: Option<String>,
+) -> ControlResponse {
     let action = if let Some(act) = req.action.as_deref() {
         match act.trim().to_ascii_lowercase().as_str() {
             "verify" => HlControlAction::Verify,
@@ -369,6 +407,8 @@ async fn mode_handler(
                     lane_id,
                     budget_usd: req.budget_usd,
                     ai_committee_auto_execute: req.ai_committee_auto_execute,
+                    expected_live_target: req.expected_live_target,
+                    expected_current_mode: req.expected_current_mode,
                 }
             }
             "switch_and_start_live" => {
@@ -436,34 +476,16 @@ async fn mode_handler(
         );
     };
 
-    let (reply_tx, reply_rx) = oneshot::channel();
-    if state.mode_tx.send(HlModeCommand { action, reply_tx }).is_err() {
-        return (
-            StatusCode::SERVICE_UNAVAILABLE,
-            Json(serde_json::json!({
-                "ok": false,
-                "error": "Hyperliquid Bot 制御チャネルが停止しています",
-            })),
-        );
-    }
-
-    match tokio::time::timeout(std::time::Duration::from_secs(45), reply_rx).await {
-        Ok(Ok(Ok(live))) => (
-            StatusCode::OK,
-            Json(serde_json::json!({ "ok": true, "live": live })),
-        ),
-        Ok(Ok(Err(err))) => (
-            StatusCode::BAD_REQUEST,
-            Json(serde_json::json!({ "ok": false, "error": err })),
-        ),
-        _ => (
-            StatusCode::GATEWAY_TIMEOUT,
-            Json(serde_json::json!({
-                "ok": false,
-                "error": "Hyperliquid 応答がタイムアウトしました",
-            })),
-        ),
-    }
+    state
+        .operations
+        .run(
+            operation_id,
+            |reply_tx| state.mode_tx.send(HlModeCommand { action, reply_tx }).is_ok(),
+            (Duration::from_secs(45), "Hyperliquid 応答がタイムアウトしました"),
+            "Hyperliquid Bot 制御チャネルが停止しています",
+            |live| live.last_status_message,
+        )
+        .await
 }
 
 #[cfg(test)]

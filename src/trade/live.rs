@@ -1,9 +1,9 @@
 use std::{
-    collections::{BTreeMap, HashMap, HashSet},
+    collections::{BTreeMap, BTreeSet, HashMap, HashSet},
     fs,
     io::Write as _,
     path::Path,
-    time::{Duration, Instant},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
 use anyhow::{anyhow, Result};
@@ -13,10 +13,12 @@ use tokio::sync::oneshot;
 use tracing::{error, info, warn};
 
 use crate::{
-    bitbank_private::{AssetBalance, BitbankOrder, BitbankPrivateClient},
+    bitbank_private::{
+        is_definite_rejection_error, AssetBalance, BitbankOrder, BitbankPrivateClient,
+    },
     config::{TradeBotConfig, TradeExecutionMode},
     engine::{unix_now_secs, TradeState},
-    market::fetch_bitbank_tickers,
+    market::fetch_bitbank_tickers_from_base,
 };
 
 const MAX_MARKET_FALLBACK_SPREAD_PCT: f64 = 0.50;
@@ -56,6 +58,12 @@ pub struct TradeLiveTelemetry {
     pub circuit_breaker_tripped: bool,
     pub circuit_breaker_reason: Option<String>,
     pub last_status_message: Option<String>,
+    #[serde(default)]
+    pub unconfirmed_cancel_count: usize,
+    #[serde(default)]
+    pub unconfirmed_cancel_order_ids: Vec<u64>,
+    #[serde(default)]
+    pub pending_initial_acquisition_active: bool,
 }
 
 impl TradeLiveTelemetry {
@@ -96,6 +104,9 @@ impl TradeLiveTelemetry {
             circuit_breaker_tripped: false,
             circuit_breaker_reason: None,
             last_status_message: None,
+            unconfirmed_cancel_count: 0,
+            unconfirmed_cancel_order_ids: Vec::new(),
+            pending_initial_acquisition_active: false,
         }
     }
 }
@@ -107,6 +118,38 @@ pub struct TrackedGridOrder {
     pub side: String, // "buy" | "sell"
     pub price_jpy: f64,
     pub qty_coin: f64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct UnconfirmedCancelOrder {
+    pub pair: String,
+    pub order_id: u64,
+    #[serde(default)]
+    pub bot_owned: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PendingInitialAcquisition {
+    pub pair: String,
+    pub coin_symbol: String,
+    pub target_qty: f64,
+    pub limit_price_jpy: f64,
+    pub started_at_ms: u64,
+    pub pre_coin_total: f64,
+    pub pre_jpy_total: f64,
+    #[serde(default)]
+    pub pre_known_order_ids: Vec<u64>,
+    #[serde(default)]
+    pub pre_last_trade_id: Option<u64>,
+    #[serde(default)]
+    pub order_id: Option<u64>,
+    #[serde(default)]
+    pub resolved_deficit_qty: Option<f64>,
+}
+
+enum InitialAcqResolution {
+    Resolved { deficit_qty: f64 },
+    HoldUnknown(String),
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -132,6 +175,12 @@ struct TradeLiveDiskState {
     circuit_breaker_tripped: bool,
     #[serde(default)]
     circuit_breaker_reason: Option<String>,
+    #[serde(default)]
+    owned_order_ids: BTreeMap<String, BTreeSet<u64>>,
+    #[serde(default)]
+    unconfirmed_cancel_orders: Vec<UnconfirmedCancelOrder>,
+    #[serde(default)]
+    pending_initial_acquisition: Option<PendingInitialAcquisition>,
 }
 
 #[derive(Debug)]
@@ -165,6 +214,9 @@ pub struct TradeLiveManager {
     grid_count: usize,
     order_qty_coin: f64,
     tracked_orders: BTreeMap<usize, TrackedGridOrder>,
+    owned_order_ids: BTreeMap<String, BTreeSet<u64>>,
+    unconfirmed_cancel_orders: Vec<UnconfirmedCancelOrder>,
+    pending_initial_acquisition: Option<PendingInitialAcquisition>,
     live_fills_count: u64,
     live_realized_pnl_jpy: f64,
     initial_live_equity_jpy: Option<f64>,
@@ -180,6 +232,9 @@ pub struct TradeLiveManager {
     last_balances: HashMap<String, AssetBalance>,
     last_active_orders: Vec<BitbankOrder>,
     last_sync_at: Instant,
+    public_api_base: String,
+    maker_poll_interval: Duration,
+    retry_delay: Duration,
 }
 
 impl TradeLiveManager {
@@ -191,7 +246,24 @@ impl TradeLiveManager {
             (Some(k), Some(s)) => Some(BitbankPrivateClient::new(http.clone(), k, s)),
             _ => None,
         };
+        Self::initialize_with_client(
+            http,
+            config,
+            client,
+            "https://public.bitbank.cc".to_string(),
+            Duration::from_secs(2),
+            Duration::from_millis(200),
+        )
+    }
 
+    fn initialize_with_client(
+        http: Client,
+        config: &TradeBotConfig,
+        client: Option<BitbankPrivateClient>,
+        public_api_base: String,
+        maker_poll_interval: Duration,
+        retry_delay: Duration,
+    ) -> Self {
         let mut mgr = Self {
             http,
             client,
@@ -211,6 +283,9 @@ impl TradeLiveManager {
             grid_count: 10,
             order_qty_coin: 0.0,
             tracked_orders: BTreeMap::new(),
+            owned_order_ids: BTreeMap::new(),
+            unconfirmed_cancel_orders: Vec::new(),
+            pending_initial_acquisition: None,
             live_fills_count: 0,
             live_realized_pnl_jpy: 0.0,
             initial_live_equity_jpy: None,
@@ -226,6 +301,9 @@ impl TradeLiveManager {
             last_balances: HashMap::new(),
             last_active_orders: Vec::new(),
             last_sync_at: Instant::now() - Duration::from_secs(120),
+            public_api_base,
+            maker_poll_interval,
+            retry_delay,
         };
 
         if let Err(err) = mgr.load_from_disk(&config.live_state_path, config) {
@@ -239,6 +317,15 @@ impl TradeLiveManager {
             mgr.mode = TradeExecutionMode::DryRun;
             mgr.last_status_message = Some(
                 "未設定: .env.trade.bitbank に BITBANK_API_KEY / SECRET を設定するとワンボタンで bitbank 本番グリッドが稼働できます".to_string(),
+            );
+        } else if !mgr.unconfirmed_cancel_orders.is_empty() {
+            mgr.last_status_message = Some(format!(
+                "新規発注停止・取消未確認{}件（再起動後に取引所照会を継続中）",
+                mgr.unconfirmed_cancel_orders.len()
+            ));
+        } else if mgr.pending_initial_acquisition.is_some() {
+            mgr.last_status_message = Some(
+                "初期調達保留中（再起動後に元の買い注文・約定・残高照合待ち）".to_string(),
             );
         } else {
             mgr.last_status_message = Some(match mgr.mode {
@@ -316,6 +403,13 @@ impl TradeLiveManager {
         t.circuit_breaker_tripped = self.circuit_breaker_tripped;
         t.circuit_breaker_reason = self.circuit_breaker_reason.clone();
         t.last_status_message = self.last_status_message.clone();
+        t.unconfirmed_cancel_count = self.unconfirmed_cancel_orders.len();
+        t.unconfirmed_cancel_order_ids = self
+            .unconfirmed_cancel_orders
+            .iter()
+            .map(|u| u.order_id)
+            .collect();
+        t.pending_initial_acquisition_active = self.pending_initial_acquisition.is_some();
         t
     }
 
@@ -373,8 +467,10 @@ impl TradeLiveManager {
                 self.circuit_breaker_tripped = false;
                 self.circuit_breaker_reason = None;
                 self.consecutive_errors = 0;
+                self.pending_initial_acquisition = None;
                 // Re-baseline equity & peak so post-withdrawal balance does not re-trip drawdown breaker
                 let _ = self.sync_private_account().await;
+                let _ = self.reconcile_unconfirmed_cancels(config).await;
                 let (coin_sym, _) = pair_symbol_and_label(&self.selected_pair);
                 let last_px = sim
                     .pairs
@@ -389,45 +485,99 @@ impl TradeLiveManager {
                 }
                 self.mode = TradeExecutionMode::DryRun;
                 self.grid_breakout_since_unix = None;
-                self.last_status_message = Some(format!(
-                    "サーキットブレーカーを解除し、基準資産を現在残高 ({:.0}円) に再設定しました（DRY_RUN 待機中）",
-                    eq_now
-                ));
+                self.last_status_message = Some(if !self.unconfirmed_cancel_orders.is_empty() {
+                    format!(
+                        "新規発注停止・取消未確認{}件（ブレーカー解除済み・残高 {:.0}円 / DRY_RUN 待機中）",
+                        self.unconfirmed_cancel_orders.len(),
+                        eq_now
+                    )
+                } else {
+                    format!(
+                        "サーキットブレーカーを解除し、基準資産を現在残高 ({:.0}円) に再設定しました（DRY_RUN 待機中）",
+                        eq_now
+                    )
+                });
                 let _ = self.save_to_disk(&config.live_state_path);
                 Ok(self.build_telemetry(config, sim))
             }
             TradeControlAction::Verify => {
                 self.sync_private_account().await.map_err(|e| format!("{e:#}"))?;
+                let _ = self.reconcile_unconfirmed_cancels(config).await;
                 let snap_pre = self.build_telemetry(config, sim);
-                self.last_status_message = Some(format!(
-                    "[API接続 OK] 日本円 フリー {:.0}円 (注文中 {:.0}円) | {} {:.4} | 発注中 {}件",
-                    snap_pre.jpy_free,
-                    snap_pre.jpy_locked,
-                    snap_pre.coin_symbol,
-                    snap_pre.coin_free + snap_pre.coin_locked,
-                    snap_pre.active_order_ids_count
-                ));
+                self.last_status_message = Some(if !self.unconfirmed_cancel_orders.is_empty() {
+                    format!(
+                        "新規発注停止・取消未確認{}件 | 日本円 フリー {:.0}円 (注文中 {:.0}円) | {} {:.4}",
+                        self.unconfirmed_cancel_orders.len(),
+                        snap_pre.jpy_free,
+                        snap_pre.jpy_locked,
+                        snap_pre.coin_symbol,
+                        snap_pre.coin_free + snap_pre.coin_locked,
+                    )
+                } else {
+                    format!(
+                        "[API接続 OK] 日本円 フリー {:.0}円 (注文中 {:.0}円) | {} {:.4} | 発注中 {}件",
+                        snap_pre.jpy_free,
+                        snap_pre.jpy_locked,
+                        snap_pre.coin_symbol,
+                        snap_pre.coin_free + snap_pre.coin_locked,
+                        snap_pre.active_order_ids_count
+                    )
+                });
                 Ok(self.build_telemetry(config, sim))
             }
             TradeControlAction::SetMode(TradeExecutionMode::DryRun) => {
-                self.stop_and_cancel_grid(config).await;
-                self.last_status_message = Some(
-                    "DRY_RUN へ切り替え、Bot 管理中の全指値注文をキャンセルしました".to_string(),
-                );
+                self.mode = TradeExecutionMode::DryRun;
+                self.grid_breakout_since_unix = None;
+                let cancel_res = self.stop_existing_tracked_orders(config).await;
+                let _ = self.save_to_disk(&config.live_state_path);
+                self.last_status_message = Some(match cancel_res {
+                    Ok(confirmed) if self.unconfirmed_cancel_orders.is_empty() => format!(
+                        "DRY_RUN 停止・全注文取消済み（Bot管理注文 {confirmed} 件の終了を確認）"
+                    ),
+                    _ => format!(
+                        "新規発注停止・取消未確認{}件（Bot管理注文の終了を取引所で再照会中）",
+                        self.unconfirmed_cancel_orders.len().max(1)
+                    ),
+                });
                 let _ = self.save_to_disk(&config.live_state_path);
                 Ok(self.build_telemetry(config, sim))
             }
             TradeControlAction::CancelAll => {
-                let cancelled = self.cancel_all_pair_orders(config).await.map_err(|e| format!("{e:#}"))?;
                 self.mode = TradeExecutionMode::DryRun;
                 self.grid_breakout_since_unix = None;
-                self.last_status_message = Some(format!(
-                    "{} の未約定注文 {} 件をキャンセルし DRY_RUN へ停止しました",
-                    pair_symbol_and_label(&self.selected_pair).1,
-                    cancelled
-                ));
+                let pair_label = pair_symbol_and_label(&self.selected_pair).1;
+                let outcome = self.cancel_all_pair_orders(config).await;
                 let _ = self.save_to_disk(&config.live_state_path);
-                Ok(self.build_telemetry(config, sim))
+                match outcome {
+                    Ok(confirmed) => {
+                        self.last_status_message = Some(if self.unconfirmed_cancel_orders.is_empty() {
+                            format!(
+                                "全注文取消済み（{pair_label} の未約定注文 {confirmed} 件を終了確認・DRY_RUN 停止）"
+                            )
+                        } else {
+                            format!(
+                                "新規発注停止・取消未確認{}件（{pair_label} の注文終了を再照会中）",
+                                self.unconfirmed_cancel_orders.len()
+                            )
+                        });
+                        let _ = self.save_to_disk(&config.live_state_path);
+                        Ok(self.build_telemetry(config, sim))
+                    }
+                    Err(err) => {
+                        self.last_status_message = Some(if !self.unconfirmed_cancel_orders.is_empty() {
+                            format!(
+                                "新規発注停止・取消未確認{}件（{pair_label} の注文一覧取得エラー: {err:#}）",
+                                self.unconfirmed_cancel_orders.len()
+                            )
+                        } else {
+                            format!(
+                                "新規発注停止・{pair_label} の未約定注文一覧照会に失敗しました（要再試行）: {err:#}"
+                            )
+                        });
+                        let _ = self.save_to_disk(&config.live_state_path);
+                        Err(format!("{err:#}"))
+                    }
+                }
             }
             TradeControlAction::SetMode(TradeExecutionMode::Live) => {
                 if self.client.is_none() {
@@ -456,7 +606,9 @@ impl TradeLiveManager {
         }
         self.maybe_rollover_day();
 
-        let sync_interval = if self.mode == TradeExecutionMode::Live {
+        let sync_interval = if self.mode == TradeExecutionMode::Live
+            || !self.unconfirmed_cancel_orders.is_empty()
+        {
             Duration::from_secs(12)
         } else {
             Duration::from_secs(60)
@@ -467,6 +619,9 @@ impl TradeLiveManager {
 
         if let Err(err) = self.sync_private_account().await {
             warn!(error = %err, "bitbank private account sync failed");
+            if !self.unconfirmed_cancel_orders.is_empty() {
+                let _ = self.reconcile_unconfirmed_cancels(config).await;
+            }
             if self.mode == TradeExecutionMode::Live && !self.circuit_breaker_tripped {
                 self.consecutive_errors += 1;
                 self.last_status_message = Some(format!(
@@ -482,6 +637,10 @@ impl TradeLiveManager {
                 }
             }
             return;
+        }
+
+        if !self.unconfirmed_cancel_orders.is_empty() {
+            let _ = self.reconcile_unconfirmed_cancels(config).await;
         }
 
         if self.mode != TradeExecutionMode::Live || self.circuit_breaker_tripped {
@@ -556,6 +715,166 @@ impl TradeLiveManager {
         Ok(())
     }
 
+    fn register_owned_order(&mut self, pair: &str, order_id: u64) {
+        self.owned_order_ids
+            .entry(pair.to_string())
+            .or_default()
+            .insert(order_id);
+    }
+
+    fn register_selected_owned_order(&mut self, order_id: u64) {
+        let pair = self.selected_pair.clone();
+        self.register_owned_order(&pair, order_id);
+    }
+
+    fn unregister_owned_order(&mut self, pair: &str, order_id: u64) {
+        if let Some(set) = self.owned_order_ids.get_mut(pair) {
+            set.remove(&order_id);
+            if set.is_empty() {
+                self.owned_order_ids.remove(pair);
+            }
+        }
+    }
+
+    fn unregister_selected_owned_order(&mut self, order_id: u64) {
+        let pair = self.selected_pair.clone();
+        self.unregister_owned_order(&pair, order_id);
+    }
+
+    fn is_owned_order(&self, pair: &str, order_id: u64) -> bool {
+        (pair == self.selected_pair && self.tracked_orders.values().any(|o| o.order_id == order_id))
+            || self
+                .owned_order_ids
+                .get(pair)
+                .is_some_and(|set| set.contains(&order_id))
+            || self
+                .unconfirmed_cancel_orders
+                .iter()
+                .any(|u| u.pair == pair && u.order_id == order_id && u.bot_owned)
+            || self
+                .pending_initial_acquisition
+                .as_ref()
+                .is_some_and(|p| p.pair == pair && p.order_id == Some(order_id))
+    }
+
+    fn upsert_unconfirmed_cancel(&mut self, pair: &str, order_id: u64, bot_owned: bool) {
+        if let Some(existing) = self
+            .unconfirmed_cancel_orders
+            .iter_mut()
+            .find(|u| u.pair == pair && u.order_id == order_id)
+        {
+            existing.bot_owned |= bot_owned;
+        } else {
+            self.unconfirmed_cancel_orders.push(UnconfirmedCancelOrder {
+                pair: pair.to_string(),
+                order_id,
+                bot_owned,
+            });
+        }
+    }
+
+    fn clear_confirmed_terminal_order(&mut self, pair: &str, order_id: u64) {
+        self.tracked_orders.retain(|_, o| o.order_id != order_id);
+        self.unregister_owned_order(pair, order_id);
+        self.unconfirmed_cancel_orders
+            .retain(|u| !(u.pair == pair && u.order_id == order_id));
+    }
+
+    async fn confirm_single_order_cancelled(
+        &self,
+        client: &BitbankPrivateClient,
+        pair: &str,
+        order_id: u64,
+    ) -> bool {
+        match client.cancel_order(pair, order_id).await {
+            Ok(Some(ord)) if is_bitbank_order_terminal_for_fallback(&ord.status) => {
+                return true;
+            }
+            Ok(_) | Err(_) => {}
+        }
+        if let Ok(ord) = client.fetch_order(pair, order_id).await {
+            if is_bitbank_order_terminal_for_fallback(&ord.status) {
+                return true;
+            }
+        }
+        tokio::time::sleep(self.retry_delay).await;
+        match client.cancel_order(pair, order_id).await {
+            Ok(Some(ord)) if is_bitbank_order_terminal_for_fallback(&ord.status) => return true,
+            Ok(_) => {}
+            Err(err) => {
+                error!(
+                    pair,
+                    order_id,
+                    error = %err,
+                    "Failed cancelling bitbank order after retry"
+                );
+            }
+        }
+        matches!(
+            client.fetch_order(pair, order_id).await,
+            Ok(ord) if is_bitbank_order_terminal_for_fallback(&ord.status)
+        )
+    }
+
+    async fn reconcile_unconfirmed_cancels(&mut self, config: &TradeBotConfig) -> bool {
+        if self.unconfirmed_cancel_orders.is_empty() {
+            return true;
+        }
+        let Some(client) = self.client.clone() else {
+            return false;
+        };
+        let initial_len = self.unconfirmed_cancel_orders.len();
+        let snapshot = self.unconfirmed_cancel_orders.clone();
+        let mut resolved_ids: Vec<(String, u64)> = Vec::new();
+
+        for entry in snapshot {
+            match client.fetch_order(&entry.pair, entry.order_id).await {
+                Ok(ord) if is_bitbank_order_terminal_for_fallback(&ord.status) => {
+                    resolved_ids.push((entry.pair, entry.order_id));
+                }
+                Ok(_) => {
+                    if self
+                        .confirm_single_order_cancelled(&client, &entry.pair, entry.order_id)
+                        .await
+                    {
+                        resolved_ids.push((entry.pair, entry.order_id));
+                    }
+                }
+                Err(err) => {
+                    warn!(
+                        pair = %entry.pair,
+                        order_id = entry.order_id,
+                        error = %err,
+                        "Unconfirmed cancel order query still failed; continuing tracking"
+                    );
+                }
+            }
+        }
+
+        let changed = !resolved_ids.is_empty();
+        for (pair, oid) in resolved_ids {
+            self.clear_confirmed_terminal_order(&pair, oid);
+        }
+
+        if self.unconfirmed_cancel_orders.is_empty() {
+            self.last_status_message = Some(
+                "新規発注停止・全注文取消済み（取消未確認注文の終了を取引所で確認しました）"
+                    .to_string(),
+            );
+            let _ = self.save_to_disk(&config.live_state_path);
+            true
+        } else {
+            self.last_status_message = Some(format!(
+                "新規発注停止・取消未確認{}件（再照会を継続中）",
+                self.unconfirmed_cancel_orders.len()
+            ));
+            if changed || self.unconfirmed_cancel_orders.len() != initial_len {
+                let _ = self.save_to_disk(&config.live_state_path);
+            }
+            false
+        }
+    }
+
     async fn start_live_grid(&mut self, config: &TradeBotConfig, sim: &TradeState) -> Result<()> {
         let pair_mkt = sim
             .pairs
@@ -570,7 +889,40 @@ impl TradeLiveManager {
         let _ = validate_grid_feasibility(&self.selected_pair, self.budget_jpy, grid_count, mid)?;
 
         self.sync_private_account().await?;
-        self.stop_existing_tracked_orders().await?;
+        if !self.reconcile_unconfirmed_cancels(config).await {
+            return Err(anyhow!(
+                "新規発注停止・取消未確認{}件 が解消されるまで本番グリッドを開始できません",
+                self.unconfirmed_cancel_orders.len()
+            ));
+        }
+
+        if let Some(pending) = self.pending_initial_acquisition.clone() {
+            if pending.pair != self.selected_pair {
+                return Err(anyhow!(
+                    "別ペア ({}) の初期調達状態が未解決のため {} を開始できません（ResetBreaker または同ペアで再試行してください）",
+                    pending.pair,
+                    self.selected_pair
+                ));
+            }
+            if pending.resolved_deficit_qty.is_none() {
+                match self.reconcile_pending_initial_acquisition(config, true).await {
+                    InitialAcqResolution::Resolved { deficit_qty } => {
+                        if let Some(ref mut p) = self.pending_initial_acquisition {
+                            p.order_id = None;
+                            p.resolved_deficit_qty = Some(deficit_qty);
+                        }
+                        let _ = self.save_to_disk(&config.live_state_path);
+                    }
+                    InitialAcqResolution::HoldUnknown(msg) => {
+                        self.last_status_message = Some(format!("⚠️ {msg}"));
+                        let _ = self.save_to_disk(&config.live_state_path);
+                        return Err(anyhow!(msg));
+                    }
+                }
+            }
+        }
+
+        self.stop_existing_tracked_orders(config).await?;
         self.sync_private_account().await?;
 
         let (coin_sym, pair_label) = pair_symbol_and_label(&self.selected_pair);
@@ -605,7 +957,7 @@ impl TradeLiveManager {
         }
 
         // Acquire ~48% base coin via Maker Post-Only limit first (-0.02% rebate), with quick fallback
-        self.acquire_initial_coin_maker_first(effective_budget, coin_sym, bid, ask)
+        self.acquire_initial_coin_maker_first(config, effective_budget, coin_sym, bid, ask)
             .await?;
 
         let equity_now = self.compute_pair_equity(coin_sym, pair_mkt.last_jpy);
@@ -660,135 +1012,425 @@ impl TradeLiveManager {
         Ok(())
     }
 
+    async fn reconcile_pending_initial_acquisition(
+        &mut self,
+        config: &TradeBotConfig,
+        allow_cancel_active: bool,
+    ) -> InitialAcqResolution {
+        let Some(mut pending) = self.pending_initial_acquisition.clone() else {
+            return InitialAcqResolution::Resolved { deficit_qty: 0.0 };
+        };
+        if let Some(deficit) = pending.resolved_deficit_qty {
+            return InitialAcqResolution::Resolved {
+                deficit_qty: floor_4_decimals(deficit.max(0.0)),
+            };
+        }
+        let Some(client) = self.client.clone() else {
+            return InitialAcqResolution::HoldUnknown(
+                "初期調達照会用の取引所クライアントが未初期化のため調達を保留しました".to_string(),
+            );
+        };
+
+        let since_ms = Some(pending.started_at_ms.saturating_sub(5_000));
+        let (assets_res, active_res, trades_res) = tokio::join!(
+            client.fetch_assets(),
+            client.fetch_active_orders(&pending.pair),
+            client.fetch_trade_history(&pending.pair, since_ms, Some(100))
+        );
+
+        let Ok(assets) = assets_res else {
+            return InitialAcqResolution::HoldUnknown(
+                "初期調達照会: 残高取得に失敗したため二重発注防止のため調達を保留しました"
+                    .to_string(),
+            );
+        };
+        let Ok(active_orders) = active_res else {
+            return InitialAcqResolution::HoldUnknown(
+                "初期調達照会: 未約定注文取得に失敗したため二重発注防止のため調達を保留しました"
+                    .to_string(),
+            );
+        };
+        let Ok(trades) = trades_res else {
+            return InitialAcqResolution::HoldUnknown(
+                "初期調達照会: 約定履歴取得に失敗したため二重発注防止のため調達を保留しました"
+                    .to_string(),
+            );
+        };
+
+        self.last_balances = assets;
+        self.last_active_orders = active_orders.clone();
+        self.last_sync_at = Instant::now();
+
+        if pending.order_id.is_none() {
+            // Check active orders first for our newly created buy order
+            if let Some(found_active) = active_orders.iter().find(|o| {
+                o.pair == pending.pair
+                    && o.side == "buy"
+                    && !pending.pre_known_order_ids.contains(&o.order_id)
+                    && (o.ordered_at_ms == 0
+                        || o.ordered_at_ms.saturating_add(5_000) >= pending.started_at_ms)
+                    && ((o.start_amount - pending.target_qty).abs()
+                        <= (pending.target_qty * 0.05).max(0.001)
+                        || (o.price - pending.limit_price_jpy).abs()
+                            <= pending.limit_price_jpy * 0.02)
+            }) {
+                pending.order_id = Some(found_active.order_id);
+                self.register_owned_order(&pending.pair, found_active.order_id);
+            } else {
+                // Check recent buy trade history for an order ID not present before this acquisition
+                let mut matched_oid: Option<u64> = None;
+                for t in &trades {
+                    if t.pair == pending.pair
+                        && t.side == "buy"
+                        && !pending.pre_known_order_ids.contains(&t.order_id)
+                        && pending
+                            .pre_last_trade_id
+                            .is_none_or(|prev| t.trade_id > prev)
+                        && (t.executed_at_ms == 0
+                            || t.executed_at_ms.saturating_add(5_000) >= pending.started_at_ms)
+                    {
+                        matched_oid = Some(t.order_id);
+                        break;
+                    }
+                }
+                if let Some(cand_oid) = matched_oid {
+                    if let Ok(ord) = client.fetch_order(&pending.pair, cand_oid).await {
+                        if ord.side == "buy" {
+                            pending.order_id = Some(cand_oid);
+                            self.register_owned_order(&pending.pair, cand_oid);
+                        }
+                    } else {
+                        self.pending_initial_acquisition = Some(pending);
+                        let _ = self.save_to_disk(&config.live_state_path);
+                        return InitialAcqResolution::HoldUnknown(
+                            "初期調達照会: 約定履歴から注文IDを検出しましたが注文詳細の取得に失敗したため調達を保留しました"
+                                .to_string(),
+                        );
+                    }
+                }
+            }
+            if pending.order_id.is_some() {
+                self.pending_initial_acquisition = Some(pending.clone());
+                let _ = self.save_to_disk(&config.live_state_path);
+            }
+        }
+
+        if let Some(oid) = pending.order_id {
+            let mut ord = match client.fetch_order(&pending.pair, oid).await {
+                Ok(o) => o,
+                Err(err) => {
+                    return InitialAcqResolution::HoldUnknown(format!(
+                        "初期調達注文 (oid={oid}) の状態照会に失敗したため二重発注防止のため調達を保留しました: {err:#}"
+                    ));
+                }
+            };
+
+            if !is_bitbank_order_terminal_for_fallback(&ord.status) {
+                if !allow_cancel_active {
+                    return InitialAcqResolution::HoldUnknown(format!(
+                        "初期調達注文 (oid={oid}, status={}) の終了未確定のため調達を保留中です",
+                        ord.status
+                    ));
+                }
+                let _ = client.cancel_order(&pending.pair, oid).await;
+                let mut confirmed_ord = None;
+                for _ in 0..2 {
+                    tokio::time::sleep(self.retry_delay).await;
+                    if let Ok(o) = client.fetch_order(&pending.pair, oid).await {
+                        if is_bitbank_order_terminal_for_fallback(&o.status) {
+                            confirmed_ord = Some(o);
+                            break;
+                        }
+                    }
+                }
+                let Some(term_ord) = confirmed_ord else {
+                    return InitialAcqResolution::HoldUnknown(format!(
+                        "初期調達注文 (oid={oid}) の取消・終了確認ができないため二重発注防止のため成行補填を保留しました"
+                    ));
+                };
+                ord = term_ord;
+            }
+
+            self.unregister_owned_order(&pending.pair, oid);
+
+            // Re-fetch assets & trades after terminal confirmation if the order had filled or was cancelled just now
+            let (post_assets, post_trades) = tokio::join!(
+                client.fetch_assets(),
+                client.fetch_trade_history(&pending.pair, since_ms, Some(100))
+            );
+            if let Ok(a) = post_assets {
+                self.last_balances = a;
+            }
+            let final_trades = post_trades.unwrap_or(trades);
+
+            let order_filled = if ord.executed_amount > 0.0 {
+                ord.executed_amount
+            } else if ord.status == "FULLY_FILLED" {
+                if ord.start_amount > 0.0 {
+                    ord.start_amount
+                } else {
+                    pending.target_qty
+                }
+            } else {
+                0.0
+            };
+            let trades_filled: f64 = final_trades
+                .iter()
+                .filter(|t| t.order_id == oid)
+                .map(|t| t.amount)
+                .sum();
+            let coin_now = self
+                .last_balances
+                .get(&pending.coin_symbol.to_ascii_lowercase())
+                .map(|b| b.free_amount + b.locked_amount)
+                .unwrap_or(0.0);
+            let balance_delta = (coin_now - pending.pre_coin_total).max(0.0);
+
+            let confirmed_filled = floor_4_decimals(
+                order_filled
+                    .max(trades_filled)
+                    .max(balance_delta)
+                    .min(pending.target_qty),
+            );
+            let deficit_qty = floor_4_decimals((pending.target_qty - confirmed_filled).max(0.0));
+            return InitialAcqResolution::Resolved { deficit_qty };
+        }
+
+        // Order ID is still unknown: only conclude 0 deficit if balance increase already proves full fill.
+        let coin_now = self
+            .last_balances
+            .get(&pending.coin_symbol.to_ascii_lowercase())
+            .map(|b| b.free_amount + b.locked_amount)
+            .unwrap_or(0.0);
+        let balance_delta = (coin_now - pending.pre_coin_total).max(0.0);
+        if balance_delta >= pending.target_qty - 0.0001 {
+            return InitialAcqResolution::Resolved { deficit_qty: 0.0 };
+        }
+
+        InitialAcqResolution::HoldUnknown(
+            "初期調達指値の約定結果が未確認（未約定・約定履歴・残高の照合で終了未確定）のため二重発注防止のため調達を保留しました"
+                .to_string(),
+        )
+    }
+
     /// Acquires ~48% base coin using a Post-Only Maker limit order at best bid first (-0.02% rebate),
-    /// polling briefly up to 6s and falling back to market only for any unfilled remainder.
+    /// polling briefly and reconciling order/trades/balances before any market fallback for the deficit.
     async fn acquire_initial_coin_maker_first(
         &mut self,
+        config: &TradeBotConfig,
         effective_budget: f64,
         coin_sym: &str,
         bid: f64,
         ask: f64,
     ) -> Result<()> {
-        let mid = (bid + ask) * 0.5;
-        let jpy_free = self
-            .last_balances
-            .get("jpy")
-            .map(|b| b.free_amount)
-            .unwrap_or(0.0);
-        let coin_free = self
-            .last_balances
-            .get(&coin_sym.to_ascii_lowercase())
-            .map(|b| b.free_amount)
-            .unwrap_or(0.0);
-        let coin_val_jpy = coin_free * mid;
-        if coin_val_jpy >= effective_budget * 0.35 || jpy_free <= effective_budget * 0.50 {
-            return Ok(());
-        }
-        let target_buy_jpy = (effective_budget * 0.48 - coin_val_jpy).min(jpy_free * 0.90);
-        let buy_qty = floor_4_decimals(target_buy_jpy / bid.max(0.001));
-        if buy_qty < 0.0001 {
-            return Ok(());
-        }
         let Some(client) = self.client.clone() else {
             return Ok(());
         };
 
-        let digits = pair_price_digits(&self.selected_pair);
-        let maker_px = compute_safe_post_only_price("buy", bid, bid, ask, digits);
-        let maker_px_str = format_pair_price(maker_px, &self.selected_pair);
-        let mut remaining_qty = buy_qty;
-        let mut maker_terminal = false;
+        let mut deficit_qty = 0.0;
+        let mut need_reconcile_only = false;
 
-        match client
-            .place_limit_order(&self.selected_pair, "buy", &maker_px_str, buy_qty, true)
-            .await
-        {
-            Ok(placed) => {
-                self.daily_orders_placed += 1;
-                let mut filled = false;
-                for _ in 0..3 {
-                    tokio::time::sleep(Duration::from_secs(2)).await;
-                    if let Ok(status) = client.fetch_order(&self.selected_pair, placed.order_id).await {
-                        remaining_qty = floor_4_decimals(status.remaining_amount);
-                        if status.status == "FULLY_FILLED" || remaining_qty < 0.0001 {
-                            filled = true;
-                            maker_terminal = true;
-                            remaining_qty = 0.0;
-                            break;
-                        }
-                        if is_bitbank_order_terminal_for_fallback(&status.status) {
-                            maker_terminal = true;
-                            break;
-                        }
+        if self.pending_initial_acquisition.is_some() {
+            need_reconcile_only = true;
+        } else {
+            let mid = (bid + ask) * 0.5;
+            let jpy_free = self
+                .last_balances
+                .get("jpy")
+                .map(|b| b.free_amount)
+                .unwrap_or(0.0);
+            let coin_free = self
+                .last_balances
+                .get(&coin_sym.to_ascii_lowercase())
+                .map(|b| b.free_amount)
+                .unwrap_or(0.0);
+            let coin_val_jpy = coin_free * mid;
+            if coin_val_jpy >= effective_budget * 0.35 || jpy_free <= effective_budget * 0.50 {
+                return Ok(());
+            }
+            let target_buy_jpy = (effective_budget * 0.48 - coin_val_jpy).min(jpy_free * 0.90);
+            let buy_qty = floor_4_decimals(target_buy_jpy / bid.max(0.001));
+            if buy_qty < 0.0001 {
+                return Ok(());
+            }
+
+            let digits = pair_price_digits(&self.selected_pair);
+            let maker_px = compute_safe_post_only_price("buy", bid, bid, ask, digits);
+            let maker_px_str = format_pair_price(maker_px, &self.selected_pair);
+
+            let pre_coin_total = self
+                .last_balances
+                .get(&coin_sym.to_ascii_lowercase())
+                .map(|b| b.free_amount + b.locked_amount)
+                .unwrap_or(0.0);
+            let pre_jpy_total = self
+                .last_balances
+                .get("jpy")
+                .map(|b| b.free_amount + b.locked_amount)
+                .unwrap_or(0.0);
+            let pre_known_order_ids: Vec<u64> = self
+                .last_active_orders
+                .iter()
+                .filter(|o| o.pair == self.selected_pair && o.side == "buy")
+                .map(|o| o.order_id)
+                .collect();
+            let pre_last_trade_id = client
+                .fetch_trade_history(&self.selected_pair, None, Some(20))
+                .await
+                .ok()
+                .and_then(|ts| ts.iter().map(|t| t.trade_id).max());
+            let started_at_ms = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|d| d.as_millis() as u64)
+                .unwrap_or(0);
+
+            self.pending_initial_acquisition = Some(PendingInitialAcquisition {
+                pair: self.selected_pair.clone(),
+                coin_symbol: coin_sym.to_string(),
+                target_qty: buy_qty,
+                limit_price_jpy: maker_px,
+                started_at_ms,
+                pre_coin_total,
+                pre_jpy_total,
+                pre_known_order_ids,
+                pre_last_trade_id,
+                order_id: None,
+                resolved_deficit_qty: None,
+            });
+            let _ = self.save_to_disk(&config.live_state_path);
+
+            match client
+                .place_limit_order(&self.selected_pair, "buy", &maker_px_str, buy_qty, true)
+                .await
+            {
+                Ok(placed) => {
+                    self.daily_orders_placed += 1;
+                    self.register_selected_owned_order(placed.order_id);
+                    if let Some(ref mut p) = self.pending_initial_acquisition {
+                        p.order_id = Some(placed.order_id);
                     }
-                }
-                if !filled && !maker_terminal {
-                    if let Err(err) = client.cancel_order(&self.selected_pair, placed.order_id).await {
-                        warn!(
-                            pair = %self.selected_pair,
-                            order_id = placed.order_id,
-                            error = %err,
-                            "Failed cancelling unfilled maker order before market fallback"
-                        );
-                    }
-                    for _ in 0..2 {
-                        tokio::time::sleep(Duration::from_millis(300)).await;
+                    let _ = self.save_to_disk(&config.live_state_path);
+
+                    let mut terminal_ord = None;
+                    for _ in 0..3 {
+                        tokio::time::sleep(self.maker_poll_interval).await;
                         if let Ok(status) =
                             client.fetch_order(&self.selected_pair, placed.order_id).await
                         {
-                            if is_bitbank_order_terminal_for_fallback(&status.status) {
-                                remaining_qty = if status.status == "FULLY_FILLED" {
-                                    0.0
-                                } else {
-                                    floor_4_decimals(status.remaining_amount)
-                                };
-                                maker_terminal = true;
+                            if status.status == "FULLY_FILLED"
+                                || is_bitbank_order_terminal_for_fallback(&status.status)
+                                || floor_4_decimals(status.remaining_amount) < 0.0001
+                            {
+                                terminal_ord = Some(status);
                                 break;
                             }
                         }
                     }
-                    if !maker_terminal {
+
+                    if terminal_ord.is_none() {
+                        if let Err(err) =
+                            client.cancel_order(&self.selected_pair, placed.order_id).await
+                        {
+                            warn!(
+                                pair = %self.selected_pair,
+                                order_id = placed.order_id,
+                                error = %err,
+                                "Failed cancelling unfilled maker order before market fallback"
+                            );
+                        }
+                        for _ in 0..2 {
+                            tokio::time::sleep(self.retry_delay).await;
+                            if let Ok(status) =
+                                client.fetch_order(&self.selected_pair, placed.order_id).await
+                            {
+                                if is_bitbank_order_terminal_for_fallback(&status.status) {
+                                    terminal_ord = Some(status);
+                                    break;
+                                }
+                            }
+                        }
+                    }
+
+                    let Some(ord) = terminal_ord else {
                         let msg = format!(
-                            "初期 Maker 注文 (oid={}) の終了確認ができないため二重発注防止のため成行フォールバックを中止しました",
+                            "初期 Maker 注文 (oid={}) の終了確認ができないため二重発注防止のため成行フォールバックを保留しました",
                             placed.order_id
                         );
                         warn!(pair = %self.selected_pair, order_id = placed.order_id, "{msg}");
                         self.last_status_message = Some(format!("⚠️ {msg}"));
+                        let _ = self.save_to_disk(&config.live_state_path);
                         return Err(anyhow!(msg));
+                    };
+
+                    self.unregister_selected_owned_order(placed.order_id);
+                    let filled_qty = floor_4_decimals(if ord.executed_amount > 0.0 {
+                        ord.executed_amount
+                    } else if ord.status == "FULLY_FILLED" {
+                        buy_qty
+                    } else {
+                        0.0
+                    });
+                    deficit_qty = floor_4_decimals((buy_qty - filled_qty).max(0.0));
+                    if let Some(ref mut p) = self.pending_initial_acquisition {
+                        p.order_id = None;
+                        p.resolved_deficit_qty = Some(deficit_qty);
+                    }
+                    let _ = self.save_to_disk(&config.live_state_path);
+                }
+                Err(err) => {
+                    if let Some(code) = is_definite_rejection_error(&err) {
+                        if code == 70009 {
+                            deficit_qty = buy_qty;
+                            if let Some(ref mut p) = self.pending_initial_acquisition {
+                                p.resolved_deficit_qty = Some(deficit_qty);
+                            }
+                            let _ = self.save_to_disk(&config.live_state_path);
+                        } else {
+                            self.pending_initial_acquisition = None;
+                            let _ = self.save_to_disk(&config.live_state_path);
+                            return Err(err);
+                        }
+                    } else {
+                        warn!(
+                            pair = %self.selected_pair,
+                            error = %err,
+                            "Initial maker limit buy lost response or hit ambiguous error; reconciling orders, trades and balances"
+                        );
+                        need_reconcile_only = true;
                     }
                 }
             }
-            Err(err) => {
-                warn!(
-                    pair = %self.selected_pair,
-                    error = %err,
-                    "Initial maker limit order failed; verifying no active buy order remains before market fallback"
-                );
-                let active = client.fetch_active_orders(&self.selected_pair).await.map_err(|fe| {
-                    let msg = format!(
-                        "初期 Maker 注文失敗後の注文確認にも失敗したため成行フォールバックを中止しました: {fe:#}"
-                    );
+        }
+
+        if need_reconcile_only {
+            match self.reconcile_pending_initial_acquisition(config, true).await {
+                InitialAcqResolution::Resolved { deficit_qty: d } => {
+                    deficit_qty = d;
+                    if let Some(ref mut p) = self.pending_initial_acquisition {
+                        p.order_id = None;
+                        p.resolved_deficit_qty = Some(deficit_qty);
+                    }
+                    let _ = self.save_to_disk(&config.live_state_path);
+                }
+                InitialAcqResolution::HoldUnknown(msg) => {
+                    warn!(pair = %self.selected_pair, "{msg}");
                     self.last_status_message = Some(format!("⚠️ {msg}"));
-                    anyhow!(msg)
-                })?;
-                if active
-                    .iter()
-                    .any(|o| o.pair == self.selected_pair && o.side == "buy")
-                {
-                    let msg = "未約定の買い注文が残存しているため二重発注防止のため成行フォールバックを中止しました".to_string();
-                    self.last_status_message = Some(format!("⚠️ {msg}"));
+                    let _ = self.save_to_disk(&config.live_state_path);
                     return Err(anyhow!(msg));
                 }
             }
         }
 
-        if remaining_qty >= 0.0001 {
-            let tickers = fetch_bitbank_tickers(&self.http).await.map_err(|err| {
-                warn!(pair = %self.selected_pair, error = %err, "Aborted market fallback: failed fetching fresh ticker");
-                let msg = format!("板状況取得失敗のため成行フォールバックを中止しました: {err:#}");
-                self.last_status_message = Some(format!("⚠️ 初期調達成行見送り: {msg}"));
-                anyhow!(msg)
-            })?;
+        if deficit_qty >= 0.0001 {
+            let tickers =
+                fetch_bitbank_tickers_from_base(&self.http, &self.public_api_base)
+                    .await
+                    .map_err(|err| {
+                        warn!(pair = %self.selected_pair, error = %err, "Aborted market fallback: failed fetching fresh ticker");
+                        let msg = format!("板状況取得失敗のため成行フォールバックを中止しました: {err:#}");
+                        self.last_status_message = Some(format!("⚠️ 初期調達成行見送り: {msg}"));
+                        anyhow!(msg)
+                    })?;
             let quote = tickers.get(&self.selected_pair).ok_or_else(|| {
                 let msg = format!("{} の最新板情報が見つからないため成行フォールバックを中止しました", self.selected_pair);
                 warn!(pair = %self.selected_pair, "Aborted market fallback: pair ticker missing");
@@ -803,6 +1445,8 @@ impl TradeLiveManager {
                 MAX_MARKET_FALLBACK_DRIFT_PCT,
             )
             .map_err(|err| {
+                self.pending_initial_acquisition = None;
+                let _ = self.save_to_disk(&config.live_state_path);
                 warn!(
                     pair = %self.selected_pair,
                     reference_ask = ask,
@@ -816,16 +1460,72 @@ impl TradeLiveManager {
             })?;
             info!(
                 pair = %self.selected_pair,
-                remaining_qty,
+                deficit_qty,
                 spread_pct,
                 drift_pct,
                 "Executing guarded bitbank market fallback for remaining initial coin"
             );
-            client
-                .place_market_order(&self.selected_pair, "buy", remaining_qty)
-                .await?;
-            self.daily_orders_placed += 1;
-            tokio::time::sleep(Duration::from_millis(400)).await;
+
+            let coin_before_mkt = self
+                .last_balances
+                .get(&coin_sym.to_ascii_lowercase())
+                .map(|b| b.free_amount + b.locked_amount)
+                .unwrap_or(0.0);
+            let jpy_before_mkt = self
+                .last_balances
+                .get("jpy")
+                .map(|b| b.free_amount + b.locked_amount)
+                .unwrap_or(0.0);
+            let pre_mkt_trade_id = client
+                .fetch_trade_history(&self.selected_pair, None, Some(20))
+                .await
+                .ok()
+                .and_then(|ts| ts.iter().map(|t| t.trade_id).max());
+            let mkt_started_ms = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|d| d.as_millis() as u64)
+                .unwrap_or(0);
+
+            match client
+                .place_market_order(&self.selected_pair, "buy", deficit_qty)
+                .await
+            {
+                Ok(_) => {
+                    self.daily_orders_placed += 1;
+                    self.pending_initial_acquisition = None;
+                    let _ = self.save_to_disk(&config.live_state_path);
+                    tokio::time::sleep(self.retry_delay).await;
+                }
+                Err(err) => {
+                    if is_definite_rejection_error(&err).is_some() {
+                        self.pending_initial_acquisition = None;
+                    } else {
+                        self.pending_initial_acquisition = Some(PendingInitialAcquisition {
+                            pair: self.selected_pair.clone(),
+                            coin_symbol: coin_sym.to_string(),
+                            target_qty: deficit_qty,
+                            limit_price_jpy: quote.ask,
+                            started_at_ms: mkt_started_ms,
+                            pre_coin_total: coin_before_mkt,
+                            pre_jpy_total: jpy_before_mkt,
+                            pre_known_order_ids: self
+                                .last_active_orders
+                                .iter()
+                                .filter(|o| o.pair == self.selected_pair && o.side == "buy")
+                                .map(|o| o.order_id)
+                                .collect(),
+                            pre_last_trade_id: pre_mkt_trade_id,
+                            order_id: None,
+                            resolved_deficit_qty: None,
+                        });
+                    }
+                    let _ = self.save_to_disk(&config.live_state_path);
+                    return Err(err);
+                }
+            }
+        } else {
+            self.pending_initial_acquisition = None;
+            let _ = self.save_to_disk(&config.live_state_path);
         }
         self.sync_private_account().await?;
         Ok(())
@@ -888,6 +1588,7 @@ impl TradeLiveManager {
                             avail_jpy -= cost;
                             self.daily_orders_placed += 1;
                             buys += 1;
+                            self.register_selected_owned_order(ord.order_id);
                             self.tracked_orders.insert(
                                 lvl_idx,
                                 TrackedGridOrder {
@@ -911,6 +1612,7 @@ impl TradeLiveManager {
                         avail_coin -= order_qty;
                         self.daily_orders_placed += 1;
                         sells += 1;
+                        self.register_selected_owned_order(ord.order_id);
                         self.tracked_orders.insert(
                             lvl_idx,
                             TrackedGridOrder {
@@ -980,6 +1682,7 @@ impl TradeLiveManager {
                 continue;
             }
             self.tracked_orders.remove(&lvl_idx);
+            self.unregister_selected_owned_order(old_ord.order_id);
             changed = true;
 
             let filled_qty = floor_4_decimals(if fetched.executed_amount > 0.0 {
@@ -1070,6 +1773,7 @@ impl TradeLiveManager {
             match placed_res {
                 Ok(new_ord) => {
                     self.daily_orders_placed += 1;
+                    self.register_selected_owned_order(new_ord.order_id);
                     self.tracked_orders.insert(
                         counter_lvl,
                         TrackedGridOrder {
@@ -1149,7 +1853,7 @@ impl TradeLiveManager {
                         }
                         Ok(_) => {
                             info!(last_px, lo, hi, "Upward breakout confirmed (>=30m): auto-recentering & rebalancing live bitbank grid");
-                            self.stop_existing_tracked_orders().await?;
+                            self.stop_existing_tracked_orders(config).await?;
                             self.sync_private_account().await?;
                             let avail_jpy = self
                                 .last_balances
@@ -1169,7 +1873,7 @@ impl TradeLiveManager {
                                 mid,
                             ) {
                                 if let Err(err) = self
-                                    .acquire_initial_coin_maker_first(eff_budget, coin_sym, bid, ask)
+                                    .acquire_initial_coin_maker_first(config, eff_budget, coin_sym, bid, ask)
                                     .await
                                 {
                                     warn!(
@@ -1230,95 +1934,132 @@ impl TradeLiveManager {
         Ok(())
     }
 
-    async fn stop_and_cancel_grid(&mut self, _config: &TradeBotConfig) {
-        self.mode = TradeExecutionMode::DryRun;
-        if let Err(err) = self.stop_existing_tracked_orders().await {
-            error!(pair = %self.selected_pair, error = %err, "Failed cancelling some tracked bitbank orders on stop");
-        }
-    }
-
-    async fn cancel_order_ids_with_retry(&mut self, oids: HashSet<u64>) -> Result<usize> {
+    async fn cancel_order_ids_with_retry(
+        &mut self,
+        config: &TradeBotConfig,
+        pair: &str,
+        targets: BTreeMap<u64, bool>,
+    ) -> Result<usize> {
         let Some(client) = self.client.clone() else {
             self.tracked_orders.clear();
+            self.owned_order_ids.clear();
+            self.unconfirmed_cancel_orders.clear();
             return Ok(0);
         };
-        let mut cancelled = 0usize;
-        let mut failed_oids: HashSet<u64> = HashSet::new();
-        for oid in oids {
-            let mut ok = client.cancel_order(&self.selected_pair, oid).await.is_ok();
-            if !ok {
-                tokio::time::sleep(Duration::from_millis(200)).await;
-                if let Err(err) = client.cancel_order(&self.selected_pair, oid).await {
-                    match client.fetch_order(&self.selected_pair, oid).await {
-                        Ok(ord) if is_bitbank_order_terminal_for_fallback(&ord.status) => {
-                            ok = true;
-                        }
-                        _ => {
-                            error!(
-                                pair = %self.selected_pair,
-                                order_id = oid,
-                                error = %err,
-                                "Failed cancelling bitbank order after retry"
-                            );
-                            failed_oids.insert(oid);
-                        }
-                    }
-                } else {
-                    ok = true;
-                }
-            }
-            if ok {
-                cancelled += 1;
+        let mut confirmed = 0usize;
+        let mut failed: Vec<UnconfirmedCancelOrder> = Vec::new();
+        for (oid, bot_owned) in targets {
+            if self
+                .confirm_single_order_cancelled(&client, pair, oid)
+                .await
+            {
+                confirmed += 1;
+                self.clear_confirmed_terminal_order(pair, oid);
+            } else {
+                self.upsert_unconfirmed_cancel(pair, oid, bot_owned);
+                failed.push(UnconfirmedCancelOrder {
+                    pair: pair.to_string(),
+                    order_id: oid,
+                    bot_owned,
+                });
             }
         }
-        self.tracked_orders
-            .retain(|_, o| failed_oids.contains(&o.order_id));
-        if !failed_oids.is_empty() {
+        let _ = self.save_to_disk(&config.live_state_path);
+        if !failed.is_empty() {
             return Err(anyhow!(
-                "{} 件の注文キャンセルに失敗しました",
-                failed_oids.len()
+                "{} 件の注文キャンセルが未確認です",
+                failed.len()
             ));
         }
-        Ok(cancelled)
+        Ok(confirmed)
     }
 
-    async fn stop_existing_tracked_orders(&mut self) -> Result<usize> {
-        let mut to_cancel: HashSet<u64> = self.tracked_orders.values().map(|o| o.order_id).collect();
-        // Also cancel any orphaned exchange orders for the selected pair so funds never stay locked
-        for ord in &self.last_active_orders {
-            if ord.pair == self.selected_pair {
-                to_cancel.insert(ord.order_id);
+    /// Cancels strictly bot-owned orders on `self.selected_pair`, protecting any manual orders on the same pair.
+    async fn stop_existing_tracked_orders(&mut self, config: &TradeBotConfig) -> Result<usize> {
+        let pair = self.selected_pair.clone();
+        let mut targets: BTreeMap<u64, bool> = BTreeMap::new();
+        for ord in self.tracked_orders.values() {
+            targets.insert(ord.order_id, true);
+        }
+        if let Some(owned) = self.owned_order_ids.get(&pair) {
+            for &oid in owned {
+                targets.insert(oid, true);
             }
         }
-        self.cancel_order_ids_with_retry(to_cancel).await
+        for u in &self.unconfirmed_cancel_orders {
+            if u.pair == pair && u.bot_owned {
+                targets.insert(u.order_id, true);
+            }
+        }
+        if let Some(ref pending) = self.pending_initial_acquisition {
+            if pending.pair == pair {
+                if let Some(oid) = pending.order_id {
+                    targets.insert(oid, true);
+                }
+            }
+        }
+        self.cancel_order_ids_with_retry(config, &pair, targets).await
     }
 
-    async fn cancel_all_pair_orders(&mut self, _config: &TradeBotConfig) -> Result<usize> {
+    /// Explicitly cancels ALL active orders on `self.selected_pair` (both bot-owned and manual orders).
+    async fn cancel_all_pair_orders(&mut self, config: &TradeBotConfig) -> Result<usize> {
         let client = self
             .client
             .as_ref()
             .ok_or_else(|| anyhow!("BITBANK_API_KEY / SECRET が未設定です"))?
             .clone();
-        let active = client.fetch_active_orders(&self.selected_pair).await?;
-        let mut to_cancel: HashSet<u64> = active.into_iter().map(|o| o.order_id).collect();
-        for ord in self.tracked_orders.values() {
-            to_cancel.insert(ord.order_id);
+        let pair = self.selected_pair.clone();
+        let active = match client.fetch_active_orders(&pair).await {
+            Ok(list) => list,
+            Err(err) => {
+                // Even if listing active orders fails, still attempt cancelling all known bot-owned orders.
+                let _ = self.stop_existing_tracked_orders(config).await;
+                return Err(err);
+            }
+        };
+        let mut targets: BTreeMap<u64, bool> = BTreeMap::new();
+        for ord in active {
+            if ord.pair == pair {
+                let owned = self.is_owned_order(&pair, ord.order_id);
+                targets.insert(ord.order_id, owned);
+            }
         }
-        self.cancel_order_ids_with_retry(to_cancel).await
+        for ord in self.tracked_orders.values() {
+            targets.insert(ord.order_id, true);
+        }
+        if let Some(owned) = self.owned_order_ids.get(&pair) {
+            for &oid in owned {
+                targets.insert(oid, true);
+            }
+        }
+        for u in &self.unconfirmed_cancel_orders {
+            if u.pair == pair {
+                targets
+                    .entry(u.order_id)
+                    .and_modify(|b| *b |= u.bot_owned)
+                    .or_insert(u.bot_owned);
+            }
+        }
+        self.cancel_order_ids_with_retry(config, &pair, targets).await
     }
 
     async fn trip_breaker(&mut self, config: &TradeBotConfig, reason: String) {
         self.circuit_breaker_tripped = true;
         self.circuit_breaker_reason = Some(reason.clone());
         self.mode = TradeExecutionMode::DryRun;
-        match self.stop_existing_tracked_orders().await {
-            Ok(_) => {
+        match self.stop_existing_tracked_orders(config).await {
+            Ok(_) if self.unconfirmed_cancel_orders.is_empty() => {
                 self.last_status_message = Some(format!("安全装置発動（全注文取消済み）: {reason}"));
             }
-            Err(err) => {
-                error!(pair = %self.selected_pair, error = %err, "Partial cancel failure when tripping breaker");
+            Ok(_) | Err(_) => {
+                let unconf = self.unconfirmed_cancel_orders.len().max(1);
+                error!(
+                    pair = %self.selected_pair,
+                    unconfirmed_count = unconf,
+                    "Partial cancel failure when tripping breaker"
+                );
                 self.last_status_message = Some(format!(
-                    "安全装置発動（一部注文取消失敗・手動確認要）: {reason}"
+                    "安全装置発動（新規発注停止・取消未確認{unconf}件）: {reason}"
                 ));
             }
         }
@@ -1377,7 +2118,36 @@ impl TradeLiveManager {
         self.grid_breakout_since_unix = d.grid_breakout_since_unix;
         self.circuit_breaker_tripped = d.circuit_breaker_tripped;
         self.circuit_breaker_reason = d.circuit_breaker_reason;
-        if self.circuit_breaker_tripped {
+        self.owned_order_ids = d.owned_order_ids;
+        self.unconfirmed_cancel_orders = d.unconfirmed_cancel_orders;
+        self.pending_initial_acquisition = d.pending_initial_acquisition;
+        // Carry forward legacy tracked_orders ownership so manual orders remain protected across upgrades
+        for ord in self.tracked_orders.values() {
+            self.owned_order_ids
+                .entry(self.selected_pair.clone())
+                .or_default()
+                .insert(ord.order_id);
+        }
+        for u in &self.unconfirmed_cancel_orders {
+            if u.bot_owned {
+                self.owned_order_ids
+                    .entry(u.pair.clone())
+                    .or_default()
+                    .insert(u.order_id);
+            }
+        }
+        if let Some(ref p) = self.pending_initial_acquisition {
+            if let Some(oid) = p.order_id {
+                self.owned_order_ids
+                    .entry(p.pair.clone())
+                    .or_default()
+                    .insert(oid);
+            }
+        }
+        if self.circuit_breaker_tripped
+            || !self.unconfirmed_cancel_orders.is_empty()
+            || self.pending_initial_acquisition.is_some()
+        {
             self.mode = TradeExecutionMode::DryRun;
         }
         Ok(true)
@@ -1408,6 +2178,9 @@ impl TradeLiveManager {
             grid_breakout_since_unix: self.grid_breakout_since_unix,
             circuit_breaker_tripped: self.circuit_breaker_tripped,
             circuit_breaker_reason: self.circuit_breaker_reason.clone(),
+            owned_order_ids: self.owned_order_ids.clone(),
+            unconfirmed_cancel_orders: self.unconfirmed_cancel_orders.clone(),
+            pending_initial_acquisition: self.pending_initial_acquisition.clone(),
         };
         let json = serde_json::to_string_pretty(&payload)?;
         let tmp = path.with_extension("json.tmp");
@@ -1945,5 +2718,910 @@ mod tests {
         assert!((waste_btc - 33.333333).abs() < 0.1);
         let waste_sol = grid_rounding_waste_pct(0.0250, floor_4_decimals(0.0250));
         assert!(waste_sol.abs() < 1e-9);
+    }
+
+    // ---- Mock bitbank Exchange Harness for Tests #1, #2, #3 ----
+
+    #[derive(Clone)]
+    struct MockBitbankState {
+        jpy_free: f64,
+        jpy_locked: f64,
+        coin_symbol: String,
+        coin_free: f64,
+        coin_locked: f64,
+        orders: BTreeMap<u64, BitbankOrder>,
+        active_ids: BTreeSet<u64>,
+        trades: Vec<crate::bitbank_private::BitbankTrade>,
+        next_order_id: u64,
+        next_trade_id: u64,
+        fail_cancel_oids: HashSet<u64>,
+        fail_fetch_order_oids: HashSet<u64>,
+        /// Next limit buy attempt behavior: "ok" | "lost_full" | "lost_partial_4" | "lost_unknown"
+        limit_buy_script: Vec<String>,
+        placed_limit_orders: Vec<(String, f64)>,
+        placed_market_orders: Vec<(String, f64)>,
+        cancelled_oids: Vec<u64>,
+        queried_oids: Vec<u64>,
+        bid_jpy: f64,
+        ask_jpy: f64,
+    }
+
+    impl MockBitbankState {
+        fn new(pair: &str, coin_symbol: &str, jpy_free: f64, bid_jpy: f64, ask_jpy: f64) -> Self {
+            let _ = pair;
+            Self {
+                jpy_free,
+                jpy_locked: 0.0,
+                coin_symbol: coin_symbol.to_string(),
+                coin_free: 0.0,
+                coin_locked: 0.0,
+                orders: BTreeMap::new(),
+                active_ids: BTreeSet::new(),
+                trades: Vec::new(),
+                next_order_id: 500,
+                next_trade_id: 9000,
+                fail_cancel_oids: HashSet::new(),
+                fail_fetch_order_oids: HashSet::new(),
+                limit_buy_script: Vec::new(),
+                placed_limit_orders: Vec::new(),
+                placed_market_orders: Vec::new(),
+                cancelled_oids: Vec::new(),
+                queried_oids: Vec::new(),
+                bid_jpy,
+                ask_jpy,
+            }
+        }
+    }
+
+    async fn spawn_mock_bitbank_server(
+        shared: std::sync::Arc<std::sync::Mutex<MockBitbankState>>,
+        pair: &'static str,
+    ) -> String {
+        use axum::{
+            extract::State,
+            http::{StatusCode, Uri},
+            response::IntoResponse,
+            routing::{get, post},
+            Json, Router,
+        };
+        use std::sync::{Arc, Mutex};
+
+        fn parse_query_params(uri: &Uri) -> HashMap<String, String> {
+            let mut map = HashMap::new();
+            if let Some(q) = uri.query() {
+                for kv in q.split('&') {
+                    if let Some((k, v)) = kv.split_once('=') {
+                        map.insert(k.to_string(), v.to_string());
+                    }
+                }
+            }
+            map
+        }
+
+        type Shared = Arc<Mutex<MockBitbankState>>;
+
+        async fn tickers_handler(
+            State(st): State<Shared>,
+            axum::extract::Extension(pair): axum::extract::Extension<&'static str>,
+        ) -> impl IntoResponse {
+            let s = st.lock().unwrap();
+            Json(serde_json::json!({
+                "success": 1,
+                "data": [{
+                    "pair": pair,
+                    "buy": s.bid_jpy.to_string(),
+                    "sell": s.ask_jpy.to_string(),
+                    "last": ((s.bid_jpy + s.ask_jpy) * 0.5).to_string(),
+                    "vol": "10000",
+                    "timestamp": 1_765_000_000_000u64
+                }]
+            }))
+        }
+
+        async fn btc_clock_handler() -> impl IntoResponse {
+            Json(serde_json::json!({
+                "success": 1,
+                "data": { "timestamp": 1_765_000_000_000u64 }
+            }))
+        }
+
+        async fn assets_handler(State(st): State<Shared>) -> impl IntoResponse {
+            let s = st.lock().unwrap();
+            let sym = s.coin_symbol.to_ascii_lowercase();
+            Json(serde_json::json!({
+                "success": 1,
+                "data": {
+                    "assets": [
+                        {
+                            "asset": "jpy",
+                            "free_amount": s.jpy_free.to_string(),
+                            "locked_amount": s.jpy_locked.to_string(),
+                            "onhand_amount": (s.jpy_free + s.jpy_locked).to_string()
+                        },
+                        {
+                            "asset": sym,
+                            "free_amount": format!("{:.4}", s.coin_free),
+                            "locked_amount": format!("{:.4}", s.coin_locked),
+                            "onhand_amount": format!("{:.4}", s.coin_free + s.coin_locked)
+                        }
+                    ]
+                }
+            }))
+        }
+
+        async fn active_orders_handler(State(st): State<Shared>, uri: Uri) -> impl IntoResponse {
+            let params = parse_query_params(&uri);
+            let req_pair = params.get("pair").cloned().unwrap_or_default();
+            let s = st.lock().unwrap();
+            let orders: Vec<serde_json::Value> = s
+                .active_ids
+                .iter()
+                .filter_map(|id| s.orders.get(id))
+                .filter(|o| req_pair.is_empty() || o.pair == req_pair)
+                .map(|o| {
+                    serde_json::json!({
+                        "order_id": o.order_id,
+                        "pair": o.pair,
+                        "side": o.side,
+                        "type": o.order_type,
+                        "status": o.status,
+                        "price": o.price.to_string(),
+                        "start_amount": format!("{:.4}", o.start_amount),
+                        "executed_amount": format!("{:.4}", o.executed_amount),
+                        "remaining_amount": format!("{:.4}", o.remaining_amount),
+                        "average_price": o.average_price.to_string(),
+                        "ordered_at": o.ordered_at_ms
+                    })
+                })
+                .collect();
+            Json(serde_json::json!({ "success": 1, "data": { "orders": orders } }))
+        }
+
+        async fn fetch_order_handler(State(st): State<Shared>, uri: Uri) -> impl IntoResponse {
+            let params = parse_query_params(&uri);
+            let oid: u64 = params
+                .get("order_id")
+                .and_then(|v| v.parse().ok())
+                .unwrap_or(0);
+            let mut s = st.lock().unwrap();
+            s.queried_oids.push(oid);
+            if s.fail_fetch_order_oids.contains(&oid) {
+                return (StatusCode::BAD_GATEWAY, "upstream error").into_response();
+            }
+            if let Some(o) = s.orders.get(&oid) {
+                return Json(serde_json::json!({
+                    "success": 1,
+                    "data": {
+                        "order_id": o.order_id,
+                        "pair": o.pair,
+                        "side": o.side,
+                        "type": o.order_type,
+                        "status": o.status,
+                        "price": o.price.to_string(),
+                        "start_amount": format!("{:.4}", o.start_amount),
+                        "executed_amount": format!("{:.4}", o.executed_amount),
+                        "remaining_amount": format!("{:.4}", o.remaining_amount),
+                        "average_price": o.average_price.to_string(),
+                        "ordered_at": o.ordered_at_ms
+                    }
+                }))
+                .into_response();
+            }
+            Json(serde_json::json!({ "success": 0, "data": { "code": 50026 } })).into_response()
+        }
+
+        async fn trade_history_handler(State(st): State<Shared>) -> impl IntoResponse {
+            let s = st.lock().unwrap();
+            let trades: Vec<serde_json::Value> = s
+                .trades
+                .iter()
+                .map(|t| {
+                    serde_json::json!({
+                        "trade_id": t.trade_id,
+                        "pair": t.pair,
+                        "order_id": t.order_id,
+                        "side": t.side,
+                        "type": t.order_type,
+                        "amount": format!("{:.4}", t.amount),
+                        "price": t.price.to_string(),
+                        "maker_taker": t.maker_taker,
+                        "executed_at": t.executed_at_ms
+                    })
+                })
+                .collect();
+            Json(serde_json::json!({ "success": 1, "data": { "trades": trades } }))
+        }
+
+        async fn place_order_handler(
+            State(st): State<Shared>,
+            Json(body): Json<serde_json::Value>,
+        ) -> impl IntoResponse {
+            let pair = body.get("pair").and_then(|v| v.as_str()).unwrap_or("").to_string();
+            let side = body.get("side").and_then(|v| v.as_str()).unwrap_or("").to_string();
+            let ord_type = body.get("type").and_then(|v| v.as_str()).unwrap_or("limit").to_string();
+            let amount: f64 = body
+                .get("amount")
+                .and_then(|v| v.as_str().and_then(|x| x.parse().ok()).or_else(|| v.as_f64()))
+                .unwrap_or(0.0);
+            let price: f64 = body
+                .get("price")
+                .and_then(|v| v.as_str().and_then(|x| x.parse().ok()).or_else(|| v.as_f64()))
+                .unwrap_or(0.0);
+
+            let mut s = st.lock().unwrap();
+            let now_ms = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|d| d.as_millis() as u64)
+                .unwrap_or(1_765_000_000_000);
+
+            if ord_type == "market" {
+                s.placed_market_orders.push((side.clone(), amount));
+                s.next_order_id += 1;
+                let oid = s.next_order_id;
+                let px = if s.ask_jpy > 0.0 { s.ask_jpy } else { 100.0 };
+                if side == "buy" {
+                    s.coin_free += amount;
+                    s.jpy_free = (s.jpy_free - amount * px).max(0.0);
+                }
+                let ord = BitbankOrder {
+                    order_id: oid,
+                    pair: pair.clone(),
+                    side: side.clone(),
+                    order_type: "market".to_string(),
+                    status: "FULLY_FILLED".to_string(),
+                    price: px,
+                    start_amount: amount,
+                    executed_amount: amount,
+                    remaining_amount: 0.0,
+                    average_price: px,
+                    ordered_at_ms: now_ms,
+                };
+                s.orders.insert(oid, ord);
+                return Json(serde_json::json!({
+                    "success": 1,
+                    "data": {
+                        "order_id": oid,
+                        "pair": pair,
+                        "side": side,
+                        "type": "market",
+                        "status": "FULLY_FILLED",
+                        "price": px.to_string(),
+                        "start_amount": format!("{:.4}", amount),
+                        "executed_amount": format!("{:.4}", amount),
+                        "remaining_amount": "0.0000",
+                        "average_price": px.to_string(),
+                        "ordered_at": now_ms
+                    }
+                }))
+                .into_response();
+            }
+
+            s.placed_limit_orders.push((side.clone(), amount));
+            let script = if !s.limit_buy_script.is_empty() && side == "buy" {
+                s.limit_buy_script.remove(0)
+            } else {
+                "ok".to_string()
+            };
+
+            s.next_order_id += 1;
+            let oid = s.next_order_id;
+            match script.as_str() {
+                "lost_full" => {
+                    let px = if price > 0.0 { price } else { s.bid_jpy };
+                    s.coin_free += amount;
+                    s.jpy_free = (s.jpy_free - amount * px).max(0.0);
+                    s.next_trade_id += 1;
+                    let tid = s.next_trade_id;
+                    s.orders.insert(
+                        oid,
+                        BitbankOrder {
+                            order_id: oid,
+                            pair: pair.clone(),
+                            side: side.clone(),
+                            order_type: "limit".to_string(),
+                            status: "FULLY_FILLED".to_string(),
+                            price: px,
+                            start_amount: amount,
+                            executed_amount: amount,
+                            remaining_amount: 0.0,
+                            average_price: px,
+                            ordered_at_ms: now_ms,
+                        },
+                    );
+                    s.trades.push(crate::bitbank_private::BitbankTrade {
+                        trade_id: tid,
+                        pair,
+                        order_id: oid,
+                        side,
+                        order_type: "limit".to_string(),
+                        amount,
+                        price: px,
+                        maker_taker: "maker".to_string(),
+                        executed_at_ms: now_ms,
+                    });
+                    (StatusCode::BAD_GATEWAY, "connection reset").into_response()
+                }
+                "lost_partial_4" => {
+                    let px = if price > 0.0 { price } else { s.bid_jpy };
+                    let filled = 4.0_f64.min(amount);
+                    let rem = (amount - filled).max(0.0);
+                    s.coin_free += filled;
+                    s.jpy_free = (s.jpy_free - filled * px).max(0.0);
+                    s.next_trade_id += 1;
+                    let tid = s.next_trade_id;
+                    s.orders.insert(
+                        oid,
+                        BitbankOrder {
+                            order_id: oid,
+                            pair: pair.clone(),
+                            side: side.clone(),
+                            order_type: "limit".to_string(),
+                            status: "CANCELED_PARTIALLY_FILLED".to_string(),
+                            price: px,
+                            start_amount: amount,
+                            executed_amount: filled,
+                            remaining_amount: rem,
+                            average_price: px,
+                            ordered_at_ms: now_ms,
+                        },
+                    );
+                    s.trades.push(crate::bitbank_private::BitbankTrade {
+                        trade_id: tid,
+                        pair,
+                        order_id: oid,
+                        side,
+                        order_type: "limit".to_string(),
+                        amount: filled,
+                        price: px,
+                        maker_taker: "maker".to_string(),
+                        executed_at_ms: now_ms,
+                    });
+                    (StatusCode::BAD_GATEWAY, "connection reset").into_response()
+                }
+                "lost_unknown" => (StatusCode::BAD_GATEWAY, "timeout").into_response(),
+                _ => {
+                    let ord = BitbankOrder {
+                        order_id: oid,
+                        pair: pair.clone(),
+                        side: side.clone(),
+                        order_type: "limit".to_string(),
+                        status: "UNFILLED".to_string(),
+                        price,
+                        start_amount: amount,
+                        executed_amount: 0.0,
+                        remaining_amount: amount,
+                        average_price: 0.0,
+                        ordered_at_ms: now_ms,
+                    };
+                    s.orders.insert(oid, ord);
+                    s.active_ids.insert(oid);
+                    Json(serde_json::json!({
+                        "success": 1,
+                        "data": {
+                            "order_id": oid,
+                            "pair": pair,
+                            "side": side,
+                            "type": "limit",
+                            "status": "UNFILLED",
+                            "price": price.to_string(),
+                            "start_amount": format!("{:.4}", amount),
+                            "executed_amount": "0.0000",
+                            "remaining_amount": format!("{:.4}", amount),
+                            "average_price": "0",
+                            "ordered_at": now_ms
+                        }
+                    }))
+                    .into_response()
+                }
+            }
+        }
+
+        async fn cancel_order_handler(
+            State(st): State<Shared>,
+            Json(body): Json<serde_json::Value>,
+        ) -> impl IntoResponse {
+            let oid = body.get("order_id").and_then(|v| v.as_u64()).unwrap_or(0);
+            let mut s = st.lock().unwrap();
+            if s.fail_cancel_oids.contains(&oid) {
+                return (StatusCode::BAD_GATEWAY, "cancel failed").into_response();
+            }
+            s.cancelled_oids.push(oid);
+            s.active_ids.remove(&oid);
+            if let Some(ord) = s.orders.get_mut(&oid) {
+                ord.status = "CANCELED_UNFILLED".to_string();
+                return Json(serde_json::json!({
+                    "success": 1,
+                    "data": {
+                        "order_id": ord.order_id,
+                        "pair": ord.pair,
+                        "side": ord.side,
+                        "type": ord.order_type,
+                        "status": ord.status,
+                        "price": ord.price.to_string(),
+                        "start_amount": format!("{:.4}", ord.start_amount),
+                        "executed_amount": format!("{:.4}", ord.executed_amount),
+                        "remaining_amount": format!("{:.4}", ord.remaining_amount),
+                        "average_price": ord.average_price.to_string(),
+                        "ordered_at": ord.ordered_at_ms
+                    }
+                }))
+                .into_response();
+            }
+            Json(serde_json::json!({ "success": 0, "data": { "code": 50026 } })).into_response()
+        }
+
+        let app = Router::new()
+            .route("/tickers_jpy", get(tickers_handler))
+            .route("/btc_jpy/ticker", get(btc_clock_handler))
+            .route("/v1/user/assets", get(assets_handler))
+            .route("/v1/user/spot/active_orders", get(active_orders_handler))
+            .route("/v1/user/spot/order", get(fetch_order_handler).post(place_order_handler))
+            .route("/v1/user/spot/trade_history", get(trade_history_handler))
+            .route("/v1/user/spot/cancel_order", post(cancel_order_handler))
+            .layer(axum::extract::Extension(pair))
+            .with_state(shared);
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        format!("http://{addr}")
+    }
+
+    fn make_test_trade_config(state_path: std::path::PathBuf, pair: &str, budget_jpy: f64) -> TradeBotConfig {
+        let mut cfg = TradeBotConfig::from_env().unwrap();
+        cfg.live_state_path = state_path;
+        cfg.bitbank_api_key = Some("test_key".to_string());
+        cfg.bitbank_api_secret = Some("test_secret".to_string());
+        cfg.live_pair = pair.to_string();
+        cfg.live_budget_jpy = budget_jpy;
+        cfg.execution_mode = TradeExecutionMode::DryRun;
+        cfg
+    }
+
+    fn make_test_trade_sim(pair: &str, sym: &str, bid: f64, ask: f64) -> TradeState {
+        let mut sim = TradeState::new();
+        sim.pairs.insert(
+            pair.to_string(),
+            crate::engine::PairMarketState {
+                pair: pair.to_string(),
+                symbol: sym.to_string(),
+                label: pair_symbol_and_label(pair).1.to_string(),
+                bid_jpy: bid,
+                ask_jpy: ask,
+                last_jpy: (bid + ask) * 0.5,
+                vol_24h: 1000.0,
+                tech: None,
+            },
+        );
+        sim
+    }
+
+    fn make_test_bitbank_mgr(
+        base_url: &str,
+        cfg: &TradeBotConfig,
+    ) -> TradeLiveManager {
+        let http = Client::new();
+        let client = BitbankPrivateClient::with_base_urls(
+            http.clone(),
+            "k".to_string(),
+            "s".to_string(),
+            base_url.to_string(),
+            base_url.to_string(),
+        );
+        TradeLiveManager::initialize_with_client(
+            http,
+            cfg,
+            Some(client),
+            base_url.to_string(),
+            Duration::from_millis(5),
+            Duration::from_millis(5),
+        )
+    }
+
+    #[tokio::test]
+    async fn stop_reflects_unconfirmed_cancel_halts_new_orders_and_tracks_across_restart() {
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "trade_fix1_test_{}_{}",
+            std::process::id(),
+            unix_now_secs()
+        ));
+        let _ = fs::remove_dir_all(&tmp_dir);
+        let state_path = tmp_dir.join("state.json");
+        let cfg = make_test_trade_config(state_path.clone(), "sol_jpy", 5_000.0);
+        let sim = make_test_trade_sim("sol_jpy", "SOL", 20_000.0, 20_010.0);
+
+        let st = std::sync::Arc::new(std::sync::Mutex::new(MockBitbankState::new(
+            "sol_jpy", "SOL", 10_000.0, 20_000.0, 20_010.0,
+        )));
+        {
+            let mut s = st.lock().unwrap();
+            for (oid, px) in [(101u64, 19_000.0), (102, 19_200.0), (103, 19_400.0)] {
+                s.orders.insert(
+                    oid,
+                    BitbankOrder {
+                        order_id: oid,
+                        pair: "sol_jpy".to_string(),
+                        side: "buy".to_string(),
+                        order_type: "limit".to_string(),
+                        status: "UNFILLED".to_string(),
+                        price: px,
+                        start_amount: 0.01,
+                        executed_amount: 0.0,
+                        remaining_amount: 0.01,
+                        average_price: 0.0,
+                        ordered_at_ms: 1_765_000_000_000,
+                    },
+                );
+                s.active_ids.insert(oid);
+            }
+            s.fail_cancel_oids.insert(103);
+            s.fail_fetch_order_oids.insert(103);
+        }
+        let base_url = spawn_mock_bitbank_server(st.clone(), "sol_jpy").await;
+
+        let mut mgr = make_test_bitbank_mgr(&base_url, &cfg);
+        mgr.mode = TradeExecutionMode::Live;
+        mgr.grid_lower_jpy = Some(18_400.0);
+        mgr.grid_upper_jpy = Some(21_600.0);
+        for (lvl, (oid, px)) in [(0usize, (101u64, 19_000.0)), (1, (102, 19_200.0)), (2, (103, 19_400.0))] {
+            mgr.register_owned_order("sol_jpy", oid);
+            mgr.tracked_orders.insert(
+                lvl,
+                TrackedGridOrder {
+                    order_id: oid,
+                    level_idx: lvl,
+                    side: "buy".to_string(),
+                    price_jpy: px,
+                    qty_coin: 0.01,
+                },
+            );
+        }
+
+        // Stop while order 103 fails both cancel and fetch_order
+        let tel = mgr
+            .handle_control_command(&cfg, &sim, TradeControlAction::SetMode(TradeExecutionMode::DryRun))
+            .await
+            .expect("stop command must succeed and report unconfirmed state");
+        assert_eq!(tel.mode, "DRY_RUN");
+        assert_eq!(tel.unconfirmed_cancel_count, 1);
+        assert_eq!(tel.unconfirmed_cancel_order_ids, vec![103]);
+        let msg = tel.last_status_message.as_deref().unwrap_or("");
+        assert!(msg.contains("新規発注停止・取消未確認1件"), "got: {msg}");
+        assert!(!msg.contains("全注文取消済み"), "must not claim all cancelled: {msg}");
+
+        // Tick must not place any new orders
+        mgr.last_sync_at = Instant::now() - Duration::from_secs(120);
+        mgr.on_tick(&cfg, &sim).await;
+        {
+            let s = st.lock().unwrap();
+            assert!(s.placed_limit_orders.is_empty());
+            assert!(s.placed_market_orders.is_empty());
+        }
+
+        // Restart from disk: still DryRun, still tracks 103, queries 103 on tick
+        let mut restarted = make_test_bitbank_mgr(&base_url, &cfg);
+        assert_eq!(restarted.mode, TradeExecutionMode::DryRun);
+        let tel_r = restarted.build_telemetry(&cfg, &sim);
+        assert_eq!(tel_r.unconfirmed_cancel_count, 1);
+        assert_eq!(tel_r.unconfirmed_cancel_order_ids, vec![103]);
+        assert!(tel_r
+            .last_status_message
+            .as_deref()
+            .unwrap_or("")
+            .contains("新規発注停止・取消未確認1件"));
+
+        {
+            let mut s = st.lock().unwrap();
+            s.queried_oids.clear();
+            s.fail_fetch_order_oids.remove(&103);
+            s.active_ids.remove(&103);
+            s.orders.get_mut(&103).unwrap().status = "CANCELED_UNFILLED".to_string();
+        }
+        restarted.last_sync_at = Instant::now() - Duration::from_secs(120);
+        restarted.on_tick(&cfg, &sim).await;
+        {
+            let s = st.lock().unwrap();
+            assert!(s.queried_oids.contains(&103));
+            assert!(s.placed_limit_orders.is_empty());
+        }
+        let tel_done = restarted.build_telemetry(&cfg, &sim);
+        assert_eq!(tel_done.unconfirmed_cancel_count, 0);
+        assert!(tel_done
+            .last_status_message
+            .as_deref()
+            .unwrap_or("")
+            .contains("全注文取消済み"));
+
+        let _ = fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[tokio::test]
+    async fn initial_acquisition_lost_response_prevents_double_buy_across_all_three_outcomes() {
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "trade_fix2_test_{}_{}",
+            std::process::id(),
+            unix_now_secs()
+        ));
+        let _ = fs::remove_dir_all(&tmp_dir);
+
+        // 2083.34 * 0.48 / 100.0 = 10.000032 -> floor_4_decimals = 10.0000 units of XRP!
+        let sim = make_test_trade_sim("xrp_jpy", "XRP", 100.0, 100.0);
+
+        // Case A: 10 limit buy loses response, actually fully filled -> 0 market buys
+        {
+            let state_a = tmp_dir.join("case_a.json");
+            let cfg = make_test_trade_config(state_a, "xrp_jpy", 2_083.34);
+            let st = std::sync::Arc::new(std::sync::Mutex::new(MockBitbankState::new(
+                "xrp_jpy", "XRP", 10_000.0, 100.0, 100.0,
+            )));
+            st.lock().unwrap().limit_buy_script.push("lost_full".to_string());
+            let base_url = spawn_mock_bitbank_server(st.clone(), "xrp_jpy").await;
+            let mut mgr = make_test_bitbank_mgr(&base_url, &cfg);
+            let tel = mgr
+                .handle_control_command(&cfg, &sim, TradeControlAction::SetMode(TradeExecutionMode::Live))
+                .await
+                .expect("case A should complete cleanly using filled limit buy");
+            assert_eq!(tel.mode, "LIVE");
+            assert!(!tel.pending_initial_acquisition_active);
+            let s = st.lock().unwrap();
+            assert!(s.placed_market_orders.is_empty(), "must not market buy after full fill");
+        }
+
+        // Case B: 10 limit buy loses response, 4 filled and cancelled -> exactly 1 market buy of 6.0
+        {
+            let state_b = tmp_dir.join("case_b.json");
+            let cfg = make_test_trade_config(state_b, "xrp_jpy", 2_083.34);
+            let st = std::sync::Arc::new(std::sync::Mutex::new(MockBitbankState::new(
+                "xrp_jpy", "XRP", 10_000.0, 100.0, 100.0,
+            )));
+            st.lock().unwrap().limit_buy_script.push("lost_partial_4".to_string());
+            let base_url = spawn_mock_bitbank_server(st.clone(), "xrp_jpy").await;
+            let mut mgr = make_test_bitbank_mgr(&base_url, &cfg);
+            let tel = mgr
+                .handle_control_command(&cfg, &sim, TradeControlAction::SetMode(TradeExecutionMode::Live))
+                .await
+                .expect("case B should top up only the unfilled 6.0 deficit");
+            assert_eq!(tel.mode, "LIVE");
+            let s = st.lock().unwrap();
+            assert_eq!(s.placed_market_orders.len(), 1);
+            assert!((s.placed_market_orders[0].1 - 6.0).abs() < 1e-6);
+        }
+
+        // Case C: 10 limit buy loses response, state unknown (empty active_orders, empty trades, 0 coin delta)
+        // -> 0 additional orders, even across restart AND repeated Start clicks!
+        {
+            let state_c = tmp_dir.join("case_c.json");
+            let cfg = make_test_trade_config(state_c.clone(), "xrp_jpy", 2_083.34);
+            let st = std::sync::Arc::new(std::sync::Mutex::new(MockBitbankState::new(
+                "xrp_jpy", "XRP", 10_000.0, 100.0, 100.0,
+            )));
+            st.lock().unwrap().limit_buy_script.push("lost_unknown".to_string());
+            let base_url = spawn_mock_bitbank_server(st.clone(), "xrp_jpy").await;
+            let mut mgr = make_test_bitbank_mgr(&base_url, &cfg);
+            let res1 = mgr
+                .handle_control_command(&cfg, &sim, TradeControlAction::SetMode(TradeExecutionMode::Live))
+                .await;
+            assert!(res1.is_err());
+            assert_eq!(mgr.mode, TradeExecutionMode::DryRun);
+            assert!(mgr.pending_initial_acquisition.is_some());
+            {
+                let s = st.lock().unwrap();
+                assert_eq!(s.placed_limit_orders.len(), 1);
+                assert!(s.placed_market_orders.is_empty());
+            }
+
+            // Restart from disk AND click Start twice while state remains unknown -> still 0 additional orders!
+            let mut restarted = make_test_bitbank_mgr(&base_url, &cfg);
+            assert!(restarted.pending_initial_acquisition.is_some());
+            let res2 = restarted
+                .handle_control_command(&cfg, &sim, TradeControlAction::SetMode(TradeExecutionMode::Live))
+                .await;
+            assert!(res2.is_err());
+            let res3 = restarted
+                .handle_control_command(&cfg, &sim, TradeControlAction::SetMode(TradeExecutionMode::Live))
+                .await;
+            assert!(res3.is_err());
+            {
+                let s = st.lock().unwrap();
+                assert_eq!(s.placed_limit_orders.len(), 1, "must never re-submit initial limit buy");
+                assert!(s.placed_market_orders.is_empty(), "must never market buy while state unknown");
+            }
+
+            // Now exchange reveals the lost order filled 4.0 and cancelled -> Start completes with 6.0 market buy only
+            {
+                let mut s = st.lock().unwrap();
+                s.coin_free += 4.0;
+                s.jpy_free -= 400.0;
+                s.orders.insert(
+                    777,
+                    BitbankOrder {
+                        order_id: 777,
+                        pair: "xrp_jpy".to_string(),
+                        side: "buy".to_string(),
+                        order_type: "limit".to_string(),
+                        status: "CANCELED_PARTIALLY_FILLED".to_string(),
+                        price: 100.0,
+                        start_amount: 10.0,
+                        executed_amount: 4.0,
+                        remaining_amount: 6.0,
+                        average_price: 100.0,
+                        ordered_at_ms: 1_765_000_000_000,
+                    },
+                );
+                s.trades.push(crate::bitbank_private::BitbankTrade {
+                    trade_id: 9001,
+                    pair: "xrp_jpy".to_string(),
+                    order_id: 777,
+                    side: "buy".to_string(),
+                    order_type: "limit".to_string(),
+                    amount: 4.0,
+                    price: 100.0,
+                    maker_taker: "maker".to_string(),
+                    executed_at_ms: SystemTime::now()
+                        .duration_since(UNIX_EPOCH)
+                        .map(|d| d.as_millis() as u64)
+                        .unwrap_or(1_765_000_000_000),
+                });
+            }
+            let tel_ok = restarted
+                .handle_control_command(&cfg, &sim, TradeControlAction::SetMode(TradeExecutionMode::Live))
+                .await
+                .expect("should resolve partial fill and market buy exact 6.0");
+            assert_eq!(tel_ok.mode, "LIVE");
+            let s = st.lock().unwrap();
+            assert_eq!(s.placed_limit_orders.iter().filter(|(side, q)| side == "buy" && (*q - 10.0).abs() < 1e-6).count(), 1);
+            assert_eq!(s.placed_market_orders.len(), 1);
+            assert!((s.placed_market_orders[0].1 - 6.0).abs() < 1e-6);
+        }
+
+        let _ = fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[tokio::test]
+    async fn normal_grid_stop_protects_manual_order_while_explicit_cancel_all_cancels_both() {
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "trade_fix3_test_{}_{}",
+            std::process::id(),
+            unix_now_secs()
+        ));
+        let _ = fs::remove_dir_all(&tmp_dir);
+        fs::create_dir_all(&tmp_dir).unwrap();
+        let state_path = tmp_dir.join("legacy_owned.json");
+
+        // Write legacy state JSON with persisted tracked bot order #2001 and NO `owned_order_ids` field
+        fs::write(
+            &state_path,
+            r#"{
+  "selected_pair": "eth_jpy",
+  "selected_preset_id": "grid_std",
+  "budget_jpy": 5000.0,
+  "grid_lower_jpy": 250000.0,
+  "grid_upper_jpy": 290000.0,
+  "grid_count": 10,
+  "order_qty_coin": 0.0018,
+  "tracked_orders": {
+    "2": {
+      "order_id": 2001,
+      "level_idx": 2,
+      "side": "buy",
+      "price_jpy": 260000.0,
+      "qty_coin": 0.0018
+    }
+  },
+  "live_fills_count": 0,
+  "live_realized_pnl_jpy": 0.0,
+  "initial_live_equity_jpy": 5000.0,
+  "peak_live_equity_jpy": 5000.0,
+  "utc_day": 0,
+  "daily_orders_placed": 1,
+  "last_recenter_unix": 0
+}"#,
+        )
+        .unwrap();
+
+        let cfg = make_test_trade_config(state_path, "eth_jpy", 5_000.0);
+        let sim = make_test_trade_sim("eth_jpy", "ETH", 270_000.0, 270_100.0);
+
+        let st = std::sync::Arc::new(std::sync::Mutex::new(MockBitbankState::new(
+            "eth_jpy", "ETH", 10_000.0, 270_000.0, 270_100.0,
+        )));
+        {
+            let mut s = st.lock().unwrap();
+            for (oid, px) in [(2001u64, 260_000.0), (9001u64, 255_000.0)] {
+                s.orders.insert(
+                    oid,
+                    BitbankOrder {
+                        order_id: oid,
+                        pair: "eth_jpy".to_string(),
+                        side: "buy".to_string(),
+                        order_type: "limit".to_string(),
+                        status: "UNFILLED".to_string(),
+                        price: px,
+                        start_amount: 0.0018,
+                        executed_amount: 0.0,
+                        remaining_amount: 0.0018,
+                        average_price: 0.0,
+                        ordered_at_ms: 1_765_000_000_000,
+                    },
+                );
+                s.active_ids.insert(oid);
+            }
+        }
+        let base_url = spawn_mock_bitbank_server(st.clone(), "eth_jpy").await;
+
+        let mut mgr = make_test_bitbank_mgr(&base_url, &cfg);
+        mgr.mode = TradeExecutionMode::Live;
+
+        // Sync first so manual order 9001 is inside last_active_orders
+        mgr.sync_private_account().await.unwrap();
+        assert_eq!(mgr.last_active_orders.len(), 2);
+
+        // Normal Stop (DryRun): must cancel ONLY bot order 2001, keeping manual order 9001 alive
+        let tel_stop = mgr
+            .handle_control_command(&cfg, &sim, TradeControlAction::SetMode(TradeExecutionMode::DryRun))
+            .await
+            .unwrap();
+        assert_eq!(tel_stop.unconfirmed_cancel_count, 0);
+        {
+            let s = st.lock().unwrap();
+            assert_eq!(s.cancelled_oids, vec![2001]);
+            assert!(s.active_ids.contains(&9001), "manual order 9001 must stay untouched");
+            assert!(!s.active_ids.contains(&2001));
+        }
+
+        // Now add another bot order 2002 alongside manual order 9001 and invoke explicit CancelAll
+        {
+            let mut s = st.lock().unwrap();
+            s.cancelled_oids.clear();
+            s.orders.insert(
+                2002,
+                BitbankOrder {
+                    order_id: 2002,
+                    pair: "eth_jpy".to_string(),
+                    side: "buy".to_string(),
+                    order_type: "limit".to_string(),
+                    status: "UNFILLED".to_string(),
+                    price: 262_000.0,
+                    start_amount: 0.0018,
+                    executed_amount: 0.0,
+                    remaining_amount: 0.0018,
+                    average_price: 0.0,
+                    ordered_at_ms: 1_765_000_000_000,
+                },
+            );
+            s.active_ids.insert(2002);
+        }
+        mgr.register_owned_order("eth_jpy", 2002);
+        mgr.tracked_orders.insert(
+            3,
+            TrackedGridOrder {
+                order_id: 2002,
+                level_idx: 3,
+                side: "buy".to_string(),
+                price_jpy: 262_000.0,
+                qty_coin: 0.0018,
+            },
+        );
+
+        let tel_all = mgr
+            .handle_control_command(&cfg, &sim, TradeControlAction::CancelAll)
+            .await
+            .unwrap();
+        assert_eq!(tel_all.unconfirmed_cancel_count, 0);
+        assert!(tel_all
+            .last_status_message
+            .as_deref()
+            .unwrap_or("")
+            .contains("全注文取消済み"));
+        {
+            let s = st.lock().unwrap();
+            assert!(s.active_ids.is_empty(), "explicit CancelAll must cancel both manual & bot orders");
+            assert!(s.cancelled_oids.contains(&2002));
+            assert!(s.cancelled_oids.contains(&9001));
+        }
+
+        let _ = fs::remove_dir_all(&tmp_dir);
     }
 }

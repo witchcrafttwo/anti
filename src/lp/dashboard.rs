@@ -3,24 +3,25 @@ use std::{
     io::ErrorKind,
     path::{Path, PathBuf},
     sync::Arc,
-    time::Instant,
+    time::{Duration, Instant},
 };
 
 use anyhow::{Context, Result};
 use axum::{
-    extract::State,
+    extract::{Path as AxumPath, State},
     http::StatusCode,
     response::{Html, IntoResponse},
     routing::{get, post},
     Json, Router,
 };
+use crypto_trading_suite::control_operations::{control_error, ControlOperations, ControlResponse};
 use serde::{Deserialize, Serialize};
 use tokio::sync::{mpsc, oneshot, watch};
 use tracing::{error, info};
 
 use crate::{
     config::LpExecutionMode,
-    live::{LpControlAction, LpLiveTelemetry, LpModeCommand},
+    live::{LpControlAction, LpModeCommand},
     simulator::LpDashboardSnapshot,
 };
 
@@ -127,15 +128,6 @@ struct LpModeRequest {
     action: Option<String>,
 }
 
-#[derive(Debug, Serialize)]
-struct LpModeResponse {
-    ok: bool,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    error: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    live: Option<LpLiveTelemetry>,
-}
-
 #[derive(Clone)]
 struct LpDashboardAppState {
     rx: watch::Receiver<Arc<LpDashboardSnapshot>>,
@@ -143,6 +135,7 @@ struct LpDashboardAppState {
     power_tx: watch::Sender<bool>,
     reset_tx: mpsc::UnboundedSender<oneshot::Sender<Result<(), String>>>,
     mode_tx: mpsc::UnboundedSender<LpModeCommand>,
+    operations: ControlOperations,
     pause_marker_path: PathBuf,
     started_at: Instant,
 }
@@ -174,6 +167,7 @@ pub async fn spawn_lp_dashboard_server(
         power_tx,
         reset_tx,
         mode_tx,
+        operations: ControlOperations::default(),
         pause_marker_path,
         started_at,
     };
@@ -183,6 +177,7 @@ pub async fn spawn_lp_dashboard_server(
         .route("/api/power", post(power_handler))
         .route("/api/reset", post(reset_handler))
         .route("/api/mode", post(mode_handler))
+        .route("/api/operations/{id}", get(operation_handler).post(submit_operation_handler))
         .route("/healthz", get(healthz_handler))
         .with_state(app_state);
 
@@ -276,7 +271,30 @@ async fn reset_handler(State(state): State<LpDashboardAppState>) -> impl IntoRes
 async fn mode_handler(
     State(state): State<LpDashboardAppState>,
     Json(req): Json<LpModeRequest>,
-) -> impl IntoResponse {
+) -> ControlResponse {
+    handle_mode(&state, req, None).await
+}
+
+async fn submit_operation_handler(
+    State(state): State<LpDashboardAppState>,
+    AxumPath(id): AxumPath<String>,
+    Json(req): Json<LpModeRequest>,
+) -> ControlResponse {
+    handle_mode(&state, req, Some(id)).await
+}
+
+async fn operation_handler(
+    State(state): State<LpDashboardAppState>,
+    AxumPath(id): AxumPath<String>,
+) -> ControlResponse {
+    state.operations.get(&id)
+}
+
+async fn handle_mode(
+    state: &LpDashboardAppState,
+    req: LpModeRequest,
+    operation_id: Option<String>,
+) -> ControlResponse {
     let action = if let Some(ref act) = req.action {
         match act.trim().to_ascii_lowercase().as_str() {
             "verify" => LpControlAction::Verify,
@@ -284,29 +302,16 @@ async fn mode_handler(
             "close_position" | "close" => LpControlAction::ClosePosition,
             "reset_breaker" => LpControlAction::ResetBreaker,
             other => {
-                return (
+                return control_error(
                     StatusCode::BAD_REQUEST,
-                    Json(LpModeResponse {
-                        ok: false,
-                        error: Some(format!("未知の LP アクション: {other}")),
-                        live: None,
-                    }),
+                    format!("未知の LP アクション: {other}"),
                 );
             }
         }
     } else if let Some(ref mode_str) = req.mode {
         match LpExecutionMode::from_env_str(mode_str) {
             Ok(mode) => LpControlAction::SetMode(mode),
-            Err(err) => {
-                return (
-                    StatusCode::BAD_REQUEST,
-                    Json(LpModeResponse {
-                        ok: false,
-                        error: Some(err.to_string()),
-                        live: None,
-                    }),
-                );
-            }
+            Err(err) => return control_error(StatusCode::BAD_REQUEST, err.to_string()),
         }
     } else if req.pool_id.is_some() || req.preset_index.is_some() {
         LpControlAction::SelectConfig {
@@ -314,58 +319,22 @@ async fn mode_handler(
             preset_index: req.preset_index,
         }
     } else {
-        return (
+        return control_error(
             StatusCode::BAD_REQUEST,
-            Json(LpModeResponse {
-                ok: false,
-                error: Some("mode, action, pool_id, preset_index のいずれかを指定してください".to_string()),
-                live: None,
-            }),
+            "mode, action, pool_id, preset_index のいずれかを指定してください",
         );
     };
 
-    let (reply_tx, reply_rx) = oneshot::channel();
-    if state
-        .mode_tx
-        .send(LpModeCommand { action, reply_tx })
-        .is_err()
-    {
-        return (
-            StatusCode::SERVICE_UNAVAILABLE,
-            Json(LpModeResponse {
-                ok: false,
-                error: Some("LP Bot が初期化中のため少し待ってから再試行してください".to_string()),
-                live: None,
-            }),
-        );
-    }
-
-    match tokio::time::timeout(std::time::Duration::from_secs(28), reply_rx).await {
-        Ok(Ok(Ok(live))) => (
-            StatusCode::OK,
-            Json(LpModeResponse {
-                ok: true,
-                error: None,
-                live: Some(live),
-            }),
-        ),
-        Ok(Ok(Err(msg))) => (
-            StatusCode::BAD_REQUEST,
-            Json(LpModeResponse {
-                ok: false,
-                error: Some(msg),
-                live: None,
-            }),
-        ),
-        _ => (
-            StatusCode::GATEWAY_TIMEOUT,
-            Json(LpModeResponse {
-                ok: false,
-                error: Some("LP 実行コマンドがタイムアウトしました".to_string()),
-                live: None,
-            }),
-        ),
-    }
+    state
+        .operations
+        .run(
+            operation_id,
+            |reply_tx| state.mode_tx.send(LpModeCommand { action, reply_tx }).is_ok(),
+            (Duration::from_secs(28), "LP 実行コマンドがタイムアウトしました"),
+            "LP Bot が初期化中のため少し待ってから再試行してください",
+            |live| live.last_status_message,
+        )
+        .await
 }
 
 async fn healthz_handler() -> &'static str {

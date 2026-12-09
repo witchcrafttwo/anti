@@ -1764,6 +1764,351 @@ impl HlLiveManager {
         Ok(())
     }
 
+    pub(super) async fn reconcile_pair_trade_imbalance(
+        &mut self,
+        config: &HlBotConfig,
+        markets: &HashMap<String, HlAssetMarket>,
+        signer: &PrivateKeySigner,
+        alt_mkt: &HlAssetMarket,
+        btc_mkt: &HlAssetMarket,
+        now_unix: u64,
+    ) -> Result<()> {
+        let alt_coin = alt_mkt.coin.clone();
+        let alt_pos = self
+            .last_account
+            .positions
+            .iter()
+            .find(|p| p.coin.eq_ignore_ascii_case(&alt_coin) && p.szi.abs() > 1e-8)
+            .cloned();
+        let btc_pos = self
+            .last_account
+            .positions
+            .iter()
+            .find(|p| p.coin.eq_ignore_ascii_case("BTC") && p.szi.abs() > 1e-8)
+            .cloned();
+
+        let is_long_alt = self
+            .pair_trade_pending_reconcile
+            .as_ref()
+            .map(|p| p.is_long_alt)
+            .or_else(|| alt_pos.as_ref().map(|p| p.szi > 0.0))
+            .or_else(|| btc_pos.as_ref().map(|p| p.szi < 0.0))
+            .unwrap_or(true);
+        let planned_leg_ntl = self
+            .pair_trade_pending_reconcile
+            .as_ref()
+            .map(|p| p.target_alt_notional_usd)
+            .unwrap_or(0.0);
+
+        match (alt_pos, btc_pos) {
+            (None, None) => {
+                self.pair_trade_pending_reconcile = None;
+                self.strategy_entry_unix = 0;
+                self.trend_last_exit_unix = now_unix;
+                self.last_status_message = Some(format!(
+                    "[ペアトレード不均衡解消完了] {alt_coin}/BTC 両足フラットを確認 → 待機へ"
+                ));
+                self.persist_live_state_checked(config, markets, "pair_reconcile_flat")
+                    .await;
+                Ok(())
+            }
+            (Some(a), None) => {
+                self.strategy_entry_unix = 0;
+                let closed = self
+                    .close_single_position_ioc(signer, alt_mkt, &a)
+                    .await
+                    .unwrap_or(false);
+                if closed {
+                    self.daily_orders_placed += 1;
+                    self.live_fills_count += 1;
+                }
+                let synced = self
+                    .sync_account_checked(config, markets, "pair_reconcile_alt_only")
+                    .await;
+                let rem_alt = self
+                    .last_account
+                    .positions
+                    .iter()
+                    .find(|p| p.coin.eq_ignore_ascii_case(&alt_coin) && p.szi.abs() > 1e-8)
+                    .map(|p| p.szi.abs() * alt_mkt.mark_px)
+                    .unwrap_or(0.0);
+                if synced && rem_alt <= 1e-6 {
+                    self.pair_trade_pending_reconcile = None;
+                    self.trend_last_exit_unix = now_unix;
+                    self.last_status_message = Some(format!(
+                        "[ペアトレード片足巻戻し完了] 残留していた {alt_coin} を決済しました"
+                    ));
+                } else {
+                    self.pair_trade_pending_reconcile = Some(PairTradePendingReconcile {
+                        alt_coin: alt_coin.clone(),
+                        is_long_alt,
+                        target_alt_notional_usd: planned_leg_ntl,
+                        actual_alt_notional_usd: rem_alt,
+                        actual_btc_notional_usd: 0.0,
+                        reason: format!("{alt_coin} 片足残留の巻戻し未完了"),
+                    });
+                    self.last_status_message = Some(format!(
+                        "[ペアトレード片足巻戻し追跡中] {alt_coin} (${rem_alt:.1}) の解消を再試行中"
+                    ));
+                }
+                self.persist_live_state_checked(config, markets, "pair_reconcile_alt_only")
+                    .await;
+                Ok(())
+            }
+            (None, Some(b)) => {
+                self.strategy_entry_unix = 0;
+                let closed = self
+                    .close_single_position_ioc(signer, btc_mkt, &b)
+                    .await
+                    .unwrap_or(false);
+                if closed {
+                    self.daily_orders_placed += 1;
+                    self.live_fills_count += 1;
+                }
+                let synced = self
+                    .sync_account_checked(config, markets, "pair_reconcile_btc_only")
+                    .await;
+                let rem_btc = self
+                    .last_account
+                    .positions
+                    .iter()
+                    .find(|p| p.coin.eq_ignore_ascii_case("BTC") && p.szi.abs() > 1e-8)
+                    .map(|p| p.szi.abs() * btc_mkt.mark_px)
+                    .unwrap_or(0.0);
+                if synced && rem_btc <= 1e-6 {
+                    self.pair_trade_pending_reconcile = None;
+                    self.trend_last_exit_unix = now_unix;
+                    self.last_status_message = Some(
+                        "[ペアトレード片足巻戻し完了] 残留していた BTC を決済しました".to_string(),
+                    );
+                } else {
+                    self.pair_trade_pending_reconcile = Some(PairTradePendingReconcile {
+                        alt_coin: alt_coin.clone(),
+                        is_long_alt,
+                        target_alt_notional_usd: planned_leg_ntl,
+                        actual_alt_notional_usd: 0.0,
+                        actual_btc_notional_usd: rem_btc,
+                        reason: "BTC 片足残留の巻戻し未完了".to_string(),
+                    });
+                    self.last_status_message = Some(format!(
+                        "[ペアトレード片足巻戻し追跡中] BTC (${rem_btc:.1}) の解消を再試行中"
+                    ));
+                }
+                self.persist_live_state_checked(config, markets, "pair_reconcile_btc_only")
+                    .await;
+                Ok(())
+            }
+            (Some(a), Some(b)) => {
+                let opposite_sides = (a.szi > 0.0) != (b.szi > 0.0);
+                let alt_ntl = a.szi.abs() * alt_mkt.mark_px;
+                let btc_ntl = b.szi.abs() * btc_mkt.mark_px;
+                let assessment = if opposite_sides {
+                    assess_pair_hedge_fills(
+                        alt_ntl,
+                        btc_ntl,
+                        orders::PAIR_HEDGE_MISMATCH_TOLERANCE_PCT,
+                        orders::PAIR_MIN_ORDER_NOTIONAL_USD,
+                    )
+                } else {
+                    PairHedgeAssessment::Imbalanced {
+                        alt_notional_usd: alt_ntl,
+                        btc_notional_usd: btc_ntl,
+                        excess_on_alt: true,
+                        excess_notional_usd: alt_ntl + btc_ntl,
+                    }
+                };
+
+                if let PairHedgeAssessment::Hedged {
+                    alt_notional_usd,
+                    btc_notional_usd,
+                } = assessment
+                {
+                    self.pair_trade_pending_reconcile = None;
+                    self.strategy_entry_unix = now_unix;
+                    self.last_status_message = Some(format!(
+                        "[ペアトレード突入] {alt_coin}{} (${alt_notional_usd:.1}) / BTC{} (${btc_notional_usd:.1})",
+                        if a.szi > 0.0 { "ロング" } else { "ショート" },
+                        if b.szi > 0.0 { "ロング" } else { "ショート" },
+                    ));
+                    self.persist_live_state_checked(config, markets, "pair_reconcile_hedged")
+                        .await;
+                    return Ok(());
+                }
+
+                self.strategy_entry_unix = 0;
+                if opposite_sides {
+                    if let PairHedgeAssessment::Imbalanced {
+                        excess_on_alt,
+                        excess_notional_usd,
+                        ..
+                    } = assessment
+                    {
+                        let matched_ntl = alt_ntl.min(btc_ntl);
+                        let (ex_mkt, ex_pos) = if excess_on_alt {
+                            (alt_mkt, &a)
+                        } else {
+                            (btc_mkt, &b)
+                        };
+                        let trim_sz = excess_notional_usd / ex_mkt.mark_px;
+                        let trim_str = format_hl_size(trim_sz, ex_mkt.sz_decimals);
+                        let trimmed = if matched_ntl >= orders::PAIR_MIN_ORDER_NOTIONAL_USD
+                            && trim_str != "0"
+                        {
+                            match self
+                                .place_reduce_only_ioc_size_detailed(
+                                    signer,
+                                    ex_mkt,
+                                    ex_pos.szi < 0.0,
+                                    trim_sz,
+                                )
+                                .await
+                            {
+                                Ok(fill) if fill.filled_sz > 0.0 => {
+                                    self.daily_orders_placed += 1;
+                                    self.live_fills_count += 1;
+                                    true
+                                }
+                                Ok(_) => false,
+                                Err(_) => false,
+                            }
+                        } else {
+                            false
+                        };
+                        if !trimmed && matched_ntl < orders::PAIR_MIN_ORDER_NOTIONAL_USD {
+                            if self
+                                .close_single_position_ioc(signer, alt_mkt, &a)
+                                .await
+                                .unwrap_or(false)
+                            {
+                                self.daily_orders_placed += 1;
+                                self.live_fills_count += 1;
+                            }
+                            if self
+                                .close_single_position_ioc(signer, btc_mkt, &b)
+                                .await
+                                .unwrap_or(false)
+                            {
+                                self.daily_orders_placed += 1;
+                                self.live_fills_count += 1;
+                            }
+                        }
+                    }
+                } else {
+                    if self
+                        .close_single_position_ioc(signer, alt_mkt, &a)
+                        .await
+                        .unwrap_or(false)
+                    {
+                        self.daily_orders_placed += 1;
+                        self.live_fills_count += 1;
+                    }
+                    if self
+                        .close_single_position_ioc(signer, btc_mkt, &b)
+                        .await
+                        .unwrap_or(false)
+                    {
+                        self.daily_orders_placed += 1;
+                        self.live_fills_count += 1;
+                    }
+                }
+
+                let synced = self
+                    .sync_account_checked(config, markets, "pair_reconcile_post_trim")
+                    .await;
+                let a2 = self
+                    .last_account
+                    .positions
+                    .iter()
+                    .find(|p| p.coin.eq_ignore_ascii_case(&alt_coin) && p.szi.abs() > 1e-8)
+                    .cloned();
+                let b2 = self
+                    .last_account
+                    .positions
+                    .iter()
+                    .find(|p| p.coin.eq_ignore_ascii_case("BTC") && p.szi.abs() > 1e-8)
+                    .cloned();
+                match (a2, b2) {
+                    (None, None) if synced => {
+                        self.pair_trade_pending_reconcile = None;
+                        self.strategy_entry_unix = 0;
+                        self.trend_last_exit_unix = now_unix;
+                        self.last_status_message = Some(format!(
+                            "[ペアトレード不均衡巻戻し完了] {alt_coin}/BTC 両建て不均衡のため両足を安全決済しました"
+                        ));
+                    }
+                    (Some(na), Some(nb)) if (na.szi > 0.0) != (nb.szi > 0.0) => {
+                        let na_ntl = na.szi.abs() * alt_mkt.mark_px;
+                        let nb_ntl = nb.szi.abs() * btc_mkt.mark_px;
+                        match assess_pair_hedge_fills(
+                            na_ntl,
+                            nb_ntl,
+                            orders::PAIR_HEDGE_MISMATCH_TOLERANCE_PCT,
+                            orders::PAIR_MIN_ORDER_NOTIONAL_USD,
+                        ) {
+                            PairHedgeAssessment::Hedged {
+                                alt_notional_usd,
+                                btc_notional_usd,
+                            } => {
+                                self.pair_trade_pending_reconcile = None;
+                                self.strategy_entry_unix = now_unix;
+                                self.last_status_message = Some(format!(
+                                    "[ペアトレード突入(縮小調整完了)] {alt_coin}{} (${alt_notional_usd:.1}) / BTC{} (${btc_notional_usd:.1})",
+                                    if na.szi > 0.0 { "ロング" } else { "ショート" },
+                                    if nb.szi > 0.0 { "ロング" } else { "ショート" },
+                                ));
+                            }
+                            _ => {
+                                let diff = (na_ntl - nb_ntl).abs();
+                                self.strategy_entry_unix = 0;
+                                self.pair_trade_pending_reconcile =
+                                    Some(PairTradePendingReconcile {
+                                        alt_coin: alt_coin.clone(),
+                                        is_long_alt,
+                                        target_alt_notional_usd: planned_leg_ntl,
+                                        actual_alt_notional_usd: na_ntl,
+                                        actual_btc_notional_usd: nb_ntl,
+                                        reason: format!(
+                                            "{alt_coin} ${na_ntl:.1} vs BTC ${nb_ntl:.1} (差額 ${diff:.1})"
+                                        ),
+                                    });
+                                self.last_status_message = Some(format!(
+                                    "[ペアトレード不均衡・縮小/巻戻し追跡中] {alt_coin} ${na_ntl:.1} / BTC ${nb_ntl:.1} (差額 ${diff:.1} — 成立保留)"
+                                ));
+                            }
+                        }
+                    }
+                    (ra, rb) => {
+                        let ra_ntl = ra
+                            .as_ref()
+                            .map(|p| p.szi.abs() * alt_mkt.mark_px)
+                            .unwrap_or(0.0);
+                        let rb_ntl = rb
+                            .as_ref()
+                            .map(|p| p.szi.abs() * btc_mkt.mark_px)
+                            .unwrap_or(0.0);
+                        self.strategy_entry_unix = 0;
+                        self.pair_trade_pending_reconcile = Some(PairTradePendingReconcile {
+                            alt_coin: alt_coin.clone(),
+                            is_long_alt,
+                            target_alt_notional_usd: planned_leg_ntl,
+                            actual_alt_notional_usd: ra_ntl,
+                            actual_btc_notional_usd: rb_ntl,
+                            reason: format!(
+                                "片足/不均衡残留 ({alt_coin} ${ra_ntl:.1} / BTC ${rb_ntl:.1})"
+                            ),
+                        });
+                        self.last_status_message = Some(format!(
+                            "[ペアトレード不均衡・巻戻し追跡中] {alt_coin} ${ra_ntl:.1} / BTC ${rb_ntl:.1} (成立保留)"
+                        ));
+                    }
+                }
+                self.persist_live_state_checked(config, markets, "pair_reconcile_post_trim")
+                    .await;
+                Ok(())
+            }
+        }
+    }
+
     pub(super) async fn tick_live_pair_trade(
         &mut self,
         config: &HlBotConfig,
@@ -1780,6 +2125,43 @@ impl HlLiveManager {
             .clone()
             .ok_or_else(|| anyhow!("No signer configured"))?;
         let now_unix = unix_now_secs();
+        let alt_pos = self
+            .last_account
+            .positions
+            .iter()
+            .find(|p| p.coin.eq_ignore_ascii_case(&alt_coin) && p.szi.abs() > 1e-8)
+            .cloned();
+        let btc_pos = self
+            .last_account
+            .positions
+            .iter()
+            .find(|p| p.coin.eq_ignore_ascii_case("BTC") && p.szi.abs() > 1e-8)
+            .cloned();
+
+        let single_leg_only = alt_pos.is_some() ^ btc_pos.is_some();
+        let unhedged_pending_pair = match (&alt_pos, &btc_pos) {
+            (Some(a), Some(b)) if self.strategy_entry_unix == 0 => {
+                let alt_ntl = a.szi.abs() * alt_mkt.mark_px;
+                let btc_ntl = b.szi.abs() * btc_mkt.mark_px;
+                (a.szi > 0.0) == (b.szi > 0.0)
+                    || !matches!(
+                        assess_pair_hedge_fills(
+                            alt_ntl,
+                            btc_ntl,
+                            orders::PAIR_HEDGE_MISMATCH_TOLERANCE_PCT,
+                            orders::PAIR_MIN_ORDER_NOTIONAL_USD,
+                        ),
+                        PairHedgeAssessment::Hedged { .. }
+                    )
+            }
+            _ => false,
+        };
+        if self.pair_trade_pending_reconcile.is_some() || single_leg_only || unhedged_pending_pair {
+            return self
+                .reconcile_pair_trade_imbalance(config, markets, &signer, &alt_mkt, &btc_mkt, now_unix)
+                .await;
+        }
+
         let (Some(alt_bars), Some(btc_bars)) =
             (self.mn_candles.get(&alt_coin), self.mn_candles.get("BTC"))
         else {
@@ -1797,19 +2179,6 @@ impl HlLiveManager {
         ) else {
             return Ok(());
         };
-
-        let alt_pos = self
-            .last_account
-            .positions
-            .iter()
-            .find(|p| p.coin.eq_ignore_ascii_case(&alt_coin))
-            .cloned();
-        let btc_pos = self
-            .last_account
-            .positions
-            .iter()
-            .find(|p| p.coin.eq_ignore_ascii_case("BTC"))
-            .cloned();
 
         if alt_pos.is_none() && btc_pos.is_none() {
             let cd_left = 7200u64.saturating_sub(now_unix.saturating_sub(self.trend_last_exit_unix));
@@ -1831,13 +2200,14 @@ impl HlLiveManager {
                 let leg_ntl = (self.budget_usd.min(self.last_account.account_value_usd * 0.90)
                     * (safe_lev as f64))
                     * 0.5;
-                if leg_ntl >= 10.5
+                if leg_ntl >= orders::PAIR_MIN_ORDER_NOTIONAL_USD
                     && self.daily_orders_placed + 1 < self.effective_max_daily_orders(config)
                 {
-                    let alt_ok = self
-                        .place_macro_ioc_order(&signer, &alt_mkt, is_long_alt, leg_ntl)
+                    let alt_fill = self
+                        .place_macro_ioc_order_detailed(&signer, &alt_mkt, is_long_alt, leg_ntl)
                         .await?;
-                    if !alt_ok {
+                    let alt_filled_ntl = alt_fill.filled_notional_usd();
+                    if alt_fill.filled_sz <= 0.0 || alt_filled_ntl <= 0.0 {
                         tracing::info!(
                             alt = %alt_coin,
                             z = sig.z_score,
@@ -1852,54 +2222,123 @@ impl HlLiveManager {
                             .await;
                         return Ok(());
                     }
-                    let btc_res = self
-                        .place_macro_ioc_order(&signer, &btc_mkt, !is_long_alt, leg_ntl)
-                        .await;
-                    let btc_ok = match btc_res {
-                        Ok(ok) => ok,
+                    self.daily_orders_placed += 1;
+                    self.live_fills_count += 1;
+
+                    // Compute BTC hedge size strictly from actual filled ALT notional (not planned leg_ntl)
+                    let btc_sz_str =
+                        format_hl_size(alt_filled_ntl / btc_mkt.mark_px, btc_mkt.sz_decimals);
+                    let btc_req_sz = btc_sz_str.parse::<f64>().unwrap_or(0.0);
+                    let btc_req_ntl = btc_req_sz * btc_mkt.mark_px;
+                    if btc_sz_str == "0" || btc_req_ntl < orders::PAIR_MIN_ORDER_NOTIONAL_USD {
+                        warn!(
+                            alt = %alt_coin,
+                            alt_filled_ntl,
+                            btc_req_ntl,
+                            "PairTrade ALT actual filled notional below BTC hedge minimum/step; rolling back ALT leg"
+                        );
+                        self.strategy_entry_unix = 0;
+                        self.pair_trade_pending_reconcile = Some(PairTradePendingReconcile {
+                            alt_coin: alt_coin.clone(),
+                            is_long_alt,
+                            target_alt_notional_usd: leg_ntl,
+                            actual_alt_notional_usd: alt_filled_ntl,
+                            actual_btc_notional_usd: 0.0,
+                            reason: format!(
+                                "{alt_coin} 実約定 ${alt_filled_ntl:.1} が BTC 最小ヘッジ額未満"
+                            ),
+                        });
+                        let rolled = self
+                            .rollback_pair_single_leg(&signer, &alt_mkt, is_long_alt, alt_filled_ntl)
+                            .await
+                            .unwrap_or(false);
+                        if rolled {
+                            self.daily_orders_placed += 1;
+                            self.live_fills_count += 1;
+                            self.pair_trade_pending_reconcile = None;
+                            self.trend_last_exit_unix = now_unix;
+                            self.last_status_message = Some(format!(
+                                "[ペアトレード片足補償] {alt_coin} 実約定 (${alt_filled_ntl:.1}) が BTC 最小注文額未満のため即時ロールバックしました"
+                            ));
+                        } else {
+                            self.last_status_message = Some(format!(
+                                "[ペアトレード片足巻戻し追跡中] {alt_coin} (${alt_filled_ntl:.1}) の解消を追跡中"
+                            ));
+                        }
+                        self.persist_live_state_checked(config, markets, "pair_alt_below_btc_min")
+                            .await;
+                        return Ok(());
+                    }
+
+                    let btc_fill = match self
+                        .place_macro_ioc_order_detailed(
+                            &signer,
+                            &btc_mkt,
+                            !is_long_alt,
+                            alt_filled_ntl,
+                        )
+                        .await
+                    {
+                        Ok(f) => f,
                         Err(err) => {
                             error!(
                                 coin = %alt_coin,
+                                alt_filled_ntl,
                                 error = %err,
-                                "PairTrade BTC leg order errored after ALT attempt; checking rollback"
+                                "PairTrade BTC leg order errored after ALT fill; rolling back ALT"
                             );
-                            if alt_ok {
+                            self.strategy_entry_unix = 0;
+                            self.pair_trade_pending_reconcile = Some(PairTradePendingReconcile {
+                                alt_coin: alt_coin.clone(),
+                                is_long_alt,
+                                target_alt_notional_usd: leg_ntl,
+                                actual_alt_notional_usd: alt_filled_ntl,
+                                actual_btc_notional_usd: 0.0,
+                                reason: format!("BTC注文エラー ({err})"),
+                            });
+                            let rolled = self
+                                .rollback_pair_single_leg(&signer, &alt_mkt, is_long_alt, alt_filled_ntl)
+                                .await
+                                .unwrap_or(false);
+                            if rolled {
                                 self.daily_orders_placed += 1;
                                 self.live_fills_count += 1;
-                                let rolled = self
-                                    .rollback_pair_single_leg(&signer, &alt_mkt, is_long_alt, leg_ntl)
-                                    .await
-                                    .unwrap_or(false);
-                                if !rolled {
-                                    self.trip_breaker_and_close_all(
-                                        config,
-                                        markets,
-                                        format!(
-                                            "ペアトレード片足約定ロールバック失敗 ({alt_coin}/BTC: BTC注文エラー後 {alt_coin} 残留)"
-                                        ),
-                                    )
-                                    .await;
-                                } else {
-                                    self.daily_orders_placed += 1;
-                                    self.live_fills_count += 1;
-                                    self.trend_last_exit_unix = now_unix;
-                                    self.last_status_message = Some(format!(
-                                        "[ペアトレード片足補償] BTC 注文エラーのため成立した {alt_coin} を即時決済ロールバックしました"
-                                    ));
-                                    self.persist_live_state_checked(config, markets, "pair_btc_err_rollback")
-                                        .await;
-                                }
+                                self.pair_trade_pending_reconcile = None;
+                                self.trend_last_exit_unix = now_unix;
+                                self.last_status_message = Some(format!(
+                                    "[ペアトレード片足補償] BTC 注文エラーのため成立した {alt_coin} (${alt_filled_ntl:.1}) を即時ロールバックしました"
+                                ));
+                            } else {
+                                self.last_status_message = Some(format!(
+                                    "[ペアトレード片足巻戻し追跡中] BTC エラー後 {alt_coin} (${alt_filled_ntl:.1}) の解消を継続中"
+                                ));
                             }
+                            self.persist_live_state_checked(config, markets, "pair_btc_err_rollback")
+                                .await;
                             return Err(err);
                         }
                     };
-                    match classify_pair_entry_outcome(alt_ok, btc_ok) {
-                        PairEntryOutcome::BothFilled => {
-                            self.daily_orders_placed += 2;
-                            self.live_fills_count += 2;
+
+                    if btc_fill.filled_sz > 0.0 {
+                        self.daily_orders_placed += 1;
+                        self.live_fills_count += 1;
+                    }
+                    let btc_filled_ntl = btc_fill.filled_notional_usd();
+
+                    match assess_pair_hedge_fills(
+                        alt_filled_ntl,
+                        btc_filled_ntl,
+                        orders::PAIR_HEDGE_MISMATCH_TOLERANCE_PCT,
+                        orders::PAIR_MIN_ORDER_NOTIONAL_USD,
+                    ) {
+                        PairHedgeAssessment::Hedged {
+                            alt_notional_usd,
+                            btc_notional_usd,
+                        } => {
+                            self.pair_trade_pending_reconcile = None;
                             self.strategy_entry_unix = now_unix;
                             self.last_status_message = Some(format!(
-                                "[ペアトレード突入] {alt_coin}{} / BTC{} (各${leg_ntl:.1}) | z={:+.2}",
+                                "[ペアトレード突入] {alt_coin}{} (${alt_notional_usd:.1}) / BTC{} (${btc_notional_usd:.1}) | z={:+.2}",
                                 if is_long_alt { "ロング" } else { "ショート" },
                                 if is_long_alt { "ショート" } else { "ロング" },
                                 sig.z_score
@@ -1910,79 +2349,74 @@ impl HlLiveManager {
                             self.persist_live_state_checked(config, markets, "pair_entry_both")
                                 .await;
                         }
-                        PairEntryOutcome::NoneFilled => {
-                            warn!(
-                                alt = %alt_coin,
-                                z = sig.z_score,
-                                "PairTrade IOC entry did not fill on either leg"
-                            );
-                            self.last_status_message = Some(format!(
-                                "[ペアトレード未約定] {alt_coin}/BTC 両足とも約定せず待機継続 | z={:+.2}",
-                                sig.z_score
-                            ));
-                        }
-                        PairEntryOutcome::RollbackAltOnly => {
-                            self.daily_orders_placed += 1;
-                            self.live_fills_count += 1;
-                            warn!(
-                                alt = %alt_coin,
-                                "PairTrade single-leg fill on ALT only (BTC unfilled); initiating rollback"
-                            );
+                        PairHedgeAssessment::UnwindAlt {
+                            alt_notional_usd, ..
+                        } => {
+                            self.strategy_entry_unix = 0;
+                            self.pair_trade_pending_reconcile = Some(PairTradePendingReconcile {
+                                alt_coin: alt_coin.clone(),
+                                is_long_alt,
+                                target_alt_notional_usd: leg_ntl,
+                                actual_alt_notional_usd: alt_notional_usd,
+                                actual_btc_notional_usd: 0.0,
+                                reason: format!("BTC未約定による {alt_coin} ロールバック待ち"),
+                            });
                             let rolled = self
-                                .rollback_pair_single_leg(&signer, &alt_mkt, is_long_alt, leg_ntl)
+                                .rollback_pair_single_leg(
+                                    &signer,
+                                    &alt_mkt,
+                                    is_long_alt,
+                                    alt_notional_usd,
+                                )
                                 .await
                                 .unwrap_or(false);
-                            if !rolled {
-                                self.trip_breaker_and_close_all(
-                                    config,
-                                    markets,
-                                    format!(
-                                        "ペアトレード片足約定ロールバック失敗 ({alt_coin}/BTC: {alt_coin} 単独約定)"
-                                    ),
-                                )
-                                .await;
-                            } else {
+                            if rolled {
                                 self.daily_orders_placed += 1;
                                 self.live_fills_count += 1;
+                                self.pair_trade_pending_reconcile = None;
                                 self.trend_last_exit_unix = now_unix;
                                 self.last_status_message = Some(format!(
-                                    "[ペアトレード片足補償] BTC未約定のため成立した {alt_coin} を即時決済ロールバックしました"
+                                    "[ペアトレード片足補償] BTC未約定のため成立した {alt_coin} (${alt_notional_usd:.1}) を即時決済ロールバックしました"
                                 ));
-                                self.persist_live_state_checked(config, markets, "pair_rollback_alt")
-                                    .await;
+                            } else {
+                                self.last_status_message = Some(format!(
+                                    "[ペアトレード片足巻戻し追跡中] {alt_coin} (${alt_notional_usd:.1}) の解消を継続中"
+                                ));
                             }
+                            self.persist_live_state_checked(config, markets, "pair_rollback_alt")
+                                .await;
                         }
-                        PairEntryOutcome::RollbackBtcOnly => {
-                            self.daily_orders_placed += 1;
-                            self.live_fills_count += 1;
+                        PairHedgeAssessment::Imbalanced {
+                            alt_notional_usd,
+                            btc_notional_usd,
+                            ..
+                        } => {
                             warn!(
                                 alt = %alt_coin,
-                                "PairTrade single-leg fill on BTC only (ALT unfilled); initiating rollback"
+                                alt_notional_usd,
+                                btc_notional_usd,
+                                "PairTrade notional mismatch between ALT and BTC fills; tracking/trimming instead of marking hedged"
                             );
-                            let rolled = self
-                                .rollback_pair_single_leg(&signer, &btc_mkt, !is_long_alt, leg_ntl)
-                                .await
-                                .unwrap_or(false);
-                            if !rolled {
-                                self.trip_breaker_and_close_all(
-                                    config,
-                                    markets,
-                                    format!(
-                                        "ペアトレード片足約定ロールバック失敗 ({alt_coin}/BTC: BTC 単独約定)"
-                                    ),
-                                )
+                            self.strategy_entry_unix = 0;
+                            self.pair_trade_pending_reconcile = Some(PairTradePendingReconcile {
+                                alt_coin: alt_coin.clone(),
+                                is_long_alt,
+                                target_alt_notional_usd: leg_ntl,
+                                actual_alt_notional_usd: alt_notional_usd,
+                                actual_btc_notional_usd: btc_notional_usd,
+                                reason: format!(
+                                    "両足金額不均衡 ({alt_coin} ${alt_notional_usd:.1} vs BTC ${btc_notional_usd:.1})"
+                                ),
+                            });
+                            let _synced = self
+                                .sync_account_checked(config, markets, "pair_entry_imbalanced")
                                 .await;
-                            } else {
-                                self.daily_orders_placed += 1;
-                                self.live_fills_count += 1;
-                                self.trend_last_exit_unix = now_unix;
-                                self.last_status_message = Some(format!(
-                                    "[ペアトレード片足補償] {alt_coin}未約定のため成立した BTC を即時決済ロールバックしました"
-                                ));
-                                self.persist_live_state_checked(config, markets, "pair_rollback_btc")
-                                    .await;
-                            }
+                            self.reconcile_pair_trade_imbalance(
+                                config, markets, &signer, &alt_mkt, &btc_mkt, now_unix,
+                            )
+                            .await?;
                         }
+                        PairHedgeAssessment::NoneFilled | PairHedgeAssessment::UnwindBtc { .. } => {}
                     }
                 }
             } else {
@@ -2099,7 +2533,12 @@ impl HlLiveManager {
             .find(|p| p.coin.eq_ignore_ascii_case(&active_coin) && p.szi < -1e-8)
             .cloned();
 
-        let has_spot_leg = self.cash_carry_spot_qty > 1e-8;
+        let spot_min_step = active_spot_mkt
+            .as_ref()
+            .map(|s| 1.0 / 10_f64.powi(s.sz_decimals as i32))
+            .unwrap_or(1e-6);
+        let has_spot_leg =
+            self.cash_carry_spot_qty > 1e-8 || self.pending_cash_carry_spot_unwind.is_some();
         if has_spot_leg || perp_pos_opt.is_some() {
             // Holding or recovering an active Cash & Carry leg
             if !has_spot_leg || perp_pos_opt.is_none() {
@@ -2107,27 +2546,42 @@ impl HlLiveManager {
                     coin = %active_coin,
                     spot_qty = self.cash_carry_spot_qty,
                     has_perp = perp_pos_opt.is_some(),
+                    has_pending_spot_unwind = self.pending_cash_carry_spot_unwind.is_some(),
                     "Cash & Carry leg imbalance detected; closing surviving leg"
                 );
                 let perp_ok = if let Some(ppos) = perp_pos_opt {
-                    self.close_single_position_ioc(&signer, &active_perp_mkt, &ppos)
+                    let ok = self
+                        .close_single_position_ioc(&signer, &active_perp_mkt, &ppos)
                         .await
-                        .unwrap_or(false)
+                        .unwrap_or(false);
+                    if ok {
+                        self.daily_orders_placed += 1;
+                        self.live_fills_count += 1;
+                    }
+                    ok
                 } else {
                     true
                 };
-                let spot_ok = if self.cash_carry_spot_qty > 1e-8 {
-                    self.close_cash_carry_spot_leg_ioc(&signer, 0.025)
-                        .await
-                        .map(|(ok, _, _)| ok)
-                        .unwrap_or(false)
+                let spot_ok = if self.cash_carry_spot_qty > 1e-8
+                    || self.pending_cash_carry_spot_unwind.is_some()
+                {
+                    match self.close_cash_carry_spot_leg_ioc(&signer, 0.025).await {
+                        Ok((ok, _, _)) => ok,
+                        Err(err) => {
+                            warn!(coin = %active_coin, error = %err, "Spot leg unwind incomplete/unresolved");
+                            false
+                        }
+                    }
                 } else {
                     true
                 };
                 let synced = self
                     .sync_account_checked(config, markets, "cash_carry_imbalance_close")
                     .await;
-                if synced && perp_ok && spot_ok {
+                let spot_done = spot_ok
+                    && self.cash_carry_spot_qty < spot_min_step
+                    && self.pending_cash_carry_spot_unwind.is_none();
+                if synced && perp_ok && spot_done {
                     self.cash_carry_coin = None;
                     self.cash_carry_spot_base_token = None;
                     self.cash_carry_spot_qty = 0.0;
@@ -2135,6 +2589,7 @@ impl HlLiveManager {
                     self.cash_carry_perp_entry_px = 0.0;
                     self.cash_carry_entry_unix = 0;
                     self.cash_carry_low_fr_since_unix = None;
+                    self.pending_cash_carry_spot_unwind = None;
                     self.trend_last_exit_unix = now_unix;
                     self.last_status_message = Some(format!(
                         "[Cash & Carry 片足検知 → 安全解消完了] {active_coin} の不均衡を全決済しました"
@@ -2144,7 +2599,10 @@ impl HlLiveManager {
                         config,
                         markets,
                         "cash_carry_imbalance",
-                        &format!("{active_coin} 片足残留解消に失敗 (perp={perp_ok}, spot={spot_ok})"),
+                        &format!(
+                            "{active_coin} 片足残留解消未完了 (perp={perp_ok}, spot={spot_done}, 残Spot={:.4})",
+                            self.cash_carry_spot_qty
+                        ),
                     )
                     .await;
                 }
@@ -2157,7 +2615,8 @@ impl HlLiveManager {
                 .as_ref()
                 .map(|s| s.mark_px)
                 .unwrap_or(active_perp_mkt.mark_px);
-            let spot_upnl = (spot_px - self.cash_carry_spot_entry_px) * self.cash_carry_spot_qty;
+            let initial_spot_qty = self.cash_carry_spot_qty;
+            let spot_upnl = (spot_px - self.cash_carry_spot_entry_px) * initial_spot_qty;
             // On Hyperliquid cum_funding_since_open > 0 means paid by user; negate for net earned funding.
             let combined_upnl = spot_upnl + perp_pos.unrealized_pnl_usd - perp_pos.cum_funding_since_open;
 
@@ -2181,10 +2640,6 @@ impl HlLiveManager {
                     .close_cash_carry_spot_leg_ioc(&signer, 0.015)
                     .await
                     .unwrap_or((false, 0.0, 0.0));
-                if spot_filled > 0.0 {
-                    self.daily_orders_placed += 1;
-                    self.live_fills_count += 1;
-                }
                 if perp_closed {
                     self.daily_orders_placed += 1;
                     self.live_fills_count += 1;
@@ -2198,9 +2653,17 @@ impl HlLiveManager {
                         .positions
                         .iter()
                         .any(|p| p.coin.eq_ignore_ascii_case(&active_coin) && p.szi.abs() > 1e-8);
-                if perp_closed && spot_closed && perp_gone {
+                let spot_done = spot_closed
+                    && self.cash_carry_spot_qty < spot_min_step
+                    && self.pending_cash_carry_spot_unwind.is_none();
+                if perp_closed && spot_done && perp_gone {
+                    let closed_spot_qty = if spot_filled > 0.0 {
+                        spot_filled
+                    } else {
+                        initial_spot_qty
+                    };
                     let realized_spot = if spot_exit_px > 0.0 && self.cash_carry_spot_entry_px > 0.0 {
-                        (spot_exit_px - self.cash_carry_spot_entry_px) * spot_filled
+                        (spot_exit_px - self.cash_carry_spot_entry_px) * closed_spot_qty
                     } else {
                         spot_upnl
                     };
@@ -2214,6 +2677,7 @@ impl HlLiveManager {
                     self.cash_carry_perp_entry_px = 0.0;
                     self.cash_carry_entry_unix = 0;
                     self.cash_carry_low_fr_since_unix = None;
+                    self.pending_cash_carry_spot_unwind = None;
                     self.trend_last_exit_unix = now_unix;
                     self.last_status_message = Some(format!(
                         "[Cash & Carry {reason}] {active_coin} 両足決済完了 (確定目安 {:+.2}$ / FR {:+.1}%)",
@@ -2224,7 +2688,10 @@ impl HlLiveManager {
                         config,
                         markets,
                         "cash_carry_exit",
-                        &format!("{active_coin} 両足決済未完了 (perp={perp_closed}, spot={spot_closed})"),
+                        &format!(
+                            "{active_coin} 両足決済未完了 (perp={perp_closed}, spot={spot_done}, 残Spot={:.4})",
+                            self.cash_carry_spot_qty
+                        ),
                     )
                     .await;
                 }
@@ -2324,11 +2791,31 @@ impl HlLiveManager {
             .await?;
         if filled_spot_sz > 0.0 {
             self.daily_orders_placed += 1;
+            self.live_fills_count += 1;
+            self.cash_carry_coin = Some(perp_mkt.coin.clone());
+            self.cash_carry_spot_base_token = Some(spot_mkt.base_token.clone());
+            self.cash_carry_spot_qty = filled_spot_sz;
+            self.cash_carry_spot_entry_px = spot_fill_px;
+            self.cash_carry_perp_entry_px = 0.0;
+            self.cash_carry_entry_unix = now_unix;
+            self.persist_live_state_checked(config, markets, "cash_carry_spot_bought")
+                .await;
         }
         if !spot_ok || filled_spot_sz <= 0.0 {
             if filled_spot_sz > 0.0 {
-                let _ = self
-                    .execute_spot_order_ioc(&signer, &spot_mkt, false, filled_spot_sz, 0.015)
+                let _ = self.sync_account_logged("cash_carry_spot_partial_unwind").await;
+                if let Ok((true, _, _)) = self.close_cash_carry_spot_leg_ioc(&signer, 0.015).await {
+                    if self.cash_carry_spot_qty < spot_min_step
+                        && self.pending_cash_carry_spot_unwind.is_none()
+                    {
+                        self.cash_carry_coin = None;
+                        self.cash_carry_spot_base_token = None;
+                        self.cash_carry_spot_qty = 0.0;
+                        self.cash_carry_spot_entry_px = 0.0;
+                        self.cash_carry_entry_unix = 0;
+                    }
+                }
+                self.persist_live_state_checked(config, markets, "cash_carry_spot_partial_unwind")
                     .await;
             }
             self.last_status_message = Some(format!(
@@ -2372,7 +2859,7 @@ impl HlLiveManager {
         };
 
         if !perp_ok {
-            // Close any partial Perp fill first, then roll back Spot buy leg atomically
+            // Close any partial Perp fill first, then roll back Spot buy leg tracking remaining quantity on every attempt
             if self.sync_account_logged("cash_carry_partial_perp_check").await {
                 if let Some(ppos) = self
                     .last_account
@@ -2386,24 +2873,47 @@ impl HlLiveManager {
                         .await;
                 }
             }
+            let _ = self.sync_account_logged("cash_carry_spot_rollback_sync").await;
             let mut rolled_back = false;
-            for _attempt in 0..3 {
-                if let Ok((rb_ok, _, _)) = self
-                    .execute_spot_order_ioc(&signer, &spot_mkt, false, filled_spot_sz, 0.025)
-                    .await
-                {
-                    if rb_ok {
+            for attempt in 0..3 {
+                if attempt > 0 {
+                    let _ = self
+                        .sync_account_logged("cash_carry_spot_rollback_retry_sync")
+                        .await;
+                }
+                match self.close_cash_carry_spot_leg_ioc(&signer, 0.025).await {
+                    Ok((done, _, _))
+                        if done
+                            && self.cash_carry_spot_qty < spot_min_step
+                            && self.pending_cash_carry_spot_unwind.is_none() =>
+                    {
                         rolled_back = true;
                         break;
                     }
+                    Ok(_) => {
+                        if self.pending_cash_carry_spot_unwind.is_some() {
+                            break;
+                        }
+                    }
+                    Err(err) => {
+                        warn!(
+                            coin = %perp_mkt.coin,
+                            attempt,
+                            remaining_spot_qty = self.cash_carry_spot_qty,
+                            error = %err,
+                            "Spot rollback attempt errored/lost response"
+                        );
+                        if self.pending_cash_carry_spot_unwind.is_some() {
+                            break;
+                        }
+                    }
                 }
-                tokio::time::sleep(Duration::from_millis(250)).await;
+                tokio::time::sleep(self.retry_delay).await;
             }
             if !rolled_back {
-                // Record remaining Spot quantity so subsequent ticks NEVER orphan it!
+                // Keep decremented remaining Spot quantity (and any pending unwind CLOID) persisted
                 self.cash_carry_coin = Some(perp_mkt.coin.clone());
                 self.cash_carry_spot_base_token = Some(spot_mkt.base_token.clone());
-                self.cash_carry_spot_qty = filled_spot_sz;
                 self.cash_carry_spot_entry_px = spot_fill_px;
                 self.cash_carry_perp_entry_px = 0.0;
                 self.cash_carry_entry_unix = now_unix;
@@ -2411,10 +2921,21 @@ impl HlLiveManager {
                     config,
                     markets,
                     "cash_carry_rollback",
-                    &format!("{} Perpショート失敗後のSpot現物ロールバックに失敗", perp_mkt.coin),
+                    &format!(
+                        "{} Perpショート失敗後のSpot現物ロールバック未完了 (残Spot={:.4})",
+                        perp_mkt.coin, self.cash_carry_spot_qty
+                    ),
                 )
                 .await;
             } else {
+                self.cash_carry_coin = None;
+                self.cash_carry_spot_base_token = None;
+                self.cash_carry_spot_qty = 0.0;
+                self.cash_carry_spot_entry_px = 0.0;
+                self.cash_carry_perp_entry_px = 0.0;
+                self.cash_carry_entry_unix = 0;
+                self.cash_carry_low_fr_since_unix = None;
+                self.pending_cash_carry_spot_unwind = None;
                 self.last_status_message = Some(format!(
                     "[Cash & Carry 片足ロールバック] {} Perp不成立のため現物買いを即座に売却戻ししました",
                     perp_mkt.coin
@@ -2435,7 +2956,8 @@ impl HlLiveManager {
         self.cash_carry_perp_entry_px = perp_fill_px;
         self.cash_carry_entry_unix = now_unix;
         self.cash_carry_low_fr_since_unix = None;
-        self.live_fills_count += 2;
+        self.pending_cash_carry_spot_unwind = None;
+        self.live_fills_count += 1;
         self.last_status_message = Some(format!(
             "[Cash & Carry 構築完了] {} Spot買い {:.4} (@ ${:.4}) + Perpショート (@ ${:.4}) | FR {:+.1}% / ベーシス {:+.3}%",
             perp_mkt.coin,
@@ -2481,5 +3003,627 @@ mod tests {
         assert!(!should_finalize_pair_exit(true, false));
         assert!(!should_finalize_pair_exit(false, true));
         assert!(!should_finalize_pair_exit(false, false));
+    }
+
+    // ---- Mock Hyperliquid HTTP Harness for Tests #4 & #5 ----
+
+    #[derive(Clone)]
+    struct RecordedHlOrder {
+        asset: u32,
+        is_buy: bool,
+        size: f64,
+        reduce_only: bool,
+        cloid: Option<String>,
+    }
+
+    #[derive(Clone)]
+    struct MockHlState {
+        account_value_usd: f64,
+        usdc_total: f64,
+        /// coin -> (szi, entry_px, mark_px)
+        positions: HashMap<String, (f64, f64, f64)>,
+        /// spot base token -> (total, hold, mark_px)
+        spot_balances: HashMap<String, (f64, f64, f64)>,
+        open_orders: Vec<serde_json::Value>,
+        fills: Vec<serde_json::Value>,
+        order_statuses: HashMap<String, serde_json::Value>,
+        recorded_orders: Vec<RecordedHlOrder>,
+        /// Next scripted response per (asset, is_buy): "fill:<ratio_or_sz>:<avg_px>", "drop:<fill_sz>", "fail"
+        scripts: HashMap<(u32, bool), Vec<String>>,
+        next_oid: u64,
+        next_tid: u64,
+    }
+
+    impl MockHlState {
+        fn new(usdc: f64) -> Self {
+            Self {
+                account_value_usd: usdc,
+                usdc_total: usdc,
+                positions: HashMap::new(),
+                spot_balances: HashMap::new(),
+                open_orders: Vec::new(),
+                fills: Vec::new(),
+                order_statuses: HashMap::new(),
+                recorded_orders: Vec::new(),
+                scripts: HashMap::new(),
+                next_oid: 10_000,
+                next_tid: 50_000,
+            }
+        }
+    }
+
+    async fn spawn_mock_hl_server(
+        shared: std::sync::Arc<std::sync::Mutex<MockHlState>>,
+    ) -> String {
+        use axum::{
+            extract::State,
+            http::StatusCode,
+            response::IntoResponse,
+            routing::post,
+            Json, Router,
+        };
+        use std::sync::{Arc, Mutex};
+
+        type Shared = Arc<Mutex<MockHlState>>;
+
+        fn coin_for_asset(asset: u32) -> (&'static str, bool, f64) {
+            match asset {
+                0 => ("BTC", false, 50_000.0),
+                5 => ("SOL", false, 100.0),
+                150 => ("HYPE", false, 50.0),
+                10107 => ("HYPE", true, 50.0),
+                _ => ("SOL", false, 100.0),
+            }
+        }
+
+        async fn info_handler(
+            State(st): State<Shared>,
+            Json(body): Json<serde_json::Value>,
+        ) -> impl IntoResponse {
+            let typ = body.get("type").and_then(|v| v.as_str()).unwrap_or("");
+            let s = st.lock().unwrap();
+            match typ {
+                "userAbstraction" => Json(serde_json::json!("unifiedAccount")).into_response(),
+                "clearinghouseState" => {
+                    let asset_positions: Vec<serde_json::Value> = s
+                        .positions
+                        .iter()
+                        .filter(|(_, (szi, _, _))| szi.abs() > 1e-8)
+                        .map(|(coin, &(szi, entry_px, mark_px))| {
+                            serde_json::json!({
+                                "position": {
+                                    "coin": coin,
+                                    "szi": format!("{szi:.6}"),
+                                    "entryPx": format!("{entry_px:.4}"),
+                                    "positionValue": format!("{:.4}", szi.abs() * mark_px),
+                                    "unrealizedPnl": "0.0",
+                                    "leverage": { "value": 1 },
+                                    "cumFunding": { "sinceOpen": "0.0" }
+                                }
+                            })
+                        })
+                        .collect();
+                    Json(serde_json::json!({
+                        "marginSummary": {
+                            "accountValue": format!("{:.4}", s.account_value_usd),
+                            "totalMarginUsed": "10.0"
+                        },
+                        "withdrawable": format!("{:.4}", s.usdc_total * 0.5),
+                        "assetPositions": asset_positions
+                    }))
+                    .into_response()
+                }
+                "spotClearinghouseState" => {
+                    let mut balances = vec![serde_json::json!({
+                        "coin": "USDC",
+                        "token": 0,
+                        "total": format!("{:.4}", s.usdc_total),
+                        "hold": "0.0",
+                        "entryNtl": "0.0"
+                    })];
+                    for (tok, &(tot, hold, _)) in &s.spot_balances {
+                        balances.push(serde_json::json!({
+                            "coin": tok,
+                            "token": 150,
+                            "total": format!("{tot:.6}"),
+                            "hold": format!("{hold:.6}"),
+                            "entryNtl": format!("{:.4}", tot * 50.0)
+                        }));
+                    }
+                    Json(serde_json::json!({
+                        "balances": balances,
+                        "tokenToAvailableAfterMaintenance": [[0, format!("{:.4}", s.usdc_total)]]
+                    }))
+                    .into_response()
+                }
+                "openOrders" => Json(serde_json::Value::Array(s.open_orders.clone())).into_response(),
+                "userFills" => Json(serde_json::Value::Array(s.fills.clone())).into_response(),
+                "orderStatus" => {
+                    let cloid = body.get("oid").and_then(|v| v.as_str()).unwrap_or("");
+                    if let Some(resp) = s.order_statuses.get(cloid) {
+                        Json(resp.clone()).into_response()
+                    } else {
+                        Json(serde_json::json!({ "status": "unknownOid" })).into_response()
+                    }
+                }
+                "l2Book" => {
+                    let coin = body.get("coin").and_then(|v| v.as_str()).unwrap_or("@107");
+                    let px = match coin {
+                        "BTC" => 50_000.0,
+                        "SOL" => 100.0,
+                        _ => 50.0,
+                    };
+                    Json(serde_json::json!({
+                        "levels": [
+                            [{ "px": format!("{px:.4}"), "sz": "1000" }],
+                            [{ "px": format!("{px:.4}"), "sz": "1000" }]
+                        ]
+                    }))
+                    .into_response()
+                }
+                _ => Json(serde_json::json!({})).into_response(),
+            }
+        }
+
+        async fn exchange_handler(
+            State(st): State<Shared>,
+            Json(body): Json<serde_json::Value>,
+        ) -> impl IntoResponse {
+            let action = body.get("action").cloned().unwrap_or(serde_json::json!({}));
+            let typ = action.get("type").and_then(|v| v.as_str()).unwrap_or("");
+            if typ != "order" {
+                return Json(serde_json::json!({ "status": "ok" })).into_response();
+            }
+            let ord = &action["orders"][0];
+            let asset = ord.get("a").and_then(|v| v.as_u64()).unwrap_or(0) as u32;
+            let is_buy = ord.get("b").and_then(|v| v.as_bool()).unwrap_or(false);
+            let size: f64 = ord
+                .get("s")
+                .and_then(|v| v.as_str().and_then(|x| x.parse().ok()).or_else(|| v.as_f64()))
+                .unwrap_or(0.0);
+            let reduce_only = ord.get("r").and_then(|v| v.as_bool()).unwrap_or(false);
+            let cloid = ord
+                .get("c")
+                .and_then(|v| v.as_str())
+                .map(|s| s.to_string());
+
+            let mut s = st.lock().unwrap();
+            s.recorded_orders.push(RecordedHlOrder {
+                asset,
+                is_buy,
+                size,
+                reduce_only,
+                cloid: cloid.clone(),
+            });
+
+            let script = s
+                .scripts
+                .get_mut(&(asset, is_buy))
+                .and_then(|q| if q.is_empty() { None } else { Some(q.remove(0)) })
+                .unwrap_or_else(|| "full".to_string());
+
+            if script == "fail" {
+                return Json(serde_json::json!({
+                    "status": "ok",
+                    "response": { "data": { "statuses": [{ "error": "Mock order rejected/no liquidity" }] } }
+                }))
+                .into_response();
+            }
+
+            let (coin, is_spot, def_px) = coin_for_asset(asset);
+            s.next_oid += 1;
+            let oid = s.next_oid;
+            let now_ms = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|d| d.as_millis() as u64)
+                .unwrap_or(1_765_000_000_000);
+
+            let mut drop_response = false;
+            let fill_sz = if let Some(rest) = script.strip_prefix("drop:") {
+                drop_response = true;
+                rest.parse::<f64>().unwrap_or(size).min(size)
+            } else if let Some(rest) = script.strip_prefix("fill:") {
+                rest.parse::<f64>().unwrap_or(size).min(size)
+            } else {
+                size
+            };
+
+            if fill_sz > 0.0 {
+                if is_spot {
+                    let entry = s.spot_balances.entry(coin.to_string()).or_insert((0.0, 0.0, def_px));
+                    if is_buy {
+                        entry.0 += fill_sz;
+                    } else {
+                        entry.0 = (entry.0 - fill_sz).max(0.0);
+                    }
+                } else {
+                    let delta = if is_buy { fill_sz } else { -fill_sz };
+                    let entry = s.positions.entry(coin.to_string()).or_insert((0.0, def_px, def_px));
+                    entry.0 += delta;
+                    if entry.0.abs() < 1e-8 {
+                        s.positions.remove(coin);
+                    }
+                }
+                s.next_tid += 1;
+                let tid = s.next_tid;
+                let mut fill_json = serde_json::json!({
+                    "coin": if is_spot { "@107" } else { coin },
+                    "oid": oid,
+                    "tid": tid,
+                    "time": now_ms,
+                    "side": if is_buy { "B" } else { "A" },
+                    "dir": if is_buy { "Buy" } else { "Sell" },
+                    "px": format!("{def_px:.4}"),
+                    "sz": format!("{fill_sz:.6}"),
+                    "closedPnl": "0.0",
+                    "fee": "0.01"
+                });
+                if let Some(ref c) = cloid {
+                    fill_json
+                        .as_object_mut()
+                        .unwrap()
+                        .insert("cloid".to_string(), serde_json::json!(c));
+                }
+                s.fills.push(fill_json);
+            }
+
+            if let Some(c) = cloid {
+                let rem = (size - fill_sz).max(0.0);
+                s.order_statuses.insert(
+                    c.clone(),
+                    serde_json::json!({
+                        "status": "order",
+                        "order": {
+                            "order": {
+                                "coin": if is_spot { "@107" } else { coin },
+                                "side": if is_buy { "B" } else { "A" },
+                                "limitPx": format!("{def_px:.4}"),
+                                "origSz": format!("{size:.6}"),
+                                "sz": format!("{rem:.6}"),
+                                "oid": oid,
+                                "cloid": c
+                            },
+                            "status": if rem <= 1e-6 { "filled" } else { "canceled" }
+                        }
+                    }),
+                );
+            }
+
+            if drop_response {
+                return (StatusCode::BAD_GATEWAY, "dropped exchange response").into_response();
+            }
+
+            Json(serde_json::json!({
+                "status": "ok",
+                "response": {
+                    "data": {
+                        "statuses": [{
+                            "filled": {
+                                "totalSz": format!("{fill_sz:.6}"),
+                                "avgPx": format!("{def_px:.4}")
+                            }
+                        }]
+                    }
+                }
+            }))
+            .into_response()
+        }
+
+        let app = Router::new()
+            .route("/info", post(info_handler))
+            .route("/exchange", post(exchange_handler))
+            .with_state(shared);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        format!("http://{addr}")
+    }
+
+    fn test_hl_signer() -> PrivateKeySigner {
+        PrivateKeySigner::from_str(
+            "0x0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+        )
+        .unwrap()
+    }
+
+    fn make_hl_test_markets() -> (HashMap<String, HlAssetMarket>, HashMap<String, HlSpotMarket>) {
+        let mut markets = HashMap::new();
+        markets.insert(
+            "BTC".to_string(),
+            HlAssetMarket {
+                coin: "BTC".to_string(),
+                asset_index: 0,
+                sz_decimals: 5,
+                max_leverage: 10,
+                mark_px: 50_000.0,
+                mid_px: 50_000.0,
+                funding_1h: 0.00001,
+                funding_apr_pct: 8.76,
+                day_ntl_vlm: 500_000_000.0,
+            },
+        );
+        markets.insert(
+            "SOL".to_string(),
+            HlAssetMarket {
+                coin: "SOL".to_string(),
+                asset_index: 5,
+                sz_decimals: 2,
+                max_leverage: 10,
+                mark_px: 100.0,
+                mid_px: 100.0,
+                funding_1h: 0.00001,
+                funding_apr_pct: 8.76,
+                day_ntl_vlm: 100_000_000.0,
+            },
+        );
+        markets.insert(
+            "HYPE".to_string(),
+            HlAssetMarket {
+                coin: "HYPE".to_string(),
+                asset_index: 150,
+                sz_decimals: 2,
+                max_leverage: 5,
+                mark_px: 50.0,
+                mid_px: 50.0,
+                funding_1h: 0.0001,
+                funding_apr_pct: 87.6,
+                day_ntl_vlm: 100_000_000.0,
+            },
+        );
+        let mut spot = HashMap::new();
+        spot.insert(
+            "HYPE".to_string(),
+            HlSpotMarket {
+                perp_coin: "HYPE".to_string(),
+                base_token: "HYPE".to_string(),
+                base_token_index: 150,
+                pair_name: "@107".to_string(),
+                spot_index: 107,
+                asset_id: 10_107,
+                sz_decimals: 2,
+                mark_px: 50.0,
+                mid_px: 50.0,
+                day_ntl_vlm: 50_000_000.0,
+            },
+        );
+        (markets, spot)
+    }
+
+    #[tokio::test]
+    async fn cash_carry_unwind_subtracts_fills_reconciles_lost_response_and_preserves_manual_spot_across_restart() {
+        let dir = std::env::temp_dir().join(format!(
+            "hl_fix4_test_{}_{}",
+            std::process::id(),
+            unix_now_secs()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        let state_path = dir.join("hl_state.json");
+
+        let mut cfg = HlBotConfig::from_env().unwrap();
+        cfg.live_state_path = state_path.clone();
+        cfg.private_key = Some(
+            "0x0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef".to_string(),
+        );
+        cfg.strategy_mode = HlStrategyMode::CashCarry;
+        cfg.symbol = "HYPE".to_string();
+        cfg.leverage = 1;
+        // effective_budget = 1125 -> compute_cash_carry_leg_notional(1125, 1) = 1125 / 2.25 = 500 -> 10.0 HYPE @ $50
+        cfg.budget_usd = 1_125.0;
+
+        let (markets, spot_mkts) = make_hl_test_markets();
+        let st = std::sync::Arc::new(std::sync::Mutex::new(MockHlState::new(5_000.0)));
+        {
+            let mut s = st.lock().unwrap();
+            // User already holds 15.0 manual HYPE spot separately from the strategy!
+            s.spot_balances.insert("HYPE".to_string(), (15.0, 0.0, 50.0));
+            // Perp SHORT fails -> forces Spot unwind!
+            s.scripts.insert((150, false), vec!["fail".to_string()]);
+            // Spot unwind script inside rollback:
+            // Attempt 1 fills 6.0 and DROPS HTTP response -> reconciles via orderStatus(cloid) to 6.0 sold!
+            // Attempts 2 & 3 fail so 4.0 remains for post-restart recovery!
+            s.scripts.insert(
+                (10_107, false),
+                vec![
+                    "drop:6.0".to_string(),
+                    "fail".to_string(),
+                    "fail".to_string(),
+                ],
+            );
+        }
+        let base_url = spawn_mock_hl_server(st.clone()).await;
+
+        let client = HyperliquidClient::with_urls(
+            Client::new(),
+            format!("{base_url}/info"),
+            format!("{base_url}/exchange"),
+        );
+        let mut spot_px = HashMap::new();
+        spot_px.insert("HYPE".to_string(), 50.0);
+
+        let mut mgr = HlLiveManager::initialize(Client::new(), &cfg).unwrap();
+        mgr.configure_test_transport(client.clone(), Duration::from_millis(2));
+        mgr.update_spot_markets(spot_mkts.clone(), spot_px.clone());
+        mgr.update_perp_px_cache(&markets);
+        mgr.mode = HlExecutionMode::Live;
+        mgr.account_address = Some(test_hl_signer().address());
+        mgr.sync_account().await.unwrap();
+
+        mgr.tick_live_cash_carry(&cfg, &markets).await.unwrap();
+
+        // After initial entry attempt: Spot bought 10.0 (total 25.0), Perp failed, attempt 1 sold 6.0 (dropped response -> reconciled to 6.0),
+        // retry loop did NOT oversell on attempts 2-3 (each requested <= 4.0!), and 4.0 strategy qty remains persisted!
+        assert!((mgr.cash_carry_spot_qty - 4.0).abs() < 1e-6, "got {}", mgr.cash_carry_spot_qty);
+        assert!(mgr.pending_cash_carry_spot_unwind.is_none());
+        {
+            let s = st.lock().unwrap();
+            let sell_sizes: Vec<f64> = s
+                .recorded_orders
+                .iter()
+                .filter(|o| o.asset == 10_107 && !o.is_buy)
+                .map(|o| o.size)
+                .collect();
+            assert_eq!(sell_sizes, vec![10.0, 4.0, 4.0]);
+            assert!((s.spot_balances["HYPE"].0 - 19.0).abs() < 1e-6);
+        }
+
+        // Restart fresh HlLiveManager from disk and allow the remaining 4.0 sell to fill
+        let mut restarted = HlLiveManager::initialize(Client::new(), &cfg).unwrap();
+        restarted.configure_test_transport(client, Duration::from_millis(2));
+        restarted.update_spot_markets(spot_mkts, spot_px);
+        restarted.update_perp_px_cache(&markets);
+        restarted.mode = HlExecutionMode::Live;
+        restarted.account_address = Some(test_hl_signer().address());
+        assert!((restarted.cash_carry_spot_qty - 4.0).abs() < 1e-6);
+
+        restarted.sync_account().await.unwrap();
+        restarted.tick_live_cash_carry(&cfg, &markets).await.unwrap();
+
+        assert!(restarted.cash_carry_spot_qty.abs() < 1e-6);
+        assert!(restarted.cash_carry_coin.is_none());
+        {
+            let s = st.lock().unwrap();
+            let last_sell = s
+                .recorded_orders
+                .iter()
+                .rfind(|o| o.asset == 10_107 && !o.is_buy)
+                .unwrap();
+            assert!((last_sell.size - 4.0).abs() < 1e-6, "next sell must be <= 4.0");
+            assert!(last_sell.cloid.is_some(), "spot unwind order must send cloid for lost-response reconciliation");
+            // Manual 15.0 Spot balance must remain completely untouched!
+            assert!((s.spot_balances["HYPE"].0 - 15.0).abs() < 1e-6);
+        }
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn pair_trade_sizes_btc_hedge_to_actual_alt_fill_and_tracks_partial_btc_imbalance() {
+        let dir = std::env::temp_dir().join(format!(
+            "hl_fix5_test_{}_{}",
+            std::process::id(),
+            unix_now_secs()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        let state_path = dir.join("hl_state.json");
+
+        let mut cfg = HlBotConfig::from_env().unwrap();
+        cfg.live_state_path = state_path.clone();
+        cfg.private_key = Some(
+            "0x0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef".to_string(),
+        );
+        cfg.strategy_mode = HlStrategyMode::PairTrade;
+        cfg.symbol = "SOL".to_string();
+        cfg.leverage = 1;
+        // budget = $2,000 -> leg_ntl = $1,000 planned per side
+        cfg.budget_usd = 2_000.0;
+
+        let (markets, _) = make_hl_test_markets();
+        let st = std::sync::Arc::new(std::sync::Mutex::new(MockHlState::new(5_000.0)));
+        {
+            let mut s = st.lock().unwrap();
+            // Planned SOL buy is $1,000 (10.0 SOL), but mock fills only 1.0 SOL ($100).
+            // Then immediate trim in entry tick fails once so imbalance remains tracked on disk!
+            s.scripts
+                .insert((5, true), vec!["fill:1.0".to_string()]);
+            s.scripts
+                .insert((5, false), vec!["fail".to_string()]);
+            // BTC hedge short ($100 requested -> 0.002 BTC) partially fills only 0.0008 BTC ($40)!
+            s.scripts
+                .insert((0, false), vec!["fill:0.0008".to_string()]);
+        }
+        let base_url = spawn_mock_hl_server(st.clone()).await;
+        let client = HyperliquidClient::with_urls(
+            Client::new(),
+            format!("{base_url}/info"),
+            format!("{base_url}/exchange"),
+        );
+
+        let mut mgr = HlLiveManager::initialize(Client::new(), &cfg).unwrap();
+        mgr.configure_test_transport(client.clone(), Duration::from_millis(2));
+        mgr.update_perp_px_cache(&markets);
+        mgr.mode = HlExecutionMode::Live;
+        mgr.account_address = Some(test_hl_signer().address());
+
+        // Populate 75 aligned 1h candles centered around SOL=108 / BTC=50k so SOL=100 triggers LONG SOL / SHORT BTC (z <= -2.0)
+        let mut sol_bars = Vec::with_capacity(75);
+        let mut btc_bars = Vec::with_capacity(75);
+        for i in 0..75u64 {
+            let ts = 1_765_000_000_000 + i * 3_600_000;
+            let osc = ((i % 4) as f64) - 1.5;
+            sol_bars.push(HlCandle {
+                open_time_ms: ts,
+                high: 109.0 + osc * 0.4,
+                low: 107.0 + osc * 0.4,
+                close: 108.0 + osc * 0.4,
+            });
+            btc_bars.push(HlCandle {
+                open_time_ms: ts,
+                high: 50_200.0 + osc * 80.0,
+                low: 49_800.0 + osc * 80.0,
+                close: 50_000.0 + osc * 80.0,
+            });
+        }
+        mgr.mn_candles.insert("SOL".to_string(), sol_bars.clone());
+        mgr.mn_candles.insert("BTC".to_string(), btc_bars.clone());
+        mgr.sync_account().await.unwrap();
+
+        mgr.tick_live_pair_trade(&cfg, &markets).await.unwrap();
+
+        {
+            let s = st.lock().unwrap();
+            let btc_short_ord = s
+                .recorded_orders
+                .iter()
+                .find(|o| o.asset == 0 && !o.is_buy)
+                .expect("BTC short hedge order must be placed");
+            let btc_req_notional = btc_short_ord.size * 50_000.0;
+            // Must be sized from actual $100 ALT fill (0.002 BTC = $100), NOT planned $1,000 (0.02 BTC)!
+            assert!(
+                (btc_req_notional - 100.0).abs() < 1e-6,
+                "expected BTC order notional $100, got ${btc_req_notional}"
+            );
+            assert!(!btc_short_ord.reduce_only);
+        }
+
+        // Because BTC filled only $40 vs SOL $100 and immediate trim failed, pair MUST NOT be marked established!
+        assert_eq!(mgr.strategy_entry_unix, 0);
+        assert!(mgr.pair_trade_pending_reconcile.is_some());
+        let msg = mgr.last_status_message.as_deref().unwrap_or("");
+        assert!(!msg.contains("突入"), "must not report established: {msg}");
+        assert!(!msg.contains("保有中"), "must not report active pair: {msg}");
+
+        // Restart fresh HlLiveManager from disk and allow the excess SOL trim to succeed
+        let mut restarted = HlLiveManager::initialize(Client::new(), &cfg).unwrap();
+        restarted.configure_test_transport(client, Duration::from_millis(2));
+        restarted.update_perp_px_cache(&markets);
+        restarted.mode = HlExecutionMode::Live;
+        restarted.account_address = Some(test_hl_signer().address());
+        restarted.mn_candles.insert("SOL".to_string(), sol_bars);
+        restarted.mn_candles.insert("BTC".to_string(), btc_bars);
+        assert!(restarted.pair_trade_pending_reconcile.is_some());
+
+        restarted.sync_account().await.unwrap();
+        restarted.tick_live_pair_trade(&cfg, &markets).await.unwrap();
+
+        // Now SOL was trimmed by 0.60 ($60) to match BTC $40 -> Hedged!
+        assert!(restarted.pair_trade_pending_reconcile.is_none());
+        assert!(restarted.strategy_entry_unix > 0);
+        {
+            let s = st.lock().unwrap();
+            let sol_szi = s.positions["SOL"].0;
+            let btc_szi = s.positions["BTC"].0;
+            assert!((sol_szi - 0.40).abs() < 1e-6, "got SOL {sol_szi}");
+            assert!((btc_szi + 0.0008).abs() < 1e-6, "got BTC {btc_szi}");
+            let trim_ord = s
+                .recorded_orders
+                .iter()
+                .rfind(|o| o.asset == 5 && !o.is_buy && o.reduce_only)
+                .expect("expected reduce-only SOL trim order");
+            assert!((trim_ord.size - 0.6).abs() < 1e-6);
+        }
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

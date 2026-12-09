@@ -432,6 +432,8 @@ impl HlLiveManager {
         self.cash_carry_perp_entry_px = d.cash_carry_perp_entry_px;
         self.cash_carry_entry_unix = d.cash_carry_entry_unix;
         self.cash_carry_low_fr_since_unix = d.cash_carry_low_fr_since_unix;
+        self.pending_cash_carry_spot_unwind = d.pending_cash_carry_spot_unwind;
+        self.pair_trade_pending_reconcile = d.pair_trade_pending_reconcile;
         self.mn_vol_brake_enabled = d.mn_vol_brake_enabled;
         self.mn_maker_fills_count = d.mn_maker_fills_count;
         self.mn_ioc_fills_count = d.mn_ioc_fills_count;
@@ -548,6 +550,8 @@ impl HlLiveManager {
             cash_carry_perp_entry_px: self.cash_carry_perp_entry_px,
             cash_carry_entry_unix: self.cash_carry_entry_unix,
             cash_carry_low_fr_since_unix: self.cash_carry_low_fr_since_unix,
+            pending_cash_carry_spot_unwind: self.pending_cash_carry_spot_unwind.clone(),
+            pair_trade_pending_reconcile: self.pair_trade_pending_reconcile.clone(),
             mn_vol_brake_enabled: self.mn_vol_brake_enabled,
             mn_maker_fills_count: self.mn_maker_fills_count,
             mn_ioc_fills_count: self.mn_ioc_fills_count,

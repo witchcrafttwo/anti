@@ -3,6 +3,8 @@ use std::{env, path::PathBuf, str::FromStr};
 use alloy::{primitives::Address, signers::local::PrivateKeySigner};
 use anyhow::{bail, Context, Result};
 
+use crate::ai_committee::AI_MAX_LEVERAGE;
+
 pub const MONITORED_HL_COINS: &[&str] = &["SOL", "ETH", "BTC", "DOGE", "XRP", "SUI", "HYPE"];
 pub const MN_UNIVERSE_COINS: &[&str] = &[
     "BTC", "ETH", "SOL", "XRP", "DOGE", "SUI", "LINK", "ADA", "AAVE", "BNB", "UNI", "NEAR",
@@ -115,6 +117,21 @@ impl HlStrategyMode {
             Self::Funding => "funding",
             Self::CashCarry => "cash_carry",
             Self::Trend => "trend",
+        }
+    }
+
+    pub fn live_leverage_limit(self) -> u32 {
+        match self {
+            Self::MarketNeutral | Self::ShortTermReversal => MAX_HL_MN_LEVERAGE,
+            Self::MacroTrend
+            | Self::WickCatcher
+            | Self::DipBuyer
+            | Self::BbReversion
+            | Self::PairTrade
+            | Self::AutoPredict => MAX_HL_MACRO_TREND_LEVERAGE,
+            Self::CashCarry => MAX_HL_CASH_CARRY_LEVERAGE,
+            Self::AiCommittee | Self::Funding => AI_MAX_LEVERAGE,
+            _ => MAX_HL_LEVERAGE,
         }
     }
 
