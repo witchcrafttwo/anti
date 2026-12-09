@@ -15,9 +15,9 @@ use tracing::{error, warn};
 
 use crate::{
     ai_committee::{
-        compute_local_calibration, AiCalibrationStats, AiCommitteeModels, AiCommitteeRunBrief,
-        AiCommitteeRunOutcome, AiCommitteeRunSummary, AiCommitteeTelemetry, LocalAiOutcomeRecord,
-        AI_MAX_DAILY_SWITCHES, AI_MAX_LEVERAGE,
+        build_gemini_http_client, compute_local_calibration, AiCalibrationStats,
+        AiCommitteeModels, AiCommitteeRunBrief, AiCommitteeRunOutcome, AiCommitteeRunSummary,
+        AiCommitteeTelemetry, LocalAiOutcomeRecord, AI_MAX_DAILY_SWITCHES, AI_MAX_LEVERAGE,
     },
     client::{
         format_hl_price, format_hl_size, format_hl_spot_price, HlAccountState, HlAssetMarket,
@@ -561,6 +561,7 @@ pub struct HlModeCommand {
 
 pub struct HlLiveManager {
     client: HyperliquidClient,
+    gemini_http: Client,
     signer: Option<PrivateKeySigner>,
     account_address: Option<Address>,
     mode: HlExecutionMode,
@@ -747,9 +748,12 @@ impl HlLiveManager {
         let simulator = HlPaperSimulator::load_or_default(&sim_path, default_sim_cfg, unix_now_secs());
         let (ai_result_tx, ai_result_rx) = mpsc::unbounded_channel();
         let pg_store = PgStoreHandle::start(config.database_url.clone());
+        let gemini_http = build_gemini_http_client(config.gemini_timeout_secs)
+            .context("Failed to initialize dedicated HTTP client for Gemini")?;
 
         let mut mgr = Self {
             client: HyperliquidClient::new(http),
+            gemini_http,
             signer,
             account_address,
             mode: if config.execution_mode == HlExecutionMode::Live && config.private_key.is_some()

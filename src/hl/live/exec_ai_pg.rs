@@ -236,11 +236,17 @@ impl HlLiveManager {
         markets: &HashMap<String, HlAssetMarket>,
         is_manual: bool,
     ) -> Result<()> {
-        let Some(api_key) = config.gemini_api_key.clone() else {
+        let Some(raw_api_key) = config.gemini_api_key.as_deref() else {
             return Err(anyhow!(
                 "GEMINI_API_KEY が未設定のため 4段階 Gemini 議論を実行できません"
             ));
         };
+        let api_key = raw_api_key.trim().to_string();
+        if api_key.is_empty() {
+            return Err(anyhow!(
+                "GEMINI_API_KEY が空文字のため 4段階 Gemini 議論を実行できません"
+            ));
+        }
         if self.ai_debate_in_progress {
             return Err(anyhow!(
                 "現在バックグラウンドで AI 議論を実行中です。完了まで数秒お待ちください"
@@ -379,7 +385,8 @@ impl HlLiveManager {
             .map(|(k, m)| (k.clone(), m.mark_px))
             .collect();
 
-        let http = self.client.http_client().clone();
+        let hub_http = self.client.http_client().clone();
+        let gemini_http = self.gemini_http.clone();
         let hub_url = config.dashboard_hub_url.clone();
         let tx = self.ai_result_tx.clone();
         self.ai_debate_in_progress = true;
@@ -393,7 +400,7 @@ impl HlLiveManager {
         ));
 
         tokio::spawn(async move {
-            let (headlines, fng) = fetch_news_and_fng(&http, &hub_url).await;
+            let (headlines, fng) = fetch_news_and_fng(&hub_http, &hub_url).await;
             context.news_headlines = headlines;
             let fng_val_i32 = fng.as_ref().map(|(v, _)| *v as i32);
             if let Some((v, lbl)) = fng {
@@ -401,9 +408,14 @@ impl HlLiveManager {
                 context.fear_greed_label = Some(lbl);
             }
             let input_summary_json = serde_json::to_value(&context).unwrap_or_else(|_| json!({}));
-            let res =
-                run_four_stage_debate(&http, GEMINI_API_BASE_URL, &api_key, &models, &context)
-                    .await;
+            let res = run_four_stage_debate(
+                &gemini_http,
+                GEMINI_API_BASE_URL,
+                &api_key,
+                &models,
+                &context,
+            )
+            .await;
             let outcome = match res {
                 Ok(debate) => {
                     let sym_key = debate.judge.target_symbol.trim().to_ascii_uppercase();
@@ -429,13 +441,17 @@ impl HlLiveManager {
                 }
                 Err(err) => {
                     let is_rl = matches!(err, crate::ai_committee::GeminiCallError::RateLimited(_));
-                    let is_transient_5xx =
-                        matches!(err, crate::ai_committee::GeminiCallError::ServerError(_));
+                    let msg = err.to_string();
+                    let is_transient = matches!(
+                        err,
+                        crate::ai_committee::GeminiCallError::ServerError(_)
+                    ) || msg.contains("[timeout")
+                        || msg.contains("[connect");
                     AiCommitteeRunOutcome::Failed {
                         at_unix: unix_now_secs(),
-                        message: err.to_string(),
+                        message: msg,
                         is_rate_limited: is_rl,
-                        is_transient_server_error: is_transient_5xx,
+                        is_transient_server_error: is_transient,
                     }
                 }
             };

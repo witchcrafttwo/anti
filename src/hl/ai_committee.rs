@@ -22,9 +22,9 @@ pub const AI_MAX_LEVERAGE: u32 = 2;
 pub const AI_DD_OFFENSIVE_BLOCK_RATIO: f64 = 0.60;
 pub const AI_CALIBRATION_MIN_SAMPLES: u64 = 20;
 pub const AI_MIN_CALIBRATED_CONFIDENCE: f64 = 65.0;
-pub const GEMINI_CALL_TIMEOUT_SECS: u64 = 30;
-pub const GEMINI_5XX_RETRY_DELAYS_MS: &[u64] = &[2_000, 5_000, 10_000];
-pub const GEMINI_FALLBACK_5XX_RETRY_DELAYS_MS: &[u64] = &[2_000];
+pub const GEMINI_DEFAULT_TIMEOUT_SECS: u64 = 120;
+pub const GEMINI_RETRY_DELAYS_MS: &[u64] = &[2_000, 5_000];
+pub const GEMINI_FALLBACK_RETRY_DELAYS_MS: &[u64] = &[2_000];
 pub const AI_TRANSIENT_RETRY_INTERVAL_SECS: u64 = 15 * 60;
 pub const MAX_RECENT_LOCAL_OUTCOMES: usize = 200;
 pub const MAX_RECENT_RUN_BRIEFS: usize = 8;
@@ -794,8 +794,81 @@ fn collapse_and_cap(s: &str, max_chars: usize) -> String {
     }
 }
 
-/// Formats Gemini HTTP errors cleanly (`[{stage} / {model}] HTTP {status} {err_status}: {message}`),
-/// extracting structured JSON error fields when present and redacting `api_key`.
+/// Builds a dedicated `reqwest::Client` for Gemini REST calls so Hyperliquid API timeouts
+/// and connection pools never interfere with long multi-stage AI inference requests.
+pub fn build_gemini_http_client(timeout_secs: u64) -> anyhow::Result<reqwest::Client> {
+    reqwest::Client::builder()
+        .connect_timeout(Duration::from_secs(15))
+        .timeout(Duration::from_secs(timeout_secs.clamp(10, 600)))
+        .pool_idle_timeout(Duration::from_secs(30))
+        .tcp_keepalive(Duration::from_secs(30))
+        .user_agent("antigravity-hl-bot-gemini/0.1")
+        .build()
+        .map_err(anyhow::Error::from)
+}
+
+/// Formats full `reqwest::Error` diagnostics including `is_timeout`/`is_connect`/`is_builder`
+/// classification and the complete `std::error::Error::source()` chain, redacting `api_key`.
+pub fn format_reqwest_error_detail(err: &reqwest::Error, api_key: &str) -> String {
+    let mut flags: Vec<&'static str> = Vec::new();
+    if err.is_timeout() {
+        flags.push("timeout");
+    }
+    if err.is_connect() {
+        flags.push("connect");
+    }
+    if err.is_builder() {
+        flags.push("builder");
+    }
+    if err.is_request() {
+        flags.push("request");
+    }
+    if err.is_body() {
+        flags.push("body");
+    }
+    if err.is_decode() {
+        flags.push("decode");
+    }
+
+    let mut chain: Vec<String> = Vec::new();
+    let top = err.to_string();
+    if !top.is_empty() {
+        chain.push(top);
+    }
+    let mut cur: Option<&(dyn std::error::Error + 'static)> = std::error::Error::source(err);
+    while let Some(src) = cur {
+        let s = src.to_string();
+        if !s.is_empty() && chain.last().is_none_or(|prev| prev != &s) {
+            chain.push(s);
+        }
+        cur = src.source();
+    }
+
+    let clean = sanitize_error_str(&chain.join(" -> "), api_key);
+    if flags.is_empty() {
+        clean
+    } else {
+        format!("[{}] {}", flags.join(","), clean)
+    }
+}
+
+fn retry_sleep_duration(attempt: usize, retry_delays_ms: &[u64]) -> Option<Duration> {
+    let &base_ms = retry_delays_ms.get(attempt)?;
+    let jitter_ms = if base_ms >= 1_000 {
+        u64::from(
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|d| d.subsec_millis() % 350)
+                .unwrap_or(0),
+        )
+    } else {
+        0
+    };
+    Some(Duration::from_millis(base_ms.saturating_add(jitter_ms)))
+}
+
+/// Formats Gemini HTTP errors cleanly (`[{stage} / {model}] HTTP {status} ...`),
+/// preserving status code + up to 500 characters of response body and redacting `api_key`.
 pub fn format_gemini_http_error(
     stage: &str,
     model: &str,
@@ -804,6 +877,7 @@ pub fn format_gemini_http_error(
     api_key: &str,
 ) -> String {
     let clean = sanitize_error_str(raw_body, api_key);
+    let body_cap = collapse_and_cap(&clean, 500);
     if let Ok(val) = serde_json::from_str::<Value>(&clean) {
         if let Some(msg) = val.pointer("/error/message").and_then(|v| v.as_str()) {
             let msg_cap = collapse_and_cap(msg, 240);
@@ -813,12 +887,13 @@ pub fn format_gemini_http_error(
                 .map(str::trim)
                 .filter(|s| !s.is_empty());
             return match err_status {
-                Some(st) => format!("[{stage} / {model}] HTTP {status_code} {st}: {msg_cap}"),
-                None => format!("[{stage} / {model}] HTTP {status_code}: {msg_cap}"),
+                Some(st) => {
+                    format!("[{stage} / {model}] HTTP {status_code} {st}: {msg_cap} | body={body_cap}")
+                }
+                None => format!("[{stage} / {model}] HTTP {status_code}: {msg_cap} | body={body_cap}"),
             };
         }
     }
-    let body_cap = collapse_and_cap(&clean, 240);
     if body_cap.is_empty() {
         format!("[{stage} / {model}] HTTP {status_code}")
     } else {
@@ -826,8 +901,8 @@ pub fn format_gemini_http_error(
     }
 }
 
-/// Calls Gemini REST `generateContent` with `responseMimeType: "application/json"`, 30s timeout,
-/// zero secret leakage in errors, immediate fail-closed on 429, and exponential backoff on 5xx.
+/// Calls Gemini REST `generateContent` with `responseMimeType: "application/json"`,
+/// trimmed `x-goog-api-key` header, full error-chain logging, and 2x retry on transient failures.
 #[cfg(test)]
 pub async fn call_gemini_json<T: DeserializeOwned>(
     client: &reqwest::Client,
@@ -847,7 +922,7 @@ pub async fn call_gemini_json<T: DeserializeOwned>(
         "Gemini",
         system_prompt,
         user_payload,
-        GEMINI_5XX_RETRY_DELAYS_MS,
+        GEMINI_RETRY_DELAYS_MS,
     )
     .await
 }
@@ -861,6 +936,7 @@ pub async fn call_gemini_json_with_retry_delays<T: DeserializeOwned>(
     retry_delays_ms: &[u64],
 ) -> std::result::Result<(T, GeminiUsage), GeminiCallError> {
     let model_trimmed = model.trim();
+    let api_key_trimmed = endpoint.api_key.trim();
     let url = format!(
         "{}/models/{}:generateContent",
         endpoint.base_url.trim_end_matches('/'),
@@ -881,73 +957,132 @@ pub async fn call_gemini_json_with_retry_delays<T: DeserializeOwned>(
     });
 
     for attempt in 0..=retry_delays_ms.len() {
-        let resp = endpoint
+        let resp = match endpoint
             .client
             .post(&url)
-            .timeout(Duration::from_secs(GEMINI_CALL_TIMEOUT_SECS))
-            .header("x-goog-api-key", endpoint.api_key)
+            .header("x-goog-api-key", api_key_trimmed)
             .json(&body)
             .send()
             .await
-            .map_err(|e| {
-                GeminiCallError::Transport(format!(
-                    "[{stage} / {model_trimmed}] {}",
-                    sanitize_error_str(&e.to_string(), endpoint.api_key)
-                ))
-            })?;
+        {
+            Ok(r) => r,
+            Err(e) => {
+                let detail = format_reqwest_error_detail(&e, endpoint.api_key);
+                let formatted = format!("[{stage} / {model_trimmed}] {detail}");
+                if e.is_timeout() || e.is_connect() {
+                    if let Some(delay) = retry_sleep_duration(attempt, retry_delays_ms) {
+                        warn!(
+                            stage,
+                            model = model_trimmed,
+                            attempt = attempt + 1,
+                            retry_in_ms = delay.as_millis() as u64,
+                            error = %formatted,
+                            "Gemini transient network/timeout error; retrying"
+                        );
+                        tokio::time::sleep(delay).await;
+                        continue;
+                    }
+                }
+                warn!(
+                    stage,
+                    model = model_trimmed,
+                    error = %formatted,
+                    "Gemini request failed"
+                );
+                return Err(GeminiCallError::Transport(formatted));
+            }
+        };
 
         let status = resp.status();
-        if status.as_u16() == 429 {
+        let status_u16 = status.as_u16();
+        if status_u16 == 429 {
             let raw_body = resp.text().await.unwrap_or_default();
-            return Err(GeminiCallError::RateLimited(format_gemini_http_error(
+            let err_msg = format_gemini_http_error(
                 stage,
                 model_trimmed,
                 429,
                 &raw_body,
                 endpoint.api_key,
-            )));
+            );
+            if let Some(delay) = retry_sleep_duration(attempt, retry_delays_ms) {
+                warn!(
+                    stage,
+                    model = model_trimmed,
+                    attempt = attempt + 1,
+                    retry_in_ms = delay.as_millis() as u64,
+                    error = %err_msg,
+                    "Gemini HTTP 429 rate limited; retrying"
+                );
+                tokio::time::sleep(delay).await;
+                continue;
+            }
+            warn!(
+                stage,
+                model = model_trimmed,
+                error = %err_msg,
+                "Gemini HTTP 429 retries exhausted"
+            );
+            return Err(GeminiCallError::RateLimited(err_msg));
         }
         if status.is_server_error() {
             let raw_body = resp.text().await.unwrap_or_default();
-            if attempt < retry_delays_ms.len() {
-                let base_ms = retry_delays_ms[attempt];
-                let jitter_ms = if base_ms >= 1_000 {
-                    u64::from(
-                        SystemTime::now()
-                            .duration_since(UNIX_EPOCH)
-                            .map(|d| d.subsec_millis() % 350)
-                            .unwrap_or(0),
-                    )
-                } else {
-                    0
-                };
-                tokio::time::sleep(Duration::from_millis(base_ms.saturating_add(jitter_ms))).await;
-                continue;
-            }
-            return Err(GeminiCallError::ServerError(format_gemini_http_error(
+            let err_msg = format_gemini_http_error(
                 stage,
                 model_trimmed,
-                status.as_u16(),
+                status_u16,
                 &raw_body,
                 endpoint.api_key,
-            )));
+            );
+            if let Some(delay) = retry_sleep_duration(attempt, retry_delays_ms) {
+                warn!(
+                    stage,
+                    model = model_trimmed,
+                    status = status_u16,
+                    attempt = attempt + 1,
+                    retry_in_ms = delay.as_millis() as u64,
+                    error = %err_msg,
+                    "Gemini server error; retrying"
+                );
+                tokio::time::sleep(delay).await;
+                continue;
+            }
+            warn!(
+                stage,
+                model = model_trimmed,
+                status = status_u16,
+                error = %err_msg,
+                "Gemini server error retries exhausted"
+            );
+            return Err(GeminiCallError::ServerError(err_msg));
         }
         if !status.is_success() {
             let raw_body = resp.text().await.unwrap_or_default();
-            return Err(GeminiCallError::Transport(format_gemini_http_error(
+            let err_msg = format_gemini_http_error(
                 stage,
                 model_trimmed,
-                status.as_u16(),
+                status_u16,
                 &raw_body,
                 endpoint.api_key,
-            )));
+            );
+            warn!(
+                stage,
+                model = model_trimmed,
+                status = status_u16,
+                error = %err_msg,
+                "Gemini HTTP non-2xx response (failing closed)"
+            );
+            return Err(GeminiCallError::Transport(err_msg));
         }
 
         let raw: Value = resp.json().await.map_err(|e| {
-            GeminiCallError::ParseError(format!(
-                "[{stage} / {model_trimmed}] {}",
-                sanitize_error_str(&e.to_string(), endpoint.api_key)
-            ))
+            let detail = format_reqwest_error_detail(&e, endpoint.api_key);
+            warn!(
+                stage,
+                model = model_trimmed,
+                error = %detail,
+                "Gemini HTTP response body JSON read failed"
+            );
+            GeminiCallError::ParseError(format!("[{stage} / {model_trimmed}] {detail}"))
         })?;
         let text = extract_gemini_text(&raw).ok_or_else(|| {
             GeminiCallError::ParseError(format!(
@@ -1032,11 +1167,16 @@ async fn call_gemini_stage_with_fallback<T: DeserializeOwned>(
 }
 
 fn sanitize_error_str(msg: &str, api_key: &str) -> String {
-    if !api_key.is_empty() {
+    let mut out = if !api_key.is_empty() {
         msg.replace(api_key, "[REDACTED]")
     } else {
         msg.to_string()
+    };
+    let trimmed = api_key.trim();
+    if !trimmed.is_empty() && trimmed != api_key {
+        out = out.replace(trimmed, "[REDACTED]");
     }
+    out
 }
 
 fn extract_gemini_text(raw: &Value) -> Option<String> {
@@ -1108,8 +1248,8 @@ pub async fn run_four_stage_debate(
         },
         models,
         context,
-        GEMINI_5XX_RETRY_DELAYS_MS,
-        GEMINI_FALLBACK_5XX_RETRY_DELAYS_MS,
+        GEMINI_RETRY_DELAYS_MS,
+        GEMINI_FALLBACK_RETRY_DELAYS_MS,
     )
     .await
 }
@@ -1452,7 +1592,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn call_gemini_json_parses_fenced_json_usage_and_fails_closed_on_429() {
+    async fn call_gemini_json_parses_fenced_json_usage_trims_key_and_retries_429() {
         let ok_body = serde_json::json!({
             "candidates": [{
                 "content": {
@@ -1470,17 +1610,46 @@ mod tests {
         })
         .to_string();
 
-        let (base_url, handle) = spawn_mock_http_server(vec![
-            (200, ok_body),
-            (429, r#"{"error":{"message":"quota exceeded"}}"#.to_string()),
-        ])
-        .await;
+        // Capture raw HTTP request to confirm x-goog-api-key is trimmed and NOT in query string
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let captured_headers = std::sync::Arc::new(std::sync::Mutex::new(String::new()));
+        let ch_clone = captured_headers.clone();
+        let ok_clone = ok_body.clone();
+        let srv_handle = tokio::spawn(async move {
+            for (idx, (code, body)) in [
+                (200u16, ok_clone.clone()),
+                (429, r#"{"error":{"message":"quota exceeded 1","status":"RESOURCE_EXHAUSTED"}}"#.to_string()),
+                (429, r#"{"error":{"message":"quota exceeded 2","status":"RESOURCE_EXHAUSTED"}}"#.to_string()),
+                (200, ok_clone),
+                (429, r#"{"error":{"message":"still limited","status":"RESOURCE_EXHAUSTED"}}"#.to_string()),
+                (429, r#"{"error":{"message":"still limited","status":"RESOURCE_EXHAUSTED"}}"#.to_string()),
+                (429, r#"{"error":{"message":"still limited","status":"RESOURCE_EXHAUSTED"}}"#.to_string()),
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                let (mut sock, _) = listener.accept().await.unwrap();
+                let mut buf = [0u8; 4096];
+                let n = sock.read(&mut buf).await.unwrap_or(0);
+                if idx == 0 {
+                    *ch_clone.lock().unwrap() = String::from_utf8_lossy(&buf[..n]).into_owned();
+                }
+                let reason = if code == 200 { "OK" } else { "Too Many Requests" };
+                let reply = format!(
+                    "HTTP/1.1 {code} {reason}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = sock.write_all(reply.as_bytes()).await;
+            }
+        });
+        let base_url = format!("http://{addr}");
 
-        let client = reqwest::Client::new();
+        let client = build_gemini_http_client(GEMINI_DEFAULT_TIMEOUT_SECS).unwrap();
         let (parsed, usage) = call_gemini_json::<AnalystOutput>(
             &client,
             &base_url,
-            "secret-test-key",
+            "  secret-test-key \r\n",
             "gemini-3.8-flash",
             "sys",
             &json!({"x": 1}),
@@ -1493,23 +1662,50 @@ mod tests {
         assert_eq!(usage.total_tokens, 1500);
         assert!(usage.estimated_cost_usd > 0.0);
 
-        let err = call_gemini_json::<AnalystOutput>(
-            &client,
-            &base_url,
-            "secret-test-key",
+        let raw_req = captured_headers.lock().unwrap().to_ascii_lowercase();
+        assert!(raw_req.contains("x-goog-api-key: secret-test-key\r\n"));
+        assert!(!raw_req.contains("?key="));
+
+        // 429 retries up to 2 times (2x 429 -> 3rd attempt 200 succeeds)
+        let (parsed_retry, _) = call_gemini_json_with_retry_delays::<AnalystOutput>(
+            GeminiEndpoint {
+                client: &client,
+                base_url: &base_url,
+                api_key: "secret-test-key",
+            },
             "gemini-3.8-flash",
+            "Analyst",
             "sys",
             &json!({"x": 2}),
+            &[5, 5],
+        )
+        .await
+        .unwrap();
+        assert_eq!(parsed_retry.dominant_regime, "RANGE");
+
+        // 3 consecutive 429s fail closed as RateLimited cleanly without leaking secret key
+        let err = call_gemini_json_with_retry_delays::<AnalystOutput>(
+            GeminiEndpoint {
+                client: &client,
+                base_url: &base_url,
+                api_key: "secret-test-key",
+            },
+            "gemini-3.8-flash",
+            "Analyst",
+            "sys",
+            &json!({"x": 3}),
+            &[5, 5],
         )
         .await
         .unwrap_err();
         assert!(matches!(err, GeminiCallError::RateLimited(_)));
         assert!(!err.to_string().contains("secret-test-key"));
-        handle.abort();
+        srv_handle.abort();
     }
 
     #[tokio::test]
-    async fn call_gemini_json_retries_5xx_exponentially_and_formats_error_cleanly() {
+    async fn call_gemini_json_retries_5xx_500_503_and_includes_500_char_body() {
+        let long_pad = "Z".repeat(600);
         let overload_body = r#"{
   "error": {
     "code": 503,
@@ -1517,6 +1713,7 @@ mod tests {
     "status": "UNAVAILABLE"
   }
 }"#;
+        let non_json_500 = format!("Internal Proxy Error: {long_pad}");
         let ok_body = serde_json::json!({
             "candidates": [{
                 "content": {
@@ -1533,12 +1730,11 @@ mod tests {
         })
         .to_string();
 
-        // 4 consecutive 503s -> exhausts 3 retries (4 total attempts) cleanly with formatted error
+        // 3 consecutive 503/500s -> exhausts 2 retries (3 total attempts) cleanly with body snippet
         let (base_url_fail, handle_fail) = spawn_mock_http_server(vec![
             (503, overload_body.to_string()),
-            (503, overload_body.to_string()),
-            (503, overload_body.to_string()),
-            (503, overload_body.to_string()),
+            (500, non_json_500.clone()),
+            (500, non_json_500),
         ])
         .await;
         let client = reqwest::Client::new();
@@ -1552,20 +1748,20 @@ mod tests {
             "Judge",
             "sys",
             &json!({}),
-            &[5, 5, 5],
+            &[5, 5],
         )
         .await
         .unwrap_err();
         let msg = err.to_string();
         assert!(matches!(err, GeminiCallError::ServerError(_)));
-        assert!(msg.contains("[Judge / gemini-4-hydrogen] HTTP 503 UNAVAILABLE:"));
-        assert!(msg.contains("Please try again later."));
+        assert!(msg.contains("[Judge / gemini-4-hydrogen] HTTP 500:"));
+        assert!(msg.contains("Internal Proxy Error:"));
+        assert!(msg.ends_with("..."));
         assert!(!msg.contains("secret-k"));
         handle_fail.abort();
 
-        // 3 consecutive 503s followed by 200 -> succeeds on 4th attempt
+        // 2 consecutive 503s followed by 200 -> succeeds on 3rd attempt
         let (base_url_ok, handle_ok) = spawn_mock_http_server(vec![
-            (503, overload_body.to_string()),
             (503, overload_body.to_string()),
             (503, overload_body.to_string()),
             (200, ok_body),
@@ -1581,13 +1777,89 @@ mod tests {
             "Judge",
             "sys",
             &json!({}),
-            &[5, 5, 5],
+            &[5, 5],
         )
         .await
         .unwrap();
         assert_eq!(parsed.verdict, "NO_GO");
         assert_eq!(usage.total_tokens, 150);
         handle_ok.abort();
+    }
+
+    #[tokio::test]
+    async fn call_gemini_json_retries_timeout_and_connect_errors_with_source_chain() {
+        // 1. Timeout error: slow server sleeps 250ms while client timeout is 60ms (3 total attempts)
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let attempts = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let att_srv = attempts.clone();
+        let slow_handle = tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                att_srv.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 1024];
+                    let _ = sock.read(&mut buf).await;
+                    tokio::time::sleep(Duration::from_millis(250)).await;
+                });
+            }
+        });
+        let timeout_client = reqwest::Client::builder()
+            .timeout(Duration::from_millis(60))
+            .build()
+            .unwrap();
+        let err_to = call_gemini_json_with_retry_delays::<JudgeOutput>(
+            GeminiEndpoint {
+                client: &timeout_client,
+                base_url: &format!("http://{addr}"),
+                api_key: "secret-timeout-key",
+            },
+            "gemini-3.8-flash",
+            "Analyst",
+            "sys",
+            &json!({}),
+            &[5, 5],
+        )
+        .await
+        .unwrap_err();
+        let msg_to = err_to.to_string();
+        assert_eq!(attempts.load(std::sync::atomic::Ordering::SeqCst), 3);
+        assert!(matches!(err_to, GeminiCallError::Transport(_)));
+        assert!(msg_to.contains("[Analyst / gemini-3.8-flash]"));
+        assert!(msg_to.contains("timeout"));
+        assert!(!msg_to.contains("secret-timeout-key"));
+        slow_handle.abort();
+
+        // 2. Connect error: bind an ephemeral port, drop listener, then call closed port -> is_connect()
+        let closed_listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let closed_port = closed_listener.local_addr().unwrap().port();
+        drop(closed_listener);
+        let conn_client = reqwest::Client::builder()
+            .connect_timeout(Duration::from_millis(500))
+            .timeout(Duration::from_millis(500))
+            .build()
+            .unwrap();
+        let err_conn = call_gemini_json_with_retry_delays::<JudgeOutput>(
+            GeminiEndpoint {
+                client: &conn_client,
+                base_url: &format!("http://127.0.0.1:{closed_port}"),
+                api_key: "secret-conn-key",
+            },
+            "gemini-3.8-flash",
+            "Analyst",
+            "sys",
+            &json!({}),
+            &[5, 5],
+        )
+        .await
+        .unwrap_err();
+        let msg_conn = err_conn.to_string();
+        assert!(matches!(err_conn, GeminiCallError::Transport(_)));
+        assert!(msg_conn.contains("connect"));
+        assert!(msg_conn.contains(" -> "));
+        assert!(!msg_conn.contains("secret-conn-key"));
     }
 
     async fn spawn_routed_debate_mock_server(
@@ -1747,8 +2019,10 @@ mod tests {
         assert_eq!(res.judge.verdict, "GO");
         handle.abort();
 
-        // HTTP 429 must fail closed immediately without retry or fallback
+        // HTTP 429 retries according to schedule (here 2 retries = 3 attempts) and NEVER falls back
         let (rl_url, rl_handle) = spawn_mock_http_server(vec![
+            (429, r#"{"error":{"code":429,"message":"Rate limit exceeded","status":"RESOURCE_EXHAUSTED"}}"#.to_string()),
+            (429, r#"{"error":{"code":429,"message":"Rate limit exceeded","status":"RESOURCE_EXHAUSTED"}}"#.to_string()),
             (429, r#"{"error":{"code":429,"message":"Rate limit exceeded","status":"RESOURCE_EXHAUSTED"}}"#.to_string()),
             (200, "should-never-be-called".to_string()),
         ])

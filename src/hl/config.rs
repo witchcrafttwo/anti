@@ -182,6 +182,7 @@ pub struct HlBotConfig {
     pub fr_min_apr_pct: f64,
     pub max_daily_orders: u32,
     pub gemini_api_key: Option<String>,
+    pub gemini_timeout_secs: u64,
     pub ai_model_analyst: String,
     pub ai_model_bull: String,
     pub ai_model_bear: String,
@@ -228,6 +229,11 @@ impl HlBotConfig {
         let fr_min_apr_pct = parse_env("HL_FR_MIN_APR_PCT", 25.0f64)?.clamp(5.0, 200.0);
         let max_daily_orders = parse_env("HL_MAX_DAILY_ORDERS", 300u32)?.clamp(20, 2000);
         let gemini_api_key = parse_optional_env_string("GEMINI_API_KEY");
+        let gemini_timeout_secs = parse_env(
+            "GEMINI_TIMEOUT_SECS",
+            crate::ai_committee::GEMINI_DEFAULT_TIMEOUT_SECS,
+        )?
+        .clamp(10, 600);
         let ai_model_analyst = env_or_default("AI_MODEL_ANALYST", "gemini-3.8-flash");
         let ai_model_bull = env_or_default("AI_MODEL_BULL", "gemini-3.8-flash");
         let ai_model_bear = env_or_default("AI_MODEL_BEAR", "gemini-3.8-flash");
@@ -263,6 +269,7 @@ impl HlBotConfig {
             fr_min_apr_pct,
             max_daily_orders,
             gemini_api_key,
+            gemini_timeout_secs,
             ai_model_analyst,
             ai_model_bull,
             ai_model_bear,
@@ -380,6 +387,7 @@ mod tests {
         );
         assert_eq!(HlStrategyMode::AiCommittee.id(), "ai_committee");
         let cfg = HlBotConfig::from_env().unwrap();
+        assert_eq!(cfg.gemini_timeout_secs, 120);
         assert_eq!(cfg.ai_model_analyst, "gemini-3.8-flash");
         assert_eq!(cfg.ai_model_bull, "gemini-3.8-flash");
         assert_eq!(cfg.ai_model_bear, "gemini-3.8-flash");
