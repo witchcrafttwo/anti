@@ -5225,6 +5225,7 @@ docker compose --profile hl up -d --build</div>
     let hlPlanSettingsDirty = false;
     let hlAiSettingsSaving = false;
     const hlAiModelCatalogs = new Map();
+    const HL_AI_CUSTOM_MODEL = "__custom__";
     const HL_AI_MODEL_ROLES = [
       ["analyst", "現状分析 (Analyst)"],
       ["bull", "強気 (Bull)"],
@@ -5233,21 +5234,29 @@ docker compose --profile hl up -d --build</div>
       ["fallback", "代替モデル"],
     ];
 
-    function hlAiModelOptions(models, catalog) {
-      const options = new Map((catalog?.models || []).map(model => [model.id, model.display_name]));
-      for (const id of Object.values(models)) {
-        if (id && !options.has(id)) options.set(id, "");
+    function hlAiModelOptions(role, selected, catalog) {
+      const models = new Map((catalog?.models || []).map(model => [model.id, model.display_name]));
+      if (selected && selected !== HL_AI_CUSTOM_MODEL && !models.has(selected)) {
+        models.set(selected, "");
       }
-      return Array.from(options, ([id, label]) =>
-        `<option value="${escapeHtml(id)}" label="${escapeHtml(label || id)}"></option>`
-      ).join("");
+      const optional = role === "fallback";
+      const emptyLabel = optional ? "代替モデルなし" : "モデルを選択";
+      const options = Array.from(models, ([id, name]) => {
+        const label = name && name !== id ? `${name} (${id})` : id;
+        return `<option value="${escapeHtml(id)}" ${id === selected ? "selected" : ""}>${escapeHtml(label)}</option>`;
+      }).join("");
+      return `
+        <option value="" ${selected ? "" : "selected"} ${optional ? "" : "disabled"}>${emptyLabel}</option>
+        ${options}
+        <option value="${HL_AI_CUSTOM_MODEL}" ${selected === HL_AI_CUSTOM_MODEL ? "selected" : ""}>モデル ID を直接入力</option>
+      `;
     }
 
     function hlAiCatalogStatus(catalog) {
-      if (catalog?.loading) return "モデル候補を取得中…";
+      if (catalog?.loading) return "Gemini のモデル一覧を取得中…";
       if (catalog?.error) return catalog.error;
-      if (catalog?.models) return `Gemini から ${catalog.models.length} 件の候補を取得しました。`;
-      return "入力欄から候補を選ぶか、モデル ID を直接入力できます。";
+      if (catalog?.models) return `候補 ${catalog.models.length} 件`;
+      return "モデル ID を直接入力できます。";
     }
 
     function renderHlAiSettingsForm(ai = {}, canGoLive = false) {
@@ -5257,10 +5266,14 @@ docker compose --profile hl up -d --build</div>
       const fields = HL_AI_MODEL_ROLES.map(([role, label]) => `
         <div class="plan-param-card">
           <label class="plan-param-label" for="hlAiModel-${role}">${label}</label>
-          <input id="hlAiModel-${role}" type="text" class="form-input" list="hlAiModelOptions"
+          <select id="hlAiModel-${role}" class="form-select"
+            onchange="chooseHlAiModel('${role}')" ${role === "fallback" ? "" : "required"}>
+            ${hlAiModelOptions(role, models[role] || "", catalog)}
+          </select>
+          <input id="hlAiModelId-${role}" type="text" class="form-input hidden" style="margin-top:6px;"
+            aria-label="${label}のモデル ID" placeholder="gemini-4-hydrogen"
             value="${escapeHtml(models[role] || "")}" maxlength="135" autocomplete="off"
-            autocapitalize="none" spellcheck="false" oninput="hlPlanSettingsDirty=true"
-            ${role === "fallback" ? 'placeholder="空欄で無効"' : "required"} />
+            autocapitalize="none" spellcheck="false" oninput="hlPlanSettingsDirty=true" required />
         </div>
       `).join("");
       return `
@@ -5284,10 +5297,9 @@ docker compose --profile hl up -d --build</div>
           </div>
           <div class="exec-toolbar" style="margin-top:12px;">
             <button id="hlAiLoadModelsBtn" type="button" class="btn-ghost" onclick="loadHlAiModels()"
-              ${!ai.gemini_configured || catalog?.loading ? "disabled" : ""}>Gemini のモデル候補を取得</button>
+              ${!ai.gemini_configured || catalog?.loading ? "disabled" : ""}>Gemini のモデル一覧を更新</button>
             <span id="hlAiCatalogStatus" class="plan-param-hint" role="status">${escapeHtml(hlAiCatalogStatus(catalog))}</span>
           </div>
-          <datalist id="hlAiModelOptions">${hlAiModelOptions(models, catalog)}</datalist>
           <div class="plan-param-grid">${fields}</div>
           <div class="exec-toolbar" style="margin-top:10px;">
             <button class="btn-sim" onclick="runHlAiCommitteeNow()"
@@ -5300,6 +5312,16 @@ docker compose --profile hl up -d --build</div>
           ${ai.settings_overridden ? "画面で保存した設定を使用中。" : "環境設定の初期値を使用中。"} モデルの変更は次回の議論から適用されます。
         </div>
       `;
+    }
+
+    function chooseHlAiModel(role) {
+      const select = document.getElementById(`hlAiModel-${role}`);
+      const input = document.getElementById(`hlAiModelId-${role}`);
+      const custom = select.value === HL_AI_CUSTOM_MODEL;
+      input.classList.toggle("hidden", !custom);
+      if (custom) input.focus();
+      else input.value = select.value;
+      hlPlanSettingsDirty = true;
     }
 
     async function loadHlAiModels() {
@@ -5331,11 +5353,13 @@ docker compose --profile hl up -d --build</div>
         if (selectedHlTab === peer && activeHlPlanSettingsTab === "ai_committee") {
           const buttonNow = document.getElementById("hlAiLoadModelsBtn");
           const statusNow = document.getElementById("hlAiCatalogStatus");
-          const list = document.getElementById("hlAiModelOptions");
           const ai = latestOverview?.hl_bots?.find(bot => bot.name === peer)?.live?.ai_committee;
           if (buttonNow) buttonNow.disabled = !ai?.gemini_configured;
           if (statusNow) statusNow.textContent = hlAiCatalogStatus(catalog);
-          if (list) list.innerHTML = hlAiModelOptions(ai?.models || {}, catalog);
+          for (const [role] of HL_AI_MODEL_ROLES) {
+            const select = document.getElementById(`hlAiModel-${role}`);
+            if (select) select.innerHTML = hlAiModelOptions(role, select.value, catalog);
+          }
         }
       }
     }
@@ -5346,12 +5370,14 @@ docker compose --profile hl up -d --build</div>
       if (!interval.reportValidity()) return null;
       const models = {};
       for (const [role] of HL_AI_MODEL_ROLES) {
-        const input = document.getElementById(`hlAiModel-${role}`);
-        if (!input.reportValidity()) return null;
-        const id = input.value.trim();
-        if (role !== "fallback" && !id) {
-          alert("4役すべての Gemini モデル ID を入力してください。");
-          input.focus();
+        const select = document.getElementById(`hlAiModel-${role}`);
+        const custom = select.value === HL_AI_CUSTOM_MODEL;
+        const field = custom ? document.getElementById(`hlAiModelId-${role}`) : select;
+        if (!field.reportValidity()) return null;
+        const id = field.value.trim();
+        if (custom && !id) {
+          alert("Gemini のモデル ID を入力してください。");
+          field.focus();
           return null;
         }
         models[role] = id || null;
@@ -5429,6 +5455,9 @@ docker compose --profile hl up -d --build</div>
       if (isAi) {
         const isAiLive = curLive.mode === "LIVE" && curLive.strategy_mode === "ai_committee";
         box.innerHTML = renderHlAiSettingsForm(curLive.ai_committee, curLive.can_go_live && !isAiLive);
+        if (curLive.ai_committee?.gemini_configured && !hlAiModelCatalogs.has(selectedHlTab)) {
+          void loadHlAiModels();
+        }
         return;
       }
       const p = Object.assign({}, HL_STRATEGY_PARAMS_DEFAULTS, latestHlStrategyParams);
@@ -6066,6 +6095,9 @@ docker compose --profile hl up -d --build</div>
 
         const rowsHtml = isOpen ? `
           <div class="sim-plan-body">
+            ${stratKey === "ai_committee"
+              ? '<div class="card-sub" style="margin:0; padding:8px 12px;">AI 設定のモデルと議論間隔を使用します。</div>'
+              : ""}
             <div class="table-wrap" style="border:none; border-radius:0;">
               <table>
                 <thead>
