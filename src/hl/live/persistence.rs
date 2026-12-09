@@ -656,14 +656,14 @@ pub fn classify_missing_grid_order(
     }
 }
 
-/// Returns `true` only when every eligible missing grid rung was restored without hitting caps or limits.
+/// A side is restored once it has an order and no eligible rung remains to be placed.
 pub fn should_clear_shield_restore_flag(
-    blocked_by_cap_or_size: bool,
+    side_has_order: bool,
     missing_eligible_rungs: usize,
     restored_rungs: usize,
     hit_daily_limit: bool,
 ) -> bool {
-    !blocked_by_cap_or_size && !hit_daily_limit && restored_rungs >= missing_eligible_rungs
+    side_has_order && !hit_daily_limit && restored_rungs >= missing_eligible_rungs
 }
 
 /// Validates that every Hyperliquid grid rung (including the lowest buy rung at `-half_pct`)
@@ -1671,11 +1671,11 @@ mod tests {
 
     #[test]
     fn clears_shield_restore_flag_only_when_all_missing_rungs_restored() {
-        assert!(!should_clear_shield_restore_flag(true, 0, 0, false));
-        assert!(!should_clear_shield_restore_flag(false, 4, 2, true));
-        assert!(!should_clear_shield_restore_flag(false, 4, 3, false));
-        assert!(should_clear_shield_restore_flag(false, 4, 4, false));
-        assert!(should_clear_shield_restore_flag(false, 0, 0, false));
+        assert!(!should_clear_shield_restore_flag(false, 0, 0, false));
+        assert!(!should_clear_shield_restore_flag(true, 4, 2, true));
+        assert!(!should_clear_shield_restore_flag(true, 4, 3, false));
+        assert!(should_clear_shield_restore_flag(true, 4, 4, false));
+        assert!(should_clear_shield_restore_flag(true, 0, 0, false));
     }
 
     #[test]

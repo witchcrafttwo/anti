@@ -1,5 +1,13 @@
 use super::*;
 
+fn grid_restore_price_is_passive(px: f64, mid_px: f64, is_buy: bool) -> bool {
+    if is_buy {
+        px < mid_px * 0.9985
+    } else {
+        px > mid_px * 1.0015
+    }
+}
+
 impl HlLiveManager {
     async fn cancel_tracked_grid_side(
         &mut self,
@@ -106,18 +114,15 @@ impl HlLiveManager {
                 && self.ai_committee_sub_plan == "directional_grid")
     }
 
-    #[allow(clippy::too_many_arguments)]
     async fn restore_tracked_grid_side(
         &mut self,
         config: &HlBotConfig,
         signer: &PrivateKeySigner,
         mkt: &HlAssetMarket,
-        lo: f64,
-        hi: f64,
+        levels: &[(usize, f64)],
         restore_buys: bool,
-        blocked: bool,
     ) -> (usize, bool) {
-        if blocked || self.order_size <= 0.0 {
+        if self.order_size <= 0.0 {
             return (0, false);
         }
         if self.is_active_directional_grid() {
@@ -127,7 +132,6 @@ impl HlLiveManager {
                 _ => {}
             }
         }
-        let levels = build_hl_grid_levels(lo, hi, self.grid_count, mkt.mid_px);
         if format_hl_size(self.order_size, mkt.sz_decimals) == "0" {
             return (0, false);
         }
@@ -148,16 +152,18 @@ impl HlLiveManager {
         let mut missing_eligible = 0usize;
         let mut restored = 0usize;
         let mut hit_daily_limit = false;
+        let mut side_has_order = self.tracked_orders.values().any(|o| o.is_buy == restore_buys);
 
-        for (lvl_idx, px) in levels {
-            let side_matches = if restore_buys {
-                px < mkt.mid_px * 0.9985
-            } else {
-                px > mkt.mid_px * 1.0015
-            };
-            if !side_matches || self.tracked_orders.contains_key(&lvl_idx) {
+        for &(lvl_idx, px) in levels {
+            if !grid_restore_price_is_passive(px, mkt.mid_px, restore_buys)
+                || self.tracked_orders.contains_key(&lvl_idx)
+            {
                 continue;
             }
+            if self.tracked_orders.len() >= self.grid_count {
+                return (restored, side_has_order);
+            }
+            missing_eligible += 1;
             let skew = compute_grid_inventory_skew(
                 pos_szi,
                 mkt.mid_px,
@@ -178,7 +184,6 @@ impl HlLiveManager {
             if sz_str == "0" || rung_sz * skewed_px < 10.05 {
                 continue;
             }
-            missing_eligible += 1;
             if self.daily_orders_placed >= max_daily {
                 hit_daily_limit = true;
                 break;
@@ -205,17 +210,88 @@ impl HlLiveManager {
                         size: rung_sz,
                     },
                 );
+                side_has_order = true;
                 restored += 1;
             }
             tokio::time::sleep(Duration::from_millis(90)).await;
         }
         let cleared = should_clear_shield_restore_flag(
-            blocked,
+            side_has_order,
             missing_eligible,
             restored,
             hit_daily_limit,
         );
         (restored, cleared)
+    }
+
+    async fn restore_grid_after_guards(
+        &mut self,
+        config: &HlBotConfig,
+        signer: &PrivateKeySigner,
+        mkt: &HlAssetMarket,
+        (lo, hi): (f64, f64),
+        blocked: [bool; 2],
+        flat_two_sided_grid: bool,
+    ) -> bool {
+        let pending = [
+            self.crash_shield_cancelled_buys,
+            self.squeeze_shield_cancelled_sells,
+        ];
+        if (!pending[0] || blocked[0]) && (!pending[1] || blocked[1]) {
+            return false;
+        }
+
+        // A flat neutral grid needs both sides, even if earlier guards left only
+        // one side on the exchange when the latest guard intervened.
+        let repair_both_sides = flat_two_sided_grid && !blocked[0] && !blocked[1];
+        let mut remaining = if repair_both_sides { [true; 2] } else { pending };
+        let levels = build_hl_grid_levels(lo, hi, self.grid_count, mkt.mid_px);
+        let in_range = mkt.mid_px >= lo && mkt.mid_px <= hi;
+        let has_no_passive_side = repair_both_sides
+            && [true, false].into_iter().any(|is_buy| {
+                !levels
+                    .iter()
+                    .any(|&(_, px)| grid_restore_price_is_passive(px, mkt.mid_px, is_buy))
+            });
+        if !in_range || has_no_passive_side {
+            self.last_status_message = Some(format!(
+                "[グリッド復旧待ち] {} 旧レンジ内で指値を置ける価格を待機中",
+                mkt.coin
+            ));
+            return false;
+        }
+
+        let mut placed = [0; 2];
+        for (index, is_buy) in [true, false].into_iter().enumerate() {
+            if remaining[index] && !blocked[index] {
+                let (restored, complete) = self
+                    .restore_tracked_grid_side(config, signer, mkt, &levels, is_buy)
+                    .await;
+                placed[index] = restored;
+                remaining[index] = !complete;
+            }
+        }
+        [self.crash_shield_cancelled_buys, self.squeeze_shield_cancelled_sells] = remaining;
+        let [buys, sells] = placed;
+        let complete = !remaining[0] && !remaining[1];
+        if buys > 0 || sells > 0 {
+            tracing::info!(
+                coin = %mkt.coin,
+                buys,
+                sells,
+                complete,
+                "Replenished Hyperliquid grid after price guard"
+            );
+        }
+        self.last_status_message = Some(if complete {
+            format!("[グリッド復旧完了] {} 買{buys}・売{sells}本を補充", mkt.coin)
+        } else {
+            format!(
+                "[グリッド復旧継続中] {} 買{buys}・売{sells}本を補充。残りは注文条件・受付結果を再確認",
+                mkt.coin
+            )
+        });
+        buys > 0 || sells > 0
     }
 
     pub(super) async fn tick_live_grid(
@@ -419,28 +495,6 @@ impl HlLiveManager {
                     mkt.coin, cancelled_cnt, sell_left
                 ));
             }
-        } else if self.crash_shield_cancelled_buys && mkt.mid_px >= lo && mkt.mid_px <= hi {
-            let blocked = at_max_long || self.order_size <= 0.0;
-            let (restored, cleared) = self
-                .restore_tracked_grid_side(config, &signer, &mkt, lo, hi, true, blocked)
-                .await;
-            if cleared {
-                self.crash_shield_cancelled_buys = false;
-            }
-            if restored > 0 {
-                changed = true;
-                self.last_status_message = Some(if cleared {
-                    format!(
-                        "[急落買停止解除] {} の下げ止まり確認 → 買指値 {}本を自動復旧しました",
-                        mkt.coin, restored
-                    )
-                } else {
-                    format!(
-                        "[急落買停止一部復旧] {} 買指値 {}本を復元（残分は上限・再試行待ち）",
-                        mkt.coin, restored
-                    )
-                });
-            }
         }
 
         // Feature 1b: Upward Squeeze-Sell-Pause Shield — cancel resting SELL rungs when flat/short on V-rebounds
@@ -461,28 +515,6 @@ impl HlLiveManager {
                     "[急騰売停止ガード発動] {} 売指値 {}本を一時取消（買指値 {}本は維持）| 理由: {reason}",
                     mkt.coin, cancelled_cnt, buy_left
                 ));
-            }
-        } else if self.squeeze_shield_cancelled_sells && mkt.mid_px >= lo && mkt.mid_px <= hi {
-            let blocked = at_max_short || self.order_size <= 0.0;
-            let (restored, cleared) = self
-                .restore_tracked_grid_side(config, &signer, &mkt, lo, hi, false, blocked)
-                .await;
-            if cleared {
-                self.squeeze_shield_cancelled_sells = false;
-            }
-            if restored > 0 {
-                changed = true;
-                self.last_status_message = Some(if cleared {
-                    format!(
-                        "[急騰売停止解除] {} の急反発一服確認 → 売指値 {}本を自動復旧しました",
-                        mkt.coin, restored
-                    )
-                } else {
-                    format!(
-                        "[急騰売停止一部復旧] {} 売指値 {}本を復元（残分は上限・再試行待ち）",
-                        mkt.coin, restored
-                    )
-                });
             }
         }
 
@@ -807,6 +839,17 @@ impl HlLiveManager {
                 }
             }
         }
+
+        changed |= self
+            .restore_grid_after_guards(
+                config,
+                &signer,
+                &mkt,
+                (lo, hi),
+                [pause_buys || at_max_long, pause_sells || at_max_short],
+                !is_directional_grid && pos_szi.abs() <= 1e-8,
+            )
+            .await;
 
         // Auto-recenter grid only after continuous out-of-range dwell confirmation (>= 30m)
         // to filter transient breakout wicks; adapt width/rungs/bias dynamically and shrink adding side when underwater.

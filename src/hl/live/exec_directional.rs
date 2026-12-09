@@ -3005,7 +3005,7 @@ mod tests {
         assert!(!should_finalize_pair_exit(false, false));
     }
 
-    // ---- Mock Hyperliquid HTTP Harness for Tests #4 & #5 ----
+    // ---- Mock HTTP harness for live strategy tests ----
 
     #[derive(Clone)]
     struct RecordedHlOrder {
@@ -3213,6 +3213,20 @@ mod tests {
             let (coin, is_spot, def_px) = coin_for_asset(asset);
             s.next_oid += 1;
             let oid = s.next_oid;
+            if ord["t"]["limit"]["tif"] == "Alo" {
+                s.open_orders.push(serde_json::json!({
+                    "coin": coin,
+                    "oid": oid,
+                    "side": if is_buy { "B" } else { "A" },
+                    "limitPx": ord["p"],
+                    "sz": ord["s"],
+                }));
+                return Json(serde_json::json!({
+                    "status": "ok",
+                    "response": { "data": { "statuses": [{ "resting": { "oid": oid } }] } }
+                }))
+                .into_response();
+            }
             let now_ms = SystemTime::now()
                 .duration_since(UNIX_EPOCH)
                 .map(|d| d.as_millis() as u64)
@@ -3389,6 +3403,84 @@ mod tests {
             },
         );
         (markets, spot)
+    }
+
+    #[tokio::test]
+    async fn flat_grid_restores_both_sides_after_squeeze_and_retries_the_missing_rung() {
+        let unique = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir()
+            .join(format!("hl_grid_recovery_{}_{unique}", std::process::id()));
+        let mut cfg = HlBotConfig::from_env().unwrap();
+        cfg.live_state_path = dir.join("hl_state.json");
+        cfg.strategy_mode = HlStrategyMode::Grid;
+        cfg.symbol = "SOL".to_string();
+        cfg.budget_usd = 100.0;
+        cfg.leverage = 2;
+        let (mut markets, _) = make_hl_test_markets();
+        let state = std::sync::Arc::new(std::sync::Mutex::new(MockHlState::new(500.0)));
+        state
+            .lock()
+            .unwrap()
+            .scripts
+            .insert((5, false), vec!["fail".to_string()]);
+        let base_url = spawn_mock_hl_server(state.clone()).await;
+        let client = HyperliquidClient::with_urls(
+            Client::new(),
+            format!("{base_url}/info"),
+            format!("{base_url}/exchange"),
+        );
+        let mut mgr = HlLiveManager::initialize(Client::new(), &cfg).unwrap();
+        let signer = test_hl_signer();
+        mgr.account_address = Some(signer.address());
+        mgr.signer = Some(signer);
+        mgr.mode = HlExecutionMode::Live;
+        mgr.configure_test_transport(client, Duration::from_millis(2));
+        mgr.grid_lower_usd = Some(95.0);
+        mgr.grid_upper_usd = Some(105.0);
+        mgr.grid_count = 10;
+        mgr.order_size = 0.2;
+        mgr.crash_shield_config.squeeze_enabled = true;
+        // The squeeze guard cancelled the last sell orders of an already thin grid.
+        mgr.squeeze_shield_cancelled_sells = true;
+        mgr.crash_shield_eval.squeeze_active = true;
+        mgr.sync_account().await.unwrap();
+        mgr.tick_live_grid(&cfg, &markets).await.unwrap();
+        assert!(state.lock().unwrap().recorded_orders.is_empty());
+
+        mgr.crash_shield_eval.squeeze_active = false;
+        markets.get_mut("SOL").unwrap().mid_px = 104.99;
+        mgr.tick_live_grid(&cfg, &markets).await.unwrap();
+        assert!(state.lock().unwrap().recorded_orders.is_empty());
+        assert!(mgr.squeeze_shield_cancelled_sells);
+
+        markets.get_mut("SOL").unwrap().mid_px = 101.2;
+        mgr.tick_live_grid(&cfg, &markets).await.unwrap();
+        assert_eq!(mgr.tracked_orders.len(), 9);
+        assert_eq!(
+            mgr.tracked_orders.values().filter(|order| order.is_buy).count(),
+            6
+        );
+        assert!(mgr.squeeze_shield_cancelled_sells);
+
+        mgr.sync_account().await.unwrap();
+        mgr.tick_live_grid(&cfg, &markets).await.unwrap();
+        assert_eq!(mgr.tracked_orders.len(), 10);
+        assert!(!mgr.crash_shield_cancelled_buys);
+        assert!(!mgr.squeeze_shield_cancelled_sells);
+        mgr.sync_account().await.unwrap();
+        mgr.tick_live_grid(&cfg, &markets).await.unwrap();
+        let recorded = state.lock().unwrap();
+        assert_eq!(recorded.open_orders.len(), 10);
+        assert_eq!(recorded.recorded_orders.len(), 11);
+        assert_eq!(
+            recorded.recorded_orders.iter().filter(|order| order.is_buy).count(),
+            6
+        );
+        drop(recorded);
+        let _ = fs::remove_dir_all(dir);
     }
 
     #[tokio::test]
