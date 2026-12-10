@@ -5,7 +5,7 @@ use serde::{Deserialize, Serialize};
 use crate::{
     client::{HlAssetMarket, HlCandle},
     config::{CASH_CARRY_ELIGIBLE_COINS, MAX_HL_CASH_CARRY_LEVERAGE, MAX_HL_MN_LEVERAGE},
-    live::{evaluate_trend_breakout, evaluate_trend_exit_status, TREND_TRAIL_ACTIVATE_PROFIT_PCT},
+    live::{evaluate_trend_breakout, evaluate_trend_exit_status, GridAdvice, TREND_TRAIL_ACTIVATE_PROFIT_PCT},
     strategies::{
         check_cash_carry_exit_with_params, check_funding_short_exit_with_params,
         check_mn_basket_exit, compute_cash_carry_leg_notional, compute_mm_quote,
@@ -108,7 +108,7 @@ impl SimGridLane {
         s
     }
 
-    pub(super) fn init_grid(&mut self, mid_px: f64, capital_usd: f64, leverage: u32, bias: GridDirectionBias) {
+    pub(super) fn init_grid(&mut self, mid_px: f64, capital_usd: f64, leverage: u32, bias: GridDirectionBias, advice: Option<GridAdvice>) {
         let rungs = self.rungs.max(4);
         let max_ntl = (capital_usd * 0.90) * (leverage as f64);
         let order_usd = (max_ntl / (rungs as f64)).max(10.50);
@@ -118,6 +118,7 @@ impl SimGridLane {
         }
         let lo = mid_px * (1.0 - self.half_pct / 100.0);
         let hi = mid_px * (1.0 + self.half_pct / 100.0);
+        let (lo, hi) = advice.map_or((lo, hi), |advice| advice.adjust(mid_px, lo, hi, false));
         let step = (hi - lo) / (rungs as f64);
         let anchor = ((mid_px - lo) / step)
             .round()
@@ -156,6 +157,7 @@ impl SimGridLane {
         squeeze_pause: bool,
         candles_1h: Option<&[HlCandle]>,
         params: &HlStrategyParams,
+        advice: Option<GridAdvice>,
     ) -> bool {
         if mid_px <= 0.0 {
             return false;
@@ -194,13 +196,13 @@ impl SimGridLane {
                     GridDirectionBias::Neutral => true,
                 });
                 let eq_base = self.acc.equity_at(mid_px).max(10.0);
-                self.init_grid(mid_px, eq_base, leverage, bias);
+                self.init_grid(mid_px, eq_base, leverage, bias, advice);
                 self.note = format!("{bias_desc}反転再配置 ±{:.0}%", self.half_pct);
                 return true;
             }
         }
         if self.lower_usd.is_none() {
-            self.init_grid(mid_px, capital_usd, leverage, bias);
+            self.init_grid(mid_px, capital_usd, leverage, bias, advice);
             if self.lower_usd.is_some() && !bias_desc.is_empty() {
                 self.note = format!("{bias_desc}{}", self.note);
             }
@@ -281,7 +283,7 @@ impl SimGridLane {
         if let (Some(lo), Some(hi)) = (self.lower_usd, self.upper_usd) {
             if mid_px < lo * 0.985 || mid_px > hi * 1.015 {
                 let eq_base = self.acc.equity_at(mid_px).max(10.0);
-                self.init_grid(mid_px, eq_base, leverage, bias);
+                self.init_grid(mid_px, eq_base, leverage, bias, advice);
                 changed = true;
             }
         }

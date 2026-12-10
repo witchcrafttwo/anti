@@ -545,15 +545,13 @@ impl HlLiveManager {
                     .min(mkt.max_leverage.max(1));
                 let effective_budget =
                     self.budget_usd.min(self.last_account.account_value_usd * 0.90);
-                let Ok(plan) = compute_dynamic_grid_plan(
+                let Ok(plan) = self.plan_grid(
                     preset_id,
-                    &mkt.coin,
+                    &mkt,
                     effective_budget,
                     safe_lev,
                     mkt.mark_px,
-                    mkt.sz_decimals,
                     atr_14_pct,
-                    mkt.funding_apr_pct,
                 ) else {
                     return;
                 };
@@ -636,15 +634,13 @@ impl HlLiveManager {
                     .min(mkt.max_leverage.max(1));
                 let effective_budget =
                     self.budget_usd.min(self.last_account.account_value_usd * 0.90);
-                let Ok(plan) = compute_dynamic_grid_plan(
+                let Ok(plan) = self.plan_grid(
                     "grid_std",
-                    &mkt.coin,
+                    &mkt,
                     effective_budget,
                     safe_lev,
                     mkt.mark_px,
-                    mkt.sz_decimals,
                     atr_14_pct,
-                    mkt.funding_apr_pct,
                 ) else {
                     return;
                 };
@@ -824,15 +820,13 @@ impl HlLiveManager {
                     .mn_candles
                     .get(&mkt.coin)
                     .and_then(|c| compute_atr_14_pct(c));
-                let Ok(plan) = compute_dynamic_grid_plan(
+                let Ok(plan) = self.plan_grid(
                     preset_id,
-                    &mkt.coin,
+                    &mkt,
                     effective_budget,
                     safe_lev,
                     mkt.mark_px,
-                    mkt.sz_decimals,
                     atr_14_pct,
-                    mkt.funding_apr_pct,
                 ) else {
                     return;
                 };

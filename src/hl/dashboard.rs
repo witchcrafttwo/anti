@@ -126,6 +126,7 @@ struct HlModeRequest {
     ai_committee_settings: Option<AiCommitteeSettings>,
     #[serde(default)]
     reset_ai_committee_settings: bool,
+    grid_placement_mode: Option<crate::live::GridPlacementMode>,
 }
 
 #[derive(Clone)]
@@ -422,6 +423,12 @@ async fn handle_mode(
                 reset_settings: req.reset_ai_committee_settings,
             },
             "ai_committee_run_now" => HlControlAction::RunAiCommitteeNow,
+            "update_grid_placement" => {
+                let Some(mode) = req.grid_placement_mode else {
+                    return control_error(StatusCode::BAD_REQUEST, "グリッド配置方式を指定してください。");
+                };
+                HlControlAction::UpdateGridPlacement(mode)
+            }
             "sim_apply_to_live" => {
                 let Some(lane_id) = req.sim_lane_id else {
                     return (

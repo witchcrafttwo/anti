@@ -1506,6 +1506,15 @@ docker compose --profile hl up -d --build</div>
               <button id="hlBtnResetBreaker" class="btn-stop hidden" onclick="hlAction('reset_breaker')">ブレーカー解除</button>
             </div>
           </div>
+          <div id="hlGridPlacementControls" class="exec-toolbar hidden" style="margin-bottom:10px;">
+            <label for="hlGridPlacementMode">グリッド配置</label>
+            <select id="hlGridPlacementMode" class="form-select" onchange="hlGridPlacementDrafts.set(selectedHlTab, this.value)">
+              <option value="standard">従来方式</option>
+              <option value="ai">AI判断</option>
+            </select>
+            <button id="hlGridPlacementSave" class="btn-ghost" onclick="saveHlGridPlacement()">配置方式を保存</button>
+            <span id="hlGridPlacementStatus" class="card-sub" role="status"></span>
+          </div>
           <div class="grid-4" style="margin-bottom: 10px;">
             <div class="tier-box">
               <div class="tier-name">口座評価額 / 出金可能 USDC</div>
@@ -4530,9 +4539,54 @@ docker compose --profile hl up -d --build</div>
       }
     }
 
+    const hlGridPlacementDrafts = new Map();
+    const hlGridPlacementSaves = new Set();
+
+    function renderHlGridPlacement(live) {
+      const placement = live.grid_placement;
+      document.getElementById("hlGridPlacementControls").classList.toggle("hidden", !placement);
+      if (!placement) return;
+      const select = document.getElementById("hlGridPlacementMode");
+      const saving = hlGridPlacementSaves.has(selectedHlTab);
+      select.value = hlGridPlacementDrafts.get(selectedHlTab) || placement.mode;
+      select.disabled = saving;
+      select.querySelector('option[value="ai"]').disabled = !live.ai_committee?.gemini_configured;
+      document.getElementById("hlGridPlacementSave").disabled = saving;
+      document.getElementById("hlGridPlacementStatus").textContent = saving
+        ? "保存中…"
+        : placement.status || "稼働中のグリッドは、保存後に注文を置き直します。";
+    }
+
+    async function saveHlGridPlacement() {
+      const peer = selectedHlTab;
+      if (!peer || hlGridPlacementSaves.has(peer)) return;
+      const mode = document.getElementById("hlGridPlacementMode").value;
+      hlGridPlacementSaves.add(peer);
+      document.getElementById("hlGridPlacementSave").disabled = true;
+      document.getElementById("hlGridPlacementMode").disabled = true;
+      try {
+        const result = await postModePayload("hl", peer, {
+          action: "update_grid_placement",
+          grid_placement_mode: mode,
+        }, { skipRefresh: true });
+        const live = latestOverview?.hl_bots?.find(bot => bot.name === peer)?.live;
+        if (result?.live?.grid_placement) {
+          hlGridPlacementDrafts.delete(peer);
+          if (live) live.grid_placement = result.live.grid_placement;
+        }
+      } finally {
+        hlGridPlacementSaves.delete(peer);
+        if (selectedHlTab === peer) {
+          const live = latestOverview?.hl_bots?.find(bot => bot.name === peer)?.live;
+          if (live) renderHlGridPlacement(live);
+        }
+      }
+    }
+
     function renderHlLivePanel(data) {
       const live = data.live || {};
       const modeStr = String(live.mode || "DRY_RUN");
+      renderHlGridPlacement(live);
 
       const badge = document.getElementById("hlLiveModeBadge");
       if (badge) {

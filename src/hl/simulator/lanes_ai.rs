@@ -8,6 +8,7 @@ use crate::{
     },
     client::{HlAssetMarket, HlCandle},
     config::MONITORED_HL_COINS,
+    live::GridAdvice,
     strategies::HlStrategyParams,
 };
 
@@ -318,6 +319,7 @@ impl SimAiCommitteeLane {
         mn_candles: &HashMap<String, Vec<HlCandle>>,
         strategy_params: &HlStrategyParams,
         ai_signal: Option<&AiCommitteeSimSignal>,
+        grid_advice: &HashMap<String, GridAdvice>,
     ) -> bool {
         let day = now_unix / 86_400;
         if day != self.last_switch_day {
@@ -430,6 +432,7 @@ impl SimAiCommitteeLane {
                         false,
                         candles_slice,
                         strategy_params,
+                        grid_advice.get(&active_sym).copied(),
                     );
                     let q = match (g.lower_usd, g.upper_usd) {
                         (Some(lo), Some(hi)) => format!("${lo:.2}〜${hi:.2}"),
@@ -450,7 +453,7 @@ impl SimAiCommitteeLane {
                 }
             }
             SimAiSubEngine::AutoPredict(ap) => {
-                let ch = ap.on_tick(now_unix, safe_lev, markets, mn_candles, strategy_params);
+                let ch = ap.on_tick(now_unix, safe_lev, markets, mn_candles, strategy_params, grid_advice);
                 (ch, ap.quote_summary.clone(), ap.status_note.clone())
             }
         };

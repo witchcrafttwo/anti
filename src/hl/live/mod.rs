@@ -70,6 +70,7 @@ pub const MAX_CONSECUTIVE_DISK_SAVE_ERRORS: u32 = 3;
 mod exec_ai_pg;
 mod exec_directional;
 mod exec_mm_mn;
+mod grid_placement;
 mod orders;
 mod persistence;
 mod risk;
@@ -96,6 +97,9 @@ pub use persistence::{
 };
 #[allow(unused_imports)]
 pub use risk::should_trip_critical_error_breaker;
+pub use grid_placement::GridPlacementMode;
+pub(crate) use grid_placement::GridAdvice;
+use grid_placement::{GridPlacement, GridPlacementTelemetry};
 
 struct MnExecResult {
     filled: bool,
@@ -194,6 +198,8 @@ struct HlLiveDiskState {
     leverage: u32,
     budget_usd: f64,
     preset_id: String,
+    #[serde(default)]
+    grid_placement_mode: GridPlacementMode,
     grid_lower_usd: Option<f64>,
     grid_upper_usd: Option<f64>,
     #[serde(default)]
@@ -379,6 +385,7 @@ pub struct HlLiveTelemetry {
     pub open_positions: Vec<HlPosition>,
     pub grid_lower_usd: Option<f64>,
     pub grid_upper_usd: Option<f64>,
+    pub grid_placement: GridPlacementTelemetry,
     pub open_buy_orders: usize,
     pub open_sell_orders: usize,
     pub active_open_orders_count: usize,
@@ -596,6 +603,7 @@ pub enum HlControlAction {
         reset_settings: bool,
     },
     RunAiCommitteeNow,
+    UpdateGridPlacement(GridPlacementMode),
     SwitchAndStartLive {
         strategy_mode: String,
         preset_id: Option<String>,
@@ -641,6 +649,7 @@ pub struct HlLiveManager {
     leverage: u32,
     budget_usd: f64,
     preset_id: String,
+    grid_placement: GridPlacement,
     grid_lower_usd: Option<f64>,
     grid_upper_usd: Option<f64>,
     grid_out_of_range_since_unix: Option<u64>,
@@ -843,6 +852,7 @@ impl HlLiveManager {
             leverage: config.leverage.clamp(1, MAX_HL_LEVERAGE),
             budget_usd: config.budget_usd,
             preset_id: config.preset_id.clone(),
+            grid_placement: GridPlacement::default(),
             grid_lower_usd: None,
             grid_upper_usd: None,
             grid_out_of_range_since_unix: None,
@@ -1310,6 +1320,7 @@ impl HlLiveManager {
             open_positions: self.last_account.positions.clone(),
             grid_lower_usd: self.grid_lower_usd,
             grid_upper_usd: self.grid_upper_usd,
+            grid_placement: self.grid_placement.telemetry(),
             open_buy_orders,
             open_sell_orders,
             active_open_orders_count: self.last_open_orders.len(),
@@ -2255,6 +2266,10 @@ impl HlLiveManager {
                     .await;
                 Ok(self.build_telemetry(config))
             }
+            HlControlAction::UpdateGridPlacement(mode) => {
+                self.update_grid_placement(config, mode)?;
+                Ok(self.build_telemetry(config))
+            }
             HlControlAction::SwitchAndStartLive {
                 strategy_mode,
                 preset_id,
@@ -2429,6 +2444,7 @@ impl HlLiveManager {
         self.refresh_active_candles_if_needed().await;
         self.evaluate_guards_and_regime(now_unix, markets);
 
+        self.refresh_grid_advice(now_unix, config, markets).await;
         let sim_changed = self.tick_simulator(now_unix, markets);
         if sim_changed || self.last_sim_save_at.elapsed() >= Duration::from_secs(60) {
             self.save_sim_state_logged("control_or_tick");
@@ -2585,6 +2601,9 @@ impl HlLiveManager {
             HlStrategyMode::CashCarry => self.tick_live_cash_carry(config, markets).await,
             HlStrategyMode::Trend => self.tick_live_trend(config, markets).await,
         };
+        if res.is_ok() {
+            self.apply_requested_grid_placement(config, markets).await;
+        }
         if let Err(err) = res {
             self.consecutive_errors += 1;
             error!(error = %err, consecutive_errors = self.consecutive_errors, "Hyperliquid live tick error");

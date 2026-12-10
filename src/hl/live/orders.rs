@@ -351,15 +351,13 @@ impl HlLiveManager {
                     .and_then(|c| compute_atr_14_pct(c));
                 // Always keep >= 10% free margin cushion above grid margin allocation
                 let effective_budget = self.budget_usd.min(equity * 0.90);
-                let plan = compute_dynamic_grid_plan(
+                let plan = self.plan_grid(
                     &self.preset_id,
-                    &mkt.coin,
+                    &mkt,
                     effective_budget,
                     safe_lev,
                     mkt.mark_px,
-                    mkt.sz_decimals,
                     atr_14_pct,
-                    mkt.funding_apr_pct,
                 )?;
                 self.cancel_all_open_orders(markets).await?;
                 self.grid_lower_usd = Some(plan.lower_usd);

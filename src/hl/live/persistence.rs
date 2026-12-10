@@ -48,6 +48,9 @@ impl HlLiveManager {
                 calibrated_confidence: r.guard.calibrated_confidence,
                 guard_reasons: r.guard.reasons.clone(),
             });
+        let grid_advice = markets.iter().filter_map(|(coin, market)| {
+            self.grid_placement.advice(coin, market.mid_px, now_unix).map(|advice| (coin.clone(), advice))
+        }).collect();
         self.simulator.on_tick(
             now_unix,
             markets,
@@ -57,6 +60,7 @@ impl HlLiveManager {
             &self.mn_candles,
             &self.strategy_params,
             ai_signal.as_ref(),
+            &grid_advice,
         )
     }
 
@@ -340,6 +344,7 @@ impl HlLiveManager {
         self.leverage = d.leverage.clamp(1, MAX_HL_LEVERAGE);
         self.budget_usd = d.budget_usd.max(10.0);
         self.preset_id = normalize_hl_preset_id(&d.preset_id, self.strategy_mode);
+        self.grid_placement.mode = d.grid_placement_mode;
         self.grid_lower_usd = d.grid_lower_usd;
         self.grid_upper_usd = d.grid_upper_usd;
         self.grid_out_of_range_since_unix = d.grid_out_of_range_since_unix;
@@ -497,6 +502,7 @@ impl HlLiveManager {
             leverage: self.leverage,
             budget_usd: self.budget_usd,
             preset_id: self.preset_id.clone(),
+            grid_placement_mode: self.grid_placement.mode,
             grid_lower_usd: self.grid_lower_usd,
             grid_upper_usd: self.grid_upper_usd,
             grid_out_of_range_since_unix: self.grid_out_of_range_since_unix,

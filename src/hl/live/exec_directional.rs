@@ -1045,6 +1045,9 @@ impl HlLiveManager {
                             self.symbol = mkt.coin.clone();
                             let lower = mkt.mid_px * (1.0 - half_pct / 100.0);
                             let upper = mkt.mid_px * (1.0 + half_pct / 100.0);
+                            let (lower, upper) = self
+                                .apply_grid_advice(&mkt, mkt.mid_px, lower, upper, order_sz, true)
+                                .unwrap_or((lower, upper));
                             self.grid_lower_usd = Some(lower);
                             self.grid_upper_usd = Some(upper);
                             self.grid_out_of_range_since_unix = None;
@@ -1117,6 +1120,9 @@ impl HlLiveManager {
                             self.symbol = mkt.coin.clone();
                             let lower = mkt.mid_px * (1.0 - half_pct / 100.0);
                             let upper = mkt.mid_px * (1.0 + half_pct / 100.0);
+                            let (lower, upper) = self
+                                .apply_grid_advice(&mkt, mkt.mid_px, lower, upper, order_sz, true)
+                                .unwrap_or((lower, upper));
                             self.grid_lower_usd = Some(lower);
                             self.grid_upper_usd = Some(upper);
                             self.grid_out_of_range_since_unix = None;
@@ -3171,6 +3177,11 @@ mod tests {
         ) -> impl IntoResponse {
             let action = body.get("action").cloned().unwrap_or(serde_json::json!({}));
             let typ = action.get("type").and_then(|v| v.as_str()).unwrap_or("");
+            if typ == "cancel" {
+                let oid = &action["cancels"][0]["o"];
+                st.lock().unwrap().open_orders.retain(|order| &order["oid"] != oid);
+                return Json(serde_json::json!({ "status": "ok" })).into_response();
+            }
             if typ != "order" {
                 return Json(serde_json::json!({ "status": "ok" })).into_response();
             }
@@ -3480,6 +3491,79 @@ mod tests {
             6
         );
         drop(recorded);
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn saving_grid_placement_rebuilds_only_bot_orders() {
+        let dir = std::env::temp_dir().join(format!(
+            "hl_grid_placement_{}_{}",
+            std::process::id(),
+            SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos(),
+        ));
+        let mut config = HlBotConfig::from_env().unwrap();
+        config.live_state_path = dir.join("hl_state.json");
+        config.strategy_mode = HlStrategyMode::Grid;
+        config.symbol = "SOL".to_string();
+        config.budget_usd = 100.0;
+        config.leverage = 2;
+        config.gemini_api_key = None;
+        config.database_url = None;
+        let (markets, _) = make_hl_test_markets();
+        let state = std::sync::Arc::new(std::sync::Mutex::new(MockHlState::new(500.0)));
+        state.lock().unwrap().open_orders = vec![
+            serde_json::json!({"coin":"SOL","oid":1,"side":"B","limitPx":"95","sz":"0.2"}),
+            serde_json::json!({"coin":"SOL","oid":2,"side":"A","limitPx":"110","sz":"0.2"}),
+        ];
+        let url = spawn_mock_hl_server(state.clone()).await;
+        let client = HyperliquidClient::with_urls(Client::new(), format!("{url}/info"), format!("{url}/exchange"));
+        let signer = test_hl_signer();
+        let mut manager = HlLiveManager::initialize(Client::new(), &config).unwrap();
+        manager.account_address = Some(signer.address());
+        manager.signer = Some(signer);
+        manager.configure_test_transport(client, Duration::from_millis(2));
+        manager.mode = HlExecutionMode::Live;
+        manager.grid_lower_usd = Some(95.0);
+        manager.grid_upper_usd = Some(105.0);
+        manager.tracked_orders.insert(0, HlTrackedOrder {
+            oid: 1,
+            level_idx: 0,
+            is_buy: true,
+            price_usd: 95.0,
+            size: 0.2,
+        });
+
+        assert!(manager.update_grid_placement(&config, GridPlacementMode::Ai).is_err());
+        manager.update_grid_placement(&config, GridPlacementMode::Standard).unwrap();
+        assert_eq!(state.lock().unwrap().open_orders.len(), 2);
+        manager.apply_requested_grid_placement(&config, &markets).await;
+        assert_ne!(manager.grid_upper_usd, Some(105.0));
+        assert!(!manager.tracked_orders.is_empty());
+        {
+            let snapshot = state.lock().unwrap();
+            assert!(snapshot.open_orders.iter().any(|order| order["oid"] == 2));
+            assert!(!snapshot.open_orders.iter().any(|order| order["oid"] == 1));
+            assert_eq!(snapshot.open_orders.len(), manager.tracked_orders.len() + 1);
+        }
+
+        let baseline = manager.grid_lower_usd.unwrap();
+        config.gemini_api_key = Some("test-key".to_string());
+        manager.update_grid_placement(&config, GridPlacementMode::Ai).unwrap();
+        manager.apply_requested_grid_placement(&config, &markets).await;
+        assert_eq!(manager.grid_lower_usd, Some(baseline));
+        let adjustment = serde_json::from_value(serde_json::json!({
+            "buy_width_multiplier": 0.8,
+            "sell_width_multiplier": 1.0,
+        })).unwrap();
+        manager.grid_placement.receive_test_advice("SOL", 100.0, adjustment);
+        manager.apply_requested_grid_placement(&config, &markets).await;
+        assert!(manager.grid_lower_usd.unwrap() > baseline);
+        assert_eq!(HlLiveManager::initialize(Client::new(), &config).unwrap().grid_placement.mode, GridPlacementMode::Ai);
+        {
+            let snapshot = state.lock().unwrap();
+            assert!(snapshot.open_orders.iter().any(|order| order["oid"] == 2));
+            assert_eq!(snapshot.open_orders.len(), manager.tracked_orders.len() + 1);
+        }
         let _ = fs::remove_dir_all(dir);
     }
 

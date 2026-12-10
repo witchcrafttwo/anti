@@ -6,7 +6,7 @@ use crate::{
     client::{HlAssetMarket, HlCandle},
     config::MAX_HL_MACRO_TREND_LEVERAGE,
     live::{
-        evaluate_soft_unwind_action, evaluate_trend_exit_status, SoftUnwindAction,
+        evaluate_soft_unwind_action, evaluate_trend_exit_status, GridAdvice, SoftUnwindAction,
         AUTO_PREDICT_SOFT_UNWIND_TIMEOUT_SECS, TREND_TRAIL_ACTIVATE_PROFIT_PCT,
     },
     strategies::{
@@ -742,6 +742,8 @@ pub(super) struct SimAutoPredictLane {
     pub(super) sl_pct: f64,
     pub(super) trail_pct: f64,
     pub(super) grid_center: f64,
+    #[serde(default)]
+    pub(super) grid_range: Option<(f64, f64)>,
     pub(super) grid_levels: Vec<SimGridOrder>,
     #[serde(default)]
     pub(super) grid_rungs: usize,
@@ -778,6 +780,7 @@ impl SimAutoPredictLane {
             sl_pct: 2.5,
             trail_pct: 3.2,
             grid_center: 0.0,
+            grid_range: None,
             grid_levels: Vec::new(),
             grid_rungs: 0,
             grid_half_pct: 0.0,
@@ -887,6 +890,7 @@ impl SimAutoPredictLane {
         half_pct: f64,
         target_rungs: usize,
         bias: Option<GridDirectionBias>,
+        advice: Option<GridAdvice>,
     ) {
         let total_notional = eq_base * 1.5 * 0.85;
         let cap = target_rungs.clamp(4, 10);
@@ -896,6 +900,8 @@ impl SimAutoPredictLane {
             .unwrap_or(4);
         let lo = center_px * (1.0 - half_pct / 100.0);
         let hi = center_px * (1.0 + half_pct / 100.0);
+        self.grid_range = advice.map(|advice| advice.adjust(center_px, lo, hi, true));
+        let (lo, hi) = self.grid_range.unwrap_or((lo, hi));
         let step = (hi - lo) / (rungs as f64);
         let anchor = ((center_px - lo) / step).round().clamp(0.0, rungs as f64) as usize;
         let mut levels = Vec::with_capacity(rungs);
@@ -924,7 +930,7 @@ impl SimAutoPredictLane {
 
     #[cfg(test)]
     pub(super) fn init_calm_grid(&mut self, center_px: f64, eq_base: f64) {
-        self.init_grid(center_px, eq_base, 4.0, 8, None);
+        self.init_grid(center_px, eq_base, 4.0, 8, None, None);
     }
 
     fn begin_soft_unwind(&mut self, now_unix: u64, px: f64, reason: &str) -> bool {
@@ -963,6 +969,7 @@ impl SimAutoPredictLane {
         markets: &HashMap<String, HlAssetMarket>,
         mn_candles: &HashMap<String, Vec<HlCandle>>,
         params: &HlStrategyParams,
+        grid_advice: &HashMap<String, GridAdvice>,
     ) -> bool {
         let eval = evaluate_auto_predict(markets, mn_candles, params);
         let ready_count = eval.coins.iter().filter(|c| c.macro_dir != "N/A").count();
@@ -1193,6 +1200,7 @@ impl SimAutoPredictLane {
                                 let cap_ntl = eq_now * 1.35;
                                 let lo = self.grid_center * (1.0 - half_pct / 100.0);
                                 let hi = self.grid_center * (1.0 + half_pct / 100.0);
+                                let (lo, hi) = self.grid_range.unwrap_or((lo, hi));
                                 let step = (hi - lo) / (rung_count as f64);
 
                                 let mut filled = Vec::new();
@@ -1310,7 +1318,7 @@ impl SimAutoPredictLane {
                             );
                             self.active_sub_mode = "grid".to_string();
                             self.active_coin = Some(bg.coin.clone());
-                            self.init_grid(bg.mark_px, eq_now, half_pct, target_rungs, None);
+                            self.init_grid(bg.mark_px, eq_now, half_pct, target_rungs, None, grid_advice.get(&bg.coin).copied());
                             self.last_switch_unix = now_unix;
                             self.switches_count += 1;
                             self.status_note = format!(
@@ -1337,7 +1345,7 @@ impl SimAutoPredictLane {
                             };
                             self.active_sub_mode = "directional_grid".to_string();
                             self.active_coin = Some(dg.coin.clone());
-                            self.init_grid(dg.mark_px, eq_now, 7.0, 10, Some(bias));
+                            self.init_grid(dg.mark_px, eq_now, 7.0, 10, Some(bias), grid_advice.get(&dg.coin).copied());
                             self.last_switch_unix = now_unix;
                             self.switches_count += 1;
                             self.status_note = format!(

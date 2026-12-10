@@ -54,6 +54,7 @@ fn paper_sim_executes_roundtrip_profit_on_oscillating_price() {
             &empty_candles,
             &HlStrategyParams::default(),
             None,
+            &HashMap::new(),
         );
     }
     let mut m = HashMap::new();
@@ -138,6 +139,7 @@ fn custom_lanes_support_add_update_reset_delete_and_trend_execution() {
         &candles_map,
         &HlStrategyParams::default(),
         None,
+        &HashMap::new(),
     );
     let snap2 = sim.build_snapshot(10_030, &mkts);
     let t_lane = snap2.lanes.iter().find(|l| l.id == trend_id).unwrap();
@@ -225,6 +227,7 @@ fn simulator_disk_roundtrip_preserves_grid_rungs_and_custom_lanes_across_restart
         &HashMap::new(),
         &HlStrategyParams::default(),
         None,
+        &HashMap::new(),
     );
     mkts.insert("SOL".to_string(), mk_market("SOL", 98.0));
     sim.on_tick(
@@ -236,6 +239,7 @@ fn simulator_disk_roundtrip_preserves_grid_rungs_and_custom_lanes_across_restart
         &HashMap::new(),
         &HlStrategyParams::default(),
         None,
+        &HashMap::new(),
     );
 
     let before = sim.build_snapshot(1_700_000_200, &mkts);
@@ -307,6 +311,7 @@ fn macro_trend_sim_lane_enters_short_profits_on_downtrend_and_roundtrips() {
         &candles,
         &HlStrategyParams::default(),
         None,
+        &HashMap::new(),
     );
     // Price drops another 5% -> SHORT should profit cleanly!
     mkts.insert("BTC".to_string(), mk_market("BTC", px * 0.95));
@@ -319,6 +324,7 @@ fn macro_trend_sim_lane_enters_short_profits_on_downtrend_and_roundtrips() {
         &candles,
         &HlStrategyParams::default(),
         None,
+        &HashMap::new(),
     );
 
     let snap = sim.build_snapshot(1_700_000_200, &mkts);
@@ -344,6 +350,7 @@ fn macro_trend_sim_lane_enters_short_profits_on_downtrend_and_roundtrips() {
         &candles,
         &HlStrategyParams::default(),
         None,
+        &HashMap::new(),
     );
     let snap3 = sim.build_snapshot(1_700_000_300, &mkts);
     let lane3 = snap3.lanes.iter().find(|l| l.id == mt_id).unwrap();
@@ -360,6 +367,7 @@ fn macro_trend_sim_lane_enters_short_profits_on_downtrend_and_roundtrips() {
         &candles,
         &HlStrategyParams::default(),
         None,
+        &HashMap::new(),
     );
     let snap4 = sim.build_snapshot(1_700_000_400, &mkts);
     let lane4 = snap4.lanes.iter().find(|l| l.id == mt_id).unwrap();
@@ -434,6 +442,7 @@ fn wick_dip_bb_and_pair_sim_lanes_execute_and_roundtrip_cleanly() {
         &candles,
         &HlStrategyParams::default(),
         None,
+        &HashMap::new(),
     );
 
     let snap = sim.build_snapshot(1_700_000_100, &mkts);
@@ -497,7 +506,7 @@ fn auto_predict_sim_lane_enters_trend_breakout_and_exits_on_trailing_stop() {
 
     let params = HlStrategyParams::default();
     let mut lane = SimAutoPredictLane::new(200.0);
-    let entered = lane.on_tick(1_700_100_000, 2, &mkts, &candles, &params);
+    let entered = lane.on_tick(1_700_100_000, 2, &mkts, &candles, &params, &HashMap::new());
     assert!(entered);
     assert_eq!(lane.active_sub_mode, "trend");
     assert_eq!(lane.active_coin.as_deref(), Some("SOL"));
@@ -505,11 +514,11 @@ fn auto_predict_sim_lane_enters_trend_breakout_and_exits_on_trailing_stop() {
 
     let entry_px = lane.avg_entry;
     mkts.insert("SOL".to_string(), mk_market("SOL", entry_px * 1.12));
-    lane.on_tick(1_700_100_060, 2, &mkts, &candles, &params);
+    lane.on_tick(1_700_100_060, 2, &mkts, &candles, &params, &HashMap::new());
     assert_eq!(lane.active_sub_mode, "trend");
 
     mkts.insert("SOL".to_string(), mk_market("SOL", entry_px * 1.04));
-    let exited = lane.on_tick(1_700_100_120, 2, &mkts, &candles, &params);
+    let exited = lane.on_tick(1_700_100_120, 2, &mkts, &candles, &params, &HashMap::new());
     assert!(exited);
     assert_eq!(lane.active_sub_mode, "cash");
     assert!(lane.realized_pnl_usd > 0.0);
@@ -617,16 +626,16 @@ fn directional_grid_sim_never_opens_short_when_above_ema168() {
         })
         .collect();
     // Mid at 100.0 >> EMA168 (90.0) -> LongOnly
-    assert!(g.on_price(100.0, 200.0, 2, false, false, Some(&candles), &params));
+    assert!(g.on_price(100.0, 200.0, 2, false, false, Some(&candles), &params, None));
     assert_eq!(g.active_bias, Some(GridDirectionBias::LongOnly));
     assert!(g.orders.values().all(|o| o.is_buy));
     // Rally up while flat must not open a short
-    g.on_price(106.0, 200.0, 2, false, false, Some(&candles), &params);
+    g.on_price(106.0, 200.0, 2, false, false, Some(&candles), &params, None);
     assert!(g.acc.qty >= 0.0);
     // Dip fills buy -> adds TP sell -> rally takes profit and never goes short
-    g.on_price(97.0, 200.0, 2, false, false, Some(&candles), &params);
+    g.on_price(97.0, 200.0, 2, false, false, Some(&candles), &params, None);
     assert!(g.acc.qty > 0.0);
-    g.on_price(105.0, 200.0, 2, false, false, Some(&candles), &params);
+    g.on_price(105.0, 200.0, 2, false, false, Some(&candles), &params, None);
     assert!(g.acc.qty >= -1e-12);
 }
 
@@ -658,7 +667,7 @@ fn auto_predict_sim_runs_directional_grid_and_soft_unwinds_before_20m_timeout() 
     let params = HlStrategyParams::default();
     let mut lane = SimAutoPredictLane::new(200.0);
     let t0 = 1_700_200_000u64;
-    assert!(lane.on_tick(t0, 2, &mkts, &candles, &params));
+    assert!(lane.on_tick(t0, 2, &mkts, &candles, &params, &HashMap::new()));
     assert_eq!(lane.active_sub_mode, "directional_grid");
     assert_eq!(lane.grid_bias, Some(GridDirectionBias::LongOnly));
     assert!((lane.grid_half_pct - 7.0).abs() < 1e-9);
@@ -668,13 +677,13 @@ fn auto_predict_sim_runs_directional_grid_and_soft_unwinds_before_20m_timeout() 
     let active_coin = lane.active_coin.clone().unwrap();
     let center = lane.grid_center;
     mkts.insert(active_coin.clone(), mk_market(&active_coin, center * 0.984));
-    assert!(lane.on_tick(t0 + 60, 2, &mkts, &candles, &params));
+    assert!(lane.on_tick(t0 + 60, 2, &mkts, &candles, &params, &HashMap::new()));
     assert!(lane.qty > 0.0);
 
     // Sudden BTC -4.0% drop leaves DIRECTIONAL_GRID -> starts 20m Reduce-Only Maker soft unwind
     let btc_last = candles.get("BTC").unwrap().last().unwrap().close;
     mkts.insert("BTC".to_string(), mk_market("BTC", btc_last * 0.96));
-    assert!(lane.on_tick(t0 + 120, 2, &mkts, &candles, &params));
+    assert!(lane.on_tick(t0 + 120, 2, &mkts, &candles, &params, &HashMap::new()));
     assert_eq!(lane.active_sub_mode, "unwinding");
     assert!(lane.qty > 0.0);
     let maker_target = lane.unwind_maker_px;
@@ -682,7 +691,7 @@ fn auto_predict_sim_runs_directional_grid_and_soft_unwinds_before_20m_timeout() 
 
     // Price rebounds to Maker unwind target inside 20m -> closes as Maker cleanly to cash
     mkts.insert(active_coin.clone(), mk_market(&active_coin, maker_target * 1.001));
-    assert!(lane.on_tick(t0 + 180, 2, &mkts, &candles, &params));
+    assert!(lane.on_tick(t0 + 180, 2, &mkts, &candles, &params, &HashMap::new()));
     assert_eq!(lane.active_sub_mode, "cash");
     assert!(lane.qty.abs() < 1e-12);
 
@@ -701,9 +710,9 @@ fn auto_predict_sim_runs_directional_grid_and_soft_unwinds_before_20m_timeout() 
             m.mid_px = 125.0;
         }
     }
-    timeout_lane.on_tick(t0 + 1_199, 2, &mkts, &candles, &params);
+    timeout_lane.on_tick(t0 + 1_199, 2, &mkts, &candles, &params, &HashMap::new());
     assert_eq!(timeout_lane.active_sub_mode, "unwinding");
-    assert!(timeout_lane.on_tick(t0 + 1_200, 2, &mkts, &candles, &params));
+    assert!(timeout_lane.on_tick(t0 + 1_200, 2, &mkts, &candles, &params, &HashMap::new()));
     assert_eq!(timeout_lane.active_sub_mode, "cash");
     assert!(timeout_lane.qty.abs() < 1e-12);
     let _ = active_coin;
@@ -713,13 +722,13 @@ fn auto_predict_sim_runs_directional_grid_and_soft_unwinds_before_20m_timeout() 
 fn auto_predict_calm_grid_adapts_width_and_rungs_and_loads_legacy_json() {
     // Small capital falls back cleanly across 10 -> 8 -> 6 -> 4 rungs
     let mut lane = SimAutoPredictLane::new(200.0);
-    lane.init_grid(100.0, 90.0, 12.0, 10, None);
+    lane.init_grid(100.0, 90.0, 12.0, 10, None, None);
     assert_eq!(lane.grid_rungs, 10);
-    lane.init_grid(100.0, 70.0, 7.0, 10, None);
+    lane.init_grid(100.0, 70.0, 7.0, 10, None, None);
     assert_eq!(lane.grid_rungs, 8);
-    lane.init_grid(100.0, 52.0, 7.0, 10, None);
+    lane.init_grid(100.0, 52.0, 7.0, 10, None, None);
     assert_eq!(lane.grid_rungs, 6);
-    lane.init_grid(100.0, 36.0, 7.0, 10, None);
+    lane.init_grid(100.0, 36.0, 7.0, 10, None, None);
     assert_eq!(lane.grid_rungs, 4);
 
     let run_calm_atr_tick = |sol_wick: f64| {
@@ -752,7 +761,8 @@ fn auto_predict_calm_grid_adapts_width_and_rungs_and_loads_legacy_json() {
             2,
             &mkts,
             &candles,
-            &HlStrategyParams::default()
+            &HlStrategyParams::default(),
+            &HashMap::new(),
         ));
         sim
     };
@@ -839,6 +849,7 @@ fn ai_committee_sim_lane_switches_plans_respects_guards_and_roundtrips_json() {
         &candles,
         &HlStrategyParams::default(),
         None,
+        &HashMap::new(),
     );
     let s0 = sim.build_snapshot(t0, &mkts);
     let ai0 = s0.lanes.iter().find(|l| l.id == ai_id).unwrap();
@@ -865,6 +876,7 @@ fn ai_committee_sim_lane_switches_plans_respects_guards_and_roundtrips_json() {
         &candles,
         &HlStrategyParams::default(),
         Some(&sig_go),
+        &HashMap::new(),
     );
     mkts.insert("SOL".to_string(), mk_market("SOL", 96.0));
     sim.on_tick(
@@ -876,6 +888,7 @@ fn ai_committee_sim_lane_switches_plans_respects_guards_and_roundtrips_json() {
         &candles,
         &HlStrategyParams::default(),
         Some(&sig_go),
+        &HashMap::new(),
     );
     mkts.insert("SOL".to_string(), mk_market("SOL", 100.0));
     sim.on_tick(
@@ -887,6 +900,7 @@ fn ai_committee_sim_lane_switches_plans_respects_guards_and_roundtrips_json() {
         &candles,
         &HlStrategyParams::default(),
         Some(&sig_go),
+        &HashMap::new(),
     );
     let s1 = sim.build_snapshot(t0 + 45, &mkts);
     let ai1 = s1.lanes.iter().find(|l| l.id == ai_id).unwrap();
@@ -914,6 +928,7 @@ fn ai_committee_sim_lane_switches_plans_respects_guards_and_roundtrips_json() {
         &candles,
         &HlStrategyParams::default(),
         Some(&sig_nogo),
+        &HashMap::new(),
     );
     let s2 = sim.build_snapshot(t0 + 105, &mkts);
     let ai2 = s2.lanes.iter().find(|l| l.id == ai_id).unwrap();
@@ -940,6 +955,7 @@ fn ai_committee_sim_lane_switches_plans_respects_guards_and_roundtrips_json() {
         &candles,
         &HlStrategyParams::default(),
         Some(&sig_cool),
+        &HashMap::new(),
     );
     let s3 = sim.build_snapshot(t0 + 205, &mkts);
     let ai3 = s3.lanes.iter().find(|l| l.id == ai_id).unwrap();
@@ -967,6 +983,7 @@ fn ai_committee_sim_lane_switches_plans_respects_guards_and_roundtrips_json() {
         &candles,
         &HlStrategyParams::default(),
         Some(&sig_smaller),
+        &HashMap::new(),
     );
     let s4 = sim.build_snapshot(t_after, &mkts);
     let ai4 = s4.lanes.iter().find(|l| l.id == ai_id).unwrap();
@@ -993,6 +1010,7 @@ fn ai_committee_sim_lane_switches_plans_respects_guards_and_roundtrips_json() {
         &candles,
         &HlStrategyParams::default(),
         Some(&sig_cash),
+        &HashMap::new(),
     );
     let s5 = sim.build_snapshot(t_after + 65, &mkts);
     let ai5 = s5.lanes.iter().find(|l| l.id == ai_id).unwrap();

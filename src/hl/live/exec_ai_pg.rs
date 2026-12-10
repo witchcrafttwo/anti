@@ -925,15 +925,13 @@ impl HlLiveManager {
                     let safe_lev = self.effective_trading_leverage(mkt.max_leverage);
                     let budget = self.effective_trading_budget_usd();
                     let atr = self.mn_candles.get(&mkt.coin).and_then(|c| compute_atr_14_pct(c));
-                    if let Ok(plan) = compute_dynamic_grid_plan(
+                    if let Ok(plan) = self.plan_grid(
                         &self.preset_id,
-                        &mkt.coin,
+                        &mkt,
                         budget,
                         safe_lev,
                         mkt.mark_px,
-                        mkt.sz_decimals,
                         atr,
-                        mkt.funding_apr_pct,
                     ) {
                         let _ = self
                             .client
@@ -984,15 +982,13 @@ impl HlLiveManager {
                         let safe_lev = self.effective_trading_leverage(mkt.max_leverage);
                         let budget = self.effective_trading_budget_usd();
                         let atr = bars_opt.and_then(|c| compute_atr_14_pct(c));
-                        if let Ok(plan) = compute_dynamic_grid_plan(
+                        if let Ok(plan) = self.plan_grid(
                             "grid_std",
-                            &mkt.coin,
+                            &mkt,
                             budget,
                             safe_lev,
                             mkt.mark_px,
-                            mkt.sz_decimals,
                             atr,
-                            mkt.funding_apr_pct,
                         ) {
                             let _ = self
                                 .client

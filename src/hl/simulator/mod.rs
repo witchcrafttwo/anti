@@ -11,6 +11,7 @@ use tracing::warn;
 use crate::{
     client::{HlAssetMarket, HlCandle},
     config::{CASH_CARRY_ELIGIBLE_COINS, MAX_HL_MN_LEVERAGE, MONITORED_HL_COINS},
+    live::GridAdvice,
     strategies::{
         evaluate_crash_shield, resolve_pair_alt_coin, CrashShieldConfig, HlStrategyParams,
     },
@@ -1013,6 +1014,7 @@ impl HlPaperSimulator {
         mn_candles: &HashMap<String, Vec<HlCandle>>,
         strategy_params: &HlStrategyParams,
         ai_signal: Option<&AiCommitteeSimSignal>,
+        grid_advice: &HashMap<String, GridAdvice>,
     ) -> bool {
         let mut changed = false;
         let mut shield_cache: HashMap<String, (bool, bool)> = HashMap::new();
@@ -1046,7 +1048,7 @@ impl HlPaperSimulator {
                             (false, false)
                         };
                         let c1h = mn_candles.get(&sym).map(|v| v.as_slice());
-                        if g.on_price(mkt.mid_px, cap, lev, crash_p, squeeze_p, c1h, strategy_params) {
+                        if g.on_price(mkt.mid_px, cap, lev, crash_p, squeeze_p, c1h, strategy_params, grid_advice.get(&sym).copied()) {
                             changed = true;
                         }
                     }
@@ -1122,12 +1124,12 @@ impl HlPaperSimulator {
                     }
                 }
                 SimLaneEngine::AutoPredict(ap) => {
-                    if ap.on_tick(now_unix, lev, markets, mn_candles, strategy_params) {
+                    if ap.on_tick(now_unix, lev, markets, mn_candles, strategy_params, grid_advice) {
                         changed = true;
                     }
                 }
                 SimLaneEngine::AiCommittee(ai) => {
-                    if ai.on_tick(now_unix, lev, markets, mn_candles, strategy_params, ai_signal) {
+                    if ai.on_tick(now_unix, lev, markets, mn_candles, strategy_params, ai_signal, grid_advice) {
                         changed = true;
                     }
                 }

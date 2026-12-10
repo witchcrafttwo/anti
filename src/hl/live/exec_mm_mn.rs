@@ -9,7 +9,7 @@ fn grid_restore_price_is_passive(px: f64, mid_px: f64, is_buy: bool) -> bool {
 }
 
 impl HlLiveManager {
-    async fn cancel_tracked_grid_side(
+    pub(super) async fn cancel_tracked_grid_side(
         &mut self,
         signer: &PrivateKeySigner,
         mkt: &HlAssetMarket,
@@ -111,7 +111,9 @@ impl HlLiveManager {
             || (self.strategy_mode == HlStrategyMode::AutoPredict
                 && self.auto_predict_sub_mode == "directional_grid")
             || (self.strategy_mode == HlStrategyMode::AiCommittee
-                && self.ai_committee_sub_plan == "directional_grid")
+                && (self.ai_committee_sub_plan == "directional_grid"
+                    || (self.ai_committee_sub_plan == "auto_predict"
+                        && self.auto_predict_sub_mode == "directional_grid")))
     }
 
     async fn restore_tracked_grid_side(
@@ -368,15 +370,13 @@ impl HlLiveManager {
                             .and_then(|c| compute_atr_14_pct(c));
                         let effective_budget = self.effective_trading_budget_usd();
                         let safe_lev_flip = self.effective_trading_leverage(mkt.max_leverage);
-                        if let Ok(plan) = compute_dynamic_grid_plan(
+                        if let Ok(plan) = self.plan_grid(
                             &self.preset_id,
-                            &mkt.coin,
+                            &mkt,
                             effective_budget,
                             safe_lev_flip,
                             mkt.mid_px,
-                            mkt.sz_decimals,
                             atr_14_pct,
-                            mkt.funding_apr_pct,
                         ) {
                             if self.cancel_all_open_orders(markets).await.is_ok() {
                                 if let Ok((buys, sells)) = self
@@ -887,15 +887,13 @@ impl HlLiveManager {
                 .get(&mkt.coin)
                 .and_then(|c| compute_atr_14_pct(c));
             let effective_budget = self.effective_trading_budget_usd();
-            match compute_dynamic_grid_plan(
+            match self.plan_grid(
                 &self.preset_id,
-                &mkt.coin,
+                &mkt,
                 effective_budget,
                 safe_lev,
                 mkt.mid_px,
-                mkt.sz_decimals,
                 atr_14_pct,
-                mkt.funding_apr_pct,
             ) {
                 Err(err) => {
                     warn!(
