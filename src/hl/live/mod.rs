@@ -2449,7 +2449,7 @@ impl HlLiveManager {
                     if self.auto_best_config.enabled {
                         "ON (全自動)"
                     } else {
-                        "OFF (提案のみ)"
+                        "OFF"
                     },
                     self.auto_best_config.min_elapsed_hours,
                     self.auto_best_config.min_fills,
@@ -2461,6 +2461,9 @@ impl HlLiveManager {
                 Ok(self.build_telemetry(config))
             }
             HlControlAction::ApplyAutoBestNow => {
+                if !self.auto_best_config.enabled {
+                    return Err("自動ベストはOFFです".to_string());
+                }
                 let now_unix = unix_now_secs();
                 self.refresh_auto_best_eval(now_unix, markets);
                 let Some(cand) = self.last_auto_best_eval.best_candidate.clone() else {
@@ -2470,7 +2473,7 @@ impl HlLiveManager {
                     ));
                 };
                 if self.last_auto_best_eval.is_same_as_current {
-                    return Err("すでに現在のおすすめ1位プランで運用中です".to_string());
+                    return Err("すでに現在の1位プランで運用中です".to_string());
                 }
                 self.apply_auto_best_candidate(&cand, now_unix, config, markets, true)
                     .await?;

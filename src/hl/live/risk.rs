@@ -106,6 +106,11 @@ impl HlLiveManager {
         now_unix: u64,
         markets: &HashMap<String, HlAssetMarket>,
     ) {
+        if !self.auto_best_config.enabled {
+            self.last_auto_best_eval = AutoBestEval::disabled();
+            return;
+        }
+
         let snap = self.simulator.build_snapshot(now_unix, markets);
         let inputs: Vec<AutoBestLaneInput> = snap
             .lanes

@@ -367,7 +367,7 @@ fn auto_best_selector_filters_ranks_and_enforces_hysteresis_and_cooldown() {
     assert!(!ev3.should_switch);
     assert!(ev3.is_same_as_current);
 
-    // 4. Disabled (recommend-only mode) -> still returns best candidate, should_switch=false
+    // 4. Disabled -> do not rank or expose a switch candidate
     let mut cfg_off = cfg.clone();
     cfg_off.enabled = false;
     let ev4 = evaluate_auto_best(
@@ -380,7 +380,9 @@ fn auto_best_selector_filters_ranks_and_enforces_hysteresis_and_cooldown() {
         0,
     );
     assert!(!ev4.should_switch);
-    assert_eq!(ev4.best_candidate.unwrap().strategy_mode, "market_neutral");
+    assert!(ev4.best_candidate.is_none());
+    assert!(ev4.current_score.is_none());
+    assert_eq!(ev4.qualified_count, 0);
 }
 
 #[test]

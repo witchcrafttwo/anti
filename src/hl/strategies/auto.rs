@@ -158,6 +158,15 @@ pub struct AutoBestEval {
     pub reason: String,
 }
 
+impl AutoBestEval {
+    pub(crate) fn disabled() -> Self {
+        Self {
+            reason: "自動ベストはOFFです".to_string(),
+            ..Self::default()
+        }
+    }
+}
+
 /// Maps a simulator strategy + display symbol to live `(strategy_mode_id, preset_id, symbol)`.
 pub fn map_sim_strategy_to_live(
     sim_strategy: &str,
@@ -241,6 +250,10 @@ pub fn evaluate_auto_best(
     now_unix: u64,
     last_switch_unix: u64,
 ) -> AutoBestEval {
+    if !cfg.enabled {
+        return AutoBestEval::disabled();
+    }
+
     let min_secs = cfg.min_elapsed_hours.saturating_mul(3600);
     let cd_secs = cfg.cooldown_hours.saturating_mul(3600);
     let cooldown_remaining_secs = if last_switch_unix > 0 {
@@ -388,17 +401,10 @@ pub fn evaluate_auto_best(
         };
     }
 
-    let reason = if cfg.enabled {
-        format!(
-            "自動乗換条件達成: {} (スコア {:+.2} / 現行差 {:+.2}%)",
-            best.display_name, best.score, advantage
-        )
-    } else {
-        format!(
-            "おすすめ1位: {} (スコア {:+.2} / 現行差 {:+.2}% | 提案モード中)",
-            best.display_name, best.score, advantage
-        )
-    };
+    let reason = format!(
+        "自動乗換条件達成: {} (スコア {:+.2} / 現行差 {:+.2}%)",
+        best.display_name, best.score, advantage
+    );
 
     AutoBestEval {
         best_candidate: Some(best),
@@ -406,7 +412,7 @@ pub fn evaluate_auto_best(
         qualified_count,
         is_same_as_current: false,
         cooldown_remaining_secs: 0,
-        should_switch: cfg.enabled,
+        should_switch: true,
         reason,
     }
 }

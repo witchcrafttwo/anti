@@ -1853,15 +1853,15 @@ docker compose --profile hl up -d --build</div>
             <div class="modal-group" id="hlAutoBestGroup">
               <div class="section-header" style="margin-bottom: 8px;">
                 <div>
-                  <div class="modal-group-title" style="margin-bottom:2px;">3. 🤖 シミュレーター連動・自動ベスト戦略切替（提案モード / 全自動 ON・OFF）</div>
-                  <div class="card-sub" style="margin:0;">全シミュレーターからリスク調整スコア <code>損益率(%) − DD係数 × 最大DD(%)</code> の1位を常時判定し、条件達成時だけ安全に自動乗換します</div>
+                  <div class="modal-group-title" style="margin-bottom:2px;">3. シミュレーター連動・自動ベスト戦略切替</div>
+                  <div class="card-sub" style="margin:0;">ONの間、リスク調整スコア <code>損益率(%) − DD係数 × 最大DD(%)</code> を計算し、切替条件を満たした1位の戦略へ移行します。</div>
                 </div>
                 <button id="hlBtnSaveAutoBest" class="btn-live" style="padding:5px 12px; font-size:0.78rem;" onclick="saveHlAutoBest()">💾 自動ベスト設定を保存</button>
               </div>
               <div class="exec-toolbar" style="margin-bottom: 8px;">
                 <label class="toggle" style="font-size:0.84rem; font-weight:700;">
                   <input type="checkbox" id="hlAutoBestEnabledCheck" onchange="saveHlAutoBest()" />
-                  <span>🤖 全自動ベスト乗換 ON（OFF の間は「おすすめ提案のみ」で安全監視）</span>
+                  <span>自動ベストを有効にする</span>
                 </label>
                 <label class="toggle" style="font-size:0.78rem; color:var(--muted); margin-left:8px;">
                   <input type="checkbox" id="hlAutoBestPosOnlyCheck" checked onchange="saveHlAutoBest()" />
@@ -2016,10 +2016,10 @@ docker compose --profile hl up -d --build</div>
           </div>
 
           <div class="card-sub mono" id="hlSimSummaryLine" style="margin-bottom:8px;">仮想シミュレーション読み込み中...</div>
-          <div id="hlAutoBestBanner" class="sim-autobest-bar">
+          <div id="hlAutoBestBanner" class="sim-autobest-bar hidden">
             <div id="hlAutoBestBannerText" class="mono">🤖 自動ベスト判定: 読み込み中...</div>
             <div class="exec-toolbar" style="gap:6px;">
-              <button id="hlBtnApplyAutoBest" class="btn-live" style="font-size:0.75rem; padding:4px 10px;" onclick="applyHlAutoBestNow()" disabled>⚡ おすすめ1位へ切替</button>
+              <button id="hlBtnApplyAutoBest" class="btn-live" style="font-size:0.75rem; padding:4px 10px;" onclick="applyHlAutoBestNow()" disabled>⚡ 1位へ切替</button>
               <button class="btn-sim" style="font-size:0.75rem; padding:4px 10px;" onclick="openHlAutoBestSettings()">⚙ 自動切替設定</button>
             </div>
           </div>
@@ -5238,35 +5238,40 @@ docker compose --profile hl up -d --build</div>
       if (abBadge) {
         abBadge.textContent = abOn
           ? `🤖 自動ベスト: ON (${Number(live.auto_best_switches || 0)}回)`
-          : "🤖 自動ベスト: OFF (提案のみ)";
+          : "🤖 自動ベスト: OFF";
         abBadge.className = abOn ? "pill pill-profit" : "pill pill-unknown";
       }
       const abBanner = document.getElementById("hlAutoBestBanner");
       const abBannerText = document.getElementById("hlAutoBestBannerText");
       const abApplyBtn = document.getElementById("hlBtnApplyAutoBest");
-      if (abBanner) abBanner.classList.toggle("is-enabled", abOn);
+      if (abBanner) {
+        abBanner.classList.toggle("hidden", !abOn);
+        abBanner.classList.toggle("is-enabled", abOn);
+      }
       if (abBannerText) {
         const cand = abEval.best_candidate;
-        const modeTag = abOn ? "🤖 全自動乗換 ON" : "👀 おすすめ提案モード (自動OFF)";
-        if (cand) {
-          abBannerText.innerHTML = `<strong>${modeTag}</strong> | 候補 ${Number(abEval.qualified_count || 0)}件 | 1位: <strong>${escapeHtml(cand.display_name)}</strong> (${escapeHtml(cand.symbol)} / スコア <strong class="text-green">${Number(cand.score) >= 0 ? "+" : ""}${Number(cand.score).toFixed(2)}</strong>・損益 ${Number(cand.pnl_pct) >= 0 ? "+" : ""}${Number(cand.pnl_pct).toFixed(2)}%・DD -${Number(cand.max_drawdown_pct).toFixed(1)}%) — <span class="text-muted">${escapeHtml(abEval.reason || "")}</span>`;
+        if (!abOn) {
+          abBannerText.textContent = "";
+        } else if (cand) {
+          abBannerText.innerHTML = `<strong>自動ベスト ON</strong> | 候補 ${Number(abEval.qualified_count || 0)}件 | 1位: <strong>${escapeHtml(cand.display_name)}</strong> (${escapeHtml(cand.symbol)} / スコア <strong class="text-green">${Number(cand.score) >= 0 ? "+" : ""}${Number(cand.score).toFixed(2)}</strong>・損益 ${Number(cand.pnl_pct) >= 0 ? "+" : ""}${Number(cand.pnl_pct).toFixed(2)}%・DD -${Number(cand.max_drawdown_pct).toFixed(1)}%) — <span class="text-muted">${escapeHtml(abEval.reason || "")}</span>`;
         } else {
-          abBannerText.innerHTML = `<strong>${modeTag}</strong> | <span class="text-muted">${escapeHtml(abEval.reason || "候補計測中...")}</span>`;
+          abBannerText.innerHTML = `<strong>自動ベスト ON</strong> | <span class="text-muted">${escapeHtml(abEval.reason || "候補計測中...")}</span>`;
         }
       }
       if (abApplyBtn) {
-        const canApply = Boolean(abEval.best_candidate) && !Boolean(abEval.is_same_as_current);
+        const canApply = abOn && Boolean(abEval.best_candidate) && !Boolean(abEval.is_same_as_current);
         abApplyBtn.disabled = !canApply;
         abApplyBtn.textContent = abEval.is_same_as_current
           ? "✓ 現在ベスト1位稼働中"
-          : (canApply ? `⚡ ${abEval.best_candidate.symbol} 1位へ切替` : "⚡ おすすめ1位待ち");
+          : (canApply ? `⚡ ${abEval.best_candidate.symbol} 1位へ切替` : "⚡ 候補待ち");
       }
       const abAllowed = Array.isArray(abCfg.allowed_strategies)
         ? abCfg.allowed_strategies
         : HL_AUTO_BEST_DEFAULT_ALLOWED;
       const abModalNote = document.getElementById("hlAutoBestModalNote");
       if (abModalNote) {
-        abModalNote.textContent = `現在判定: ${abEval.reason || "読み込み中"} | 許可戦略 ${abAllowed.length}種 | 累計切替 ${Number(live.auto_best_switches || 0)}回`;
+        const status = abOn ? (abEval.reason || "候補計測中") : "停止中";
+        abModalNote.textContent = `自動ベスト ${status} | 許可戦略 ${abAllowed.length}種 | 累計切替 ${Number(live.auto_best_switches || 0)}回`;
       }
       renderHlAutoBestWhitelist(abAllowed);
       const radarBox = document.getElementById("hlAutoPredictRadar");
@@ -6247,11 +6252,11 @@ docker compose --profile hl up -d --build</div>
     async function applyHlAutoBestNow() {
       const curLive = (latestOverview?.hl_bots || []).find(b => b.name === selectedHlTab)?.live || {};
       const cand = curLive.auto_best_eval?.best_candidate;
-      if (!cand) return;
+      if (!curLive.auto_best_config?.enabled || !cand) return;
       const modeHint = curLive.mode === "LIVE"
         ? "※ 現在 LIVE 稼働中のため、保有建玉・注文を決済取消したあと自動で新プランを LIVE 開始します。"
         : "※ 現在 DRY_RUN 中のため、新プランの設定へ切り替えます（自動開始はしません）。";
-      if (!confirm(`シミュレーターおすすめ1位へ切り替えますか？\n対象: ${cand.display_name} (${cand.symbol} / スコア ${Number(cand.score) >= 0 ? "+" : ""}${Number(cand.score).toFixed(2)}・損益 ${Number(cand.pnl_pct) >= 0 ? "+" : ""}${Number(cand.pnl_pct).toFixed(2)}%)\n\n${modeHint}`)) {
+      if (!confirm(`シミュレーターのスコア1位へ切り替えますか？\n対象: ${cand.display_name} (${cand.symbol} / スコア ${Number(cand.score) >= 0 ? "+" : ""}${Number(cand.score).toFixed(2)}・損益 ${Number(cand.pnl_pct) >= 0 ? "+" : ""}${Number(cand.pnl_pct).toFixed(2)}%)\n\n${modeHint}`)) {
         return;
       }
       const btn = document.getElementById("hlBtnApplyAutoBest");
