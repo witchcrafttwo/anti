@@ -153,7 +153,7 @@ impl HlStrategyMode {
             Self::MarketNeutral => "マーケットニュートラル (12銘柄)",
             Self::ShortTermReversal => "短期平均回帰バスケット (12銘柄 24-48h)",
             Self::AutoPredict => "相場予測・自動切替 (7銘柄 初動トレンド↔静穏グリッド)",
-            Self::AiCommittee => "🧠 AI 議論・自動切替 (4段階 Gemini 議論 + ハードガード)",
+            Self::AiCommittee => "🧠 AI 議論・自動切替 (Gemini 議論 + ハードガード)",
             Self::MacroTrend => "長期マクロ順張り (7日+14日 TSMOM)",
             Self::WickCatcher => "暴落ヒゲ刈りスナイパー (-4%待ち伏せ)",
             Self::DipBuyer => "上昇押し目買い (RSI+EMA60)",

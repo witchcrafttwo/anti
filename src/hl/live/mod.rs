@@ -1649,7 +1649,7 @@ impl HlLiveManager {
                         self.leverage.clamp(1, MAX_HL_MACRO_TREND_LEVERAGE)
                     ),
                     HlStrategyMode::AiCommittee => format!(
-                        "4段階 Gemini 議論 (最大{}x)",
+                        "Gemini 議論 (最大{}x)",
                         self.leverage.clamp(1, AI_MAX_LEVERAGE)
                     ),
                     HlStrategyMode::CashCarry => format!(

@@ -134,7 +134,7 @@ impl SimStrategyKind {
             Self::BbReversion => "ボリンジャー逆張り (BB 2.2σ)",
             Self::PairTrade => "ペアトレード (対BTC両建て)",
             Self::AutoPredict => "🤖 相場予測・自動切替 7銘柄",
-            Self::AiCommittee => "🧠 AI 議論・自動切替 (4段階 Gemini + ガード)",
+            Self::AiCommittee => "🧠 AI 議論・自動切替 (Gemini + ガード)",
             Self::Trend => "トレンド順張り (20h)",
             Self::Funding => "FR 金利ショート",
             Self::CashCarry => "🛡️ 現物+Perp FR刈り (Cash&Carry)",

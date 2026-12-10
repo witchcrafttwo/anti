@@ -5,7 +5,7 @@ use crate::{
     ai_activity::AiEventKind,
     ai_committee::{
         apply_hard_guards, compute_brier_score, evaluate_outcome_hit, fetch_news_and_fng,
-        run_four_stage_debate, AiAccountSnapshot, AiCoinMetric, AiCommitteeRunBrief,
+        run_committee_debate, AiAccountSnapshot, AiCoinMetric, AiCommitteeRunBrief,
         AiCommitteeRunOutcome, AiCommitteeRunSummary, AiCommitteeSuccessOutcome,
         AiMarketContextPack, AiPositionBrief, AiSimLaneBrief, GeminiEndpoint, HardGuardInput, LocalAiOutcomeRecord,
         GEMINI_API_BASE_URL, MAX_RECENT_LOCAL_OUTCOMES, MAX_RECENT_RUN_BRIEFS,
@@ -241,13 +241,13 @@ impl HlLiveManager {
         }
         let Some(raw_api_key) = config.gemini_api_key.as_deref() else {
             return Err(anyhow!(
-                "GEMINI_API_KEY が未設定のため 4段階 Gemini 議論を実行できません"
+                "GEMINI_API_KEY が未設定のため Gemini 議論を実行できません"
             ));
         };
         let api_key = raw_api_key.trim().to_string();
         if api_key.is_empty() {
             return Err(anyhow!(
-                "GEMINI_API_KEY が空文字のため 4段階 Gemini 議論を実行できません"
+                "GEMINI_API_KEY が空文字のため Gemini 議論を実行できません"
             ));
         }
         if self.ai_debate_job.is_some() {
@@ -418,7 +418,7 @@ impl HlLiveManager {
                 context.fear_greed_label = Some(lbl);
             }
             let input_summary_json = serde_json::to_value(&context).unwrap_or_else(|_| json!({}));
-            let res = run_four_stage_debate(
+            let res = run_committee_debate(
                 GeminiEndpoint { client: &gemini_http, base_url: GEMINI_API_BASE_URL, api_key: &api_key },
                 &models,
                 &thinking,
@@ -446,6 +446,7 @@ impl HlLiveManager {
                         analyst: debate.analyst,
                         bull: debate.bull,
                         bear: debate.bear,
+                        bull_rebuttal: debate.bull_rebuttal,
                         judge: debate.judge,
                         usage: debate.usage,
                         entry_equity_usd: eq_now,
@@ -540,6 +541,7 @@ impl HlLiveManager {
                     analyst,
                     bull,
                     bear,
+                    bull_rebuttal,
                     judge,
                     usage,
                     entry_equity_usd,
@@ -600,10 +602,11 @@ impl HlLiveManager {
                         guard.effective_leverage
                     )
                 } else if guard.final_verdict == "NO_GO" {
-                    format!(
-                        "ハードガードにより現状維持 ({})",
-                        guard.reasons.join("; ")
-                    )
+                    if judge.verdict.trim().eq_ignore_ascii_case("NO_GO") {
+                        "裁定で見送り、現行プランを継続".to_string()
+                    } else {
+                        format!("ハードガードにより現状維持 ({})", guard.reasons.join("; "))
+                    }
                 } else if !self.ai_committee_auto_execute {
                     "自動切替 OFF のため提案＋記録のみ".to_string()
                 } else if self.mode != HlExecutionMode::Live {
@@ -626,6 +629,7 @@ impl HlLiveManager {
                     analyst: analyst.clone(),
                     bull: bull.clone(),
                     bear: bear.clone(),
+                    bull_rebuttal: bull_rebuttal.clone(),
                     judge: judge.clone(),
                     guard: guard.clone(),
                     usage,
@@ -676,6 +680,15 @@ impl HlLiveManager {
                     self.ai_committee_local_outcomes.drain(0..drop_n);
                 }
 
+                self.ai_activity.finish(AiFeature::Debate, AiRunStatus::Completed, &format!(
+                    "裁定 {} → {}（{}） / ガード適用後 {} → {}（{}）",
+                    judge.verdict, judge.target_plan, judge.target_symbol,
+                    guard.final_verdict, guard.adopted_plan, guard.adopted_symbol,
+                ));
+                let mut bull_json = serde_json::to_value(&bull).unwrap_or(Value::Null);
+                if let Some(rebuttal) = &bull_rebuttal {
+                    bull_json["rebuttal"] = json!(rebuttal);
+                }
                 self.pg_store.enqueue(PgWriteEvent::AiCommitteeRun(Box::new(PgAiRunRecord {
                     run_unix,
                     model_analyst: models.analyst,
@@ -684,7 +697,7 @@ impl HlLiveManager {
                     model_judge: models.judge,
                     input_summary_json,
                     analyst_json: serde_json::to_value(&analyst).unwrap_or(Value::Null),
-                    bull_json: serde_json::to_value(&bull).unwrap_or(Value::Null),
+                    bull_json,
                     bear_json: serde_json::to_value(&bear).unwrap_or(Value::Null),
                     judge_json: serde_json::to_value(&judge).unwrap_or(Value::Null),
                     guard_json: serde_json::to_value(&guard).unwrap_or(Value::Null),
@@ -704,9 +717,6 @@ impl HlLiveManager {
                     entry_symbol_px: px_for_adopted,
                 })));
 
-                self.ai_activity.finish(AiFeature::Debate, AiRunStatus::Completed, &format!(
-                    "最終判断 {} → {}（{}）", guard.final_verdict, guard.adopted_plan, guard.adopted_symbol,
-                ));
                 info!(
                     final_verdict = %guard.final_verdict,
                     adopted_plan = %guard.adopted_plan,

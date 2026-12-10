@@ -82,7 +82,7 @@ impl Default for SimAiCommitteeLane {
             max_drawdown_pct: 0.0,
             last_guard_note: "初回 AI 議論待ち".to_string(),
             quote_summary: "cash_wait (SOL / 待機)".to_string(),
-            status_note: "現金待機 | 4段階 Gemini 議論待ち".to_string(),
+            status_note: "現金待機 | Gemini 議論待ち".to_string(),
         }
     }
 }

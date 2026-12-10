@@ -241,7 +241,7 @@ impl HlLiveManager {
             );
             let _ = self.trigger_ai_committee_debate(config, markets, false).await;
             self.last_status_message = Some(format!(
-                "[LIVE 🧠 AI 議論開始] 7銘柄データ・ニュース取得と4段階 Gemini 議論をバックグラウンド起動しました (自動切替={})",
+                "[LIVE 🧠 AI 議論開始] 7銘柄データ・ニュースを取得し、Gemini で議論を開始しました (自動切替={})",
                 if self.ai_committee_auto_execute { "ON" } else { "提案のみ" }
             ));
             self.persist_live_state_checked(config, markets, "start_live_strategy")

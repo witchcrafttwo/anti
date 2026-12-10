@@ -291,6 +291,30 @@ pub struct BearOutput {
     pub recommended_caution: String,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub enum BullRebuttalVerdict {
+    GoSmaller,
+    NoGo,
+}
+
+impl BullRebuttalVerdict {
+    fn label(self) -> &'static str {
+        match self {
+            Self::GoSmaller => "予算縮小案",
+            Self::NoGo => "見送り",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BullRebuttal {
+    pub verdict: BullRebuttalVerdict,
+    pub risk: String,
+    pub rationale: String,
+    pub invalidation: String,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 #[serde(default)]
 pub struct JudgeOutput {
@@ -387,6 +411,8 @@ pub struct AiCommitteeRunSummary {
     pub analyst: AnalystOutput,
     pub bull: BullOutput,
     pub bear: BearOutput,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub bull_rebuttal: Option<BullRebuttal>,
     pub judge: JudgeOutput,
     pub guard: HardGuardDecision,
     pub usage: GeminiUsage,
@@ -471,6 +497,7 @@ pub struct AiCommitteeSuccessOutcome {
     pub analyst: AnalystOutput,
     pub bull: BullOutput,
     pub bear: BearOutput,
+    pub bull_rebuttal: Option<BullRebuttal>,
     pub judge: JudgeOutput,
     pub usage: GeminiUsage,
     pub entry_equity_usd: f64,
@@ -479,10 +506,11 @@ pub struct AiCommitteeSuccessOutcome {
 }
 
 #[derive(Debug, Clone)]
-pub struct FourStageDebateResult {
+pub struct AiCommitteeDebateResult {
     pub analyst: AnalystOutput,
     pub bull: BullOutput,
     pub bear: BearOutput,
+    pub bull_rebuttal: Option<BullRebuttal>,
     pub judge: JudgeOutput,
     pub used_models: AiCommitteeModels,
     pub used_thinking: AiCommitteeThinking,
@@ -1901,15 +1929,15 @@ fn extract_gemini_usage(raw: &Value, model: &str) -> GeminiUsage {
     }
 }
 
-/// Executes the full 4-stage AI committee debate: Analyst -> (Bull || Bear) -> Judge.
-pub async fn run_four_stage_debate(
+/// Runs Analyst, Bull and Bear, an optional Bull rebuttal, and the Judge.
+pub async fn run_committee_debate(
     endpoint: GeminiEndpoint<'_>,
     models: &AiCommitteeModels,
     thinking: &AiCommitteeThinking,
     context: &AiMarketContextPack,
     log: &AiRunLog,
-) -> std::result::Result<FourStageDebateResult, GeminiCallError> {
-    run_four_stage_debate_with_delays(
+) -> std::result::Result<AiCommitteeDebateResult, GeminiCallError> {
+    run_committee_debate_with_delays(
         endpoint,
         models,
         thinking,
@@ -1921,7 +1949,7 @@ pub async fn run_four_stage_debate(
     .await
 }
 
-pub async fn run_four_stage_debate_with_delays(
+async fn run_committee_debate_with_delays(
     endpoint: GeminiEndpoint<'_>,
     models: &AiCommitteeModels,
     thinking: &AiCommitteeThinking,
@@ -1929,7 +1957,7 @@ pub async fn run_four_stage_debate_with_delays(
     primary_delays_ms: &[u64],
     fallback_delays_ms: &[u64],
     log: Option<&AiRunLog>,
-) -> std::result::Result<FourStageDebateResult, GeminiCallError> {
+) -> std::result::Result<AiCommitteeDebateResult, GeminiCallError> {
     let mut total_usage = GeminiUsage::default();
     let mut fallback_notes = Vec::new();
     let fallback_ref = models.fallback.as_deref();
@@ -2021,8 +2049,70 @@ severity は厳密に LOW / MEDIUM / HIGH / CRITICAL のいずれか 1 つを選
     fallback_notes.extend(notes2);
     fallback_notes.extend(notes3);
 
-    // Stage 4: Judge
-    let judge_payload = json!({
+    let plan = bull.recommended_plan.trim().to_ascii_lowercase();
+    let symbol = bull.target_symbol.trim().to_ascii_uppercase();
+    let significant_risk = matches!(bear.severity.trim().to_ascii_uppercase().as_str(), "HIGH" | "CRITICAL")
+        && bear.major_risks.iter().any(|risk| !risk.trim().is_empty());
+    let actionable_bull = plan != "cash_wait" && AI_ALLOWED_PLANS.contains(&plan.as_str())
+        && MONITORED_HL_COINS.contains(&symbol.as_str()) && !bull.thesis.trim().is_empty();
+    let bull_rebuttal = if actionable_bull && significant_risk {
+        let activity = GeminiStageLog { name: "Bull rebuttal", log };
+        activity.record(AiEventKind::Progress, "弱気の重大な指摘を受け、予算を縮小した場合の成立条件を確認します。");
+        let prompt = "あなたは直前に提案した強気案を再検討する担当です。弱気の指摘から提案を崩しうるリスクを1つ取り上げ、与えられた市場データで検証してください。\
+元のプランと銘柄を対象に、予算縮小後も具体的な根拠と撤退条件がそろうなら GO_SMALLER、根拠が不足するか重大なリスクが残るなら NO_GO を選びます。\
+判断コード以外は必ず自然な日本語で簡潔に記述し、返すのは次の JSON のみです。\
+{\"verdict\":\"GO_SMALLER|NO_GO\",\"risk\":string,\"rationale\":string,\"invalidation\":string}\
+invalidation には撤退条件、見送りの場合は見直す条件を記述してください。";
+        let payload = json!({
+            "bull": bull,
+            "bear": bear,
+            "analyst_summary": analyst.market_summary,
+            "market_regime": context.regime_id,
+            "target_market": context.coins.iter().find(|coin| coin.coin.eq_ignore_ascii_case(&symbol)),
+            "drawdown_pct": context.account.drawdown_pct,
+        });
+        match call_gemini_stage_with_fallback::<BullRebuttal>(
+            endpoint,
+            GeminiStageRetry {
+                stage: activity.name,
+                primary_model: &used_bull,
+                fallback_model: None,
+                thinking_level: used_thinking_bull,
+                primary_delays_ms: &[],
+                fallback_delays_ms: &[],
+            },
+            prompt,
+            &payload,
+            log,
+        ).await {
+            Ok((rebuttal, usage, _, _, notes)) => {
+                total_usage.add(&usage);
+                fallback_notes.extend(notes);
+                if [&rebuttal.risk, &rebuttal.rationale, &rebuttal.invalidation]
+                    .iter().all(|text| !text.trim().is_empty())
+                {
+                    activity.record(AiEventKind::Result, &format!(
+                        "{} | リスク {} | 根拠 {} | 条件 {}",
+                        rebuttal.verdict.label(), rebuttal.risk, rebuttal.rationale, rebuttal.invalidation,
+                    ));
+                    Some(rebuttal)
+                } else {
+                    activity.record(AiEventKind::Progress, "反論の根拠または条件が不足したため、強気・弱気の初回所見で裁定します。");
+                    None
+                }
+            }
+            Err(err) => {
+                warn!(error = %err, "Optional AI committee rebuttal failed");
+                activity.record(AiEventKind::Progress, &format!("反論を取得できなかったため、初回所見で裁定します。（{err}）"));
+                None
+            }
+        }
+    } else {
+        None
+    };
+
+    // Judge
+    let mut judge_payload = json!({
         "analyst": analyst,
         "bull": bull,
         "bear": bear,
@@ -2030,12 +2120,16 @@ severity は厳密に LOW / MEDIUM / HIGH / CRITICAL のいずれか 1 つを選
         "allowed_plans": AI_ALLOWED_PLANS,
         "monitored_coins": MONITORED_HL_COINS,
     });
-    let judge_prompt = "あなたは厳格なリスク規律を守る最終投資委員会ジャッジ (Judge) です。\
+    let mut judge_prompt = String::from("あなたは厳格なリスク規律を守る最終投資委員会ジャッジ (Judge) です。\
 機会損失への焦りより元本防衛を最優先し、Bear のリスク指摘に対する十分な非対称エッジが無ければ `NO_GO`・`cash_wait`・`GO_SMALLER` を選んでください。\
 制約: target_plan は `grid_std`, `grid_wide`, `grid_tight`, `directional_grid`, `bb_reversion`, `auto_predict`, `cash_wait` のみ、\
 verdict は `GO` / `GO_SMALLER` / `NO_GO` のみ、confidence は 0〜100 の整数。\
 verdict・target_plan・target_symbol のコード値以外は、thesis・invalidation・counterparty_risk・unpaid_risks の全項目を必ず自然な日本語で中身のある文章として記述してください（空文字や英語の文章は禁止）。\
-返すのは以下の JSON のみ: {\"verdict\": string, \"target_plan\": string, \"target_symbol\": string, \"confidence\": integer, \"thesis\": string, \"invalidation\": string, \"counterparty_risk\": string, \"unpaid_risks\": [string]}";
+返すのは以下の JSON のみ: {\"verdict\": string, \"target_plan\": string, \"target_symbol\": string, \"confidence\": integer, \"thesis\": string, \"invalidation\": string, \"counterparty_risk\": string, \"unpaid_risks\": [string]}");
+    if let Some(rebuttal) = &bull_rebuttal {
+        judge_payload["bull_rebuttal"] = json!(rebuttal);
+        judge_prompt.push_str("\nbull_rebuttal の残るリスクと撤退条件を検証してください。反論を根拠に強気案を採用する場合は予算縮小の GO_SMALLER を上限とし、見送りの反論には裁定理由で応答してください。");
+    }
 
     let (judge, u4, used_judge, used_thinking_judge, notes4) =
         call_gemini_stage_with_fallback::<JudgeOutput>(
@@ -2048,7 +2142,7 @@ verdict・target_plan・target_symbol のコード値以外は、thesis・invali
                 primary_delays_ms,
                 fallback_delays_ms,
             },
-            judge_prompt,
+            &judge_prompt,
             &judge_payload,
             log,
         )
@@ -2059,10 +2153,11 @@ verdict・target_plan・target_symbol のコード値以外は、thesis・invali
     total_usage.add(&u4);
     fallback_notes.extend(notes4);
 
-    Ok(FourStageDebateResult {
+    Ok(AiCommitteeDebateResult {
         analyst,
         bull,
         bear,
+        bull_rebuttal,
         judge,
         used_models: AiCommitteeModels {
             analyst: used_analyst,
@@ -3135,6 +3230,109 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn committee_requests_one_rebuttal_for_an_actionable_bull_and_serious_bear_risk() {
+        use axum::{extract::Path, http::StatusCode, routing::post, Json, Router};
+        use std::sync::{Arc, Mutex};
+
+        for (severity, plan, rebuttal_expected, rebuttal_works) in [
+            ("LOW", "grid_std", false, true),
+            ("HIGH", "cash_wait", false, true),
+            ("CRITICAL", "grid_std", true, true),
+            ("HIGH", "grid_std", true, false),
+        ] {
+            let requests = Arc::new(Mutex::new(Vec::new()));
+            let captured = requests.clone();
+            let app = Router::new().route("/models/{method}", post(
+                move |Path(method): Path<String>, Json(request): Json<Value>| {
+                    let captured = captured.clone();
+                    async move {
+                        let (model, operation) = method.split_once(':').unwrap();
+                        assert_eq!(operation, "streamGenerateContent");
+                        let payload: Value = serde_json::from_str(
+                            request.pointer("/contents/0/parts/0/text").unwrap().as_str().unwrap()
+                        ).unwrap();
+                        let is_rebuttal = model == "bull" && payload.get("bear").is_some();
+                        let role = if is_rebuttal { "rebuttal" } else { model };
+                        captured.lock().unwrap().push((role.to_string(), payload));
+                        let inner = match role {
+                            "analyst" => json!({ "market_summary": "レンジ内の推移" }),
+                            "bull" => json!({
+                                "recommended_plan": plan, "target_symbol": "SOL",
+                                "thesis": "板の厚い価格帯でレンジを取る", "expected_edge": "指値の往復収益"
+                            }),
+                            "bear" => json!({
+                                "severity": severity, "major_risks": ["下限割れ"],
+                                "recommended_caution": "急落時に注意"
+                            }),
+                            "rebuttal" if rebuttal_works => {
+                                assert_eq!(request.pointer("/generationConfig/thinkingConfig/thinkingLevel"), Some(&json!("MEDIUM")));
+                                json!({
+                                    "verdict": "GO_SMALLER", "risk": "下限割れ",
+                                    "rationale": "下限からの反発を確認できる場合に限る",
+                                    "invalidation": "直近安値を割る"
+                                })
+                            }
+                            "rebuttal" => return (StatusCode::SERVICE_UNAVAILABLE, Json(json!({
+                                "error": { "code":503, "message":"Temporarily unavailable" }
+                            }))),
+                            "judge" => json!({
+                                "verdict": "GO_SMALLER", "target_plan": "grid_std", "target_symbol": "SOL"
+                            }),
+                            _ => panic!("Unknown mock model {model}"),
+                        };
+                        (StatusCode::OK, Json(json!({
+                            "candidates": [{"content": {"parts": [{"text": inner.to_string()}]}}],
+                            "usageMetadata": {"promptTokenCount": 3, "candidatesTokenCount": 2, "totalTokenCount": 5}
+                        })))
+                    }
+                },
+            ));
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let base_url = format!("http://{}", listener.local_addr().unwrap());
+            let server = tokio::spawn(async { axum::serve(listener, app).await.unwrap() });
+            let client = reqwest::Client::builder().timeout(Duration::from_secs(5)).build().unwrap();
+            let activity = crate::ai_activity::AiActivity::default();
+            let log = activity.begin(crate::ai_activity::AiFeature::Debate, "議論開始");
+            let result = run_committee_debate_with_delays(
+                GeminiEndpoint { client: &client, base_url: &base_url, api_key: "mock-api-key" },
+                &AiCommitteeModels {
+                    analyst: "analyst".into(), bull: "bull".into(), bear: "bear".into(),
+                    judge: "judge".into(), fallback: Some("should-not-be-used".into()),
+                },
+                &AiCommitteeThinking { bull: AiThinkingLevel::Medium, ..Default::default() },
+                &AiMarketContextPack::default(),
+                &[],
+                &[],
+                Some(&log),
+            ).await.unwrap();
+
+            let requests = requests.lock().unwrap();
+            assert_eq!(requests.len(), if rebuttal_expected { 5 } else { 4 });
+            let (last_role, judge_input) = requests.last().unwrap();
+            assert_eq!(last_role, "judge");
+            let log_json = serde_json::to_string(&activity).unwrap();
+            assert_eq!(log_json.contains("Bull rebuttal"), rebuttal_expected);
+            if rebuttal_expected {
+                let (role, payload) = &requests[3];
+                assert_eq!(role, "rebuttal");
+                assert_eq!(payload["bear"]["major_risks"][0], "下限割れ");
+                assert_eq!(payload["bull"]["recommended_plan"], plan);
+            }
+            if rebuttal_expected && rebuttal_works {
+                let reply = result.bull_rebuttal.unwrap();
+                assert_eq!(reply.verdict, BullRebuttalVerdict::GoSmaller);
+                assert_eq!(judge_input["bull_rebuttal"]["invalidation"], "直近安値を割る");
+                assert_eq!(result.usage.total_tokens, 25);
+            } else {
+                assert!(result.bull_rebuttal.is_none());
+                assert!(judge_input.get("bull_rebuttal").is_none());
+                assert_eq!(result.usage.total_tokens, 20);
+            }
+            server.abort();
+        }
+    }
+
+    #[tokio::test]
     async fn four_stage_debate_falls_back_on_judge_503_and_never_retries_429() {
         let jp = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let jf = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
@@ -3154,7 +3352,7 @@ mod tests {
             bear: AiThinkingLevel::High,
             judge: AiThinkingLevel::Xhigh,
         };
-        let res = run_four_stage_debate_with_delays(
+        let res = run_committee_debate_with_delays(
             GeminiEndpoint {
                 client: &client,
                 base_url: &base_url,
