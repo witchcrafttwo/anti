@@ -193,6 +193,9 @@ impl HlLiveManager {
         }
 
         if self.strategy_mode == HlStrategyMode::AiCommittee {
+            if !self.ai_enabled {
+                return Err(anyhow!("AI機能をONにしてからAI議論で本番を開始してください。"));
+            }
             if config.gemini_api_key.is_none() {
                 return Err(anyhow!(
                     "GEMINI_API_KEY が未設定のため 🧠 AI 議論・自動切替モードを LIVE 開始できません。.env.hl に GEMINI_API_KEY を設定してください"

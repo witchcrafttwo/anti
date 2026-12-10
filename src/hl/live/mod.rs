@@ -19,7 +19,7 @@ use tracing::{error, warn};
 use crate::{
     ai_committee::{
         build_gemini_http_client, compute_local_calibration, AiCalibrationStats,
-        AiCommitteeRunBrief, AiCommitteeRunOutcome, AiCommitteeRunSummary, AiCommitteeSettings,
+        AiCommitteeJobResult, AiCommitteeRunBrief, AiCommitteeRunSummary, AiCommitteeSettings,
         AiCommitteeTelemetry, LocalAiOutcomeRecord, AI_MAX_DAILY_SWITCHES, AI_MAX_LEVERAGE,
     },
     client::{
@@ -200,6 +200,8 @@ struct HlLiveDiskState {
     preset_id: String,
     #[serde(default)]
     grid_placement_mode: GridPlacementMode,
+    #[serde(default = "default_true_live")]
+    ai_enabled: bool,
     grid_lower_usd: Option<f64>,
     grid_upper_usd: Option<f64>,
     #[serde(default)]
@@ -605,6 +607,7 @@ pub enum HlControlAction {
         reset_settings: bool,
     },
     RunAiCommitteeNow,
+    SetAiEnabled(bool),
     UpdateGridPlacement(GridPlacementMode),
     SwitchAndStartLive {
         strategy_mode: String,
@@ -652,6 +655,7 @@ pub struct HlLiveManager {
     budget_usd: f64,
     preset_id: String,
     grid_placement: GridPlacement,
+    ai_enabled: bool,
     grid_lower_usd: Option<f64>,
     grid_upper_usd: Option<f64>,
     grid_out_of_range_since_unix: Option<u64>,
@@ -797,9 +801,10 @@ pub struct HlLiveManager {
     ai_committee_recent_runs: Vec<AiCommitteeRunBrief>,
     ai_committee_local_outcomes: Vec<LocalAiOutcomeRecord>,
     ai_committee_pending_switch: Option<AiCommitteePendingSwitch>,
-    ai_debate_in_progress: bool,
-    ai_result_tx: mpsc::UnboundedSender<AiCommitteeRunOutcome>,
-    ai_result_rx: Option<mpsc::UnboundedReceiver<AiCommitteeRunOutcome>>,
+    ai_debate_job: Option<tokio::task::JoinHandle<()>>,
+    ai_debate_job_id: u64,
+    ai_result_tx: mpsc::UnboundedSender<AiCommitteeJobResult>,
+    ai_result_rx: Option<mpsc::UnboundedReceiver<AiCommitteeJobResult>>,
     pg_store: PgStoreHandle,
     last_pg_equity_snap_unix: u64,
     last_pg_sim_snap_unix: u64,
@@ -855,6 +860,7 @@ impl HlLiveManager {
             budget_usd: config.budget_usd,
             preset_id: config.preset_id.clone(),
             grid_placement: GridPlacement::default(),
+            ai_enabled: true,
             grid_lower_usd: None,
             grid_upper_usd: None,
             grid_out_of_range_since_unix: None,
@@ -1011,7 +1017,8 @@ impl HlLiveManager {
             ai_committee_recent_runs: Vec::new(),
             ai_committee_local_outcomes: Vec::new(),
             ai_committee_pending_switch: None,
-            ai_debate_in_progress: false,
+            ai_debate_job: None,
+            ai_debate_job_id: 0,
             ai_result_tx,
             ai_result_rx: Some(ai_result_rx),
             pg_store,
@@ -1073,7 +1080,7 @@ impl HlLiveManager {
         Ok(mgr)
     }
 
-    pub fn take_ai_result_rx(&mut self) -> mpsc::UnboundedReceiver<AiCommitteeRunOutcome> {
+    pub fn take_ai_result_rx(&mut self) -> mpsc::UnboundedReceiver<AiCommitteeJobResult> {
         self.ai_result_rx
             .take()
             .expect("ai_result_rx already taken")
@@ -1322,7 +1329,7 @@ impl HlLiveManager {
             open_positions: self.last_account.positions.clone(),
             grid_lower_usd: self.grid_lower_usd,
             grid_upper_usd: self.grid_upper_usd,
-            grid_placement: self.grid_placement.telemetry(),
+            grid_placement: self.grid_placement.telemetry(self.ai_enabled),
             open_buy_orders,
             open_sell_orders,
             active_open_orders_count: self.last_open_orders.len(),
@@ -1438,14 +1445,34 @@ impl HlLiveManager {
             .unwrap_or(&config.ai_committee_settings)
     }
 
+    pub(crate) fn set_ai_enabled(&mut self, config: &HlBotConfig, enabled: bool) -> Result<(), String> {
+        if self.ai_enabled == enabled {
+            return Ok(());
+        }
+        let previous = std::mem::replace(&mut self.ai_enabled, enabled);
+        if let Err(err) = self.save_to_disk(&config.live_state_path) {
+            self.ai_enabled = previous;
+            return Err(format!("AI機能の設定を保存できませんでした（{err:#}）"));
+        }
+        self.disk_save_error_streak = 0;
+        if !enabled {
+            if let Some(job) = self.ai_debate_job.take() {
+                job.abort();
+            }
+            self.grid_placement.stop_ai();
+        }
+        Ok(())
+    }
+
     fn build_ai_committee_telemetry(&self, config: &HlBotConfig) -> AiCommitteeTelemetry {
         let settings = self.ai_committee_settings(config);
         let now_unix = unix_now_secs();
         let pg_stats = self.pg_store.snapshot_stats();
         let calibration = self.effective_calibration_stats();
-        let next_debate_in_secs = if self.ai_debate_in_progress {
+        let debate_in_progress = self.ai_debate_job.is_some();
+        let next_debate_in_secs = if debate_in_progress {
             Some(0)
-        } else if config.gemini_api_key.is_some()
+        } else if self.ai_enabled && config.gemini_api_key.is_some()
             && (self.strategy_mode == HlStrategyMode::AiCommittee
                 || self.simulator.has_ai_committee_lane())
         {
@@ -1459,9 +1486,10 @@ impl HlLiveManager {
             None
         };
         AiCommitteeTelemetry {
+            enabled: self.ai_enabled,
             gemini_configured: config.gemini_api_key.is_some(),
             auto_execute: self.ai_committee_auto_execute,
-            debate_in_progress: self.ai_debate_in_progress,
+            debate_in_progress,
             active_sub_plan: self.ai_committee_sub_plan.clone(),
             active_symbol: self.symbol.clone(),
             budget_scale: self.ai_committee_budget_scale,
@@ -1639,6 +1667,9 @@ impl HlLiveManager {
                 custom_name,
                 grid_placement,
             } => {
+                if grid_placement == Some(SimGridPlacementMode::Ai) && !self.ai_enabled {
+                    return Err("AI機能をONにしてからAI判断を選んでください。".to_string());
+                }
                 if grid_placement == Some(SimGridPlacementMode::Ai) && config.gemini_api_key.is_none() {
                     return Err("AI判断を使うには Gemini API の設定が必要です。".to_string());
                 }
@@ -1671,7 +1702,12 @@ impl HlLiveManager {
                 custom_name,
                 grid_placement,
             } => {
-                if grid_placement == Some(SimGridPlacementMode::Ai) && config.gemini_api_key.is_none() {
+                let changing_to_ai = grid_placement == Some(SimGridPlacementMode::Ai)
+                    && self.simulator.get_lane_spec(&lane_id).is_none_or(|lane| lane.grid_placement != SimGridPlacementMode::Ai);
+                if changing_to_ai && !self.ai_enabled {
+                    return Err("AI機能をONにしてからAI判断を選んでください。".to_string());
+                }
+                if changing_to_ai && config.gemini_api_key.is_none() {
                     return Err("AI判断を使うには Gemini API の設定が必要です。".to_string());
                 }
                 let now_unix = unix_now_secs();
@@ -2278,6 +2314,10 @@ impl HlLiveManager {
                     .await;
                 Ok(self.build_telemetry(config))
             }
+            HlControlAction::SetAiEnabled(enabled) => {
+                self.set_ai_enabled(config, enabled)?;
+                Ok(self.build_telemetry(config))
+            }
             HlControlAction::UpdateGridPlacement(mode) => {
                 self.update_grid_placement(config, mode)?;
                 Ok(self.build_telemetry(config))
@@ -2465,10 +2505,10 @@ impl HlLiveManager {
         self.refresh_auto_best_eval(now_unix, markets);
         self.emit_pg_periodic_snapshots(now_unix, config, markets).await;
 
-        if (self.strategy_mode == HlStrategyMode::AiCommittee
+        if self.ai_enabled && (self.strategy_mode == HlStrategyMode::AiCommittee
             || self.simulator.has_ai_committee_lane())
             && config.gemini_api_key.is_some()
-            && !self.ai_debate_in_progress
+            && self.ai_debate_job.is_none()
             && next_ai_debate_due_unix(
                 self.ai_committee_last_run_unix,
                 self.ai_committee_retry_after_unix,
@@ -2691,6 +2731,9 @@ impl HlLiveManager {
             ));
         }
         let next_mode = HlStrategyMode::from_str_loose(&req.strategy_mode);
+        if next_mode == HlStrategyMode::AiCommittee && !self.ai_enabled {
+            return Err("AI機能をONにしてからAI議論で本番を開始してください。".to_string());
+        }
         if next_mode == HlStrategyMode::AiCommittee && config.gemini_api_key.is_none() {
             return Err(
                 "GEMINI_API_KEY が未設定のため 🧠 AI 議論・自動切替モードを LIVE 開始できません。.env.hl に GEMINI_API_KEY を設定してください"

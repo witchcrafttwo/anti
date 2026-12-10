@@ -400,6 +400,7 @@ pub struct LocalAiOutcomeRecord {
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 #[serde(default)]
 pub struct AiCommitteeTelemetry {
+    pub enabled: bool,
     pub gemini_configured: bool,
     pub auto_execute: bool,
     pub debate_in_progress: bool,
@@ -471,6 +472,8 @@ pub enum AiCommitteeRunOutcome {
         is_transient_server_error: bool,
     },
 }
+
+pub type AiCommitteeJobResult = (u64, AiCommitteeRunOutcome);
 
 #[derive(Debug)]
 pub enum GeminiCallError {

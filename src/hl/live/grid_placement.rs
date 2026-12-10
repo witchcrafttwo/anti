@@ -63,11 +63,27 @@ pub(super) struct GridPlacement {
 #[derive(Debug, Clone, Serialize)]
 pub struct GridPlacementTelemetry {
     mode: GridPlacementMode,
+    effective_mode: GridPlacementMode,
     updating: bool,
     status: Option<String>,
 }
 
 impl GridPlacement {
+    pub(super) fn effective_mode(&self, ai_enabled: bool) -> GridPlacementMode {
+        if ai_enabled { self.mode } else { GridPlacementMode::Standard }
+    }
+
+    pub(super) fn stop_ai(&mut self) {
+        if let Some(task) = self.task.take() {
+            task.abort();
+        }
+        self.advice = None;
+        self.next_request_unix = 0;
+        if self.mode == GridPlacementMode::Ai {
+            self.rebuild = None;
+            self.status = None;
+        }
+    }
     #[cfg(test)]
     pub(super) fn receive_test_advice(&mut self, coin: &str, mid: f64, advice: GridAdvice) {
         let now = unix_now_secs();
@@ -78,9 +94,10 @@ impl GridPlacement {
         self.next_request_unix = now + REFRESH_SECS;
     }
 
-    pub(super) fn telemetry(&self) -> GridPlacementTelemetry {
+    pub(super) fn telemetry(&self, ai_enabled: bool) -> GridPlacementTelemetry {
         GridPlacementTelemetry {
             mode: self.mode,
+            effective_mode: self.effective_mode(ai_enabled),
             updating: self.rebuild.is_some(),
             status: self.status.clone(),
         }
@@ -150,6 +167,9 @@ impl HlLiveManager {
         config: &HlBotConfig,
         mode: GridPlacementMode,
     ) -> Result<(), String> {
+        if mode == GridPlacementMode::Ai && !self.ai_enabled {
+            return Err("AI機能をONにしてからAI判断を選んでください。".to_string());
+        }
         if mode == GridPlacementMode::Ai && config.gemini_api_key.is_none() {
             return Err("AI判断を使うには Gemini API の設定が必要です。".to_string());
         }
@@ -172,7 +192,7 @@ impl HlLiveManager {
                 (GridPlacementMode::Ai, true) => {
                     "AIで新しいレンジを計算してから、現在のグリッドを置き直します。"
                 }
-                (GridPlacementMode::Standard, true) => "従来方式で現在のグリッドを置き直します。",
+                (GridPlacementMode::Standard, true) => "ルールで計算し、現在のグリッドを置き直します。",
                 _ => "配置方式を保存しました。次のグリッド配置から適用します。",
             }
             .to_string(),
@@ -186,6 +206,9 @@ impl HlLiveManager {
         config: &HlBotConfig,
         markets: &HashMap<String, HlAssetMarket>,
     ) {
+        if !self.ai_enabled {
+            return;
+        }
         let live_ai = self.grid_placement.mode == GridPlacementMode::Ai;
         if !live_ai && !self.simulator.has_ai_grid_lane() {
             if let Some(task) = self.grid_placement.task.take() {
@@ -223,7 +246,7 @@ impl HlLiveManager {
                     self.grid_placement.next_request_unix = now.saturating_add(RETRY_SECS);
                     if live_ai {
                         self.grid_placement.rebuild = None;
-                        self.grid_placement.status = Some("AIの配置案を取得できませんでした。有効な案がない場合は従来方式を使います。".to_string());
+                        self.grid_placement.status = Some("AIの配置案を取得できませんでした。有効な案がない場合はルールで計算します。".to_string());
                     }
                 }
             }
@@ -311,7 +334,7 @@ impl HlLiveManager {
         size: f64,
         within_base: bool,
     ) -> Option<(f64, f64)> {
-        if self.grid_placement.mode != GridPlacementMode::Ai {
+        if self.grid_placement.effective_mode(self.ai_enabled) != GridPlacementMode::Ai {
             return None;
         }
         let advice = self

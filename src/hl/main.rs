@@ -29,7 +29,7 @@ use crate::{
         load_initial_monitoring_enabled, pause_marker_path, spawn_hl_dashboard_server,
         PAUSED_STATUS_DETAIL,
     },
-    live::{HlDashboardSnapshot, HlLiveManager, HlModeCommand},
+    live::{HlControlAction, HlDashboardSnapshot, HlLiveManager, HlModeCommand},
     ws::{spawn_hyperliquid_ws, HlWsEvent, HlWsHandle},
 };
 
@@ -126,7 +126,7 @@ async fn main() -> Result<()> {
                     }
                 }
                 Some(cmd) = mode_rx.recv() => {
-                    let _ = cmd.reply_tx.send(Err("監視 OFF 中です。先に「監視 ON」にしてください".to_string()));
+                    handle_idle_mode_command(&mut live_mgr, &config, &dash_tx, cmd, "監視 OFF 中です。先に「監視 ON」にしてください");
                 }
             }
             continue;
@@ -177,7 +177,7 @@ async fn main() -> Result<()> {
                         if *power_rx.borrow_and_update() { backoff_secs = 2; }
                     }
                     Some(cmd) = mode_rx.recv() => {
-                        let _ = cmd.reply_tx.send(Err("Hyperliquid API 再接続中のため少し待ってから再試行してください".to_string()));
+                        handle_idle_mode_command(&mut live_mgr, &config, &dash_tx, cmd, "Hyperliquid API 再接続中のため少し待ってから再試行してください");
                     }
                     _ = tokio::time::sleep(Duration::from_secs(backoff_secs)) => {}
                 }
@@ -187,6 +187,24 @@ async fn main() -> Result<()> {
     }
 
     Ok(())
+}
+
+fn handle_idle_mode_command(
+    live_mgr: &mut HlLiveManager,
+    config: &HlBotConfig,
+    dash_tx: &watch::Sender<Arc<HlDashboardSnapshot>>,
+    cmd: HlModeCommand,
+    unavailable: &str,
+) {
+    let response = match cmd.action {
+        HlControlAction::SetAiEnabled(enabled) => live_mgr.set_ai_enabled(config, enabled).map(|()| {
+            let live = live_mgr.build_telemetry(config);
+            dash_tx.send_modify(|snapshot| Arc::make_mut(snapshot).live = live.clone());
+            live
+        }),
+        _ => Err(unavailable.to_string()),
+    };
+    let _ = cmd.reply_tx.send(response);
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -199,7 +217,7 @@ async fn run_session(
     power_rx: &mut watch::Receiver<bool>,
     ws_handle: &HlWsHandle,
     ws_event_rx: &mut mpsc::Receiver<HlWsEvent>,
-    ai_result_rx: &mut mpsc::UnboundedReceiver<ai_committee::AiCommitteeRunOutcome>,
+    ai_result_rx: &mut mpsc::UnboundedReceiver<ai_committee::AiCommitteeJobResult>,
 ) -> Result<SessionOutcome> {
     let mut markets: HashMap<String, HlAssetMarket> = HashMap::new();
 
@@ -305,8 +323,8 @@ async fn run_session(
                     }
                 }
             }
-            Some(ai_outcome) = ai_result_rx.recv() => {
-                live_mgr.apply_ai_committee_outcome(config, &markets, ai_outcome).await;
+            Some((job_id, ai_outcome)) = ai_result_rx.recv() => {
+                live_mgr.apply_ai_committee_outcome(config, &markets, job_id, ai_outcome).await;
                 publish_dashboard(config, started_at, last_feed_at, &markets, live_mgr, dash_tx);
             }
             _ = scan_tick.tick() => {

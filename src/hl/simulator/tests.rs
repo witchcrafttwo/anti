@@ -16,7 +16,7 @@ fn grid_lanes_can_compare_ai_and_standard_independently_of_live_mode() {
     let mut advice = HashMap::new();
     sim.on_tick(
         10_001, &markets, &HashMap::new(), &HashMap::new(), &CrashShieldConfig::default(),
-        &HashMap::new(), &HlStrategyParams::default(), None, &advice, GridPlacementMode::Standard,
+        &HashMap::new(), &HlStrategyParams::default(), None, &advice, Some(GridPlacementMode::Standard),
     );
     let snapshot = sim.build_snapshot(10_001, &markets);
     let standard_before = snapshot.lanes.iter().find(|lane| lane.id == standard).unwrap();
@@ -30,7 +30,7 @@ fn grid_lanes_can_compare_ai_and_standard_independently_of_live_mode() {
     advice.insert("SOL".to_string(), range);
     sim.on_tick(
         10_002, &markets, &HashMap::new(), &HashMap::new(), &CrashShieldConfig::default(),
-        &HashMap::new(), &HlStrategyParams::default(), None, &advice, GridPlacementMode::Standard,
+        &HashMap::new(), &HlStrategyParams::default(), None, &advice, Some(GridPlacementMode::Standard),
     );
     let encoded = serde_json::to_string(&sim).unwrap();
     let restored: HlPaperSimulator = serde_json::from_str(&encoded).unwrap();
@@ -41,6 +41,16 @@ fn grid_lanes_can_compare_ai_and_standard_independently_of_live_mode() {
     assert_eq!(standard_after.quote_summary, standard_before.quote_summary);
     assert_eq!(ai_after.grid_placement, SimGridPlacementMode::Ai);
     assert!(ai_after.quote_summary.contains("94.40"));
+
+    sim.reset_lane(&ai, 10_003).unwrap();
+    sim.on_tick(
+        10_003, &markets, &HashMap::new(), &HashMap::new(), &CrashShieldConfig::default(),
+        &HashMap::new(), &HlStrategyParams::default(), None, &advice, None,
+    );
+    let snapshot = sim.build_snapshot(10_003, &markets);
+    let ai_when_disabled = snapshot.lanes.iter().find(|lane| lane.id == ai).unwrap();
+    assert_eq!(ai_when_disabled.grid_placement, SimGridPlacementMode::Ai);
+    assert_eq!(ai_when_disabled.quote_summary, standard_before.quote_summary);
 }
 use super::account::{SimMnPosition, SimSingleAssetAccount};
 use super::lanes_core::{SimCashCarryLane, SimGridLane, SimMnLane};
@@ -96,7 +106,7 @@ fn paper_sim_executes_roundtrip_profit_on_oscillating_price() {
             &HlStrategyParams::default(),
             None,
             &HashMap::new(),
-            GridPlacementMode::Standard,
+            Some(GridPlacementMode::Standard),
         );
     }
     let mut m = HashMap::new();
@@ -182,7 +192,7 @@ fn custom_lanes_support_add_update_reset_delete_and_trend_execution() {
         &HlStrategyParams::default(),
         None,
         &HashMap::new(),
-        GridPlacementMode::Standard,
+        Some(GridPlacementMode::Standard),
     );
     let snap2 = sim.build_snapshot(10_030, &mkts);
     let t_lane = snap2.lanes.iter().find(|l| l.id == trend_id).unwrap();
@@ -274,7 +284,7 @@ fn simulator_disk_roundtrip_preserves_grid_rungs_and_custom_lanes_across_restart
         &HlStrategyParams::default(),
         None,
         &HashMap::new(),
-        GridPlacementMode::Standard,
+        Some(GridPlacementMode::Standard),
     );
     mkts.insert("SOL".to_string(), mk_market("SOL", 98.0));
     sim.on_tick(
@@ -287,7 +297,7 @@ fn simulator_disk_roundtrip_preserves_grid_rungs_and_custom_lanes_across_restart
         &HlStrategyParams::default(),
         None,
         &HashMap::new(),
-        GridPlacementMode::Standard,
+        Some(GridPlacementMode::Standard),
     );
 
     let before = sim.build_snapshot(1_700_000_200, &mkts);
@@ -361,7 +371,7 @@ fn macro_trend_sim_lane_enters_short_profits_on_downtrend_and_roundtrips() {
         &HlStrategyParams::default(),
         None,
         &HashMap::new(),
-        GridPlacementMode::Standard,
+        Some(GridPlacementMode::Standard),
     );
     // Price drops another 5% -> SHORT should profit cleanly!
     mkts.insert("BTC".to_string(), mk_market("BTC", px * 0.95));
@@ -375,7 +385,7 @@ fn macro_trend_sim_lane_enters_short_profits_on_downtrend_and_roundtrips() {
         &HlStrategyParams::default(),
         None,
         &HashMap::new(),
-        GridPlacementMode::Standard,
+        Some(GridPlacementMode::Standard),
     );
 
     let snap = sim.build_snapshot(1_700_000_200, &mkts);
@@ -402,7 +412,7 @@ fn macro_trend_sim_lane_enters_short_profits_on_downtrend_and_roundtrips() {
         &HlStrategyParams::default(),
         None,
         &HashMap::new(),
-        GridPlacementMode::Standard,
+        Some(GridPlacementMode::Standard),
     );
     let snap3 = sim.build_snapshot(1_700_000_300, &mkts);
     let lane3 = snap3.lanes.iter().find(|l| l.id == mt_id).unwrap();
@@ -420,7 +430,7 @@ fn macro_trend_sim_lane_enters_short_profits_on_downtrend_and_roundtrips() {
         &HlStrategyParams::default(),
         None,
         &HashMap::new(),
-        GridPlacementMode::Standard,
+        Some(GridPlacementMode::Standard),
     );
     let snap4 = sim.build_snapshot(1_700_000_400, &mkts);
     let lane4 = snap4.lanes.iter().find(|l| l.id == mt_id).unwrap();
@@ -496,7 +506,7 @@ fn wick_dip_bb_and_pair_sim_lanes_execute_and_roundtrip_cleanly() {
         &HlStrategyParams::default(),
         None,
         &HashMap::new(),
-        GridPlacementMode::Standard,
+        Some(GridPlacementMode::Standard),
     );
 
     let snap = sim.build_snapshot(1_700_000_100, &mkts);
@@ -904,7 +914,7 @@ fn ai_committee_sim_lane_switches_plans_respects_guards_and_roundtrips_json() {
         &HlStrategyParams::default(),
         None,
         &HashMap::new(),
-        GridPlacementMode::Standard,
+        Some(GridPlacementMode::Standard),
     );
     let s0 = sim.build_snapshot(t0, &mkts);
     let ai0 = s0.lanes.iter().find(|l| l.id == ai_id).unwrap();
@@ -932,7 +942,7 @@ fn ai_committee_sim_lane_switches_plans_respects_guards_and_roundtrips_json() {
         &HlStrategyParams::default(),
         Some(&sig_go),
         &HashMap::new(),
-        GridPlacementMode::Standard,
+        Some(GridPlacementMode::Standard),
     );
     mkts.insert("SOL".to_string(), mk_market("SOL", 96.0));
     sim.on_tick(
@@ -945,7 +955,7 @@ fn ai_committee_sim_lane_switches_plans_respects_guards_and_roundtrips_json() {
         &HlStrategyParams::default(),
         Some(&sig_go),
         &HashMap::new(),
-        GridPlacementMode::Standard,
+        Some(GridPlacementMode::Standard),
     );
     mkts.insert("SOL".to_string(), mk_market("SOL", 100.0));
     sim.on_tick(
@@ -958,7 +968,7 @@ fn ai_committee_sim_lane_switches_plans_respects_guards_and_roundtrips_json() {
         &HlStrategyParams::default(),
         Some(&sig_go),
         &HashMap::new(),
-        GridPlacementMode::Standard,
+        Some(GridPlacementMode::Standard),
     );
     let s1 = sim.build_snapshot(t0 + 45, &mkts);
     let ai1 = s1.lanes.iter().find(|l| l.id == ai_id).unwrap();
@@ -987,7 +997,7 @@ fn ai_committee_sim_lane_switches_plans_respects_guards_and_roundtrips_json() {
         &HlStrategyParams::default(),
         Some(&sig_nogo),
         &HashMap::new(),
-        GridPlacementMode::Standard,
+        Some(GridPlacementMode::Standard),
     );
     let s2 = sim.build_snapshot(t0 + 105, &mkts);
     let ai2 = s2.lanes.iter().find(|l| l.id == ai_id).unwrap();
@@ -1015,7 +1025,7 @@ fn ai_committee_sim_lane_switches_plans_respects_guards_and_roundtrips_json() {
         &HlStrategyParams::default(),
         Some(&sig_cool),
         &HashMap::new(),
-        GridPlacementMode::Standard,
+        Some(GridPlacementMode::Standard),
     );
     let s3 = sim.build_snapshot(t0 + 205, &mkts);
     let ai3 = s3.lanes.iter().find(|l| l.id == ai_id).unwrap();
@@ -1044,7 +1054,7 @@ fn ai_committee_sim_lane_switches_plans_respects_guards_and_roundtrips_json() {
         &HlStrategyParams::default(),
         Some(&sig_smaller),
         &HashMap::new(),
-        GridPlacementMode::Standard,
+        Some(GridPlacementMode::Standard),
     );
     let s4 = sim.build_snapshot(t_after, &mkts);
     let ai4 = s4.lanes.iter().find(|l| l.id == ai_id).unwrap();
@@ -1072,7 +1082,7 @@ fn ai_committee_sim_lane_switches_plans_respects_guards_and_roundtrips_json() {
         &HlStrategyParams::default(),
         Some(&sig_cash),
         &HashMap::new(),
-        GridPlacementMode::Standard,
+        Some(GridPlacementMode::Standard),
     );
     let s5 = sim.build_snapshot(t_after + 65, &mkts);
     let ai5 = s5.lanes.iter().find(|l| l.id == ai_id).unwrap();

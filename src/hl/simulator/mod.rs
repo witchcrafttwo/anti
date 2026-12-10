@@ -1063,7 +1063,7 @@ impl HlPaperSimulator {
         strategy_params: &HlStrategyParams,
         ai_signal: Option<&AiCommitteeSimSignal>,
         grid_advice: &HashMap<String, GridAdvice>,
-        live_grid_placement: GridPlacementMode,
+        live_grid_placement: Option<GridPlacementMode>,
     ) -> bool {
         let mut changed = false;
         let mut shield_cache: HashMap<String, (bool, bool)> = HashMap::new();
@@ -1075,8 +1075,8 @@ impl HlPaperSimulator {
             let shields_on = lane.spec.shields_enabled;
             let placement = lane.spec.grid_placement;
             let grid_advice = SimGridAdvice {
-                ranges: placement.uses_ai(live_grid_placement).then_some(grid_advice),
-                required: placement == SimGridPlacementMode::Ai,
+                ranges: live_grid_placement.filter(|mode| placement.uses_ai(*mode)).map(|_| grid_advice),
+                required: live_grid_placement.is_some() && placement == SimGridPlacementMode::Ai,
             };
 
             match &mut lane.engine {

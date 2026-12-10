@@ -235,6 +235,9 @@ impl HlLiveManager {
         markets: &HashMap<String, HlAssetMarket>,
         is_manual: bool,
     ) -> Result<()> {
+        if !self.ai_enabled {
+            return Err(anyhow!("AI機能がOFFのため議論は停止中です。"));
+        }
         let Some(raw_api_key) = config.gemini_api_key.as_deref() else {
             return Err(anyhow!(
                 "GEMINI_API_KEY が未設定のため 4段階 Gemini 議論を実行できません"
@@ -246,7 +249,7 @@ impl HlLiveManager {
                 "GEMINI_API_KEY が空文字のため 4段階 Gemini 議論を実行できません"
             ));
         }
-        if self.ai_debate_in_progress {
+        if self.ai_debate_job.is_some() {
             return Err(anyhow!(
                 "現在バックグラウンドで AI 議論を実行中です。完了まで数秒お待ちください"
             ));
@@ -388,7 +391,8 @@ impl HlLiveManager {
         let gemini_http = self.gemini_http.clone();
         let hub_url = config.dashboard_hub_url.clone();
         let tx = self.ai_result_tx.clone();
-        self.ai_debate_in_progress = true;
+        self.ai_debate_job_id = self.ai_debate_job_id.wrapping_add(1);
+        let job_id = self.ai_debate_job_id;
         self.ai_committee_last_run_unix = now_unix;
         self.ai_committee_retry_after_unix = 0;
         self.last_status_message = Some(format!(
@@ -398,7 +402,7 @@ impl HlLiveManager {
             models.judge
         ));
 
-        tokio::spawn(async move {
+        self.ai_debate_job = Some(tokio::spawn(async move {
             let (headlines, fng) = fetch_news_and_fng(&hub_http, &hub_url).await;
             context.news_headlines = headlines;
             let fng_val_i32 = fng.as_ref().map(|(v, _)| *v as i32);
@@ -459,8 +463,8 @@ impl HlLiveManager {
                     }
                 }
             };
-            let _ = tx.send(outcome);
-        });
+            let _ = tx.send((job_id, outcome));
+        }));
 
         Ok(())
     }
@@ -469,9 +473,12 @@ impl HlLiveManager {
         &mut self,
         config: &HlBotConfig,
         markets: &HashMap<String, HlAssetMarket>,
+        job_id: u64,
         outcome: AiCommitteeRunOutcome,
     ) {
-        self.ai_debate_in_progress = false;
+        if !self.ai_enabled || job_id != self.ai_debate_job_id || self.ai_debate_job.take().is_none() {
+            return;
+        }
         match outcome {
             AiCommitteeRunOutcome::Failed {
                 at_unix,
@@ -1090,7 +1097,7 @@ impl HlLiveManager {
             "bb_reversion" => self.tick_live_bb_reversion(config, markets).await,
             "auto_predict" => self.tick_live_auto_predict(config, markets).await,
             _ => {
-                if !self.ai_debate_in_progress {
+                if self.ai_enabled && self.ai_debate_job.is_none() {
                     self.last_status_message = Some(format!(
                         "[🧠 AI 議論・現金待機] サブプラン=cash_wait (次回議論まで待機中 / 日次切替 {}/{})",
                         self.ai_committee_daily_switches,

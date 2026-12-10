@@ -38,6 +38,7 @@ impl HlLiveManager {
         let ai_signal = self
             .ai_committee_latest_run
             .as_ref()
+            .filter(|_| self.ai_enabled)
             .map(|r| AiCommitteeSimSignal {
                 run_unix: r.run_unix,
                 judge_verdict: r.judge.verdict.clone(),
@@ -61,7 +62,7 @@ impl HlLiveManager {
             &self.strategy_params,
             ai_signal.as_ref(),
             &grid_advice,
-            self.grid_placement.mode,
+            self.ai_enabled.then_some(self.grid_placement.mode),
         )
     }
 
@@ -346,6 +347,7 @@ impl HlLiveManager {
         self.budget_usd = d.budget_usd.max(10.0);
         self.preset_id = normalize_hl_preset_id(&d.preset_id, self.strategy_mode);
         self.grid_placement.mode = d.grid_placement_mode;
+        self.ai_enabled = d.ai_enabled;
         self.grid_lower_usd = d.grid_lower_usd;
         self.grid_upper_usd = d.grid_upper_usd;
         self.grid_out_of_range_since_unix = d.grid_out_of_range_since_unix;
@@ -504,6 +506,7 @@ impl HlLiveManager {
             budget_usd: self.budget_usd,
             preset_id: self.preset_id.clone(),
             grid_placement_mode: self.grid_placement.mode,
+            ai_enabled: self.ai_enabled,
             grid_lower_usd: self.grid_lower_usd,
             grid_upper_usd: self.grid_upper_usd,
             grid_out_of_range_since_unix: self.grid_out_of_range_since_unix,
@@ -1742,6 +1745,54 @@ mod tests {
         assert_eq!(restored.mode, HlExecutionMode::DryRun);
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn disabling_ai_discards_running_work_and_preserves_the_grid_preference() {
+        let dir = std::env::temp_dir().join(format!(
+            "hl_ai_power_{}_{}",
+            std::process::id(),
+            SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos(),
+        ));
+        let mut config = HlBotConfig::from_env().unwrap();
+        config.live_state_path = dir.join("hl_state.json");
+        config.gemini_api_key = None;
+        config.database_url = None;
+        let mut manager = HlLiveManager::initialize(Client::new(), &config).unwrap();
+        assert!(manager.ai_enabled);
+        manager.grid_placement.mode = GridPlacementMode::Ai;
+        manager.ai_debate_job = Some(tokio::spawn(std::future::pending()));
+        manager.ai_debate_job_id = 1;
+
+        manager.set_ai_enabled(&config, false).unwrap();
+        let snapshot = manager.build_telemetry(&config);
+        assert!(!snapshot.ai_committee.enabled);
+        assert!(!snapshot.ai_committee.debate_in_progress);
+        assert_eq!(snapshot.ai_committee.next_debate_in_secs, None);
+        let placement = serde_json::to_value(snapshot.grid_placement).unwrap();
+        assert_eq!(placement["mode"], "ai");
+        assert_eq!(placement["effective_mode"], "standard");
+        let markets = HashMap::new();
+        assert!(manager.trigger_ai_committee_debate(&config, &markets, true).await.unwrap_err().to_string().contains("OFF"));
+        assert!(manager.update_grid_placement(&config, GridPlacementMode::Ai).unwrap_err().contains("ON"));
+
+        let restored = HlLiveManager::initialize(Client::new(), &config).unwrap();
+        assert!(!restored.ai_enabled);
+        assert_eq!(restored.grid_placement.mode, GridPlacementMode::Ai);
+
+        manager.set_ai_enabled(&config, true).unwrap();
+        manager.ai_debate_job_id = 2;
+        manager.ai_debate_job = Some(tokio::spawn(std::future::pending()));
+        manager.apply_ai_committee_outcome(&config, &markets, 1, crate::ai_committee::AiCommitteeRunOutcome::Failed {
+            at_unix: 100,
+            message: "stale job".to_string(),
+            is_rate_limited: false,
+            is_transient_server_error: false,
+        }).await;
+        assert!(manager.ai_debate_job.is_some());
+        assert!(manager.ai_committee_last_error.is_none());
+        manager.set_ai_enabled(&config, false).unwrap();
+        let _ = fs::remove_dir_all(dir);
     }
 
     #[tokio::test]

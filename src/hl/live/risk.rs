@@ -110,7 +110,10 @@ impl HlLiveManager {
         let inputs: Vec<AutoBestLaneInput> = snap
             .lanes
             .into_iter()
-            .filter(|lane| lane.grid_placement.matches_live(self.grid_placement.mode))
+            .filter(|lane| {
+                (self.ai_enabled || lane.strategy != "ai_committee")
+                    && lane.grid_placement.matches_live(self.grid_placement.effective_mode(self.ai_enabled))
+            })
             .map(|l| AutoBestLaneInput {
                 lane_id: l.id,
                 display_name: l.name,
