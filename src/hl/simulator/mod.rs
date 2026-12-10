@@ -11,7 +11,7 @@ use tracing::warn;
 use crate::{
     client::{HlAssetMarket, HlCandle},
     config::{CASH_CARRY_ELIGIBLE_COINS, MAX_HL_MN_LEVERAGE, MONITORED_HL_COINS},
-    live::GridAdvice,
+    live::{GridAdvice, GridPlacementMode},
     strategies::{
         evaluate_crash_shield, resolve_pair_alt_coin, CrashShieldConfig, HlStrategyParams,
     },
@@ -25,10 +25,27 @@ mod lanes_directional;
 #[cfg(test)]
 mod tests;
 
-pub use account::{HlSimConfig, HlSimLiveTarget, SimLaneSpec, SimStrategyKind, MAX_SIM_LANES};
+pub use account::{HlSimConfig, HlSimLiveTarget, SimGridPlacementMode, SimLaneSpec, SimStrategyKind, MAX_SIM_LANES};
 pub use lanes_ai::AiCommitteeSimSignal;
 
 use account::SimSingleAssetAccount;
+
+#[derive(Debug, Clone, Copy, Default)]
+struct SimGridAdvice<'a> {
+    ranges: Option<&'a HashMap<String, GridAdvice>>,
+    required: bool,
+}
+
+impl SimGridAdvice<'_> {
+    fn for_coin(self, coin: &str) -> Option<GridAdvice> {
+        self.ranges?.get(coin).copied()
+    }
+
+    fn waiting_for(self, coin: &str) -> bool {
+        self.required && self.for_coin(coin).is_none()
+    }
+}
+
 use lanes_ai::SimAiCommitteeLane;
 use lanes_core::{
     SimCashCarryLane, SimFundingLane, SimGridLane, SimMmLane, SimMnLane, SimTrendLane,
@@ -152,6 +169,7 @@ impl SimCustomLane {
                     capital_usd: self.spec.capital_usd,
                     leverage: self.spec.leverage,
                     shields_enabled: self.spec.shields_enabled,
+                    grid_placement: self.spec.grid_placement,
                     elapsed_secs,
                     equity_usd: eq,
                     pnl_usd: pnl,
@@ -239,6 +257,7 @@ impl SimCustomLane {
                     capital_usd: self.spec.capital_usd,
                     leverage: self.spec.leverage,
                     shields_enabled: false,
+                    grid_placement: self.spec.grid_placement,
                     elapsed_secs,
                     equity_usd: eq,
                     pnl_usd: pnl,
@@ -301,6 +320,7 @@ impl SimCustomLane {
                     capital_usd: self.spec.capital_usd,
                     leverage: self.spec.leverage,
                     shields_enabled: false,
+                    grid_placement: self.spec.grid_placement,
                     elapsed_secs,
                     equity_usd: eq,
                     pnl_usd: pnl,
@@ -329,6 +349,7 @@ impl SimCustomLane {
                     capital_usd: self.spec.capital_usd,
                     leverage: self.spec.leverage,
                     shields_enabled: false,
+                    grid_placement: self.spec.grid_placement,
                     elapsed_secs,
                     equity_usd: eq,
                     pnl_usd: pnl,
@@ -386,6 +407,7 @@ impl SimCustomLane {
                     capital_usd: self.spec.capital_usd,
                     leverage: self.spec.leverage,
                     shields_enabled: false,
+                    grid_placement: self.spec.grid_placement,
                     elapsed_secs,
                     equity_usd: eq,
                     pnl_usd: pnl,
@@ -426,6 +448,7 @@ impl SimCustomLane {
                     capital_usd: self.spec.capital_usd,
                     leverage: self.spec.leverage,
                     shields_enabled: false,
+                    grid_placement: self.spec.grid_placement,
                     elapsed_secs,
                     equity_usd: eq,
                     pnl_usd: pnl,
@@ -455,6 +478,7 @@ pub struct HlSimLaneTelemetry {
     pub capital_usd: f64,
     pub leverage: u32,
     pub shields_enabled: bool,
+    pub grid_placement: SimGridPlacementMode,
     pub elapsed_secs: u64,
     pub equity_usd: f64,
     pub pnl_usd: f64,
@@ -527,6 +551,7 @@ impl HlPaperSimulator {
                 capital_usd: cap,
                 leverage: mm_lev,
                 shields_enabled: false,
+                grid_placement: SimGridPlacementMode::Inherit,
                 started_at_unix: now_unix,
             }),
             SimCustomLane::new(SimLaneSpec {
@@ -537,6 +562,7 @@ impl HlPaperSimulator {
                 capital_usd: cap,
                 leverage: mm_lev,
                 shields_enabled: true,
+                grid_placement: SimGridPlacementMode::Inherit,
                 started_at_unix: now_unix,
             }),
             SimCustomLane::new(SimLaneSpec {
@@ -547,6 +573,7 @@ impl HlPaperSimulator {
                 capital_usd: cap,
                 leverage: mm_lev,
                 shields_enabled: true,
+                grid_placement: SimGridPlacementMode::Inherit,
                 started_at_unix: now_unix,
             }),
             SimCustomLane::new(SimLaneSpec {
@@ -557,6 +584,7 @@ impl HlPaperSimulator {
                 capital_usd: cap,
                 leverage: mn_lev,
                 shields_enabled: false,
+                grid_placement: SimGridPlacementMode::Inherit,
                 started_at_unix: now_unix,
             }),
         ];
@@ -597,6 +625,7 @@ impl HlPaperSimulator {
                                         capital_usd: cap,
                                         leverage: mm_lev,
                                         shields_enabled: false,
+                                        grid_placement: SimGridPlacementMode::Inherit,
                                         started_at_unix: ts,
                                     },
                                     engine: SimLaneEngine::Grid(g),
@@ -610,6 +639,7 @@ impl HlPaperSimulator {
                                         capital_usd: cap,
                                         leverage: mm_lev,
                                         shields_enabled: true,
+                                        grid_placement: SimGridPlacementMode::Inherit,
                                         started_at_unix: ts,
                                     },
                                     engine: SimLaneEngine::Mm(legacy.mm_std),
@@ -623,6 +653,7 @@ impl HlPaperSimulator {
                                         capital_usd: cap,
                                         leverage: mm_lev,
                                         shields_enabled: true,
+                                        grid_placement: SimGridPlacementMode::Inherit,
                                         started_at_unix: ts,
                                     },
                                     engine: SimLaneEngine::Mm(legacy.mm_def),
@@ -636,6 +667,7 @@ impl HlPaperSimulator {
                                         capital_usd: cap,
                                         leverage: mn_lev,
                                         shields_enabled: false,
+                                        grid_placement: SimGridPlacementMode::Inherit,
                                         started_at_unix: ts,
                                     },
                                     engine: SimLaneEngine::MarketNeutral(legacy.mn),
@@ -673,6 +705,13 @@ impl HlPaperSimulator {
         self.lanes.len()
     }
 
+    pub fn has_ai_grid_lane(&self) -> bool {
+        self.lanes.iter().any(|lane| {
+            lane.spec.grid_placement == SimGridPlacementMode::Ai
+                && SimStrategyKind::from_str_loose(&lane.spec.strategy).supports_grid_placement()
+        })
+    }
+
     pub fn has_ai_committee_lane(&self) -> bool {
         self.lanes
             .iter()
@@ -684,7 +723,7 @@ impl HlPaperSimulator {
             return false;
         }
         let cap = capital_usd.clamp(10.0, 100_000.0);
-        self.add_lane("ai_committee", "BTC", cap, 2, false, None, now_unix)
+        self.add_lane("ai_committee", "BTC", cap, 2, false, None, SimGridPlacementMode::Inherit, now_unix)
             .is_ok()
     }
 
@@ -708,6 +747,7 @@ impl HlPaperSimulator {
         leverage: u32,
         shields_enabled: bool,
         custom_name: Option<String>,
+        grid_placement: SimGridPlacementMode,
         now_unix: u64,
     ) -> Result<String> {
         if self.lanes.len() >= MAX_SIM_LANES {
@@ -758,6 +798,7 @@ impl HlPaperSimulator {
             capital_usd,
             leverage: safe_lev,
             shields_enabled: kind.supports_shields() && shields_enabled,
+            grid_placement: if kind.supports_grid_placement() { grid_placement } else { SimGridPlacementMode::Inherit },
             started_at_unix: now_unix,
         });
         self.lanes.push(lane);
@@ -815,7 +856,7 @@ impl HlPaperSimulator {
                     .iter()
                     .any(|l| SimStrategyKind::from_str_loose(&l.spec.strategy) == kind);
                 if !exists && self.lanes.len() < MAX_SIM_LANES {
-                    self.add_lane(strat, "BTC", capital_usd, leverage, false, None, now_unix)?;
+                    self.add_lane(strat, "BTC", capital_usd, leverage, false, None, SimGridPlacementMode::Inherit, now_unix)?;
                     added += 1;
                 }
                 continue;
@@ -841,6 +882,7 @@ impl HlPaperSimulator {
                         leverage,
                         kind.supports_shields(),
                         None,
+                        SimGridPlacementMode::Inherit,
                         now_unix,
                     )?;
                     added += 1;
@@ -860,6 +902,7 @@ impl HlPaperSimulator {
         leverage: Option<u32>,
         shields_enabled: Option<bool>,
         custom_name: Option<String>,
+        grid_placement: Option<SimGridPlacementMode>,
         now_unix: u64,
     ) -> Result<()> {
         let Some(lane) = self.lanes.iter_mut().find(|l| l.spec.id == lane_id) else {
@@ -915,6 +958,11 @@ impl HlPaperSimulator {
         lane.spec.capital_usd = cap;
         lane.spec.leverage = lev;
         lane.spec.shields_enabled = kind.supports_shields() && sh;
+        if !kind.supports_grid_placement() {
+            lane.spec.grid_placement = SimGridPlacementMode::Inherit;
+        } else if let Some(placement) = grid_placement {
+            lane.spec.grid_placement = placement;
+        }
         if let Some(raw_name) = custom_name {
             let trimmed: String = raw_name.trim().chars().take(48).collect();
             lane.spec.custom_name = if trimmed.is_empty() {
@@ -1015,6 +1063,7 @@ impl HlPaperSimulator {
         strategy_params: &HlStrategyParams,
         ai_signal: Option<&AiCommitteeSimSignal>,
         grid_advice: &HashMap<String, GridAdvice>,
+        live_grid_placement: GridPlacementMode,
     ) -> bool {
         let mut changed = false;
         let mut shield_cache: HashMap<String, (bool, bool)> = HashMap::new();
@@ -1024,6 +1073,11 @@ impl HlPaperSimulator {
             let cap = lane.spec.capital_usd;
             let lev = lane.spec.leverage;
             let shields_on = lane.spec.shields_enabled;
+            let placement = lane.spec.grid_placement;
+            let grid_advice = SimGridAdvice {
+                ranges: placement.uses_ai(live_grid_placement).then_some(grid_advice),
+                required: placement == SimGridPlacementMode::Ai,
+            };
 
             match &mut lane.engine {
                 SimLaneEngine::Grid(g) => {
@@ -1047,8 +1101,12 @@ impl HlPaperSimulator {
                         } else {
                             (false, false)
                         };
+                        if g.lower_usd.is_none() && grid_advice.waiting_for(&sym) {
+                            g.note = "AIの配置案を待機中".to_string();
+                            continue;
+                        }
                         let c1h = mn_candles.get(&sym).map(|v| v.as_slice());
-                        if g.on_price(mkt.mid_px, cap, lev, crash_p, squeeze_p, c1h, strategy_params, grid_advice.get(&sym).copied()) {
+                        if g.on_price(mkt.mid_px, cap, lev, crash_p, squeeze_p, c1h, strategy_params, grid_advice.for_coin(&sym)) {
                             changed = true;
                         }
                     }

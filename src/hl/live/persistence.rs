@@ -61,6 +61,7 @@ impl HlLiveManager {
             &self.strategy_params,
             ai_signal.as_ref(),
             &grid_advice,
+            self.grid_placement.mode,
         )
     }
 

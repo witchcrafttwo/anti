@@ -8,12 +8,12 @@ use crate::{
     },
     client::{HlAssetMarket, HlCandle},
     config::MONITORED_HL_COINS,
-    live::GridAdvice,
     strategies::HlStrategyParams,
 };
 
 use super::lanes_core::SimGridLane;
 use super::lanes_directional::{SimAutoPredictLane, SimBbReversionLane};
+use super::SimGridAdvice;
 
 /// Snapshot of the latest Hard-Guard-filtered AI committee verdict fed into `SimAiCommitteeLane`.
 #[derive(Debug, Clone)]
@@ -319,7 +319,7 @@ impl SimAiCommitteeLane {
         mn_candles: &HashMap<String, Vec<HlCandle>>,
         strategy_params: &HlStrategyParams,
         ai_signal: Option<&AiCommitteeSimSignal>,
-        grid_advice: &HashMap<String, GridAdvice>,
+        grid_advice: SimGridAdvice<'_>,
     ) -> bool {
         let day = now_unix / 86_400;
         if day != self.last_switch_day {
@@ -424,16 +424,15 @@ impl SimAiCommitteeLane {
             SimAiSubEngine::Grid(g) => {
                 if let Some(mkt) = active_mkt.as_ref() {
                     let alloc_cap = g.acc.equity_at(mkt.mid_px).max(10.0);
-                    let ch = g.on_price(
-                        mkt.mid_px,
-                        alloc_cap,
-                        safe_lev,
-                        false,
-                        false,
-                        candles_slice,
-                        strategy_params,
-                        grid_advice.get(&active_sym).copied(),
-                    );
+                    let ch = if g.lower_usd.is_none() && grid_advice.waiting_for(&active_sym) {
+                        g.note = "AIの配置案を待機中".to_string();
+                        false
+                    } else {
+                        g.on_price(
+                            mkt.mid_px, alloc_cap, safe_lev, false, false, candles_slice,
+                            strategy_params, grid_advice.for_coin(&active_sym),
+                        )
+                    };
                     let q = match (g.lower_usd, g.upper_usd) {
                         (Some(lo), Some(hi)) => format!("${lo:.2}〜${hi:.2}"),
                         _ => "配置待機".to_string(),

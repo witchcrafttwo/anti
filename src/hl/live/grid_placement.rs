@@ -89,8 +89,7 @@ impl GridPlacement {
     pub(super) fn advice(&self, coin: &str, mid: f64, now: u64) -> Option<GridAdvice> {
         let batch = self.advice.as_ref()?;
         let &(observed_mid, advice) = batch.by_coin.get(coin)?;
-        (self.mode == GridPlacementMode::Ai
-            && now.saturating_sub(batch.observed_unix) <= REFRESH_SECS + RETRY_SECS
+        (now.saturating_sub(batch.observed_unix) <= REFRESH_SECS + RETRY_SECS
             && (mid / observed_mid - 1.0).abs() <= 0.025)
             .then_some(advice)
     }
@@ -161,11 +160,12 @@ impl HlLiveManager {
             return Err(format!("グリッド配置方式を保存できませんでした（{err:#}）"));
         }
         self.disk_save_error_streak = 0;
-        if let Some(task) = self.grid_placement.task.take() {
-            task.abort();
+        if mode == GridPlacementMode::Ai || !self.simulator.has_ai_grid_lane() {
+            if let Some(task) = self.grid_placement.task.take() {
+                task.abort();
+            }
+            self.grid_placement.next_request_unix = 0;
         }
-        self.grid_placement.advice = None;
-        self.grid_placement.next_request_unix = 0;
         self.grid_placement.rebuild = self.active_grid();
         self.grid_placement.status = Some(
             match (mode, self.grid_placement.rebuild.is_some()) {
@@ -186,7 +186,11 @@ impl HlLiveManager {
         config: &HlBotConfig,
         markets: &HashMap<String, HlAssetMarket>,
     ) {
-        if self.grid_placement.mode != GridPlacementMode::Ai {
+        let live_ai = self.grid_placement.mode == GridPlacementMode::Ai;
+        if !live_ai && !self.simulator.has_ai_grid_lane() {
+            if let Some(task) = self.grid_placement.task.take() {
+                task.abort();
+            }
             return;
         }
         if self
@@ -208,7 +212,7 @@ impl HlLiveManager {
                 Ok(batch) => {
                     self.grid_placement.advice = Some(batch);
                     self.grid_placement.next_request_unix = now.saturating_add(REFRESH_SECS);
-                    if self.grid_placement.rebuild.is_none() {
+                    if live_ai && self.grid_placement.rebuild.is_none() {
                         self.grid_placement.status = Some(
                             "AIの配置案を取得しました。次のグリッド配置に使います。".to_string(),
                         );
@@ -217,8 +221,10 @@ impl HlLiveManager {
                 Err(err) => {
                     warn!(error = %err, "Could not refresh AI grid range advice");
                     self.grid_placement.next_request_unix = now.saturating_add(RETRY_SECS);
-                    self.grid_placement.rebuild = None;
-                    self.grid_placement.status = Some("AIの配置案を取得できませんでした。有効な案がない場合は従来方式を使います。".to_string());
+                    if live_ai {
+                        self.grid_placement.rebuild = None;
+                        self.grid_placement.status = Some("AIの配置案を取得できませんでした。有効な案がない場合は従来方式を使います。".to_string());
+                    }
                 }
             }
         }
@@ -305,6 +311,9 @@ impl HlLiveManager {
         size: f64,
         within_base: bool,
     ) -> Option<(f64, f64)> {
+        if self.grid_placement.mode != GridPlacementMode::Ai {
+            return None;
+        }
         let advice = self
             .grid_placement
             .advice(&mkt.coin, mkt.mid_px, unix_now_secs())?;
@@ -362,7 +371,7 @@ impl HlLiveManager {
             );
             return;
         }
-        if self.grid_placement.task.is_some()
+        if (self.grid_placement.mode == GridPlacementMode::Ai && self.grid_placement.task.is_some())
             || self.crash_shield_eval.active
             || self.crash_shield_eval.squeeze_active
         {

@@ -71,6 +71,7 @@ struct HlModeRequest {
     sim_shields_enabled: Option<bool>,
     #[serde(default)]
     sim_label: Option<String>,
+    sim_grid_placement: Option<crate::simulator::SimGridPlacementMode>,
     #[serde(default)]
     initial_equity_usd: Option<f64>,
     #[serde(default)]
@@ -341,6 +342,7 @@ async fn handle_mode(
                 leverage: req.sim_leverage.unwrap_or(2),
                 shields_enabled: req.sim_shields_enabled.unwrap_or(true),
                 custom_name: req.sim_label,
+                grid_placement: req.sim_grid_placement,
             },
             "sim_update_lane" => {
                 let Some(lane_id) = req.sim_lane_id else {
@@ -360,6 +362,7 @@ async fn handle_mode(
                     leverage: req.sim_leverage,
                     shields_enabled: req.sim_shields_enabled,
                     custom_name: req.sim_label,
+                    grid_placement: req.sim_grid_placement,
                 }
             }
             "sim_reset_lane" => {

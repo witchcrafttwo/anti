@@ -305,6 +305,7 @@ impl HlLiveManager {
         let sim_top_lanes: Vec<AiSimLaneBrief> = sim_snap
             .lanes
             .into_iter()
+            .filter(|lane| lane.grid_placement.matches_live(self.grid_placement.mode))
             .take(8)
             .map(|l| AiSimLaneBrief {
                 lane_id: l.id,

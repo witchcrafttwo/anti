@@ -33,7 +33,7 @@ use crate::{
         MAX_HL_MACRO_TREND_LEVERAGE, MAX_HL_MN_LEVERAGE, MN_UNIVERSE_COINS, MONITORED_HL_COINS,
     },
     pg_store::{PgStoreHandle, PgSwitchEventRecord, PgWriteEvent},
-    simulator::{AiCommitteeSimSignal, HlPaperSimulator, HlSimConfig, HlSimLiveTarget, HlSimSnapshot},
+    simulator::{AiCommitteeSimSignal, HlPaperSimulator, HlSimConfig, HlSimLiveTarget, HlSimSnapshot, SimGridPlacementMode},
     strategies::{
         auto_predict_effective_leverage, check_bb_reversion_exit_with_params,
         check_cash_carry_exit_with_params, check_dip_buyer_exit_with_params,
@@ -550,6 +550,7 @@ pub enum HlControlAction {
         leverage: u32,
         shields_enabled: bool,
         custom_name: Option<String>,
+        grid_placement: Option<SimGridPlacementMode>,
     },
     SimUpdateLane {
         lane_id: String,
@@ -559,6 +560,7 @@ pub enum HlControlAction {
         leverage: Option<u32>,
         shields_enabled: Option<bool>,
         custom_name: Option<String>,
+        grid_placement: Option<SimGridPlacementMode>,
     },
     SimResetLane {
         lane_id: String,
@@ -1635,7 +1637,11 @@ impl HlLiveManager {
                 leverage,
                 shields_enabled,
                 custom_name,
+                grid_placement,
             } => {
+                if grid_placement == Some(SimGridPlacementMode::Ai) && config.gemini_api_key.is_none() {
+                    return Err("AI判断を使うには Gemini API の設定が必要です。".to_string());
+                }
                 let now_unix = unix_now_secs();
                 self.simulator
                     .add_lane(
@@ -1645,6 +1651,7 @@ impl HlLiveManager {
                         leverage,
                         shields_enabled,
                         custom_name,
+                        grid_placement.unwrap_or_default(),
                         now_unix,
                     )
                     .map_err(|e| format!("{e:#}"))?;
@@ -1662,7 +1669,11 @@ impl HlLiveManager {
                 leverage,
                 shields_enabled,
                 custom_name,
+                grid_placement,
             } => {
+                if grid_placement == Some(SimGridPlacementMode::Ai) && config.gemini_api_key.is_none() {
+                    return Err("AI判断を使うには Gemini API の設定が必要です。".to_string());
+                }
                 let now_unix = unix_now_secs();
                 self.simulator
                     .update_lane(
@@ -1673,6 +1684,7 @@ impl HlLiveManager {
                         leverage,
                         shields_enabled,
                         custom_name,
+                        grid_placement,
                         now_unix,
                     )
                     .map_err(|e| format!("{e:#}"))?;

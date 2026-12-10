@@ -22,6 +22,7 @@ use super::account::{
     SimGridOrder, SimMnPosition, SimSingleAssetAccount, SIM_MAKER_FEE, SIM_STOP_LOSS_DD_PCT,
     SIM_TAKER_FEE, SIM_TAKER_SLIPPAGE,
 };
+use super::SimGridAdvice;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub(super) struct SimMacroTrendLane {
@@ -969,7 +970,7 @@ impl SimAutoPredictLane {
         markets: &HashMap<String, HlAssetMarket>,
         mn_candles: &HashMap<String, Vec<HlCandle>>,
         params: &HlStrategyParams,
-        grid_advice: &HashMap<String, GridAdvice>,
+        grid_advice: SimGridAdvice<'_>,
     ) -> bool {
         let eval = evaluate_auto_predict(markets, mn_candles, params);
         let ready_count = eval.coins.iter().filter(|c| c.macro_dir != "N/A").count();
@@ -1313,12 +1314,16 @@ impl SimAutoPredictLane {
                     if let Some(bg) = eval.best_grid.as_ref() {
                         let eq_now = self.equity(markets).max(10.0);
                         if eq_now * 1.5 * 0.85 >= 42.0 && bg.mark_px > 0.0 {
+                            if grid_advice.waiting_for(&bg.coin) {
+                                self.status_note = "AIの配置案を待機中".to_string();
+                                return changed;
+                            }
                             let (preset_id, half_pct, target_rungs) = resolve_calm_grid_atr_spec(
                                 (bg.atr_14_pct > 0.0).then_some(bg.atr_14_pct),
                             );
                             self.active_sub_mode = "grid".to_string();
                             self.active_coin = Some(bg.coin.clone());
-                            self.init_grid(bg.mark_px, eq_now, half_pct, target_rungs, None, grid_advice.get(&bg.coin).copied());
+                            self.init_grid(bg.mark_px, eq_now, half_pct, target_rungs, None, grid_advice.for_coin(&bg.coin));
                             self.last_switch_unix = now_unix;
                             self.switches_count += 1;
                             self.status_note = format!(
@@ -1338,6 +1343,10 @@ impl SimAutoPredictLane {
                     if let Some(dg) = eval.best_directional_grid.as_ref() {
                         let eq_now = self.equity(markets).max(10.0);
                         if eq_now * 1.5 * 0.85 >= 42.0 && dg.mark_px > 0.0 {
+                            if grid_advice.waiting_for(&dg.coin) {
+                                self.status_note = "AIの配置案を待機中".to_string();
+                                return changed;
+                            }
                             let bias = if dg.is_long {
                                 GridDirectionBias::LongOnly
                             } else {
@@ -1345,7 +1354,7 @@ impl SimAutoPredictLane {
                             };
                             self.active_sub_mode = "directional_grid".to_string();
                             self.active_coin = Some(dg.coin.clone());
-                            self.init_grid(dg.mark_px, eq_now, 7.0, 10, Some(bias), grid_advice.get(&dg.coin).copied());
+                            self.init_grid(dg.mark_px, eq_now, 7.0, 10, Some(bias), grid_advice.for_coin(&dg.coin));
                             self.last_switch_unix = now_unix;
                             self.switches_count += 1;
                             self.status_note = format!(

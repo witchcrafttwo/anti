@@ -6,6 +6,7 @@ use crate::{
         normalize_hl_preset_id, HlStrategyMode, MAX_HL_CASH_CARRY_LEVERAGE,
         MAX_HL_MACRO_TREND_LEVERAGE, MAX_HL_MN_LEVERAGE,
     },
+    live::GridPlacementMode,
     strategies::{map_sim_strategy_to_live, resolve_pair_alt_coin},
 };
 
@@ -166,6 +167,37 @@ impl SimStrategyKind {
                 | Self::MmDefensive
         )
     }
+
+    pub fn supports_grid_placement(self) -> bool {
+        matches!(
+            self,
+            Self::GridTight | Self::GridStd | Self::GridWide | Self::DirectionalGrid
+                | Self::AutoPredict | Self::AiCommittee
+        )
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SimGridPlacementMode {
+    #[default]
+    Inherit,
+    Standard,
+    Ai,
+}
+
+impl SimGridPlacementMode {
+    pub(super) fn uses_ai(self, live_mode: GridPlacementMode) -> bool {
+        match self {
+            Self::Inherit => live_mode == GridPlacementMode::Ai,
+            Self::Standard => false,
+            Self::Ai => true,
+        }
+    }
+
+    pub(crate) fn matches_live(self, live_mode: GridPlacementMode) -> bool {
+        self.uses_ai(live_mode) == (live_mode == GridPlacementMode::Ai)
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -179,6 +211,8 @@ pub struct SimLaneSpec {
     pub leverage: u32,
     #[serde(default = "default_true_sim")]
     pub shields_enabled: bool,
+    #[serde(default)]
+    pub grid_placement: SimGridPlacementMode,
     pub started_at_unix: u64,
 }
 

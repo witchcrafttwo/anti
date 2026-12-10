@@ -1961,6 +1961,14 @@ docker compose --profile hl up -d --build</div>
                 <input type="checkbox" id="hlSimAddShieldCheck" checked />
                 <span>急変ガード</span>
               </label>
+              <div id="hlSimGridPlacementWrap">
+                <label for="hlSimGridPlacement">グリッド配置</label>
+                <select id="hlSimGridPlacement" class="form-select">
+                  <option value="standard" selected>従来方式</option>
+                  <option value="ai">AI判断</option>
+                  <option value="inherit">本番設定に連動</option>
+                </select>
+              </div>
               <input id="hlSimAddLabel" type="text" class="form-input" style="width:128px;" maxlength="48" placeholder="任意ラベル (空欄可)" />
               <button id="hlBtnSimSubmit" class="btn-live" onclick="submitHlSimLane()">+ レーン追加</button>
               <button id="hlBtnSimCancelEdit" class="btn-ghost hidden" onclick="cancelEditHlSimLane()">キャンセル</button>
@@ -4170,6 +4178,21 @@ docker compose --profile hl up -d --build</div>
     }
 
     let hlSimEditingLaneId = null;
+    const HL_SIM_GRID_STRATEGIES = new Set([
+      "grid_tight", "grid_std", "grid_wide", "directional_grid", "auto_predict", "ai_committee",
+    ]);
+    const HL_SIM_GRID_PLACEMENT_LABELS = {
+      standard: "従来方式", ai: "AI判断", inherit: "本番設定に連動",
+    };
+
+    function syncHlSimGridPlacement(live) {
+      const strategy = document.getElementById("hlSimAddStrategy").value;
+      const select = document.getElementById("hlSimGridPlacement");
+      const available = HL_SIM_GRID_STRATEGIES.has(strategy) && Boolean(live?.grid_placement);
+      document.getElementById("hlSimGridPlacementWrap").classList.toggle("hidden", !available);
+      select.disabled = !available;
+      select.querySelector('option[value="ai"]').disabled = !live?.ai_committee?.gemini_configured;
+    }
 
     function setHlSimBuilderCapital(amount) {
       const inp = document.getElementById("hlSimAddCapital");
@@ -4187,6 +4210,8 @@ docker compose --profile hl up -d --build</div>
       const isCap3 = ["market_neutral", "short_term_reversal", "auto_predict", "macro_trend", "wick_catcher", "dip_buyer", "bb_reversion", "pair_trade"].includes(strat);
       const isCap2 = strat === "funding" || strat === "cash_carry" || strat === "ai_committee";
       const supportsShield = ["grid_tight", "grid_std", "grid_wide", "directional_grid", "mm_std", "mm_defensive"].includes(strat);
+      const live = latestOverview?.hl_bots?.find(bot => bot.name === selectedHlTab)?.live;
+      syncHlSimGridPlacement(live);
       if (symSel) symSel.disabled = isMultiCoin;
       if (shChk) shChk.disabled = !supportsShield;
       if (shWrap) shWrap.style.opacity = supportsShield ? "1" : "0.45";
@@ -4222,6 +4247,7 @@ docker compose --profile hl up -d --build</div>
       if (capInp) capInp.value = String(Math.round(Number(lane.capital_usd || 100)));
       if (shChk) shChk.checked = Boolean(lane.shields_enabled);
       if (lblInp) lblInp.value = "";
+      document.getElementById("hlSimGridPlacement").value = lane.grid_placement || "inherit";
       onHlSimBuilderStrategyChange();
       const badge = document.getElementById("hlSimEditBadge");
       const btnSub = document.getElementById("hlBtnSimSubmit");
@@ -4237,6 +4263,7 @@ docker compose --profile hl up -d --build</div>
 
     function cancelEditHlSimLane() {
       hlSimEditingLaneId = null;
+      document.getElementById("hlSimGridPlacement").value = "standard";
       const badge = document.getElementById("hlSimEditBadge");
       const btnSub = document.getElementById("hlBtnSimSubmit");
       const btnCan = document.getElementById("hlBtnSimCancelEdit");
@@ -4255,12 +4282,14 @@ docker compose --profile hl up -d --build</div>
       const sim_symbol = document.getElementById("hlSimAddSymbol")?.value || "BTC";
       const sim_leverage = Number(document.getElementById("hlSimAddLev")?.value ?? 2);
       const sim_shields_enabled = Boolean(document.getElementById("hlSimAddShieldCheck")?.checked);
+      const placement = document.getElementById("hlSimGridPlacement");
+      const sim_grid_placement = placement.disabled ? null : placement.value;
       const rawLabel = (document.getElementById("hlSimAddLabel")?.value || "").trim();
       const btn = document.getElementById("hlBtnSimSubmit");
       if (btn) btn.disabled = true;
       try {
         if (hlSimEditingLaneId) {
-          await postHlModePayload({
+          const saved = await postHlModePayload({
             action: "sim_update_lane",
             sim_lane_id: hlSimEditingLaneId,
             sim_strategy,
@@ -4268,9 +4297,10 @@ docker compose --profile hl up -d --build</div>
             sim_capital_usd: cap,
             sim_leverage,
             sim_shields_enabled,
+            sim_grid_placement,
             sim_label: rawLabel,
           });
-          cancelEditHlSimLane();
+          if (saved) cancelEditHlSimLane();
         } else {
           await postHlModePayload({
             action: "sim_add_lane",
@@ -4279,6 +4309,7 @@ docker compose --profile hl up -d --build</div>
             sim_capital_usd: cap,
             sim_leverage,
             sim_shields_enabled,
+            sim_grid_placement,
             sim_label: rawLabel || null,
           });
           const lblInp = document.getElementById("hlSimAddLabel");
@@ -4314,6 +4345,11 @@ docker compose --profile hl up -d --build</div>
         ["急変ガード", lane.shields_enabled ? "ON" : "OFF",
           `急落 ${live.crash_shield_enabled ? "ON" : "OFF"} ／ 急騰 ${live.squeeze_shield_enabled ? "ON" : "OFF"}`],
       ];
+      if (HL_SIM_GRID_STRATEGIES.has(lane.strategy) && live.grid_placement) {
+        const active = live.grid_placement.mode;
+        const paper = lane.grid_placement === "inherit" || !lane.grid_placement ? active : lane.grid_placement;
+        rows.push(["グリッド配置", HL_SIM_GRID_PLACEMENT_LABELS[paper], HL_SIM_GRID_PLACEMENT_LABELS[active], paper !== active]);
+      }
       document.getElementById("hlPromoteTitle").textContent = `${lane.name} を本番で開始`;
       document.getElementById("hlPromoteRows").innerHTML = rows.map(([label, paper, real, changed]) =>
         `<tr><th scope="row">${escapeHtml(label)}</th><td>${escapeHtml(paper)}</td>
@@ -6104,6 +6140,7 @@ docker compose --profile hl up -d --build</div>
     function renderHlSimPanel(data, jpyRate) {
       const sim = data.sim;
       if (!sim) return;
+      syncHlSimGridPlacement(data.live);
 
       if (!hlSimConfigSynced) {
         onHlSimBuilderStrategyChange();
@@ -6212,6 +6249,9 @@ docker compose --profile hl up -d --build</div>
                     const guardTag = ["grid_tight", "grid_std", "grid_wide", "directional_grid", "mm_std", "mm_defensive"].includes(lane.strategy)
                       ? (lane.shields_enabled ? " / ガードON" : " / ガードOFF")
                       : "";
+                    const placementLabel = HL_SIM_GRID_STRATEGIES.has(lane.strategy)
+                      ? HL_SIM_GRID_PLACEMENT_LABELS[lane.grid_placement || "inherit"]
+                      : "";
                     const safeId = escapeHtml(lane.id);
                     const applyDisabled = hlModeBusy || !canGoLive || (lane.strategy === "ai_committee" && !aiGeminiOk);
                     const applyTitle = !canGoLive
@@ -6225,6 +6265,7 @@ docker compose --profile hl up -d --build</div>
                           <strong>${escapeHtml(lane.symbol || "-")}</strong>
                           ${isGlobalBest ? `<span class="pill pill-profit">🏆 全体1位</span>` : (isPlanBest ? `<span class="pill pill-chain">プラン1位</span>` : "")}
                           <span class="dex-sub">元本 ${fmtUsd(lane.capital_usd || sim.capital_usd || 100, 0)} / ${Number(lane.leverage || 2)}x${guardTag} | 経過 ${fmtDuration(lane.elapsed_secs || 0)}</span>
+                          ${placementLabel ? `<span class="dex-sub">グリッド配置 ${escapeHtml(placementLabel)}</span>` : ""}
                         </td>
                         <td class="num mono"><strong>${fmtUsd(lane.equity_usd, 2)}</strong><span class="dex-sub">${fmtJpy(lane.equity_usd, jpyRate, false)}</span></td>
                         <td class="num mono ${pnlClass}"><strong>${pnl >= 0 ? "+" : ""}${fmtUsd(pnl, 2)} (${pct >= 0 ? "+" : ""}${pct.toFixed(2)}%)</strong><span class="dex-sub">${fmtJpy(pnl, jpyRate, true)}</span></td>
