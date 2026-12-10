@@ -1,3 +1,4 @@
+mod ai_activity;
 mod ai_committee;
 mod client;
 mod config;
@@ -197,11 +198,13 @@ fn handle_idle_mode_command(
     unavailable: &str,
 ) {
     let response = match cmd.action {
-        HlControlAction::SetAiEnabled(enabled) => live_mgr.set_ai_enabled(config, enabled).map(|()| {
-            let live = live_mgr.build_telemetry(config);
-            dash_tx.send_modify(|snapshot| Arc::make_mut(snapshot).live = live.clone());
-            live
-        }),
+        HlControlAction::AiPreference(preference) => {
+            live_mgr.apply_ai_preference(config, preference).map(|()| {
+                let live = live_mgr.build_telemetry(config);
+                dash_tx.send_modify(|snapshot| Arc::make_mut(snapshot).live = live.clone());
+                live
+            })
+        }
         _ => Err(unavailable.to_string()),
     };
     let _ = cmd.reply_tx.send(response);

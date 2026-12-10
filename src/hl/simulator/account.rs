@@ -172,6 +172,7 @@ impl SimStrategyKind {
         matches!(
             self,
             Self::GridTight | Self::GridStd | Self::GridWide | Self::DirectionalGrid
+                | Self::MmStd | Self::MmDefensive | Self::MarketNeutral | Self::ShortTermReversal
                 | Self::AutoPredict | Self::AiCommittee
         )
     }

@@ -2,11 +2,12 @@ use serde_json::{json, Value};
 use tracing::{info, warn};
 
 use crate::{
+    ai_activity::AiEventKind,
     ai_committee::{
         apply_hard_guards, compute_brier_score, evaluate_outcome_hit, fetch_news_and_fng,
         run_four_stage_debate, AiAccountSnapshot, AiCoinMetric, AiCommitteeRunBrief,
         AiCommitteeRunOutcome, AiCommitteeRunSummary, AiCommitteeSuccessOutcome,
-        AiMarketContextPack, AiPositionBrief, AiSimLaneBrief, HardGuardInput, LocalAiOutcomeRecord,
+        AiMarketContextPack, AiPositionBrief, AiSimLaneBrief, GeminiEndpoint, HardGuardInput, LocalAiOutcomeRecord,
         GEMINI_API_BASE_URL, MAX_RECENT_LOCAL_OUTCOMES, MAX_RECENT_RUN_BRIEFS,
     },
     client::{HlCandle, HlOrderWire, HlUserFill},
@@ -235,8 +236,8 @@ impl HlLiveManager {
         markets: &HashMap<String, HlAssetMarket>,
         is_manual: bool,
     ) -> Result<()> {
-        if !self.ai_enabled {
-            return Err(anyhow!("AI機能がOFFのため議論は停止中です。"));
+        if let Some(reason) = self.ai_debate_disabled_reason() {
+            return Err(anyhow!(reason));
         }
         let Some(raw_api_key) = config.gemini_api_key.as_deref() else {
             return Err(anyhow!(
@@ -255,6 +256,11 @@ impl HlLiveManager {
             ));
         }
 
+        let log = self.ai_activity.begin(AiFeature::Debate, if is_manual {
+            "手動議論を開始し、市場データを準備しています。"
+        } else {
+            "定期議論を開始し、市場データを準備しています。"
+        });
         for &coin in MONITORED_HL_COINS {
             let needs_bars = self
                 .mn_candles
@@ -403,6 +409,7 @@ impl HlLiveManager {
         ));
 
         self.ai_debate_job = Some(tokio::spawn(async move {
+            log.record("", AiEventKind::Progress, "ニュースと市場心理指標を取得しています。");
             let (headlines, fng) = fetch_news_and_fng(&hub_http, &hub_url).await;
             context.news_headlines = headlines;
             let fng_val_i32 = fng.as_ref().map(|(v, _)| *v as i32);
@@ -412,12 +419,11 @@ impl HlLiveManager {
             }
             let input_summary_json = serde_json::to_value(&context).unwrap_or_else(|_| json!({}));
             let res = run_four_stage_debate(
-                &gemini_http,
-                GEMINI_API_BASE_URL,
-                &api_key,
+                GeminiEndpoint { client: &gemini_http, base_url: GEMINI_API_BASE_URL, api_key: &api_key },
                 &models,
                 &thinking,
                 &context,
+                &log,
             )
             .await;
             let outcome = match res {
@@ -476,7 +482,7 @@ impl HlLiveManager {
         job_id: u64,
         outcome: AiCommitteeRunOutcome,
     ) {
-        if !self.ai_enabled || job_id != self.ai_debate_job_id || self.ai_debate_job.take().is_none() {
+        if self.ai_debate_disabled_reason().is_some() || job_id != self.ai_debate_job_id || self.ai_debate_job.take().is_none() {
             return;
         }
         match outcome {
@@ -486,6 +492,7 @@ impl HlLiveManager {
                 is_rate_limited,
                 is_transient_server_error,
             } => {
+                self.ai_activity.finish(AiFeature::Debate, AiRunStatus::Failed, &message);
                 self.ai_committee_last_error = Some(message.clone());
                 self.ai_committee_last_error_unix = at_unix;
                 if is_transient_server_error && !is_rate_limited {
@@ -697,6 +704,9 @@ impl HlLiveManager {
                     entry_symbol_px: px_for_adopted,
                 })));
 
+                self.ai_activity.finish(AiFeature::Debate, AiRunStatus::Completed, &format!(
+                    "最終判断 {} → {}（{}）", guard.final_verdict, guard.adopted_plan, guard.adopted_symbol,
+                ));
                 info!(
                     final_verdict = %guard.final_verdict,
                     adopted_plan = %guard.adopted_plan,
@@ -1097,7 +1107,9 @@ impl HlLiveManager {
             "bb_reversion" => self.tick_live_bb_reversion(config, markets).await,
             "auto_predict" => self.tick_live_auto_predict(config, markets).await,
             _ => {
-                if self.ai_enabled && self.ai_debate_job.is_none() {
+                if let Some(reason) = self.ai_debate_disabled_reason() {
+                    self.last_status_message = Some(format!("[AI議論・現金待機] {reason}"));
+                } else if self.ai_debate_job.is_none() {
                     self.last_status_message = Some(format!(
                         "[🧠 AI 議論・現金待機] サブプラン=cash_wait (次回議論まで待機中 / 日次切替 {}/{})",
                         self.ai_committee_daily_switches,

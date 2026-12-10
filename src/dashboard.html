@@ -353,6 +353,28 @@
       margin-bottom: 4px;
       color: #e2e8f0;
     }
+    .ai-activity {
+      border-top: 1px solid var(--border);
+      padding-top: 8px;
+    }
+    .ai-activity summary { cursor: pointer; overflow-wrap: anywhere; }
+    .ai-activity-run {
+      padding: 6px 9px;
+      margin-top: 5px;
+      border: 1px solid var(--border);
+      border-radius: 6px;
+      background: var(--surface);
+    }
+    .ai-activity-events { list-style: none; padding: 0; margin: 6px 0 0; }
+    .ai-activity-events li {
+      display: grid;
+      grid-template-columns: 5.5em minmax(0, 1fr);
+      gap: 8px;
+      padding: 4px 0;
+      overflow-wrap: anywhere;
+    }
+    .ai-activity-events time { color: var(--muted); }
+    .ai-activity-events .ai-thought { color: var(--cyan); }
     .predict-coin-chip.sig-long {
       background: rgba(16, 185, 129, 0.16);
       border-color: rgba(16, 185, 129, 0.65);
@@ -1522,7 +1544,7 @@ docker compose --profile hl up -d --build</div>
             </div>
           </div>
           <div id="hlGridPlacementControls" class="exec-toolbar hidden" style="margin-bottom:10px;">
-            <button id="hlGridPlacementLink" class="btn-ghost" onclick="openHlPlanSettingsModal('ai_committee')">グリッド配置</button>
+            <button id="hlGridPlacementLink" class="btn-ghost" onclick="openHlPlanSettingsModal('ai_committee')">指値配置</button>
           </div>
           <div class="grid-4" style="margin-bottom: 10px;">
             <div class="tier-box">
@@ -1554,15 +1576,19 @@ docker compose --profile hl up -d --build</div>
           <div id="hlAiCommitteeCard" class="ai-committee-panel">
             <div class="predict-radar-head">
               <div style="display:flex; flex-wrap:wrap; align-items:center; gap:6px;">
-                <strong>🧠 AI 議論・自動切替 (Gemini 4段階会議)</strong>
+                <strong>Hyperliquid AI</strong>
                 <span id="hlAiGeminiBadge" class="pill pill-unknown">Gemini 未設定</span>
                 <span id="hlAiPgBadge" class="pill pill-unknown">DB ローカルJSON</span>
                 <span id="hlAiDebateStateBadge" class="pill pill-cold">待機中</span>
               </div>
               <div style="display:flex; flex-wrap:wrap; align-items:center; gap:8px;">
                 <label class="toggle" style="font-size:0.77rem; margin:0;" title="定期・手動のAI議論とグリッドのAI判断をまとめて切り替えます">
-                  <input type="checkbox" id="hlAiEnabledQuick" onchange="setHlAiEnabled(this.checked)" />
+                  <input type="checkbox" id="hlAiEnabledQuick" onchange="setHlAiSwitch('enabled', this.checked)" />
                   <span>AI機能</span>
+                </label>
+                <label class="toggle" style="font-size:0.77rem; margin:0;" title="定期・手動の議論を切り替えます">
+                  <input type="checkbox" id="hlAiDebateEnabledQuick" onchange="setHlAiSwitch('debate_enabled', this.checked)" />
+                  <span>AI議論</span>
                 </label>
                 <button class="btn-ghost" style="padding:4px 10px; font-size:0.76rem;" onclick="openHlPlanSettingsModal('ai_committee')">AI 設定</button>
                 <button id="hlAiRunNowBtn" class="btn-sim" style="padding:4px 10px; font-size:0.76rem;" onclick="runHlAiCommitteeNow()">今すぐ議論</button>
@@ -1606,6 +1632,10 @@ docker compose --profile hl up -d --build</div>
               </div>
             </div>
             <div id="hlAiRecentRunsBox" class="card-sub mono" style="margin:0;">直近議論履歴: なし</div>
+            <details class="ai-activity" open>
+              <summary><strong>AI実行ログ</strong> <span id="hlAiActivityStatus" class="text-muted"></span></summary>
+              <div id="hlAiActivityRuns"></div>
+            </details>
           </div>
           <div class="hl-compact-bar">
             <span id="hlWsBadge" class="pill pill-unknown">WS 確認中</span>
@@ -1704,7 +1734,7 @@ docker compose --profile hl up -d --build</div>
                 <button class="plan-tab active" data-plan="market_neutral" onclick="selectHlPlanSettingsTab('market_neutral')">🏆 MN v2.5</button>
                 <button class="plan-tab" data-plan="short_term_reversal" onclick="selectHlPlanSettingsTab('short_term_reversal')">🔄 短期回帰</button>
                 <button class="plan-tab" data-plan="auto_predict" onclick="selectHlPlanSettingsTab('auto_predict')">🤖 相場予測</button>
-                <button class="plan-tab" data-plan="ai_committee" onclick="selectHlPlanSettingsTab('ai_committee')">🧠 AI 議論</button>
+                <button class="plan-tab" data-plan="ai_committee" onclick="selectHlPlanSettingsTab('ai_committee')">AI設定</button>
                 <button class="plan-tab" data-plan="macro_trend" onclick="selectHlPlanSettingsTab('macro_trend')">📈 長期マクロ</button>
                 <button class="plan-tab" data-plan="wick_catcher" onclick="selectHlPlanSettingsTab('wick_catcher')">🎯 ヒゲ刈り</button>
                 <button class="plan-tab" data-plan="dip_buyer" onclick="selectHlPlanSettingsTab('dip_buyer')">🪝 押し目買い</button>
@@ -1971,7 +2001,7 @@ docker compose --profile hl up -d --build</div>
                 <span>急変ガード</span>
               </label>
               <div id="hlSimGridPlacementWrap">
-                <label for="hlSimGridPlacement">グリッド配置</label>
+                <label for="hlSimGridPlacement">指値配置</label>
                 <select id="hlSimGridPlacement" class="form-select">
                   <option value="standard" selected>ルールで計算</option>
                   <option value="ai">AI判断</option>
@@ -4188,7 +4218,8 @@ docker compose --profile hl up -d --build</div>
 
     let hlSimEditingLaneId = null;
     const HL_SIM_GRID_STRATEGIES = new Set([
-      "grid_tight", "grid_std", "grid_wide", "directional_grid", "auto_predict", "ai_committee",
+      "grid_tight", "grid_std", "grid_wide", "directional_grid", "mm_std", "mm_defensive",
+      "market_neutral", "short_term_reversal", "auto_predict", "ai_committee",
     ]);
     const HL_SIM_GRID_PLACEMENT_LABELS = {
       standard: "ルールで計算", ai: "AI判断", inherit: "本番設定に連動",
@@ -4357,7 +4388,7 @@ docker compose --profile hl up -d --build</div>
       if (HL_SIM_GRID_STRATEGIES.has(lane.strategy) && live.grid_placement) {
         const active = live.grid_placement.effective_mode || live.grid_placement.mode;
         const paper = live.ai_committee?.enabled === false ? "standard" : lane.grid_placement === "inherit" || !lane.grid_placement ? active : lane.grid_placement;
-        rows.push(["グリッド配置", HL_SIM_GRID_PLACEMENT_LABELS[paper], HL_SIM_GRID_PLACEMENT_LABELS[active], paper !== active]);
+        rows.push(["指値配置", HL_SIM_GRID_PLACEMENT_LABELS[paper], HL_SIM_GRID_PLACEMENT_LABELS[active], paper !== active]);
       }
       document.getElementById("hlPromoteTitle").textContent = `${lane.name} を本番で開始`;
       document.getElementById("hlPromoteRows").innerHTML = rows.map(([label, paper, real, changed]) =>
@@ -4387,8 +4418,8 @@ docker compose --profile hl up -d --build</div>
         alert(".env.hl に HL_PRIVATE_KEY が未設定のため本番開始できません。");
         return;
       }
-      if (lane.strategy === "ai_committee" && !hlAiAvailable(live.ai_committee)) {
-        alert("AI機能をONにし、Gemini APIを設定してから本番を開始してください。");
+      if (lane.strategy === "ai_committee" && !hlAiDebateAvailable(live.ai_committee)) {
+        alert("AI機能とAI議論をONにし、Gemini APIを設定してから本番を開始してください。");
         return;
       }
       if (!lane.live_target || !live.mode) {
@@ -4423,8 +4454,8 @@ docker compose --profile hl up -d --build</div>
         alert(".env.hl に HL_PRIVATE_KEY が未設定のため本番開始できません。");
         return;
       }
-      if (!hlAiAvailable(ai)) {
-        alert("AI機能をONにし、Gemini APIを設定してから本番を開始してください。");
+      if (!hlAiDebateAvailable(ai)) {
+        alert("AI機能とAI議論をONにし、Gemini APIを設定してから本番を開始してください。");
         return;
       }
       const curLev = Math.min(Number(document.getElementById("hlLeverageSelect")?.value || live.leverage || 2), 2);
@@ -4586,43 +4617,55 @@ docker compose --profile hl up -d --build</div>
 
     const hlGridPlacementDrafts = new Map();
     const hlGridPlacementSaves = new Set();
-    const hlAiEnabledSaves = new Map();
+    const hlAiSwitchSaves = new Map();
 
     function hlAiAvailable(ai) {
       return ai?.enabled !== false && Boolean(ai?.gemini_configured);
     }
 
-    function renderHlAiSwitches(ai) {
-      const saving = hlAiEnabledSaves.has(selectedHlTab);
-      const enabled = saving ? hlAiEnabledSaves.get(selectedHlTab) : ai?.enabled !== false;
-      for (const id of ["hlAiEnabledQuick", "hlAiEnabledSetting"]) {
-        const toggle = document.getElementById(id);
-        if (toggle) {
-          toggle.checked = enabled;
-          toggle.disabled = saving;
-        }
-      }
-      const status = document.getElementById("hlAiSettingStatus");
-      if (status) status.textContent = saving ? "保存中…" : enabled ? "ON" : "OFF";
+    function hlAiDebateAvailable(ai) {
+      return hlAiAvailable(ai) && ai?.debate_enabled !== false;
     }
 
-    async function setHlAiEnabled(enabled) {
+    function renderHlAiSwitches(ai) {
+      const saving = hlAiSwitchSaves.get(selectedHlTab);
+      for (const [field, idPrefix, statusId] of [
+        ["enabled", "hlAiEnabled", "hlAiSettingStatus"],
+        ["debate_enabled", "hlAiDebateEnabled", "hlAiDebateSettingStatus"],
+      ]) {
+        const pending = saving?.field === field;
+        const enabled = pending ? saving.enabled : ai?.[field] !== false;
+        for (const suffix of ["Quick", "Setting"]) {
+          const toggle = document.getElementById(idPrefix + suffix);
+          if (toggle) {
+            toggle.checked = enabled;
+            toggle.disabled = Boolean(saving);
+          }
+        }
+        const status = document.getElementById(statusId);
+        if (status) status.textContent = pending ? "保存中…" : enabled ? "ON" : "OFF";
+      }
+    }
+
+    async function setHlAiSwitch(field, enabled) {
       const peer = selectedHlTab;
-      if (!peer || hlAiEnabledSaves.has(peer)) return;
-      hlAiEnabledSaves.set(peer, enabled);
-      renderHlAiSwitches();
+      if (!peer || hlAiSwitchSaves.has(peer)) return;
+      const live = latestOverview?.hl_bots?.find(bot => bot.name === peer)?.live;
+      hlAiSwitchSaves.set(peer, { field, enabled });
+      renderHlAiSwitches(live?.ai_committee);
+      const body = field === "debate_enabled"
+        ? { action: "set_ai_debate_enabled", ai_debate_enabled: enabled }
+        : { action: "set_ai_enabled", ai_enabled: enabled };
       try {
-        const result = await postModePayload("hl", peer, {
-          action: "set_ai_enabled", ai_enabled: enabled,
-        }, { skipRefresh: true });
-        const live = latestOverview?.hl_bots?.find(bot => bot.name === peer)?.live;
-        if (live && result?.live) Object.assign(live, result.live);
+        const result = await postModePayload("hl", peer, body, { skipRefresh: true });
+        const current = latestOverview?.hl_bots?.find(bot => bot.name === peer)?.live;
+        if (current && result?.live) Object.assign(current, result.live);
       } finally {
-        hlAiEnabledSaves.delete(peer);
+        hlAiSwitchSaves.delete(peer);
         if (selectedHlTab === peer) {
-          const live = latestOverview?.hl_bots?.find(bot => bot.name === peer)?.live;
-          renderHlAiSwitches(live?.ai_committee);
-          if (live) renderHlGridPlacement(live);
+          const bot = latestOverview?.hl_bots?.find(item => item.name === peer);
+          renderHlAiCommitteePanel(bot?.live, bot?.sim, latestOverview?.lp_bots?.[0]?.usd_jpy_rate);
+          if (bot?.live) renderHlGridPlacement(bot.live);
         }
         await fetchOverview(true);
       }
@@ -4639,7 +4682,7 @@ docker compose --profile hl up -d --build</div>
       document.getElementById("hlGridPlacementControls").classList.toggle("hidden", !placement);
       if (!placement) return;
       const active = placement.effective_mode || placement.mode;
-      document.getElementById("hlGridPlacementLink").textContent = `グリッド配置 · ${HL_SIM_GRID_PLACEMENT_LABELS[active]}`;
+      document.getElementById("hlGridPlacementLink").textContent = `指値配置 · ${HL_SIM_GRID_PLACEMENT_LABELS[active]}`;
       const select = document.getElementById("hlGridPlacementMode");
       if (!select) return;
       const saving = hlGridPlacementSaves.has(selectedHlTab);
@@ -4652,7 +4695,7 @@ docker compose --profile hl up -d --build</div>
         ? "保存中…"
         : live.ai_committee?.enabled === false && placement.mode === "ai"
           ? "AI停止中の新しい配置はルールで計算します。"
-          : placement.status || "稼働中に配置方式を保存すると、Botの指値を置き直します。";
+          : placement.status || "グリッドと動的MMは稼働中の指値を更新します。バスケット戦略は次回のリバランスから適用します。";
     }
 
     async function saveHlGridPlacement() {
@@ -4914,11 +4957,46 @@ docker compose --profile hl up -d --build</div>
     }
 
     let hlAutoConfigSynced = false;
+    let hlAiActivityPeer = "";
+    let hlAiActivitySignature = "";
+    function renderHlAiActivity(runs) {
+      const body = document.getElementById("hlAiActivityRuns");
+      const status = document.getElementById("hlAiActivityStatus");
+      const items = Array.isArray(runs) ? runs : [];
+      const running = items.filter(run => run.status === "running");
+      const titles = { debate: "AI議論", placement: "指値配置AI" };
+      const states = { running: "実行中", completed: "完了", failed: "エラー", stopped: "停止" };
+      status.textContent = running.length ? running.map(run => `${titles[run.feature] || "AI"} 実行中`).join(" / ") : "";
+      const signature = JSON.stringify(items);
+      if (hlAiActivityPeer === selectedHlTab && hlAiActivitySignature === signature) return;
+      const opened = hlAiActivityPeer === selectedHlTab
+        ? new Map([...body.querySelectorAll("[data-ai-run]")].map(node => [node.dataset.aiRun, node.open]))
+        : new Map();
+      hlAiActivityPeer = selectedHlTab;
+      hlAiActivitySignature = signature;
+      const stages = { Analyst: "現状分析", Bull: "強気", Bear: "弱気", Judge: "裁定", Placement: "指値配置" };
+      const time = unix => new Date(Number(unix) * 1000).toLocaleTimeString("ja-JP", { hour: "2-digit", minute: "2-digit", second: "2-digit" });
+      body.innerHTML = items.map((run, index) => {
+        const key = `${Number(run.id)}-${Number(run.started_unix)}`;
+        const open = opened.get(key) ?? (run.status === "running" || index === 0);
+        const events = Array.isArray(run.events) ? run.events : [];
+        return `<details class="ai-activity-run" data-ai-run="${key}" ${open ? "open" : ""}>
+          <summary>${escapeHtml(time(run.started_unix))} ${titles[run.feature] || "AI"} · ${states[run.status] || ""}</summary>
+          <ol class="ai-activity-events">${events.map(event => `<li>
+            <time class="mono">${escapeHtml(time(event.at_unix))}</time>
+            <div class="${event.kind === "thought" ? "ai-thought" : ""}">${
+              stages[event.stage] ? `<strong>${stages[event.stage]}</strong> ` : ""}${event.kind === "thought" ? "思考要約 · " : ""}${escapeHtml(event.text || "")}</div>
+          </li>`).join("")}</ol>
+        </details>`;
+      }).join("") || '<p class="card-sub">AIが実行されると、進行と判断理由がここに表示されます。</p>';
+    }
+
     function renderHlAiCommitteePanel(live, sim, jpyRate) {
       const ai = live?.ai_committee || {};
       const geminiOk = Boolean(ai.gemini_configured);
-      const available = hlAiAvailable(ai);
+      const available = hlAiDebateAvailable(ai);
       renderHlAiSwitches(ai);
+      renderHlAiActivity(live?.ai_activity);
       const running = Boolean(ai.debate_in_progress);
       const pgConf = Boolean(ai.pg_configured);
       const pgConn = Boolean(ai.pg_connected);
@@ -4926,10 +5004,10 @@ docker compose --profile hl up -d --build</div>
 
       const gBadge = document.getElementById("hlAiGeminiBadge");
       if (gBadge) {
-        gBadge.textContent = geminiOk ? `Gemini 設定済 (${ai.models?.judge || "gemini-4-hydrogen"})` : "Gemini API 未設定";
+        gBadge.textContent = geminiOk ? "Gemini 設定済" : "Gemini API 未設定";
         gBadge.className = "pill " + (geminiOk ? "pill-profit" : "pill-unknown");
         gBadge.title = geminiOk
-          ? `Analyst=${ai.models?.analyst || "-"} / Bull=${ai.models?.bull || "-"} / Bear=${ai.models?.bear || "-"} / Judge=${ai.models?.judge || "-"} / Fallback=${ai.models?.fallback || "none"}`
+          ? `指値配置=${live?.grid_placement?.ai_settings?.model || "-"} / Analyst=${ai.models?.analyst || "-"} / Bull=${ai.models?.bull || "-"} / Bear=${ai.models?.bear || "-"} / Judge=${ai.models?.judge || "-"} / Fallback=${ai.models?.fallback || "none"}`
           : "";
       }
       const pgBadge = document.getElementById("hlAiPgBadge");
@@ -4940,8 +5018,8 @@ docker compose --profile hl up -d --build</div>
       }
       const stBadge = document.getElementById("hlAiDebateStateBadge");
       if (stBadge) {
-        if (ai.enabled === false) {
-          stBadge.textContent = "AI停止中";
+        if (ai.enabled === false || ai.debate_enabled === false) {
+          stBadge.textContent = ai.enabled === false ? "AI停止中" : "議論OFF";
           stBadge.className = "pill pill-unknown";
         } else if (running) {
           stBadge.textContent = "議論実行中...";
@@ -4991,7 +5069,7 @@ docker compose --profile hl up -d --build</div>
       if (swEl) {
         const nextMins = (ai.next_debate_in_secs !== null && ai.next_debate_in_secs !== undefined)
           ? `約${Math.ceil(Number(ai.next_debate_in_secs) / 60)}分後`
-          : "手動/LIVE開始時";
+          : available ? "手動/LIVE開始時" : "議論停止中";
         swEl.textContent = `${Number(ai.daily_switches_used || 0)}/${Number(ai.max_daily_switches || 2)}回 | ${nextMins}`;
       }
       const costEl = document.getElementById("hlAiCostValue");
@@ -5053,7 +5131,7 @@ docker compose --profile hl up -d --build</div>
 
     async function runHlAiCommitteeNow() {
       const live = latestOverview?.hl_bots?.find(bot => bot.name === selectedHlTab)?.live;
-      if (!hlAiAvailable(live?.ai_committee)) return;
+      if (!hlAiDebateAvailable(live?.ai_committee)) return;
       const btn = document.getElementById("hlAiRunNowBtn");
       if (btn) btn.disabled = true;
       try {
@@ -5061,7 +5139,7 @@ docker compose --profile hl up -d --build</div>
       } finally {
         if (btn) {
           const ai = latestOverview?.hl_bots?.find(bot => bot.name === selectedHlTab)?.live?.ai_committee;
-          btn.disabled = !hlAiAvailable(ai) || Boolean(ai?.debate_in_progress);
+          btn.disabled = !hlAiDebateAvailable(ai) || Boolean(ai?.debate_in_progress);
         }
       }
     }
@@ -5377,6 +5455,8 @@ docker compose --profile hl up -d --build</div>
     let hlPlanSettingsDirty = false;
     let hlAiSettingsSaving = false;
     const hlAiModelCatalogs = new Map();
+    const hlGridAiDrafts = new Map();
+    const hlGridAiSettingsSaves = new Set();
     const HL_AI_CUSTOM_MODEL = "__custom__";
     const HL_AI_MODEL_ROLES = [
       ["analyst", "現状分析 (Analyst)"],
@@ -5427,53 +5507,60 @@ docker compose --profile hl up -d --build</div>
     function hlAiCatalogStatus(catalog) {
       if (catalog?.loading) return "Gemini のモデル一覧を取得中…";
       if (catalog?.error) return catalog.error;
-      if (catalog?.models) return `議論向けモデル ${catalog.models.length} 件（画像・音声・旧世代を除外）`;
+      if (catalog?.models) return `対応モデル ${catalog.models.length} 件（画像・音声・旧世代を除外）`;
       return "モデル ID を直接入力できます。";
     }
 
-    function renderHlAiSettingsForm(live) {
-      const ai = live.ai_committee || {};
-      const models = ai.models || {};
-      const thinking = ai.thinking || {};
-      const catalog = hlAiModelCatalogs.get(selectedHlTab);
-      const intervalMinutes = (Number(ai.debate_interval_secs) || 14400) / 60;
-      const fields = HL_AI_MODEL_ROLES.map(([role, label]) => `
+    function renderHlAiModelField(role, label, model, thinking, catalog, draft) {
+      const selected = draft?.selected ?? model ?? "";
+      return `
         <div class="plan-param-card ai-model-row">
           <label class="plan-param-label" for="hlAiModel-${role}">${label}</label>
           <div>
             <select id="hlAiModel-${role}" class="form-select"
               onchange="chooseHlAiModel('${role}')" ${role === "fallback" ? "" : "required"}>
-              ${hlAiModelOptions(role, models[role] || "", catalog)}
+              ${hlAiModelOptions(role, selected, catalog)}
             </select>
-            <input id="hlAiModelId-${role}" type="text" class="form-input hidden" style="margin-top:6px;"
+            <input id="hlAiModelId-${role}" type="text" class="form-input ${selected === HL_AI_CUSTOM_MODEL ? "" : "hidden"}" style="margin-top:6px;"
               aria-label="${label}のモデル ID" placeholder="gemini-4-hydrogen"
-              value="${escapeHtml(models[role] || "")}" maxlength="135" autocomplete="off"
-              autocapitalize="none" spellcheck="false" oninput="hlPlanSettingsDirty=true" required />
+              value="${escapeHtml(draft?.text ?? model ?? "")}" maxlength="135" autocomplete="off"
+              autocapitalize="none" spellcheck="false" oninput="markHlAiModelDirty('${role}')" required />
           </div>
           ${role === "fallback"
             ? '<div class="plan-param-hint">Gemini側の一時エラーが続いたときに使用します。</div>'
-            : `<select id="hlAiThinking-${role}" class="form-select" aria-label="${label}の思考深度" onchange="hlPlanSettingsDirty=true">
-                ${hlAiThinkingOptions(thinking[role] || "auto")}
+            : `<select id="hlAiThinking-${role}" class="form-select" aria-label="${label}の思考深度" onchange="markHlAiModelDirty('${role}')">
+                ${hlAiThinkingOptions(draft?.thinking ?? thinking ?? "auto")}
               </select>`}
         </div>
-      `).join("");
+      `;
+    }
+
+    function renderHlAiSettingsForm(live) {
+      const ai = live.ai_committee || {};
+      const placement = live.grid_placement;
+      const catalog = hlAiModelCatalogs.get(selectedHlTab);
+      const placementSettings = placement?.ai_settings || { model: ai.models?.judge, thinking: ai.thinking?.judge };
+      const intervalMinutes = (Number(ai.debate_interval_secs) || 14400) / 60;
+      const fields = HL_AI_MODEL_ROLES.map(([role, label]) =>
+        renderHlAiModelField(role, label, ai.models?.[role], ai.thinking?.[role], catalog)
+      ).join("");
       return `
         <section class="plan-param-card">
           <div class="exec-toolbar">
             <label class="toggle">
-              <input type="checkbox" id="hlAiEnabledSetting" onchange="setHlAiEnabled(this.checked)" />
-              <strong>AI機能</strong>
+              <input type="checkbox" id="hlAiEnabledSetting" onchange="setHlAiSwitch('enabled', this.checked)" />
+              <strong>AI機能 全体</strong>
             </label>
             <span id="hlAiSettingStatus" class="pill pill-unknown" role="status"></span>
           </div>
-          <p class="plan-param-hint">OFFにすると定期・手動の議論とグリッドのAI判断を停止します。</p>
+          <p class="plan-param-hint">OFFにすると、AI議論と指値配置AIが停止します。</p>
         </section>
-        ${live.grid_placement ? `
+        ${placement ? `
           <section class="ai-settings-section">
-            <h3>本番のグリッド配置</h3>
+            <h3>本番の指値配置</h3>
             <div class="plan-param-card">
               <div class="exec-toolbar">
-                <select id="hlGridPlacementMode" class="form-select" aria-label="本番のグリッド配置" onchange="chooseHlGridPlacement(this.value)">
+                <select id="hlGridPlacementMode" class="form-select" aria-label="本番の指値配置" onchange="chooseHlGridPlacement(this.value)">
                   <option value="standard">ルールで計算</option>
                   <option value="ai">AI判断</option>
                 </select>
@@ -5481,10 +5568,33 @@ docker compose --profile hl up -d --build</div>
               </div>
               <div id="hlGridPlacementStatus" class="plan-param-hint" role="status"></div>
             </div>
-          </section>` : ""}
-        <fieldset id="hlAiSettingsFields" class="ai-settings-fields" ${hlAiSettingsSaving ? "disabled" : ""}>
+          </section>
           <section class="ai-settings-section">
-            <h3>AI 議論</h3>
+            <h3>指値配置AI</h3>
+            <fieldset id="hlGridAiSettingsFields" class="ai-settings-fields" ${hlGridAiSettingsSaves.has(selectedHlTab) ? "disabled" : ""}>
+              ${renderHlAiModelField("placement", "配置用モデル", placementSettings.model, placementSettings.thinking, catalog, hlGridAiDrafts.get(selectedHlTab))}
+              <div class="exec-toolbar" style="margin-top:8px;">
+                <button type="button" class="btn-ghost" onclick="saveHlGridAiSettings()">配置AIの設定を保存</button>
+                <button id="hlAiLoadModelsBtn" type="button" class="btn-ghost" onclick="loadHlAiModels()"
+                  ${!ai.gemini_configured || catalog?.loading ? "disabled" : ""}>モデル一覧を更新</button>
+                <span id="hlAiCatalogStatus" class="plan-param-hint" role="status">${escapeHtml(hlAiCatalogStatus(catalog))}</span>
+              </div>
+            </fieldset>
+            <p id="hlGridAiSettingsStatus" class="plan-param-hint" role="status">本番とシミュレーションの次回の配置案に適用されます。</p>
+          </section>` : ""}
+        <section class="ai-settings-section">
+          <h3>AI議論</h3>
+          <div class="plan-param-card">
+            <div class="exec-toolbar">
+              <label class="toggle">
+                <input type="checkbox" id="hlAiDebateEnabledSetting" onchange="setHlAiSwitch('debate_enabled', this.checked)" />
+                <strong>AI議論を実行</strong>
+              </label>
+              <span id="hlAiDebateSettingStatus" class="pill pill-unknown" role="status"></span>
+            </div>
+            <div class="plan-param-hint">議論をOFFにしても、指値配置はAI判断を使えます。</div>
+          </div>
+          <fieldset id="hlAiSettingsFields" class="ai-settings-fields" ${hlAiSettingsSaving ? "disabled" : ""}>
             <div class="plan-param-grid">
             <div class="plan-param-card">
               <label class="plan-param-label" for="hlAiExecutionMode">本番での動作</label>
@@ -5502,20 +5612,12 @@ docker compose --profile hl up -d --build</div>
               <div class="plan-param-hint">5分〜7日</div>
             </div>
             </div>
-          </section>
-          <section class="ai-settings-section">
-            <h3>モデルと思考深度</h3>
-            <div class="exec-toolbar" style="margin-bottom:8px;">
-              <button id="hlAiLoadModelsBtn" type="button" class="btn-ghost" onclick="loadHlAiModels()"
-                ${!ai.gemini_configured || catalog?.loading ? "disabled" : ""}>モデル一覧を更新</button>
-              <span id="hlAiCatalogStatus" class="plan-param-hint" role="status">${escapeHtml(hlAiCatalogStatus(catalog))}</span>
-            </div>
-            <div class="ai-model-table">
+            <div class="ai-model-table" style="margin-top:8px;">
               <div class="ai-model-row ai-model-heading plan-param-hint" aria-hidden="true"><span>役割</span><span>モデル</span><span>思考深度</span></div>
               ${fields}
             </div>
-          </section>
-        </fieldset>
+          </fieldset>
+        </section>
         <div class="card-sub" id="hlAiSettingsStatus" role="status">
           ${ai.settings_overridden ? "画面で保存した設定を使用中。" : "環境設定の初期値を使用中。"} モデル・思考深度の変更は次回の議論から適用されます。
         </div>
@@ -5529,7 +5631,19 @@ docker compose --profile hl up -d --build</div>
       input.classList.toggle("hidden", !custom);
       if (custom) input.focus();
       else input.value = select.value;
-      hlPlanSettingsDirty = true;
+      markHlAiModelDirty(role);
+    }
+
+    function markHlAiModelDirty(role) {
+      if (role === "placement") {
+        hlGridAiDrafts.set(selectedHlTab, {
+          selected: document.getElementById("hlAiModel-placement").value,
+          text: document.getElementById("hlAiModelId-placement").value,
+          thinking: document.getElementById("hlAiThinking-placement").value,
+        });
+      } else {
+        hlPlanSettingsDirty = true;
+      }
     }
 
     async function loadHlAiModels() {
@@ -5564,11 +5678,54 @@ docker compose --profile hl up -d --build</div>
           const ai = latestOverview?.hl_bots?.find(bot => bot.name === peer)?.live?.ai_committee;
           if (buttonNow) buttonNow.disabled = !ai?.gemini_configured;
           if (statusNow) statusNow.textContent = hlAiCatalogStatus(catalog);
-          for (const [role] of HL_AI_MODEL_ROLES) {
+          for (const role of ["placement", ...HL_AI_MODEL_ROLES.map(([role]) => role)]) {
             const select = document.getElementById(`hlAiModel-${role}`);
             if (select) select.innerHTML = hlAiModelOptions(role, select.value, catalog);
           }
         }
+      }
+    }
+
+    function readHlAiModel(role) {
+      const select = document.getElementById(`hlAiModel-${role}`);
+      const custom = select.value === HL_AI_CUSTOM_MODEL;
+      const field = custom ? document.getElementById(`hlAiModelId-${role}`) : select;
+      if (!field.reportValidity()) return null;
+      const id = field.value.trim();
+      if (custom && !id) {
+        alert("Gemini のモデル ID を入力してください。");
+        field.focus();
+        return null;
+      }
+      return id;
+    }
+
+    async function saveHlGridAiSettings() {
+      const peer = selectedHlTab;
+      if (!peer || hlGridAiSettingsSaves.has(peer)) return;
+      const model = readHlAiModel("placement");
+      if (!model) return;
+      const thinking = document.getElementById("hlAiThinking-placement").value;
+      const fields = document.getElementById("hlGridAiSettingsFields");
+      const status = document.getElementById("hlGridAiSettingsStatus");
+      hlGridAiSettingsSaves.add(peer);
+      fields.disabled = true;
+      if (status) status.textContent = "保存中…";
+      let saved = false;
+      try {
+        const result = await postModePayload("hl", peer, {
+          action: "update_grid_ai_settings", grid_ai_settings: { model, thinking },
+        }, { skipRefresh: true });
+        const placement = result?.live?.grid_placement;
+        if (!placement?.ai_settings) return;
+        const live = latestOverview?.hl_bots?.find(bot => bot.name === peer)?.live;
+        if (live) live.grid_placement = placement;
+        hlGridAiDrafts.delete(peer);
+        saved = true;
+      } finally {
+        hlGridAiSettingsSaves.delete(peer);
+        fields.disabled = false;
+        if (status) status.textContent = saved ? "保存しました。次回の配置案から適用します。" : "配置AIの設定を確認してください。";
       }
     }
 
@@ -5579,16 +5736,8 @@ docker compose --profile hl up -d --build</div>
       const models = {};
       const thinking = {};
       for (const [role] of HL_AI_MODEL_ROLES) {
-        const select = document.getElementById(`hlAiModel-${role}`);
-        const custom = select.value === HL_AI_CUSTOM_MODEL;
-        const field = custom ? document.getElementById(`hlAiModelId-${role}`) : select;
-        if (!field.reportValidity()) return null;
-        const id = field.value.trim();
-        if (custom && !id) {
-          alert("Gemini のモデル ID を入力してください。");
-          field.focus();
-          return null;
-        }
+        const id = readHlAiModel(role);
+        if (id === null) return null;
         models[role] = id || null;
         if (role !== "fallback") {
           thinking[role] = document.getElementById(`hlAiThinking-${role}`)?.value || "auto";
@@ -5845,7 +5994,7 @@ docker compose --profile hl up -d --build</div>
         return;
       }
       if (activeHlPlanSettingsTab === "ai_committee" && (
-        hlAiSettingsSaving || document.getElementById("hlPlanSettingsBody")?.contains(document.activeElement)
+        hlAiSettingsSaving || hlGridAiSettingsSaves.has(selectedHlTab) || document.getElementById("hlPlanSettingsBody")?.contains(document.activeElement)
       )) return;
       renderHlPlanSettingsBody();
     }
@@ -6257,7 +6406,7 @@ docker compose --profile hl up -d --build</div>
 
       const liveMeta = data?.live || {};
       const canGoLive = Boolean(liveMeta.can_go_live);
-      const aiGeminiOk = hlAiAvailable(liveMeta.ai_committee);
+      const aiGeminiOk = hlAiDebateAvailable(liveMeta.ai_committee);
       const rankedAll = lanes.slice().sort((a, b) => Number(b.pnl_pct || 0) - Number(a.pnl_pct || 0));
       const bestGlobal = rankedAll[0];
       const bestId = bestGlobal?.id;
@@ -6347,7 +6496,7 @@ docker compose --profile hl up -d --build</div>
                     const applyTitle = !canGoLive
                       ? "HL_PRIVATE_KEY 未設定のため実弾切替不可"
                       : (lane.strategy === "ai_committee" && !aiGeminiOk)
-                        ? "AI機能のONとGemini APIの設定が必要です"
+                        ? "AI機能・AI議論のONとGemini APIの設定が必要です"
                         : "この仮想戦略・設定で今すぐ本番(LIVE)開始（既存LIVE建玉は決済後に切替）";
                     return `
                       <tr class="${isGlobalBest ? "row-live" : ""}">
@@ -6355,7 +6504,7 @@ docker compose --profile hl up -d --build</div>
                           <strong>${escapeHtml(lane.symbol || "-")}</strong>
                           ${isGlobalBest ? `<span class="pill pill-profit">🏆 全体1位</span>` : (isPlanBest ? `<span class="pill pill-chain">プラン1位</span>` : "")}
                           <span class="dex-sub">元本 ${fmtUsd(lane.capital_usd || sim.capital_usd || 100, 0)} / ${Number(lane.leverage || 2)}x${guardTag} | 経過 ${fmtDuration(lane.elapsed_secs || 0)}</span>
-                          ${placementLabel ? `<span class="dex-sub">グリッド配置 ${escapeHtml(placementLabel)}</span>` : ""}
+                          ${placementLabel ? `<span class="dex-sub">指値配置 ${escapeHtml(placementLabel)}</span>` : ""}
                         </td>
                         <td class="num mono"><strong>${fmtUsd(lane.equity_usd, 2)}</strong><span class="dex-sub">${fmtJpy(lane.equity_usd, jpyRate, false)}</span></td>
                         <td class="num mono ${pnlClass}"><strong>${pnl >= 0 ? "+" : ""}${fmtUsd(pnl, 2)} (${pct >= 0 ? "+" : ""}${pct.toFixed(2)}%)</strong><span class="dex-sub">${fmtJpy(pnl, jpyRate, true)}</span></td>

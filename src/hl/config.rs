@@ -138,6 +138,13 @@ impl HlStrategyMode {
         }
     }
 
+    pub fn supports_ai_placement(self) -> bool {
+        matches!(self,
+            Self::Grid | Self::DirectionalGrid | Self::DynamicMm | Self::MarketNeutral
+            | Self::ShortTermReversal | Self::AutoPredict | Self::AiCommittee
+        )
+    }
+
     pub fn label(self) -> &'static str {
         match self {
             Self::Grid => "低レバ Perp グリッド",

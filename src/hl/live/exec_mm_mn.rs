@@ -8,6 +8,26 @@ fn grid_restore_price_is_passive(px: f64, mid_px: f64, is_buy: bool) -> bool {
     }
 }
 
+fn mn_first_maker_price(best_bid: f64, best_ask: f64, is_buy: bool, advice: Option<GridAdvice>) -> f64 {
+    let rule_price = if is_buy { best_bid } else { best_ask };
+    if best_bid <= 0.0 || best_ask <= best_bid {
+        return rule_price;
+    }
+    let mid = best_bid + (best_ask - best_bid) * 0.5;
+    advice.map_or(rule_price, |advice| mid + (rule_price - mid) * advice.maker_chase_width(is_buy))
+}
+
+#[cfg(test)]
+#[test]
+fn neutral_maker_adjustment_stays_between_top_of_book_and_mid() {
+    let advice = serde_json::from_value(serde_json::json!({
+        "buy_width_multiplier": 0.8, "sell_width_multiplier": 1.2,
+    })).unwrap();
+    assert_eq!(mn_first_maker_price(99.0, 101.0, true, None), 99.0);
+    assert_eq!(mn_first_maker_price(99.0, 101.0, true, Some(advice)), 99.2);
+    assert_eq!(mn_first_maker_price(99.0, 101.0, false, Some(advice)), 101.0);
+}
+
 impl HlLiveManager {
     pub(super) async fn cancel_tracked_grid_side(
         &mut self,
@@ -1095,6 +1115,9 @@ impl HlLiveManager {
 
         let (vol_1m, mom_10m) = self.short_vol_and_mom(&mkt.coin);
         let mut dec = compute_mm_quote(spec, mkt.mid_px, pos_szi, max_notional, vol_1m, mom_10m);
+        if let Some(advice) = self.live_placement_advice(&mkt) {
+            advice.adjust_mm_quote(&mut dec, mkt.mid_px, 10.10 / order_sz);
+        }
         // Apply Feature 1 Crash-Buy-Pause (short-aware) & Squeeze-Sell-Pause (long-aware) to Dynamic MM
         if self.crash_buy_pause_effective(pos_szi) {
             dec.bid_px = None;
@@ -1112,10 +1135,15 @@ impl HlLiveManager {
 
         let mm_daily_limit = self.effective_max_daily_orders(config);
         let sz_str = format_hl_size(order_sz, mkt.sz_decimals);
+        let force_requote = self.take_mm_requote_request(&mkt);
+        let drift = if force_requote { f64::EPSILON } else { spec.requote_drift_bps };
+        let mut incomplete = false;
 
         // Update Bid side if drifted beyond deadband or missing
         let cur_bid_px = self.mm_bid_order.as_ref().map(|o| o.price_usd);
-        if needs_requote(cur_bid_px, dec.bid_px, spec.requote_drift_bps) {
+        let can_place_buy = self.daily_orders_placed < mm_daily_limit || pos_szi < -1e-12;
+        if needs_requote(cur_bid_px, dec.bid_px, drift) && (!force_requote || can_place_buy || dec.bid_px.is_none()) {
+            let mut cancelled = true;
             if let Some(old) = self.mm_bid_order.take() {
                 let mut res = self.client.cancel_order(&signer, mkt.asset_index, old.oid).await;
                 if res.is_err() {
@@ -1124,13 +1152,15 @@ impl HlLiveManager {
                 }
                 if res.is_err() {
                     warn!(coin = %mkt.coin, oid = old.oid, "MM bid cancel failed");
+                    self.mm_bid_order = Some(old);
+                    cancelled = false;
+                    incomplete = true;
                 }
                 tokio::time::sleep(Duration::from_millis(100)).await;
                 changed = true;
             }
-            if let Some(tgt_px) = dec.bid_px {
-                let is_reducing = pos_szi < -1e-12;
-                if self.daily_orders_placed < mm_daily_limit || is_reducing {
+            if let Some(tgt_px) = dec.bid_px.filter(|_| cancelled) {
+                if can_place_buy {
                     let mut safe_px = tgt_px.min(mkt.mid_px * 0.9994);
                     let mut placed = self
                         .client
@@ -1173,14 +1203,20 @@ impl HlLiveManager {
                             size: order_sz,
                         });
                         changed = true;
+                    } else {
+                        incomplete = true;
                     }
                 }
             }
+        } else if force_requote && dec.bid_px.is_some() && !can_place_buy {
+            incomplete = true;
         }
 
         // Update Ask side if drifted beyond deadband or missing
         let cur_ask_px = self.mm_ask_order.as_ref().map(|o| o.price_usd);
-        if needs_requote(cur_ask_px, dec.ask_px, spec.requote_drift_bps) {
+        let can_place_sell = self.daily_orders_placed < mm_daily_limit || pos_szi > 1e-12;
+        if needs_requote(cur_ask_px, dec.ask_px, drift) && (!force_requote || can_place_sell || dec.ask_px.is_none()) {
+            let mut cancelled = true;
             if let Some(old) = self.mm_ask_order.take() {
                 let mut res = self.client.cancel_order(&signer, mkt.asset_index, old.oid).await;
                 if res.is_err() {
@@ -1189,13 +1225,15 @@ impl HlLiveManager {
                 }
                 if res.is_err() {
                     warn!(coin = %mkt.coin, oid = old.oid, "MM ask cancel failed");
+                    self.mm_ask_order = Some(old);
+                    cancelled = false;
+                    incomplete = true;
                 }
                 tokio::time::sleep(Duration::from_millis(100)).await;
                 changed = true;
             }
-            if let Some(tgt_px) = dec.ask_px {
-                let is_reducing = pos_szi > 1e-12;
-                if self.daily_orders_placed < mm_daily_limit || is_reducing {
+            if let Some(tgt_px) = dec.ask_px.filter(|_| cancelled) {
+                if can_place_sell {
                     let mut safe_px = tgt_px.max(mkt.mid_px * 1.0006);
                     let mut placed = self
                         .client
@@ -1238,9 +1276,16 @@ impl HlLiveManager {
                             size: order_sz,
                         });
                         changed = true;
+                    } else {
+                        incomplete = true;
                     }
                 }
             }
+        } else if force_requote && dec.ask_px.is_some() && !can_place_sell {
+            incomplete = true;
+        }
+        if force_requote {
+            self.report_mm_requote(&mkt.coin, incomplete);
         }
 
         let bid_disp = self
@@ -1321,15 +1366,27 @@ impl HlLiveManager {
             let Ok((best_bid, best_ask)) = self.client.fetch_l2_best_bid_ask(&mkt.coin).await else {
                 break;
             };
-            let maker_px = if is_buy { best_bid } else { best_ask };
+            let adding_exposure = if is_buy { start_szi >= 0.0 } else { start_szi <= 0.0 };
+            let advice = if attempt == 0 && !reduce_only && adding_exposure {
+                self.live_placement_advice(mkt)
+            } else {
+                None
+            };
+            let maker_px = mn_first_maker_price(best_bid, best_ask, is_buy, advice);
             let sz_str = format_hl_size(remaining_sz, mkt.sz_decimals);
             if sz_str == "0" {
                 break;
             }
+            let mut price = format_hl_price(maker_px, mkt.sz_decimals);
+            if advice.is_some() && !price.parse::<f64>().is_ok_and(|px| {
+                px * remaining_sz >= 10.05 && (if is_buy { px < best_ask } else { px > best_bid })
+            }) {
+                price = format_hl_price(if is_buy { best_bid } else { best_ask }, mkt.sz_decimals);
+            }
             let wire = HlOrderWire {
                 asset: mkt.asset_index,
                 is_buy,
-                price: format_hl_price(maker_px, mkt.sz_decimals),
+                price,
                 size: sz_str,
                 reduce_only,
                 tif: "Alo",

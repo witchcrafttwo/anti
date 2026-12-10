@@ -193,8 +193,8 @@ impl HlLiveManager {
         }
 
         if self.strategy_mode == HlStrategyMode::AiCommittee {
-            if !self.ai_enabled {
-                return Err(anyhow!("AI機能をONにしてからAI議論で本番を開始してください。"));
+            if let Some(reason) = self.ai_debate_disabled_reason() {
+                return Err(anyhow!(reason));
             }
             if config.gemini_api_key.is_none() {
                 return Err(anyhow!(
@@ -1764,11 +1764,7 @@ impl HlLiveManager {
             .account_address
             .ok_or_else(|| anyhow!("No account address configured for Post-Only wait"))?;
 
-        let first_px = if is_long {
-            ref_px * 0.9997
-        } else {
-            ref_px * 1.0003
-        };
+        let first_px = auto_predict_entry_quote(ref_px, is_long, self.live_placement_advice(mkt));
         let wire1 = HlOrderWire {
             asset: mkt.asset_index,
             is_buy: is_long,

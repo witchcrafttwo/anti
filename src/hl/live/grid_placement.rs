@@ -1,10 +1,19 @@
 use super::*;
-use crate::ai_committee::{call_gemini_json_with_thinking, GeminiEndpoint, GEMINI_API_BASE_URL};
+use crate::{
+    ai_activity::AiEventKind,
+    ai_committee::{call_gemini_stage_with_fallback, GeminiEndpoint, GeminiStageRetry, GEMINI_API_BASE_URL},
+    strategies::MmQuoteDecision,
+};
 use serde_json::{json, Value};
 use tokio::task::JoinHandle;
 
 const REFRESH_SECS: u64 = 120 * 60;
 const RETRY_SECS: u64 = 15 * 60;
+
+pub(crate) fn auto_predict_entry_quote(reference: f64, is_buy: bool, advice: Option<GridAdvice>) -> f64 {
+    let base = reference * if is_buy { 0.9997 } else { 1.0003 };
+    advice.map_or(base, |advice| advice.adjust_limit(reference, base, is_buy))
+}
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -33,6 +42,34 @@ impl GridAdvice {
             mid + (upper - mid) * scale(self.sell_width_multiplier),
         )
     }
+
+    pub(crate) fn width_multiplier(self, is_buy: bool) -> f64 {
+        if is_buy { self.buy_width_multiplier } else { self.sell_width_multiplier }
+    }
+
+    pub(crate) fn maker_chase_width(self, is_buy: bool) -> f64 {
+        self.width_multiplier(is_buy).min(1.0)
+    }
+
+    pub(crate) fn adjust_limit(self, mid: f64, limit: f64, is_buy: bool) -> f64 {
+        mid + (limit - mid) * self.width_multiplier(is_buy)
+    }
+
+    pub(crate) fn adjust_mm_quote(self, quote: &mut MmQuoteDecision, mid: f64, min_buy_px: f64) {
+        quote.bid_px = quote.bid_px.map(|px| {
+            let adjusted = self.adjust_limit(mid, px, true).min(mid * 0.9994);
+            if adjusted >= min_buy_px { adjusted } else { px }
+        });
+        quote.ask_px = quote.ask_px.map(|px| self.adjust_limit(mid, px, false).max(mid * 1.0006));
+    }
+}
+
+#[derive(Deserialize)]
+struct GridAdviceResponse {
+    #[serde(flatten)]
+    range: GridAdvice,
+    #[serde(default)]
+    reason: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -66,6 +103,7 @@ pub struct GridPlacementTelemetry {
     effective_mode: GridPlacementMode,
     updating: bool,
     status: Option<String>,
+    ai_settings: GridAiSettings,
 }
 
 impl GridPlacement {
@@ -74,15 +112,19 @@ impl GridPlacement {
     }
 
     pub(super) fn stop_ai(&mut self) {
+        self.invalidate_advice();
+        if self.mode == GridPlacementMode::Ai {
+            self.rebuild = None;
+            self.status = None;
+        }
+    }
+
+    fn invalidate_advice(&mut self) {
         if let Some(task) = self.task.take() {
             task.abort();
         }
         self.advice = None;
         self.next_request_unix = 0;
-        if self.mode == GridPlacementMode::Ai {
-            self.rebuild = None;
-            self.status = None;
-        }
     }
     #[cfg(test)]
     pub(super) fn receive_test_advice(&mut self, coin: &str, mid: f64, advice: GridAdvice) {
@@ -94,12 +136,13 @@ impl GridPlacement {
         self.next_request_unix = now + REFRESH_SECS;
     }
 
-    pub(super) fn telemetry(&self, ai_enabled: bool) -> GridPlacementTelemetry {
+    pub(super) fn telemetry(&self, ai_enabled: bool, settings: &GridAiSettings) -> GridPlacementTelemetry {
         GridPlacementTelemetry {
             mode: self.mode,
             effective_mode: self.effective_mode(ai_enabled),
             updating: self.rebuild.is_some(),
             status: self.status.clone(),
+            ai_settings: settings.clone(),
         }
     }
 
@@ -124,6 +167,7 @@ impl HlLiveManager {
         let auto_predict = self.uses_auto_predict_grid();
         let phase = match self.strategy_mode {
             HlStrategyMode::Grid | HlStrategyMode::DirectionalGrid => "grid",
+            HlStrategyMode::DynamicMm => "mm",
             HlStrategyMode::AutoPredict | HlStrategyMode::AiCommittee
                 if auto_predict
                     && matches!(
@@ -144,7 +188,7 @@ impl HlLiveManager {
             }
             _ => return None,
         };
-        (self.is_live() && self.grid_lower_usd.is_some() && self.grid_upper_usd.is_some()).then(
+        (self.is_live() && (phase == "mm" || (self.grid_lower_usd.is_some() && self.grid_upper_usd.is_some()))).then(
             || ActiveGrid {
                 coin: self.symbol.clone(),
                 strategy: self.strategy_mode,
@@ -160,6 +204,22 @@ impl HlLiveManager {
                 auto_predict,
             },
         )
+    }
+
+    pub(super) fn set_grid_ai_settings(&mut self, config: &HlBotConfig, settings: GridAiSettings) -> Result<(), String> {
+        let settings = settings.validated()?;
+        if self.grid_ai_settings == settings {
+            return Ok(());
+        }
+        let previous = std::mem::replace(&mut self.grid_ai_settings, settings);
+        if let Err(err) = self.save_to_disk(&config.live_state_path) {
+            self.grid_ai_settings = previous;
+            return Err(format!("配置AIの設定を保存できませんでした（{err:#}）"));
+        }
+        self.disk_save_error_streak = 0;
+        self.grid_placement.invalidate_advice();
+        self.ai_activity.finish(AiFeature::Placement, AiRunStatus::Stopped, "モデルの設定変更により配置案の計算を停止しました。");
+        Ok(())
     }
 
     pub(super) fn update_grid_placement(
@@ -180,20 +240,18 @@ impl HlLiveManager {
             return Err(format!("グリッド配置方式を保存できませんでした（{err:#}）"));
         }
         self.disk_save_error_streak = 0;
-        if mode == GridPlacementMode::Ai || !self.simulator.has_ai_grid_lane() {
-            if let Some(task) = self.grid_placement.task.take() {
-                task.abort();
-            }
-            self.grid_placement.next_request_unix = 0;
+        if mode == GridPlacementMode::Ai || !self.simulator.uses_ai_placement(mode) {
+            self.grid_placement.invalidate_advice();
+            self.ai_activity.finish(AiFeature::Placement, AiRunStatus::Stopped, "配置方式の変更により計算を停止しました。");
         }
         self.grid_placement.rebuild = self.active_grid();
         self.grid_placement.status = Some(
             match (mode, self.grid_placement.rebuild.is_some()) {
                 (GridPlacementMode::Ai, true) => {
-                    "AIで新しいレンジを計算してから、現在のグリッドを置き直します。"
+                    "AIで新しい配置案を計算してから、現在の指値を置き直します。"
                 }
-                (GridPlacementMode::Standard, true) => "ルールで計算し、現在のグリッドを置き直します。",
-                _ => "配置方式を保存しました。次のグリッド配置から適用します。",
+                (GridPlacementMode::Standard, true) => "ルールで計算し、現在の指値を置き直します。",
+                _ => "配置方式を保存しました。対応戦略の次回の指値から適用します。",
             }
             .to_string(),
         );
@@ -209,10 +267,11 @@ impl HlLiveManager {
         if !self.ai_enabled {
             return;
         }
-        let live_ai = self.grid_placement.mode == GridPlacementMode::Ai;
-        if !live_ai && !self.simulator.has_ai_grid_lane() {
+        let live_ai = self.grid_placement.mode == GridPlacementMode::Ai && self.strategy_mode.supports_ai_placement();
+        if !live_ai && !self.simulator.uses_ai_placement(self.grid_placement.mode) {
             if let Some(task) = self.grid_placement.task.take() {
                 task.abort();
+                self.ai_activity.finish(AiFeature::Placement, AiRunStatus::Stopped, "AI配置を使う戦略がなくなりました。");
             }
             return;
         }
@@ -233,6 +292,7 @@ impl HlLiveManager {
                 .and_then(|result| result)
             {
                 Ok(batch) => {
+                    self.ai_activity.finish(AiFeature::Placement, AiRunStatus::Completed, &format!("有効な配置案を {} 銘柄分受け取りました。", batch.by_coin.len()));
                     self.grid_placement.advice = Some(batch);
                     self.grid_placement.next_request_unix = now.saturating_add(REFRESH_SECS);
                     if live_ai && self.grid_placement.rebuild.is_none() {
@@ -243,6 +303,7 @@ impl HlLiveManager {
                 }
                 Err(err) => {
                     warn!(error = %err, "Could not refresh AI grid range advice");
+                    self.ai_activity.finish(AiFeature::Placement, AiRunStatus::Failed, &err.to_string());
                     self.grid_placement.next_request_unix = now.saturating_add(RETRY_SECS);
                     if live_ai {
                         self.grid_placement.rebuild = None;
@@ -280,27 +341,34 @@ impl HlLiveManager {
         if inputs.is_empty() {
             return;
         }
-        let settings = self.ai_committee_settings(config);
-        let model = settings.models.judge.clone();
-        let thinking = settings.thinking.judge;
+        let settings = self.grid_ai_settings.clone();
+        let log = self.ai_activity.begin(AiFeature::Placement, &format!("{} 銘柄の指値配置を分析しています。", inputs.len()));
         let client = self.gemini_http.clone();
+        let configured_grid_timeout = config.gemini_timeout_secs;
         self.grid_placement.task = Some(tokio::spawn(async move {
-            let prompt = "Propose the buy-side and sell-side width of an existing perpetual grid using the latest range, support and resistance, and funding. Use independent multipliers of the existing distances from mid, between 0.8 and 1.2 inclusive. Use 1.0 on each side when evidence is weak. Never choose size, leverage, or direction. Return only a JSON object keyed by the supplied coin symbols. Each value must be {\"buy_width_multiplier\": number, \"sell_width_multiplier\": number}.";
+            let prompt = "最新の価格レンジ、支持線・抵抗線、資金調達率に基づき、Hyperliquidの指値の買い側と売り側の幅を提案してください。\
+基準価格からの距離にそれぞれ0.8〜1.2の倍率を指定し、根拠が弱い側は1.0としてください。注文量・レバレッジ・取引方向は選びません。\
+指定された銘柄名をキーにしたJSONだけを返してください。各値は {\"buy_width_multiplier\": number, \"sell_width_multiplier\": number, \"reason\": string}。理由は日本語で簡潔に1文としてください。";
             let payload: Value = json!({"markets": inputs});
-            let (answer, _, _) = tokio::time::timeout(
-                Duration::from_secs(60),
-                call_gemini_json_with_thinking::<HashMap<String, GridAdvice>>(
+            let (answer, _, _, _, _) = tokio::time::timeout(
+                Duration::from_secs(configured_grid_timeout),
+                call_gemini_stage_with_fallback::<BTreeMap<String, GridAdviceResponse>>(
                     GeminiEndpoint {
                         client: &client,
                         base_url: GEMINI_API_BASE_URL,
                         api_key: &key,
                     },
-                    &model,
-                    "Grid range",
+                    GeminiStageRetry {
+                        stage: "Placement",
+                        primary_model: &settings.model,
+                        fallback_model: None,
+                        thinking_level: settings.thinking,
+                        primary_delays_ms: &[],
+                        fallback_delays_ms: &[],
+                    },
                     prompt,
                     &payload,
-                    thinking,
-                    &[],
+                    Some(&log),
                 ),
             )
             .await
@@ -308,11 +376,14 @@ impl HlLiveManager {
             .map_err(|err| anyhow!("{err}"))?;
             let by_coin: HashMap<_, _> = answer
                 .into_iter()
-                .filter_map(|(coin, advice)| {
-                    mids.get(&coin)
-                        .copied()
-                        .filter(|_| advice.valid())
-                        .map(|mid| (coin, (mid, advice)))
+                .filter_map(|(coin, answer)| {
+                    let &mid = mids.get(&coin).filter(|_| answer.range.valid())?;
+                    let reason = answer.reason.as_deref().unwrap_or_default();
+                    log.record("Placement", AiEventKind::Result, &format!(
+                        "{coin} 買い幅 ×{:.2} / 売り幅 ×{:.2}  {}", answer.range.buy_width_multiplier,
+                        answer.range.sell_width_multiplier, reason,
+                    ));
+                    Some((coin, (mid, answer.range)))
                 })
                 .collect();
             if by_coin.is_empty() {
@@ -334,15 +405,17 @@ impl HlLiveManager {
         size: f64,
         within_base: bool,
     ) -> Option<(f64, f64)> {
-        if self.grid_placement.effective_mode(self.ai_enabled) != GridPlacementMode::Ai {
-            return None;
-        }
-        let advice = self
-            .grid_placement
-            .advice(&mkt.coin, mkt.mid_px, unix_now_secs())?;
+        let advice = self.live_placement_advice(mkt)?;
         let (lo, hi) = advice.adjust(anchor, lower, upper, within_base);
         (lo < mkt.mid_px * 0.999 && hi > mkt.mid_px * 1.001 && lo * size >= 10.10)
             .then_some((lo, hi))
+    }
+
+    pub(super) fn live_placement_advice(&self, mkt: &HlAssetMarket) -> Option<GridAdvice> {
+        if self.grid_placement.effective_mode(self.ai_enabled) != GridPlacementMode::Ai {
+            return None;
+        }
+        self.grid_placement.advice(&mkt.coin, mkt.mid_px, unix_now_secs())
     }
 
     pub(super) fn plan_grid(
@@ -394,15 +467,7 @@ impl HlLiveManager {
             );
             return;
         }
-        if (self.grid_placement.mode == GridPlacementMode::Ai && self.grid_placement.task.is_some())
-            || self.crash_shield_eval.active
-            || self.crash_shield_eval.squeeze_active
-        {
-            return;
-        }
-        if self.grid_placement.mode == GridPlacementMode::Ai
-            && self.grid_placement.next_request_unix == 0
-        {
+        if target.strategy == HlStrategyMode::DynamicMm || !self.placement_rebuild_ready() {
             return;
         }
         let Some(mkt) = markets.get(&target.coin) else {
@@ -422,6 +487,39 @@ impl HlLiveManager {
         });
         self.persist_live_state_checked(config, markets, "grid_placement")
             .await;
+    }
+
+    fn placement_rebuild_ready(&self) -> bool {
+        !self.crash_shield_eval.active
+            && !self.crash_shield_eval.squeeze_active
+            && (self.grid_placement.mode == GridPlacementMode::Standard ||
+                (self.grid_placement.task.is_none() && self.grid_placement.next_request_unix != 0))
+    }
+
+    pub(super) fn take_mm_requote_request(&mut self, mkt: &HlAssetMarket) -> bool {
+        let Some(target) = &self.grid_placement.rebuild else {
+            return false;
+        };
+        if target.strategy != HlStrategyMode::DynamicMm
+            || self.active_grid().as_ref() != Some(target)
+            || !self.placement_rebuild_ready()
+        {
+            return false;
+        }
+        self.grid_placement.rebuild = None;
+        if self.grid_placement.mode == GridPlacementMode::Ai && self.live_placement_advice(mkt).is_none() {
+            self.grid_placement.status = Some("現在価格に合うAIの気配案がありません。".to_string());
+            return false;
+        }
+        true
+    }
+
+    pub(super) fn report_mm_requote(&mut self, coin: &str, incomplete: bool) {
+        self.grid_placement.status = Some(if incomplete {
+            format!("{coin} の気配更新を完了できませんでした。日次発注枠と注文状況を確認しています。")
+        } else {
+            format!("{coin} の買い・売り気配に配置方式を適用しました。")
+        });
     }
 
     async fn rebuild_active_grid(

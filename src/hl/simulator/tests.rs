@@ -11,7 +11,7 @@ fn grid_lanes_can_compare_ai_and_standard_independently_of_live_mode() {
     let ai = sim.add_lane(
         "grid_std", "SOL", 100.0, 2, true, None, SimGridPlacementMode::Ai, 10_000,
     ).unwrap();
-    assert!(sim.has_ai_grid_lane());
+    assert!(sim.uses_ai_placement(GridPlacementMode::Standard));
     let markets = HashMap::from([("SOL".to_string(), mk_market("SOL", 100.0))]);
     let mut advice = HashMap::new();
     sim.on_tick(
@@ -51,6 +51,41 @@ fn grid_lanes_can_compare_ai_and_standard_independently_of_live_mode() {
     let ai_when_disabled = snapshot.lanes.iter().find(|lane| lane.id == ai).unwrap();
     assert_eq!(ai_when_disabled.grid_placement, SimGridPlacementMode::Ai);
     assert_eq!(ai_when_disabled.quote_summary, standard_before.quote_summary);
+}
+
+#[test]
+fn mm_lanes_apply_ai_quotes_and_baskets_accept_the_placement_preference() {
+    let mut simulator = HlPaperSimulator::new(HlSimConfig::default(), 20_000);
+    let standard = simulator.add_lane(
+        "mm_std", "SOL", 100.0, 2, false, None, SimGridPlacementMode::Standard, 20_000,
+    ).unwrap();
+    let ai = simulator.add_lane(
+        "mm_std", "SOL", 100.0, 2, false, None, SimGridPlacementMode::Ai, 20_000,
+    ).unwrap();
+    for strategy in ["market_neutral", "short_term_reversal"] {
+        let lane = simulator.add_lane(
+            strategy, "BTC", 100.0, 2, false, None, SimGridPlacementMode::Ai, 20_000,
+        ).unwrap();
+        assert_eq!(simulator.get_lane_spec(&lane).unwrap().grid_placement, SimGridPlacementMode::Ai);
+    }
+    let markets = HashMap::from([("SOL".to_string(), mk_market("SOL", 100.0))]);
+    let range = serde_json::from_value(serde_json::json!({
+        "buy_width_multiplier": 0.8, "sell_width_multiplier": 1.2,
+    })).unwrap();
+    let advice = HashMap::from([("SOL".to_string(), range)]);
+    simulator.on_tick(
+        20_001, &markets, &HashMap::new(), &HashMap::new(), &CrashShieldConfig::default(),
+        &HashMap::new(), &HlStrategyParams::default(), None, &advice, Some(GridPlacementMode::Standard),
+    );
+    let mm_quotes = |id: &str| {
+        let lane = simulator.lanes.iter().find(|lane| lane.spec.id == id).unwrap();
+        let SimLaneEngine::Mm(mm) = &lane.engine else { panic!("Expected an MM lane") };
+        (mm.bid_px.unwrap(), mm.ask_px.unwrap())
+    };
+    let (rule_bid, rule_ask) = mm_quotes(&standard);
+    let (ai_bid, ai_ask) = mm_quotes(&ai);
+    assert!((ai_bid - (100.0 - (100.0 - rule_bid) * 0.8)).abs() < 1e-9);
+    assert!((ai_ask - (100.0 + (rule_ask - 100.0) * 1.2)).abs() < 1e-9);
 }
 use super::account::{SimMnPosition, SimSingleAssetAccount};
 use super::lanes_core::{SimCashCarryLane, SimGridLane, SimMnLane};

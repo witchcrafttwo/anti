@@ -705,9 +705,9 @@ impl HlPaperSimulator {
         self.lanes.len()
     }
 
-    pub fn has_ai_grid_lane(&self) -> bool {
+    pub fn uses_ai_placement(&self, live_mode: GridPlacementMode) -> bool {
         self.lanes.iter().any(|lane| {
-            lane.spec.grid_placement == SimGridPlacementMode::Ai
+            lane.spec.grid_placement.uses_ai(live_mode)
                 && SimStrategyKind::from_str_loose(&lane.spec.strategy).supports_grid_placement()
         })
     }
@@ -1134,13 +1134,17 @@ impl HlPaperSimulator {
                         } else {
                             (false, false)
                         };
-                        if m.on_price(mkt.mid_px, lev, vol_1m, mom_10m, crash_p, squeeze_p) {
+                        if m.bid_px.is_none() && m.ask_px.is_none() && m.acc.qty == 0.0 && grid_advice.waiting_for(&sym) {
+                            m.note = "AIの気配案を待機中".to_string();
+                            continue;
+                        }
+                        if m.on_price(mkt.mid_px, lev, vol_1m, mom_10m, crash_p, squeeze_p, grid_advice.for_coin(&sym)) {
                             changed = true;
                         }
                     }
                 }
                 SimLaneEngine::MarketNeutral(mn) => {
-                    if mn.on_tick(now_unix, lev, markets, mn_candles, strategy_params) {
+                    if mn.on_tick(now_unix, lev, markets, mn_candles, strategy_params, grid_advice) {
                         changed = true;
                     }
                 }

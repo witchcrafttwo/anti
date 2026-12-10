@@ -111,8 +111,8 @@ impl HlLiveManager {
             .lanes
             .into_iter()
             .filter(|lane| {
-                (self.ai_enabled || lane.strategy != "ai_committee")
-                    && lane.grid_placement.matches_live(self.grid_placement.effective_mode(self.ai_enabled))
+                (self.ai_debate_disabled_reason().is_none() || lane.strategy != "ai_committee")
+                    && (!self.ai_enabled || lane.grid_placement.matches_live(self.grid_placement.mode))
             })
             .map(|l| AutoBestLaneInput {
                 lane_id: l.id,

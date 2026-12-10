@@ -6,7 +6,7 @@ use crate::{
     client::{HlAssetMarket, HlCandle},
     config::MAX_HL_MACRO_TREND_LEVERAGE,
     live::{
-        evaluate_soft_unwind_action, evaluate_trend_exit_status, GridAdvice, SoftUnwindAction,
+        auto_predict_entry_quote, evaluate_soft_unwind_action, evaluate_trend_exit_status, GridAdvice, SoftUnwindAction,
         AUTO_PREDICT_SOFT_UNWIND_TIMEOUT_SECS, TREND_TRAIL_ACTIVATE_PROFIT_PCT,
     },
     strategies::{
@@ -1292,10 +1292,15 @@ impl SimAutoPredictLane {
                     let notional = eq * eff_lev * 0.92;
                     if notional >= 10.5 && cand.entry_px > 0.0 {
                         let sz = notional / cand.entry_px;
-                        self.apply_fill(cand.is_long, sz, cand.entry_px, false);
+                        let fill_px = grid_advice.for_coin(&cand.coin).map_or(cand.entry_px, |advice| {
+                            let baseline = auto_predict_entry_quote(cand.entry_px, cand.is_long, None);
+                            let adjusted = auto_predict_entry_quote(cand.entry_px, cand.is_long, Some(advice));
+                            cand.entry_px + (adjusted - baseline)
+                        });
+                        self.apply_fill(cand.is_long, sz, fill_px, false);
                         self.active_sub_mode = "trend".to_string();
                         self.active_coin = Some(cand.coin.clone());
-                        self.peak_px = cand.entry_px;
+                        self.peak_px = fill_px;
                         self.sl_pct = cand.sl_pct;
                         self.trail_pct = cand.trail_pct;
                         self.last_switch_unix = now_unix;

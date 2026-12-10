@@ -7,7 +7,12 @@ use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use serde_json::{json, Value};
 use tracing::warn;
 
-use crate::config::MONITORED_HL_COINS;
+use crate::{
+    ai_activity::{AiEventKind, AiRunLog},
+    config::MONITORED_HL_COINS,
+};
+
+mod gemini_stream;
 
 pub const GEMINI_API_BASE_URL: &str = "https://generativelanguage.googleapis.com/v1beta";
 pub const AI_ALLOWED_PLANS: &[&str] = &[
@@ -115,6 +120,28 @@ pub struct AiCommitteeSettings {
     #[serde(default)]
     pub thinking: AiCommitteeThinking,
     pub debate_interval_secs: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub(crate) struct GridAiSettings {
+    pub model: String,
+    pub thinking: AiThinkingLevel,
+}
+
+impl GridAiSettings {
+    pub fn from_judge(settings: &AiCommitteeSettings) -> Self {
+        Self {
+            model: settings.models.judge.clone(),
+            thinking: settings.thinking.judge,
+        }
+    }
+
+    pub fn validated(mut self) -> Result<Self, String> {
+        self.model = gemini_model_id(&self.model)
+            .ok_or_else(|| "配置AIの Gemini モデル ID を確認してください。".to_string())?
+            .to_string();
+        Ok(self)
+    }
 }
 
 fn gemini_model_id(input: &str) -> Option<&str> {
@@ -401,6 +428,7 @@ pub struct LocalAiOutcomeRecord {
 #[serde(default)]
 pub struct AiCommitteeTelemetry {
     pub enabled: bool,
+    pub debate_enabled: bool,
     pub gemini_configured: bool,
     pub auto_execute: bool,
     pub debate_in_progress: bool,
@@ -1446,7 +1474,8 @@ pub async fn call_gemini_json_with_retry_delays<T: DeserializeOwned>(
     Ok((parsed, usage))
 }
 
-pub async fn call_gemini_json_with_thinking<T: DeserializeOwned>(
+#[cfg(test)]
+async fn call_gemini_json_with_thinking<T: DeserializeOwned>(
     endpoint: GeminiEndpoint<'_>,
     model: &str,
     stage: &str,
@@ -1455,25 +1484,65 @@ pub async fn call_gemini_json_with_thinking<T: DeserializeOwned>(
     thinking_level: AiThinkingLevel,
     retry_delays_ms: &[u64],
 ) -> std::result::Result<(T, GeminiUsage, AiThinkingLevel), GeminiCallError> {
+    call_gemini_json_for_stage(
+        endpoint,
+        model,
+        GeminiStageLog { name: stage, log: None },
+        system_prompt,
+        user_payload,
+        thinking_level,
+        retry_delays_ms,
+    ).await
+}
+
+#[derive(Clone, Copy)]
+struct GeminiStageLog<'a> {
+    name: &'a str,
+    log: Option<&'a AiRunLog>,
+}
+
+impl GeminiStageLog<'_> {
+    fn record(self, kind: AiEventKind, text: &str) {
+        if let Some(log) = self.log {
+            log.record(self.name, kind, text);
+        }
+    }
+}
+
+async fn call_gemini_json_for_stage<T: DeserializeOwned>(
+    endpoint: GeminiEndpoint<'_>,
+    model: &str,
+    activity: GeminiStageLog<'_>,
+    system_prompt: &str,
+    user_payload: &Value,
+    thinking_level: AiThinkingLevel,
+    retry_delays_ms: &[u64],
+) -> std::result::Result<(T, GeminiUsage, AiThinkingLevel), GeminiCallError> {
+    let stage = activity.name;
     let model_trimmed = model.trim();
     let api_key_trimmed = endpoint.api_key.trim();
+    let method = if activity.log.is_some() { "streamGenerateContent?alt=sse" } else { "generateContent" };
     let url = format!(
-        "{}/models/{}:generateContent",
+        "{}/models/{}:{method}",
         endpoint.base_url.trim_end_matches('/'),
         model_trimmed
     );
     let user_text = serde_json::to_string(user_payload).unwrap_or_else(|_| "{}".to_string());
     let ladder = thinking_attempt_ladder(model_trimmed, thinking_level);
+    let mut include_summaries = activity.log.is_some();
+    let mut thinking_idx = 0;
 
-    'thinking_ladder: for (thinking_idx, &(active_level, ref thinking_cfg)) in
-        ladder.iter().enumerate()
-    {
+    'thinking_ladder: loop {
+        let (active_level, thinking_cfg) = &ladder[thinking_idx];
         let mut generation_config = json!({
             "responseMimeType": "application/json",
             "temperature": 0.2
         });
         if let Some(tc) = thinking_cfg {
             generation_config["thinkingConfig"] = tc.clone();
+        }
+        if include_summaries {
+            generation_config["thinkingConfig"]["includeThoughts"] = json!(true);
         }
         let body = json!({
             "systemInstruction": {
@@ -1487,6 +1556,10 @@ pub async fn call_gemini_json_with_thinking<T: DeserializeOwned>(
         });
 
         for attempt in 0..=retry_delays_ms.len() {
+            activity.record(AiEventKind::Progress, &format!(
+                "{model_trimmed} に送信（思考深度 {}、試行 {}）",
+                active_level.as_str(), attempt + 1,
+            ));
             let resp = match endpoint
                 .client
                 .post(&url)
@@ -1501,6 +1574,7 @@ pub async fn call_gemini_json_with_thinking<T: DeserializeOwned>(
                     let formatted = format!("[{stage} / {model_trimmed}] {detail}");
                     if e.is_timeout() || e.is_connect() {
                         if let Some(delay) = retry_sleep_duration(attempt, retry_delays_ms) {
+                            activity.record(AiEventKind::Progress, "通信を再試行します。");
                             warn!(
                                 stage,
                                 model = model_trimmed,
@@ -1535,6 +1609,7 @@ pub async fn call_gemini_json_with_thinking<T: DeserializeOwned>(
                     endpoint.api_key,
                 );
                 if let Some(delay) = retry_sleep_duration(attempt, retry_delays_ms) {
+                    activity.record(AiEventKind::Progress, "レート制限のため再試行します。");
                     warn!(
                         stage,
                         model = model_trimmed,
@@ -1564,6 +1639,7 @@ pub async fn call_gemini_json_with_thinking<T: DeserializeOwned>(
                     endpoint.api_key,
                 );
                 if let Some(delay) = retry_sleep_duration(attempt, retry_delays_ms) {
+                    activity.record(AiEventKind::Progress, &format!("Gemini が HTTP {status_u16} を返したため再試行します。"));
                     warn!(
                         stage,
                         model = model_trimmed,
@@ -1594,11 +1670,24 @@ pub async fn call_gemini_json_with_thinking<T: DeserializeOwned>(
                     &raw_body,
                     endpoint.api_key,
                 );
+                let unsupported_thinking = is_thinking_config_unsupported_400(status_u16, &raw_body);
+                let rejected_summaries = status_u16 == 400 && {
+                    let detail = raw_body.to_ascii_lowercase();
+                    ["includethought", "include_thought", "include thought", "thought summar"]
+                        .iter().any(|&needle| detail.contains(needle))
+                };
+                if include_summaries && (rejected_summaries || (thinking_cfg.is_none() && unsupported_thinking))
+                {
+                    include_summaries = false;
+                    activity.record(AiEventKind::Progress, "このモデルの思考要約設定を外して再試行します。");
+                    continue 'thinking_ladder;
+                }
                 if thinking_cfg.is_some()
                     && thinking_idx + 1 < ladder.len()
-                    && is_thinking_config_unsupported_400(status_u16, &raw_body)
+                    && unsupported_thinking
                 {
                     let next_level = ladder[thinking_idx + 1].0;
+                    activity.record(AiEventKind::Progress, &format!("モデルの対応に合わせて思考深度を {} に変更します。", next_level.as_str()));
                     warn!(
                         stage,
                         model = model_trimmed,
@@ -1607,6 +1696,7 @@ pub async fn call_gemini_json_with_thinking<T: DeserializeOwned>(
                         error = %err_msg,
                         "Gemini rejected thinkingConfig; retrying with fallback thinking depth"
                     );
+                    thinking_idx += 1;
                     continue 'thinking_ladder;
                 }
                 warn!(
@@ -1619,16 +1709,18 @@ pub async fn call_gemini_json_with_thinking<T: DeserializeOwned>(
                 return Err(GeminiCallError::Transport(err_msg));
             }
 
-            let raw: Value = resp.json().await.map_err(|e| {
-                let detail = format_reqwest_error_detail(&e, endpoint.api_key);
-                warn!(
-                    stage,
-                    model = model_trimmed,
-                    error = %detail,
-                    "Gemini HTTP response body JSON read failed"
-                );
-                GeminiCallError::ParseError(format!("[{stage} / {model_trimmed}] {detail}"))
-            })?;
+            let raw = match gemini_stream::read_response(resp, activity.log, stage, endpoint.api_key).await {
+                Ok(raw) => raw,
+                Err(err @ (GeminiCallError::RateLimited(_) | GeminiCallError::ServerError(_))) => {
+                    if let Some(delay) = retry_sleep_duration(attempt, retry_delays_ms) {
+                        activity.record(AiEventKind::Progress, "Geminiの応答エラーにより再試行します。");
+                        tokio::time::sleep(delay).await;
+                        continue;
+                    }
+                    return Err(err);
+                }
+                Err(err) => return Err(err),
+            };
             let text = extract_gemini_text(&raw).ok_or_else(|| {
                 GeminiCallError::ParseError(format!(
                     "[{stage} / {model_trimmed}] candidates[0].content.parts text missing"
@@ -1638,34 +1730,33 @@ pub async fn call_gemini_json_with_thinking<T: DeserializeOwned>(
             let parsed: T = serde_json::from_str(cleaned).map_err(|e| {
                 GeminiCallError::ParseError(format!(
                     "[{stage} / {model_trimmed}] {e} (raw='{}')",
-                    collapse_and_cap(cleaned, 160)
+                    collapse_and_cap(&sanitize_error_str(cleaned, endpoint.api_key), 160)
                 ))
             })?;
             let usage = extract_gemini_usage(&raw, model_trimmed);
-            return Ok((parsed, usage, active_level));
+            activity.record(AiEventKind::Progress, &format!("応答受信（{} トークン）", usage.total_tokens));
+            return Ok((parsed, usage, *active_level));
         }
 
         return Err(GeminiCallError::ServerError(format!(
             "[{stage} / {model_trimmed}] max retries exhausted"
         )));
     }
-
-    Err(GeminiCallError::ServerError(format!(
-        "[{stage} / {model_trimmed}] max retries exhausted"
-    )))
 }
 
-async fn call_gemini_stage_with_fallback<T: DeserializeOwned>(
+pub(crate) async fn call_gemini_stage_with_fallback<T: DeserializeOwned>(
     endpoint: GeminiEndpoint<'_>,
     spec: GeminiStageRetry<'_>,
     system_prompt: &str,
     user_payload: &Value,
+    log: Option<&AiRunLog>,
 ) -> std::result::Result<(T, GeminiUsage, String, AiThinkingLevel, Vec<String>), GeminiCallError> {
     let primary = spec.primary_model.trim();
-    match call_gemini_json_with_thinking::<T>(
+    let activity = GeminiStageLog { name: spec.stage, log };
+    match call_gemini_json_for_stage::<T>(
         endpoint,
         primary,
-        spec.stage,
+        activity,
         system_prompt,
         user_payload,
         spec.thinking_level,
@@ -1700,10 +1791,11 @@ async fn call_gemini_stage_with_fallback<T: DeserializeOwned>(
                 error = %primary_err,
                 "Gemini 5xx exhausted; retrying stage with fallback model"
             );
-            match call_gemini_json_with_thinking::<T>(
+            activity.record(AiEventKind::Progress, &format!("代替モデル {fb} に切り替えます。"));
+            match call_gemini_json_for_stage::<T>(
                 endpoint,
                 fb,
-                spec.stage,
+                activity,
                 system_prompt,
                 user_payload,
                 spec.thinking_level,
@@ -1752,8 +1844,15 @@ fn sanitize_error_str(msg: &str, api_key: &str) -> String {
 }
 
 fn extract_gemini_text(raw: &Value) -> Option<String> {
-    let parts = raw.pointer("/candidates/0/content/parts")?.as_array()?;
     let mut buf = String::new();
+    append_gemini_text(raw, &mut buf);
+    (!buf.trim().is_empty()).then_some(buf)
+}
+
+fn append_gemini_text(raw: &Value, buf: &mut String) {
+    let Some(parts) = raw.pointer("/candidates/0/content/parts").and_then(Value::as_array) else {
+        return;
+    };
     for p in parts {
         if p.get("thought").and_then(|v| v.as_bool()).unwrap_or(false) {
             continue;
@@ -1761,11 +1860,6 @@ fn extract_gemini_text(raw: &Value) -> Option<String> {
         if let Some(t) = p.get("text").and_then(|v| v.as_str()) {
             buf.push_str(t);
         }
-    }
-    if buf.trim().is_empty() {
-        None
-    } else {
-        Some(buf)
     }
 }
 
@@ -1809,24 +1903,20 @@ fn extract_gemini_usage(raw: &Value, model: &str) -> GeminiUsage {
 
 /// Executes the full 4-stage AI committee debate: Analyst -> (Bull || Bear) -> Judge.
 pub async fn run_four_stage_debate(
-    client: &reqwest::Client,
-    base_url: &str,
-    api_key: &str,
+    endpoint: GeminiEndpoint<'_>,
     models: &AiCommitteeModels,
     thinking: &AiCommitteeThinking,
     context: &AiMarketContextPack,
+    log: &AiRunLog,
 ) -> std::result::Result<FourStageDebateResult, GeminiCallError> {
     run_four_stage_debate_with_delays(
-        GeminiEndpoint {
-            client,
-            base_url,
-            api_key,
-        },
+        endpoint,
         models,
         thinking,
         context,
         GEMINI_RETRY_DELAYS_MS,
         GEMINI_FALLBACK_RETRY_DELAYS_MS,
+        Some(log),
     )
     .await
 }
@@ -1838,6 +1928,7 @@ pub async fn run_four_stage_debate_with_delays(
     context: &AiMarketContextPack,
     primary_delays_ms: &[u64],
     fallback_delays_ms: &[u64],
+    log: Option<&AiRunLog>,
 ) -> std::result::Result<FourStageDebateResult, GeminiCallError> {
     let mut total_usage = GeminiUsage::default();
     let mut fallback_notes = Vec::new();
@@ -1862,8 +1953,12 @@ JSON キー名と symbol を除き、すべての文章・要約・項目は必�
             },
             analyst_prompt,
             &json!({ "market_context": ctx_val }),
+            log,
         )
         .await?;
+    if let Some(log) = log {
+        log.record("Analyst", AiEventKind::Result, &analyst.market_summary);
+    }
     total_usage.add(&u1);
     fallback_notes.extend(notes1);
 
@@ -1898,6 +1993,7 @@ severity は厳密に LOW / MEDIUM / HIGH / CRITICAL のいずれか 1 つを選
             },
             bull_prompt,
             &stage_payload,
+            log,
         ),
         call_gemini_stage_with_fallback::<BearOutput>(
             endpoint,
@@ -1911,10 +2007,15 @@ severity は厳密に LOW / MEDIUM / HIGH / CRITICAL のいずれか 1 つを選
             },
             bear_prompt,
             &stage_payload,
+            log,
         ),
     );
     let (bull, u2, used_bull, used_thinking_bull, notes2) = bull_res?;
     let (bear, u3, used_bear, used_thinking_bear, notes3) = bear_res?;
+    if let Some(log) = log {
+        log.record("Bull", AiEventKind::Result, &bull.thesis);
+        log.record("Bear", AiEventKind::Result, &bear.recommended_caution);
+    }
     total_usage.add(&u2);
     total_usage.add(&u3);
     fallback_notes.extend(notes2);
@@ -1949,8 +2050,12 @@ verdict・target_plan・target_symbol のコード値以外は、thesis・invali
             },
             judge_prompt,
             &judge_payload,
+            log,
         )
         .await?;
+    if let Some(log) = log {
+        log.record("Judge", AiEventKind::Result, &judge.thesis);
+    }
     total_usage.add(&u4);
     fallback_notes.extend(notes4);
 
@@ -1984,6 +2089,75 @@ mod tests {
         io::{AsyncReadExt, AsyncWriteExt},
         net::TcpListener,
     };
+
+    #[tokio::test]
+    async fn streamed_thought_is_visible_before_the_structured_answer() {
+        use axum::{body::{Body, Bytes}, http::{header, Uri}, response::IntoResponse, routing::post, Json, Router};
+        use futures_util::{stream, StreamExt};
+        use std::{convert::Infallible, sync::Arc};
+        use tokio::sync::Notify;
+
+        let finish_response = Arc::new(Notify::new());
+        let server_finish = finish_response.clone();
+        let app = Router::new().route("/models/gemini-test:streamGenerateContent", post(move |uri: Uri, Json(request): Json<Value>| {
+            let finish = server_finish.clone();
+            async move {
+                assert_eq!(uri.query(), Some("alt=sse"));
+                assert_eq!(request.pointer("/generationConfig/thinkingConfig/includeThoughts"), Some(&json!(true)));
+                assert_eq!(request.pointer("/generationConfig/thinkingConfig/thinkingLevel"), Some(&json!("HIGH")));
+                let thought = json!({"candidates":[{"content":{"parts":[{"thought":true,"text":"配置を検討中 mock-api-key"}]}}]});
+                let first = format!(": keep-alive\r\ndata: {thought}\r\n\r\n");
+                let split = first.find('配').unwrap() + 1;
+                let bytes = Bytes::from(first);
+                let parts = [r#"{"note":"market"#, " ", "range\"}"];
+                let mut answer = String::new();
+                for text in parts {
+                    answer.push_str(&format!("data: {}\n\n", json!({"candidates":[{"content":{"parts":[{"text":text}]}}]})));
+                }
+                answer.push_str(&format!("data: {}\n\n", json!({"candidates":[{"finishReason":"STOP"}], "usageMetadata":{"promptTokenCount":8,"candidatesTokenCount":4,"thoughtsTokenCount":3,"totalTokenCount":15}})));
+                let stream = stream::iter([bytes.slice(..split), bytes.slice(split..)].map(Ok::<_, Infallible>))
+                    .chain(stream::once(async move {
+                        finish.notified().await;
+                        Ok(Bytes::from(answer))
+                    }));
+                ([(header::CONTENT_TYPE, "text/event-stream")], Body::from_stream(stream)).into_response()
+            }
+        }));
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base_url = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async { axum::serve(listener, app).await.unwrap() });
+        let activity = crate::ai_activity::AiActivity::default();
+        let log = activity.begin(crate::ai_activity::AiFeature::Placement, "配置案の準備中");
+        let job = tokio::spawn(async move {
+            call_gemini_json_for_stage::<Value>(
+                GeminiEndpoint { client: &reqwest::Client::new(), base_url: &base_url, api_key: "mock-api-key" },
+                "gemini-test",
+                GeminiStageLog { name: "Placement", log: Some(&log) },
+                "Return JSON",
+                &json!({}),
+                AiThinkingLevel::High,
+                &[],
+            ).await.unwrap()
+        });
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let log = serde_json::to_string(&activity).unwrap();
+                if log.contains("配置を検討中 [REDACTED]") {
+                    assert!(!log.contains("mock-api-key"));
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        }).await.unwrap();
+        assert!(!job.is_finished());
+        finish_response.notify_one();
+        let (answer, usage, level) = job.await.unwrap();
+        assert_eq!(answer, json!({"note":"market range"}));
+        assert_eq!(usage.output_tokens, 7);
+        assert_eq!(usage.total_tokens, 15);
+        assert_eq!(level, AiThinkingLevel::High);
+        server.abort();
+    }
 
     #[tokio::test]
     async fn model_catalog_follows_next_page_and_lists_generation_models() {
@@ -2991,6 +3165,7 @@ mod tests {
             &AiMarketContextPack::default(),
             &[5],
             &[5],
+            None,
         )
         .await
         .unwrap();
@@ -3029,6 +3204,7 @@ mod tests {
             },
             "sys",
             &json!({}),
+            None,
         )
         .await
         .unwrap_err();

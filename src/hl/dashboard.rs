@@ -20,9 +20,9 @@ use tokio::sync::{mpsc, watch};
 use tracing::{error, info};
 
 use crate::{
-    ai_committee::{fetch_gemini_models, AiCommitteeSettings, GeminiEndpoint, GEMINI_API_BASE_URL},
+    ai_committee::{fetch_gemini_models, AiCommitteeSettings, GeminiEndpoint, GridAiSettings, GEMINI_API_BASE_URL},
     config::{HlBotConfig, HlExecutionMode},
-    live::{HlControlAction, HlDashboardSnapshot, HlModeCommand},
+    live::{HlAiPreference, HlControlAction, HlDashboardSnapshot, HlModeCommand},
     simulator::HlSimLiveTarget,
     strategies::{AutoBestConfig, HlStrategyParams},
 };
@@ -129,6 +129,8 @@ struct HlModeRequest {
     reset_ai_committee_settings: bool,
     grid_placement_mode: Option<crate::live::GridPlacementMode>,
     ai_enabled: Option<bool>,
+    ai_debate_enabled: Option<bool>,
+    grid_ai_settings: Option<GridAiSettings>,
 }
 
 #[derive(Clone)]
@@ -431,7 +433,19 @@ async fn handle_mode(
                 let Some(enabled) = req.ai_enabled else {
                     return control_error(StatusCode::BAD_REQUEST, "AI機能のON/OFFを指定してください。");
                 };
-                HlControlAction::SetAiEnabled(enabled)
+                HlControlAction::AiPreference(HlAiPreference::MasterEnabled(enabled))
+            }
+            "set_ai_debate_enabled" => {
+                let Some(enabled) = req.ai_debate_enabled else {
+                    return control_error(StatusCode::BAD_REQUEST, "AI議論のON/OFFを指定してください。");
+                };
+                HlControlAction::AiPreference(HlAiPreference::DebateEnabled(enabled))
+            }
+            "update_grid_ai_settings" => {
+                let Some(settings) = req.grid_ai_settings else {
+                    return control_error(StatusCode::BAD_REQUEST, "配置AIのモデルと思考深度を指定してください。");
+                };
+                HlControlAction::AiPreference(HlAiPreference::PlacementSettings(settings))
             }
             "update_grid_placement" => {
                 let Some(mode) = req.grid_placement_mode else {

@@ -38,7 +38,7 @@ impl HlLiveManager {
         let ai_signal = self
             .ai_committee_latest_run
             .as_ref()
-            .filter(|_| self.ai_enabled)
+            .filter(|_| self.ai_debate_disabled_reason().is_none())
             .map(|r| AiCommitteeSimSignal {
                 run_unix: r.run_unix,
                 judge_verdict: r.judge.verdict.clone(),
@@ -229,7 +229,10 @@ impl HlLiveManager {
                     .map(|p| p.szi)
                     .unwrap_or(0.0);
                 let (vol_1m, mom_10m) = self.short_vol_and_mom(&mkt.coin);
-                let dec = compute_mm_quote(spec, mkt.mid_px, pos_szi, max_ntl, vol_1m, mom_10m);
+                let mut dec = compute_mm_quote(spec, mkt.mid_px, pos_szi, max_ntl, vol_1m, mom_10m);
+                if let Some(advice) = self.live_placement_advice(mkt) {
+                    advice.adjust_mm_quote(&mut dec, mkt.mid_px, 0.0);
+                }
                 self.mm_preview_bid_usd = dec.bid_px;
                 self.mm_preview_ask_usd = dec.ask_px;
                 self.mm_inventory_ratio = dec.inventory_ratio;
@@ -348,6 +351,7 @@ impl HlLiveManager {
         self.preset_id = normalize_hl_preset_id(&d.preset_id, self.strategy_mode);
         self.grid_placement.mode = d.grid_placement_mode;
         self.ai_enabled = d.ai_enabled;
+        self.ai_debate_enabled = d.ai_debate_enabled;
         self.grid_lower_usd = d.grid_lower_usd;
         self.grid_upper_usd = d.grid_upper_usd;
         self.grid_out_of_range_since_unix = d.grid_out_of_range_since_unix;
@@ -471,6 +475,17 @@ impl HlLiveManager {
                     None
                 }
             });
+        if let Some(settings) = d.grid_ai_settings.and_then(|settings| match settings.validated() {
+            Ok(settings) => Some(settings),
+            Err(reason) => {
+                warn!(%reason, "Invalid saved placement AI settings");
+                None
+            }
+        }) {
+            self.grid_ai_settings = settings;
+        } else if let Some(settings) = &self.ai_committee_settings_override {
+            self.grid_ai_settings = GridAiSettings::from_judge(settings);
+        }
         if !d.ai_committee_sub_plan.trim().is_empty() {
             self.ai_committee_sub_plan = d.ai_committee_sub_plan;
         }
@@ -507,6 +522,8 @@ impl HlLiveManager {
             preset_id: self.preset_id.clone(),
             grid_placement_mode: self.grid_placement.mode,
             ai_enabled: self.ai_enabled,
+            ai_debate_enabled: self.ai_debate_enabled,
+            grid_ai_settings: Some(self.grid_ai_settings.clone()),
             grid_lower_usd: self.grid_lower_usd,
             grid_upper_usd: self.grid_upper_usd,
             grid_out_of_range_since_unix: self.grid_out_of_range_since_unix,
@@ -1793,6 +1810,68 @@ mod tests {
         assert!(manager.ai_committee_last_error.is_none());
         manager.set_ai_enabled(&config, false).unwrap();
         let _ = fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn debate_pause_leaves_placement_ai_running_and_persists_independent_settings() {
+        use crate::{ai_activity::AiEventKind, ai_committee::AiThinkingLevel};
+
+        let dir = std::env::temp_dir().join(format!(
+            "hl_ai_preferences_{}_{}",
+            std::process::id(),
+            SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos(),
+        ));
+        let mut config = HlBotConfig::from_env().unwrap();
+        config.live_state_path = dir.join("hl_state.json");
+        config.gemini_api_key = None;
+        config.database_url = None;
+        let mut manager = HlLiveManager::initialize(Client::new(), &config).unwrap();
+        let mut old_debate_settings = config.ai_committee_settings.clone();
+        old_debate_settings.models.judge = "gemini-legacy-judge".to_string();
+        manager.ai_committee_settings_override = Some(old_debate_settings);
+        manager.grid_placement.mode = GridPlacementMode::Ai;
+        manager.save_to_disk(&config.live_state_path).unwrap();
+        let mut legacy: serde_json::Value = serde_json::from_slice(&fs::read(&config.live_state_path).unwrap()).unwrap();
+        let legacy_fields = legacy.as_object_mut().unwrap();
+        legacy_fields.remove("ai_debate_enabled");
+        legacy_fields.remove("grid_ai_settings");
+        fs::write(&config.live_state_path, serde_json::to_vec(&legacy).unwrap()).unwrap();
+
+        let mut manager = HlLiveManager::initialize(Client::new(), &config).unwrap();
+        assert!(manager.ai_debate_enabled);
+        assert_eq!(manager.grid_ai_settings.model, "gemini-legacy-judge");
+        let placement_log = manager.ai_activity.begin(AiFeature::Placement, "range request");
+        let debate_log = manager.ai_activity.begin(AiFeature::Debate, "debate request");
+        manager.ai_debate_job = Some(tokio::spawn(std::future::pending()));
+        let advice = serde_json::from_value(serde_json::json!({"buy_width_multiplier":0.85,"sell_width_multiplier":1.1})).unwrap();
+        manager.grid_placement.receive_test_advice("SOL", 100.0, advice);
+
+        manager.apply_ai_preference(&config, HlAiPreference::DebateEnabled(false)).unwrap();
+        assert!(manager.ai_enabled);
+        assert!(manager.ai_debate_job.is_none());
+        assert!(manager.grid_placement.advice("SOL", 100.0, unix_now_secs()).is_some());
+        assert!(manager.trigger_ai_committee_debate(&config, &HashMap::new(), true).await.unwrap_err().to_string().contains("AI議論がOFF"));
+        debate_log.record("Judge", AiEventKind::Result, "late result");
+        placement_log.record("Placement", AiEventKind::Result, "range still running");
+        let status = serde_json::to_value(manager.build_telemetry(&config)).unwrap();
+        assert_eq!(status["ai_activity"][0]["status"], "stopped");
+        assert!(!status["ai_activity"][0].to_string().contains("late result"));
+        assert_eq!(status["ai_activity"][1]["status"], "running");
+        assert!(status["ai_activity"][1].to_string().contains("range still running"));
+        assert_eq!(status["grid_placement"]["effective_mode"], "ai");
+
+        manager.apply_ai_preference(&config, HlAiPreference::PlacementSettings(GridAiSettings {
+            model: "models/gemini-grid-mock".to_string(),
+            thinking: AiThinkingLevel::Low,
+        })).unwrap();
+        assert!(manager.grid_placement.advice("SOL", 100.0, unix_now_secs()).is_none());
+        let restored = HlLiveManager::initialize(Client::new(), &config).unwrap();
+        assert!(!restored.ai_debate_enabled);
+        assert!(restored.ai_enabled);
+        assert_eq!(restored.grid_ai_settings.model, "gemini-grid-mock");
+        assert_eq!(restored.grid_ai_settings.thinking, AiThinkingLevel::Low);
+        assert_eq!(restored.ai_committee_settings(&config).models.judge, "gemini-legacy-judge");
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[tokio::test]

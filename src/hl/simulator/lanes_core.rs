@@ -17,9 +17,10 @@ use crate::{
     },
 };
 
-use super::account::{
-    SimGridOrder, SimMnPosition, SimSingleAssetAccount, SIM_MN_MAKER_CHASE_COST,
-    SIM_SPOT_TAKER_FEE, SIM_STOP_LOSS_DD_PCT, SIM_TAKER_FEE, SIM_TAKER_SLIPPAGE,
+use super::{
+    account::{SimGridOrder, SimMnPosition, SimSingleAssetAccount, SIM_MAKER_FEE, SIM_MN_MAKER_CHASE_COST,
+        SIM_SPOT_TAKER_FEE, SIM_STOP_LOSS_DD_PCT, SIM_TAKER_FEE, SIM_TAKER_SLIPPAGE},
+    SimGridAdvice,
 };
 
 fn default_grid_half_pct() -> f64 {
@@ -338,6 +339,7 @@ impl SimMmLane {
         mom_10m: f64,
         crash_pause: bool,
         squeeze_pause: bool,
+        advice: Option<GridAdvice>,
     ) -> bool {
         if mid_px <= 0.0 {
             return false;
@@ -386,6 +388,9 @@ impl SimMmLane {
 
         // 2. Recompute skewed quotes using shared production strategy function
         let mut q = compute_mm_quote(spec, mid_px, self.acc.qty, max_ntl, vol_1m, mom_10m);
+        if let Some(advice) = advice {
+            advice.adjust_mm_quote(&mut q, mid_px, 0.0);
+        }
         if block_buy {
             q.bid_px = None;
             q.paused_buy = true;
@@ -971,6 +976,7 @@ impl SimMnLane {
         markets: &HashMap<String, HlAssetMarket>,
         candles_by_coin: &HashMap<String, Vec<HlCandle>>,
         params: &HlStrategyParams,
+        grid_advice: SimGridAdvice<'_>,
     ) -> bool {
         self.apply_hourly_funding(now_unix, markets);
 
@@ -1110,6 +1116,11 @@ impl SimMnLane {
             desired.insert(a.coin.clone(), -a.target_notional_usd);
         }
 
+        if self.last_rebal_unix == 0 && desired.keys().any(|coin| grid_advice.waiting_for(coin)) {
+            self.note = "AIの初回指値案を待機中".to_string();
+            return false;
+        }
+
         let cost_rate = SIM_MN_MAKER_CHASE_COST;
 
         let existing_coins: Vec<String> = self.positions.keys().cloned().collect();
@@ -1147,7 +1158,12 @@ impl SimMnLane {
                 continue;
             }
             let delta_qty = delta / px;
-            let fee = delta.abs() * cost_rate;
+            // The paper basket uses a fixed chase cost in lieu of an order book. Moving
+            // the first quote inwards adds the same fraction of its assumed spread cost.
+            let extra_chase_cost = grid_advice.for_coin(coin)
+                .filter(|_| cur_ntl == 0.0 || cur_ntl.signum() == delta.signum())
+                .map_or(0.0, |advice| (1.0 - advice.maker_chase_width(delta > 0.0)) * (cost_rate - SIM_MAKER_FEE));
+            let fee = delta.abs() * (cost_rate + extra_chase_cost);
             self.cash_usd -= fee;
             self.fees_usd += fee;
 
